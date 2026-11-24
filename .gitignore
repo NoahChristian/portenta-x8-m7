@@ -58,3 +58,8 @@ __pycache__/
 # Binary, so they are stored as-is rather than regenerated.
 !backup/*.bin
 !backup/*.img.gz
+
+# The full eMMC image is gigabytes; it is a disaster-recovery artifact, not
+# source. The small ones above (bridge firmware, boot partition) stay tracked.
+backup/*emmc*.img.*
+backup/*.img.zst
