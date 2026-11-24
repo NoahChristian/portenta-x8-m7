@@ -14,6 +14,7 @@
 #include "linkframe.h"
 #include "linkverb.h"
 #include "whoami_app.h"
+#include "acq.h"
 
 /*
  * Emit encoded frames as hexadecimal so another implementation of this format
@@ -79,7 +80,8 @@ int main(void)
 	int frame_fails = linkf_selftest();
 	int verb_fails = linkv_selftest();
 	int whoami_fails = whoami_app_selftest();
-	int fails = frame_fails + verb_fails + whoami_fails;
+	int acq_fails = acq_selftest();
+	int fails = frame_fails + verb_fails + whoami_fails + acq_fails;
 
 	dump_vectors();
 
@@ -128,6 +130,16 @@ int main(void)
 			printk("%s", rpt);
 		}
 		printk("REFUSAL-END\n");
+	}
+
+	printk("acq selftest\n");
+	printk("  block        %u sets x %u channels max\n",
+	       (unsigned)ACQ_MAX_SETS, (unsigned)ACQ_MAX_CHANNELS);
+	printk("  failures     %d\n", acq_fails);
+	if (acq_fails != 0) {
+		printk("  first failing case: %s\n",
+		       acq_selftest_failed_case ? acq_selftest_failed_case
+						: "(not recorded)");
 	}
 
 	printk("whoami_app selftest\n");

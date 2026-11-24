@@ -21,6 +21,9 @@ target_sources(app PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/whoami_core.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/whoami_app.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/whoami_app_selftest.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/acq.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/acq_synth.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/acq_selftest.c
 )
 
 # The emulated target is neither Cortex-M core, so it has no token of its own.

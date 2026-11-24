@@ -59,6 +59,7 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | Link cadence measured | done — 2380 exchanges/s, no throttling |
 | Stock firmware self-reflash proved | not yet |
 | Zephyr board definition for this board | not yet — none exists anywhere, see below |
+| Acquisition seam | done — four invariants, each proved |
 | Framing library | done — C and host mirror, both proved, gate wired |
 | Verb dispatch table | done — fail-closed authorization, proved |
 | `whoami` negotiation | done — registered tokens, refusal proved |
@@ -149,6 +150,8 @@ about how much it has been trusted.
 
 | File | What it does |
 |---|---|
+| `shared/acq.{h,c}` | the acquisition seam — blocks, provenance, the depth-one slot |
+| `shared/acq_synth.c` | a synthetic source, so the seam runs before a converter exists |
 | `shared/linkframe.{h,c}` | the frame library — one implementation, three targets |
 | `tools/linkframe.py` | host mirror of it, checked against the C byte for byte |
 | `tools/test_linkframe.py` | proves the frame library; no hardware needed |
