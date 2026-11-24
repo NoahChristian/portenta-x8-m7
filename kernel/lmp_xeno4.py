@@ -43,7 +43,18 @@ BLOCK = '''
 # The fallback is the plain kernel with all of those patches, decided in
 # advance: if the link cannot be made to work here, go back to
 # `linux-lmp-fslc-imx` and revisit real-time afterwards.
-PREFERRED_PROVIDER_virtual/kernel = "linux-lmp-fslc-imx-xeno4"
+# THE OVERRIDE SUFFIX IS LOAD-BEARING. Setting the plain variable does not
+# work: meta-lmp-bsp sets an override-qualified value for this silicon,
+#
+#   lmp-machine-custom.inc:354
+#     PREFERRED_PROVIDER_virtual/kernel:mx8mm-nxp-bsp ?= "linux-lmp-fslc-imx"
+#
+# and an override-qualified assignment beats an unqualified one whatever the
+# operator - so their `?=` won over a plain `=` here and bitbake reported
+# "Nothing PROVIDES linux-lmp-fslc-imx-xeno4" while insisting the way to fix
+# it was to set exactly what had already been set. Matching the override is
+# what actually changes the choice.
+PREFERRED_PROVIDER_virtual/kernel:mx8mm-nxp-bsp = "linux-lmp-fslc-imx-xeno4"
 
 # The co-kernel's userspace libraries and tools. LmP keeps these in an image
 # feature that only its own console image requires, so for a different image

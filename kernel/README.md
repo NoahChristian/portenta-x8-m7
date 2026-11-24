@@ -346,3 +346,143 @@ moves. Which of those dominates is the experiment.
 the application processor actually read, which is the one thing no measurement
 on the coprocessor side could reach - and the reason three separate attempts
 at that diagnosis each stayed consistent with more than one explanation.
+
+## The build host had to change, and three bugs were mine
+
+### Ubuntu 26.04 is too new for this BitBake
+
+The first host was Ubuntu 26.04 with Python 3.14. LmP's kirkstone release pins
+BitBake 2.0, from 2022. Python 3.14 changed the default multiprocessing start
+method on Linux from `fork` to `forkserver`, which pickles the object handed to
+the child, and BitBake's parser cannot be pickled:
+
+```
+_pickle.PicklingError: Can't pickle local object
+    CoreRecipeInfo.init_cacheData.<locals>.<lambda>
+...
+when serializing bb.cooker.Parser object
+```
+
+Three attempts at fixing that in place:
+
+1. A `sitecustomize.py` setting the start method globally. No effect - BitBake
+   discards `PYTHONPATH` set before `setup-environment`, and the parsing
+   happens in a server process that this did not reach.
+2. A patch to `bitbake/bin/bitbake` itself. No effect, for the same reason:
+   the client is not where the Parser is created.
+3. An explicit fork context in `bb/cooker.py`, applied to the `Parser` class,
+   its base-class call and both of its queues. **This worked** - and revealed
+   the next failure: parser workers dying with no traceback, deprecated
+   `re.sub` positional arguments, `resource_tracker: process died
+   unexpectedly`.
+
+Three patches in with no end in sight. Kirkstone's supported hosts are Ubuntu
+18.04 to 22.04 with Python 3.8 to 3.10, so the second host is Ubuntu 22.04
+with **Python 3.10.12** and the patching is unnecessary there.
+
+**Which is the right way round.** Running a build tool on an interpreter five
+years newer than itself was the workaround; using a supported host is not.
+
+### Three bugs of my own, and one of them twice
+
+**Duplicate layers.** The setup added `meta-freescale` and
+`meta-freescale-3rdparty` by hand. LmP's manifest already brings both and
+lists them through `${BSPLAYERS}`, so bitbake refused to parse anything:
+
+```
+ERROR: Found duplicated BBFILE_COLLECTIONS 'freescale-3rdparty'
+```
+
+The clone step had printed "already present" for both. That was read as
+reassurance when it was the warning.
+
+**A layer directory called backslash, found twice.** The insertion used a
+`sed` whose escaping produced `path \ \` rather than `path \`, so bitbake
+reported:
+
+```
+ERROR: The following layer directories do not exist:
+ERROR:    \
+```
+
+It was repaired in the generated file on the first host and **the generator
+was left alone** - so a clean host reproduced it exactly. Now done by
+`kernel/add_layer.py`, which parses the assignment and rewrites it. Fixing the
+artifact instead of the thing that writes it is how one bug gets found twice.
+
+**A build stage that reported success while doing nothing.** `run_stage` ran
+the stage inside an `if` condition, where `set -e` is suspended, and stage 1
+ended in a `|| echo` that always succeeds. So a stage whose every command
+failed printed OK. The status is captured and tested explicitly now.
+
+That is the project's own recurring lesson appearing in its own build script:
+a check that cannot fail is not a check.
+
+### The lesson worth keeping: an override beats an operator
+
+Setting the kernel in `local.conf` did nothing:
+
+```
+PREFERRED_PROVIDER_virtual/kernel = "linux-lmp-fslc-imx-xeno4"
+```
+
+and bitbake replied with a message that reads like a contradiction:
+
+```
+ERROR: Nothing PROVIDES 'linux-lmp-fslc-imx-xeno4'
+linux-lmp-fslc-imx-xeno4 was skipped: Set PREFERRED_PROVIDER_virtual/kernel
+to linux-lmp-fslc-imx-xeno4 to enable it
+```
+
+Because meta-lmp sets an **override-qualified** value for this silicon:
+
+```
+lmp-machine-custom.inc:354
+  PREFERRED_PROVIDER_virtual/kernel:mx8mm-nxp-bsp ?= "linux-lmp-fslc-imx"
+```
+
+An override-qualified assignment wins over an unqualified one whatever the
+operator, so their `?=` beat a plain `=`. The cure is to match the override:
+
+```
+PREFERRED_PROVIDER_virtual/kernel:mx8mm-nxp-bsp = "linux-lmp-fslc-imx-xeno4"
+```
+
+### Stage 1 passes, and one worry was unfounded
+
+```
+MACHINE="portenta-x8"       LINUX_VERSION="6.1.24"
+DISTRO="lmp-base"           LINUX_KERNEL_TYPE="xeno4"
+ACCEPT_FSL_EULA="1"         KERNEL_BRANCH="6.1-1.0.x-imx-xeno4"
+PREFERRED_PROVIDER_virtual/kernel="linux-lmp-fslc-imx-xeno4"
+```
+
+And the board support **did** reach this kernel, which the earlier note
+doubted - `portenta-x8-xeno4.scc`, `portenta-x8.cfg` and `portenta-mx8mm.cfg`
+are all in its sources. The bbappend matched by name correctly.
+
+### The transfer engine is already wired, which is better news than expected
+
+The controller's node carries its channels:
+
+```
+/proc/device-tree/.../spi@30840000/
+  dma-names = "rx", "tx"
+  dmas      = <&sdma 4 7 1>, <&sdma 5 7 2>
+```
+
+So the link is not running without the engine because the device tree lacks
+it. It is running without it because Arduino's patch returns `false` from the
+decision function unconditionally - and that patch is attached to the plain
+kernel's recipe name, so **this kernel will not have it**.
+
+The engine therefore becomes available for large transfers at no extra cost,
+which is the stated prerequisite for getting this link past a few hundred
+kilobytes a second.
+
+**With one consequence for the coprocessor.** That decision is made per
+transfer and gated on size, so the four-byte header phase will stay in
+programmed input/output while the payload phase uses the engine - two phases
+of one exchange with different timing. The exact size predicate is elided in
+the patch's context, so it will be read from the kernel source once the build
+has unpacked it rather than guessed at here.

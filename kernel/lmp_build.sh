@@ -37,6 +37,13 @@ LOGDIR="$WORK/buildlogs"
 mkdir -p "$LOGDIR"
 cd "$WORK"
 
+# This host runs Python 3.14, whose default multiprocessing start method
+# cannot carry BitBake 2.0's parser state - it dies with an unpicklable
+# lambda before parsing a single recipe. pyfix/sitecustomize.py puts the
+# start method back to the one this BitBake was written for, for this shell
+# only. See kernel/pyfix/sitecustomize.py.
+export PYTHONPATH="$WORK/pyfix${PYTHONPATH:+:$PYTHONPATH}"
+
 # The environment has to be re-established in every shell; sourcing it is the
 # only supported way in and it also re-exports BUILDDIR.
 set +u
@@ -52,8 +59,14 @@ run_stage() {
 	local log="$LOGDIR/stage$n.log"
 	echo "=== $(stamp) stage $n: $what"
 	echo "    log: $log"
-	if "$@" > "$log" 2>&1; then
+	# NOT an `if` around the call: inside an if-condition `set -e` is
+	# suspended, and this function previously reported OK for a stage whose
+	# every command had failed. The status is captured and tested instead.
+	local rc=0
+	"$@" > "$log" 2>&1 || rc=$?
+	if [ "$rc" -eq 0 ]; then
 		echo "=== $(stamp) stage $n OK"
+		sed -n "1,25p" "$log"
 		return 0
 	fi
 	echo "=== $(stamp) stage $n FAILED - last 40 lines:"
@@ -71,7 +84,7 @@ stage1() {
 	# thing a name-matched bbappend could silently fail to do.
 	echo "--- board files in this kernel's SRC_URI:"
 	bitbake -e "$KERNEL" | sed -n 's/^SRC_URI="\(.*\)"$/\1/p' | tr ' ' '\n' \
-		| grep -E 'portenta|x8' || echo "    NONE - the board append did not apply"
+		| grep -E 'portenta|x8' || { echo "    NONE - the board append did not apply"; return 1; }
 }
 
 stage2() { bitbake "$KERNEL"; }

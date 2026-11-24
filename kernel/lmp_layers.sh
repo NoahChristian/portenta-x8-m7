@@ -1,70 +1,61 @@
 #!/bin/bash
-# Add the two layers the public Linux microPlatform manifest does not carry.
-# Runs in WSL2, needs no root.
+# Add the one layer the public manifest does not carry. No root needed.
 #
 # SPDX-License-Identifier: MIT
 #
-# The manifest brings LmP itself plus arm, intel, raspberrypi and yocto board
-# support. The Portenta X8 needs two more:
+# ONLY ONE, AND THAT CORRECTION COST A BUILD. An earlier version of this file
+# also cloned meta-freescale and meta-freescale-3rdparty. Both are already
+# brought down by LmP's manifest and listed through ${BSPLAYERS}, so adding
+# them again produced:
 #
-#   meta-freescale          i.MX 8M Mini support, and the proprietary memory
-#                           training firmware the part cannot boot without
-#   meta-partner-arduino    conf/machine/portenta-x8.conf - nothing else
-#                           provides this machine
+#     ERROR: Found duplicated BBFILE_COLLECTIONS 'freescale-3rdparty',
+#     check bblayers.conf or layer.conf to fix it.
 #
-# BOTH ARE PINNED TO kirkstone, because meta-partner-arduino says it only goes
-# that far:
+# which stopped bitbake from parsing a single recipe. The giveaway was there
+# at the time - the clone step printed "already present" for both - and it was
+# read as reassurance rather than as the warning it was.
 #
+# meta-partner-arduino is genuinely absent from the manifest. It provides
+# conf/machine/portenta-x8.conf, and nothing else does.
+#
+# PINNED TO main, which is where its kirkstone support lives:
 #   LAYERSERIES_COMPAT_meta-partner-arduino = "dunfell gatesgarth hardknott kirkstone"
-#
-# DELIBERATELY DOES NOT ACCEPT THE MEMORY TRAINING LICENSE. The build will
-# refuse until `ACCEPT_FSL_EULA = "1"` appears in conf/local.conf, and that is
-# a license a person accepts for themselves - see kernel/README.md. Setting it
-# here would be accepting it on somebody's behalf.
 
 set -euo pipefail
 
 WORK="${WORK:-$HOME/lmp}"
 cd "$WORK/layers"
 
-clone_layer() {
-	local name="$1" url="$2" branch="$3"
-	if [ -d "$name" ]; then
-		echo "--- $name already present"
-		return
-	fi
-	echo "--- cloning $name ($branch)"
-	git clone -q --branch "$branch" --single-branch "$url" "$name"
-}
-
-clone_layer meta-freescale \
-	https://github.com/Freescale/meta-freescale kirkstone
-clone_layer meta-freescale-3rdparty \
-	https://github.com/Freescale/meta-freescale-3rdparty kirkstone
-clone_layer meta-partner-arduino \
-	https://github.com/arduino/meta-partner-arduino main
+if [ -d meta-partner-arduino ]; then
+	echo "--- meta-partner-arduino already present"
+else
+	echo "--- cloning meta-partner-arduino"
+	git clone -q --branch main --single-branch \
+		https://github.com/arduino/meta-partner-arduino meta-partner-arduino
+fi
 
 echo
-echo "=== what each layer declares it is compatible with"
-for l in meta-freescale meta-freescale-3rdparty meta-partner-arduino; do
-	printf '%-26s ' "$l"
-	grep -h "LAYERSERIES_COMPAT" "$l/conf/layer.conf" 2>/dev/null | head -1 || echo "(none)"
+echo "=== layers the manifest already provides (do NOT add these by hand)"
+for l in meta-freescale meta-freescale-3rdparty; do
+	if [ -d "$l" ]; then
+		echo "  $l   present via the manifest"
+	else
+		echo "  $l   ABSENT - the manifest did not bring it, investigate"
+	fi
 done
 
 echo
-echo "=== does the machine now exist?"
+echo "=== compatibility"
+for l in meta-freescale meta-partner-arduino; do
+	printf '%-26s ' "$l"
+	grep -h "LAYERSERIES_COMPAT" "$l/conf/layer.conf" 2>/dev/null | head -1 \
+		|| echo "(none)"
+done
+
+echo
+echo "=== the machine"
 find . -name 'portenta-x8.conf' 2>/dev/null
 
 echo
-echo "=== the x8h7 recipe, and the revision it pins"
-find . -name 'x8h7.bb' 2>/dev/null
-grep -h "SRCREV\|SRC_URI" ./meta-partner-arduino/recipes-kernel/kernel-modules/x8h7.bb 2>/dev/null
-
-echo
-echo "=== the memory training firmware this machine requires"
-grep -h "DDR_FIRMWARE_NAME" ./meta-partner-arduino/conf/machine/include/portenta-mx8mm.inc 2>/dev/null
-
-echo
-echo "LAYERS READY. The build is still gated on two things a person must do:"
-echo "  1. the privileged package install   (kernel/lmp_setup.sh)"
-echo "  2. ACCEPT_FSL_EULA = \"1\"            (kernel/README.md explains it)"
+echo "=== the x8h7 recipe and the revision it pins"
+grep -h "SRCREV" ./meta-partner-arduino/recipes-kernel/kernel-modules/x8h7.bb 2>/dev/null

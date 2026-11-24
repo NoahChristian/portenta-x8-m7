@@ -29,17 +29,12 @@ CONF="$BUILDDIR/conf"
 test -d "$CONF" || { echo "no $CONF - setup-environment did not run"; exit 1; }
 
 echo
-echo "=== adding the two layers the manifest does not carry"
-for layer in meta-freescale meta-freescale-3rdparty meta-partner-arduino; do
-	if grep -q "$layer" "$CONF/bblayers.conf"; then
-		echo "  $layer already listed"
-	else
-		# Insert before the closing quote of BBLAYERS.
-		sed -i "s|^\(BBLAYERS[^=]*= *\"\)|\1 \\\\\n  $WORK/layers/$layer \\\\|" \
-			"$CONF/bblayers.conf"
-		echo "  $layer added"
-	fi
-done
+echo "=== adding the one layer the manifest does not carry"
+# Done by add_layer.py, which parses the assignment and rewrites it, rather
+# than by a sed whose escaping produced a layer directory literally named
+# backslash - and which was fixed in the generated FILE on one host while the
+# generator kept producing it, so a clean host reproduced it exactly.
+python3 "$WORK/add_layer.py" "$WORK/layers/meta-partner-arduino" 	"$CONF/bblayers.conf"
 
 echo
 echo "=== local.conf additions"
