@@ -144,23 +144,69 @@ static struct dma_config tx_cfg;
 static struct dma_config rx_cfg;
 
 /*
- * Arm one phase: both directions, then start the peripheral's counter.
+ * Arm one phase: prime the transmit path, hand the rest to the engine, then
+ * release the peripheral to the controller's clock.
  *
- * CALLED FROM THE INTERRUPT. Everything here is register writes through
- * `dma_reload`, which exists precisely so a configured channel can be given a
- * new address and length without being reconfigured. `dma_config` is NOT on
- * this path; it runs once at init.
+ * CALLED FROM THE INTERRUPT. Everything here is register writes and
+ * `dma_reload`, which exists so a configured channel can be given a new
+ * address and length without reconfiguration. `dma_config` is not on this
+ * path; it runs once at init.
+ *
+ * ==========================================================================
+ * THE ORDER IS THE WHOLE POINT, AND THE FIRST VERSION HAD IT WRONG.
+ * ==========================================================================
+ *
+ * That version started both engines and THEN enabled the peripheral. A
+ * peripheral-mode transmit engine cannot write the transmit register until
+ * the peripheral is enabled, because the request that moves each byte comes
+ * from the peripheral - so between starting the engine and enabling the
+ * peripheral, nothing moves. `CSTART` followed immediately, with the transmit
+ * first-in-first-out queue still empty.
+ *
+ * Measured consequence: thirty-five exchanges in which every header phase
+ * arrived complete on this side - `short_header` zero, so the arming window
+ * was being met - and every payload phase came up short, which is what the
+ * controller does when it rejects the header it read. The bytes in the buffer
+ * were correct; `0x56a903fc` is exactly the header the protocol wants. They
+ * were not in the shift register when the first clock arrived.
+ *
+ * SO THE FIRST BYTE IS NOW WRITTEN BY HAND, BEFORE `CSTART`. The peripheral
+ * is enabled first so the queue will accept it, the byte goes straight into
+ * the transmit register, and only then is the transfer released. Whatever the
+ * controller's chip-select does after that, the first bit shifted out is this
+ * side's first bit.
+ *
+ * The engine carries bytes two onward, so its source is advanced by one and
+ * its length reduced by one. The peripheral's own transfer size still covers
+ * the whole phase, which keeps the bytes-moved arithmetic in the interrupt
+ * handler unchanged.
+ *
+ * IN SLAVE MODE `CSTART` IS A GATE, not a trigger: until it is set the
+ * peripheral ignores the clock entirely. That is what makes priming possible
+ * at all - there is a window in which the queue can be filled and no clock
+ * can steal from it.
  */
 static void arm_phase(const struct x8h7p_arm *a)
 {
 	SPI_TypeDef *spi = SPI_REG;
+	const uint8_t *src = &tx_buf[a->buf][a->offset];
+	uint16_t dma_len;
 	int rc;
 
-	/* The peripheral must be disabled to change its transfer size, and
-	 * disabling it also clears any residue from a phase that ended early -
-	 * which is the case this whole design exists to survive. */
+	/* Disabling is required to change the transfer size, and it also
+	 * clears any residue from a phase that ended early - the case this
+	 * design exists to survive. */
 	LL_SPI_Disable(spi);
+	LL_SPI_SetTransferSize(spi, a->len);
 
+	/*
+	 * Enabled BEFORE anything is loaded, so the transmit register will
+	 * accept the primed byte. Nothing can be clocked yet: `CSTART` is
+	 * still clear.
+	 */
+	LL_SPI_Enable(spi);
+
+	/* The receive side first, because it has nowhere to lose data to. */
 	rc = dma_reload(dma_rx_dev, DMA_RX_CHANNEL,
 			(uint32_t)LL_SPI_DMA_GetRxRegAddr(spi),
 			(uint32_t)&rx_buf[a->buf][a->offset], a->len);
@@ -169,32 +215,35 @@ static void arm_phase(const struct x8h7p_arm *a)
 		return;
 	}
 
-	rc = dma_reload(dma_tx_dev, DMA_TX_CHANNEL,
-			(uint32_t)&tx_buf[a->buf][a->offset],
-			(uint32_t)LL_SPI_DMA_GetTxRegAddr(spi), a->len);
-	if (rc < 0) {
+	/* THE PRIME. One byte, by hand, into the queue. */
+	LL_SPI_TransmitData8(spi, src[0]);
+
+	dma_len = (a->len > 1u) ? (uint16_t)(a->len - 1u) : 0u;
+	if (dma_len > 0u) {
+		rc = dma_reload(dma_tx_dev, DMA_TX_CHANNEL,
+				(uint32_t)&src[1],
+				(uint32_t)LL_SPI_DMA_GetTxRegAddr(spi),
+				dma_len);
+		if (rc < 0) {
+			arm_failures++;
+			return;
+		}
+		if (dma_start(dma_tx_dev, DMA_TX_CHANNEL) < 0) {
+			arm_failures++;
+			return;
+		}
+	}
+
+	if (dma_start(dma_rx_dev, DMA_RX_CHANNEL) < 0) {
 		arm_failures++;
 		return;
 	}
-
-	LL_SPI_SetTransferSize(spi, a->len);
-
-	if (dma_start(dma_rx_dev, DMA_RX_CHANNEL) < 0 ||
-	    dma_start(dma_tx_dev, DMA_TX_CHANNEL) < 0) {
-		arm_failures++;
-		return;
-	}
-
-	LL_SPI_Enable(spi);
 
 	/*
-	 * In this peripheral a transfer is started by software even in slave
-	 * mode; the clock then comes from the controller. Without this the
-	 * peripheral sits enabled and ignores the bus.
+	 * Everything is loaded. Release the transfer, and make sure that is
+	 * visible before the controller's next falling edge.
 	 */
 	LL_SPI_StartMasterTransfer(spi);
-
-	/* The arming must be visible before the controller's next edge. */
 	barrier_dsync_fence_full();
 }
 

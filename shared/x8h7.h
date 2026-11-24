@@ -36,11 +36,28 @@
  * two layers are not redundant: this one delimits an exchange, and the inner
  * one tells us whether its contents survived.
  *
- * THE SIZE LIMITS DISAGREE, AND THE SMALLER ONE WINS. The protocol document
- * puts a superframe at up to 2048 bytes. The Linux driver truncates anything
- * past 1024 and logs it, which means a 2048-byte superframe is legal by the
- * document and unusable in practice. We cap at the driver's limit, because
- * the limit that matters is the one the other end enforces.
+ * THE SIZE LIMITS DISAGREE, AND THIS FILE GOT IT WRONG. The cap below is
+ * 1024 and should be the document's 2048.
+ *
+ * The mistake was conflating two different limits. `X8H7_PKT_SIZE` is 1024,
+ * and the Linux driver uses it as `if (p.size > X8H7_PKT_SIZE)` - on
+ * `p.size`, a SUBFRAME's size. It is the largest single subframe, not the
+ * largest superframe. This comment previously cited that check as evidence
+ * that the far end enforced 1024 on superframes, which it does not.
+ *
+ * MEASURED ON HARDWARE, 2026-11-24: with traffic queued, the controller asked
+ * for a 1188-byte superframe and then a 1192-byte one - both valid, both
+ * correctly checksummed, both refused here as oversize. Twenty-one of them in
+ * nine seconds.
+ *
+ * NOT RAISED YET, BECAUSE IT IS NOT A ONE-LINE CHANGE. The coprocessor
+ * declares the maximum payload on every exchange, which is what makes the
+ * payload phase a constant size and keeps the header parse out of the arming
+ * window. At 2044 bytes that constant is about 3.7 ms of wire time per
+ * exchange at the measured per-byte cost, which would dominate everything.
+ * The constant-length strategy and a 2048-byte cap pull against each other
+ * and the choice between them is a design decision, recorded in
+ * docs/MEASURED.md rather than guessed at here.
  *
  * PLATFORM-FREE, like everything else in this directory: no clock, no
  * allocation, no input or output. The caller owns the buffers and the bus.

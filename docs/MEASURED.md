@@ -1856,3 +1856,101 @@ string your own process is carrying.
 command chain, so every dump after it is silently missing. That cost one
 confusing empty result, and it is the second time a special character in that
 command has done it.
+
+---
+
+## 2026-11-24 — the priming fix: hypothesis not confirmed, two real things found
+
+Flashed the transmit priming - peripheral enabled first, first byte written by
+hand into the transmit register, engine carrying the rest, transfer released
+last. **It did not fix what it was aimed at**, and it found something else.
+
+### The hypothesis was wrong, or at least insufficient
+
+```
+                 before priming    after priming
+exchanges                   35              150
+short_header                 0                0
+short_payload               35              149
+overruns                     1                1
+arm_failures                 0                0
+```
+
+A short payload phase is what the controller produces when it rejects the
+header it read from this side, so **it is still rejecting**. 149 of 150. The
+one-byte-shift explanation predicted this would collapse, and it did not.
+
+It is recorded as refuted rather than quietly dropped. The clear underrun flag
+argued against that explanation at the time and was noted as unresolved; that
+doubt was the right instinct.
+
+### What did change, and it is not nothing
+
+**Exchanges went from 35 to 150 in the same nine-second window under identical
+traffic** - four times the throughput, with arming still perfect and no engine
+failures. Something about the ordering genuinely improved, even though the
+controller still will not take the header.
+
+### The receive path is proven good
+
+Read out of the receive buffer in memory after the run:
+
+```
+0x24000000: 51f104a4        bytes a4 04 f1 51
+```
+
+Size 0x04A4 = 1188, checksum 0x51F1. By hand, 0x04A4 XOR 0x5555 = 0x51F1 -
+**a valid header, correctly received and correctly parsed.** So MOSI, the
+engine, the buffers and the parser are all working. The remaining fault is
+confined to what this side puts on MISO.
+
+### A real bug, found because the board declared something I had ruled out
+
+`bus_stats.oversize` counted **21** rejections. This side caps a superframe at
+1024 bytes, and the controller legitimately asked for 1188.
+
+**The cap conflated two different limits.** `X8H7_PKT_SIZE` is 1024 and the
+Linux driver uses it as `if (p.size > X8H7_PKT_SIZE)` - on `p.size`, which is
+a **subframe's** size. It is the largest single subframe, not the largest
+superframe. The superframe limit is the document's 2048, which this file had
+recorded and then overruled on the strength of a check it had misread.
+
+The board settled it: with three hundred reads queued, the controller's
+outgoing total reached 1188 and then 1192 - both valid, both checksummed, both
+refused here as oversize.
+
+**And raising the cap is not a one-line change**, which is why it is recorded
+rather than done in a hurry. Declaring the maximum payload every exchange is
+what makes the payload phase a constant size and keeps the header parse out of
+the arming window. At 2044 bytes that constant becomes about 3.7 milliseconds
+of wire time per exchange at the measured per-byte cost - which would dominate
+everything. The constant-length trick and a 2048-byte cap pull in opposite
+directions, and picking between them is a design decision.
+
+### Where this leaves the diagnosis
+
+Everything on this side is now accounted for:
+
+- the bytes in the transmit buffer are correct - `0x56a903fc`, read from memory
+- the arming is on time - `short_header` zero across 185 exchanges over two runs
+- the engine never refuses - `arm_failures` zero
+- the receive path parses real headers from the controller
+
+And the controller still rejects what it reads. **The only remaining unknown
+is what the controller actually samples**, which nothing on this side can
+observe.
+
+So the next step is not another guess at the transmit path. It is the
+controller's own packet dump: `pkt_dump` and `x8h7_dbg_set` exist in the
+loaded driver - they are in `/proc/kallsyms` - but there is no runtime control
+surface for them. Only a `bufsiz` module parameter, nothing in sysfs or
+debugfs, no dynamic-debug entries, and the "Out of sync" error is compiled
+out. All fifteen of the module's symbols are functions, so the private struct
+holding its receive buffer is not addressable by name either, which rules out
+reading it through `/proc/kcore`.
+
+**Rebuilding that module with debug enabled is the instrument**, and it folds
+into the image build already chosen for other reasons. That is now an earned
+conclusion rather than a preference: three separate attempts at inferring the
+controller's view from this side have each been consistent with more than one
+explanation.
