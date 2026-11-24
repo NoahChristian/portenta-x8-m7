@@ -45,7 +45,7 @@ echo
 echo "=== verifying, rather than assuming"
 missing=0
 for tool in git python3 gcc g++ make chrpath diffstat gawk wget cpio unzip \
-	    rsync bzip2 xz zstd lz4 file socat texinfo bc flex bison; do
+	    rsync bzip2 xz zstd lz4 file socat makeinfo bc flex bison; do
 	if command -v "$tool" > /dev/null 2>&1; then
 		printf '  %-10s present\n' "$tool"
 	else
