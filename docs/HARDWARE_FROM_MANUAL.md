@@ -257,9 +257,11 @@ The vendor's update script compares a version string read from a sysfs entry
 against a string found at a fixed offset inside the candidate image, and
 reflashes only on a difference.
 
-One discrepancy worth knowing before following the vendor instructions: the
-documented manual copy target and the path the flashing script actually reads
-are different directories. Copy the image to the path the script reads.
+The vendor's documentation names a different directory for a manual image copy
+than the path its flashing script reads, which looks like a trap. **It is not,
+on this image:** the script's path is a symbolic link into the documented one,
+so both reach the same file and the documented procedure works. Confirmed on
+hardware — see `MEASURED.md`, 2026-11-24.
 
 Source: `arduino/portentax8-stm32h7-fw` `README.md`, `scripts/program.sh`,
 `scripts/program-h7.sh`, `src/m4_util.c`.

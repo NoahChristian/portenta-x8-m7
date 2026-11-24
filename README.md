@@ -57,9 +57,11 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | i.MX M4 availability settled | done — kernel ready, device tree not |
 | Both probe transports proved on hardware | done — debug bridge and secure shell |
 | Link cadence measured | done — 2380 exchanges/s, no throttling |
-| Stock firmware self-reflash proved | not yet |
-| Zephyr board definition for this board | not yet — none exists anywhere, see below |
+| Stock firmware self-reflash proved | done — erase, write, verify, reset; Linux never restarted |
+| Zephyr board definition for this board | done — both cores build; none existed anywhere |
 | Acquisition seam | done — four invariants, each proved |
+| Host client and block reader | done — both checked against firmware output |
+| M4 firmware | builds; transport pending a decision, see below |
 | Framing library | done — C and host mirror, both proved, gate wired |
 | Verb dispatch table | done — fail-closed authorization, proved |
 | `whoami` negotiation | done — registered tokens, refusal proved |

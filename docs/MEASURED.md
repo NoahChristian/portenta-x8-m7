@@ -17,6 +17,88 @@ particular.
 
 ---
 
+## 2026-11-24 — the recovery path, proved by using it
+
+The claim the whole staging plan rests on: a bad Cortex-M7 image can be
+replaced from Linux, with no probe, no cable and no jumper. Tested by doing
+it, in two steps, on the stock firmware before anything of ours went near it.
+
+### Step 1 — read and verify. Nothing written.
+
+```
+Info : imx_gpio GPIO JTAG/SWD bitbang driver
+Info : imx_gpio mmap: pagesize: 4096, regionsize: 131072
+Info : clock speed 1805 kHz
+Info : SWD DPIDR 0x6ba02477
+Info : stm32h7x.cpu0: external reset detected
+target halted due to debug-request, current mode: Thread
+xPSR: 0x01000000 pc: 0x08002dec msp: 0x24080000
+Info : Device: STM32H74x/75x
+Info : STM32H7 flash has dual banks
+Info : Bank (0) size is 1024 kb, base address is 0x08000000
+verified 461248 bytes from file ... in 0.465493s (967.657 KiB/s)
+```
+
+Serial wire debug, bit-banged over the application processor's own
+general-purpose input/output lines, reaches the coprocessor and reads its
+flash at about 970 kilobytes per second. The flash contents matched the image
+on disk exactly.
+
+### Step 2 — a real erase and write of the same image
+
+```
+** Programming Started **
+Warn : Adding extra erase range, 0x080709c0 .. 0x0807ffff
+** Programming Finished **
+** Verify Started **
+** Verified OK **
+** Resetting Target **
+```
+
+### What survived it
+
+|  | before | after step 1 | after step 2 |
+|---|---|---|---|
+| bridge firmware version | readable | readable | readable |
+| analog channel 0 | 5541 | 5605 | 5548 |
+| analog channel 1 | 6402 | 6513 | 6250 |
+| controller area network interfaces | — | 2 | `can0 can1` |
+| real-time clocks | — | — | `rtc0 rtc1` |
+| Linux uptime | 7209 s | 7209 s | 7252 s |
+
+The analog values move every read, so those are live rather than cached. The
+Linux uptime climbing without resetting is the part that matters: the
+coprocessor was halted, erased, rewritten and restarted while the operating
+system that did it kept running.
+
+**What this costs, so nobody is surprised later.** Any flash access over this
+path halts the coprocessor, which takes the bridged analog, general-purpose
+input/output, controller-area-network and clock devices down with it until the
+reset. On this board that is a few seconds of interruption. On a board where
+the coprocessor is driving something, it would not be acceptable, and the
+reset at the end is what brings it back - a command that fails before reaching
+it leaves the coprocessor halted and those devices absent until it is run
+again.
+
+### A correction: the two firmware paths are the same file
+
+A note taken from the vendor's documentation said the path its flashing
+script reads differs from the path its instructions tell you to copy an image
+to, and that an image copied as documented would be ignored. On this image
+that is wrong:
+
+```
+/usr/arduino/extra/STM32H747AII6_CM7.bin
+    -> ../../../usr/lib/firmware/arduino/stm32h7-fw/STM32H747AII6_CM7.bin
+    (461220 bytes)
+```
+
+It is a symbolic link into the documented directory, so both paths reach one
+file and the documented procedure works. The 66 bytes an ordinary listing
+reports for it are the length of the link text.
+
+---
+
 ## 2026-11-24 — identity answers, and refuses correctly
 
 Run on a simulated Cortex-M using the same compiler the firmware uses. Granted
