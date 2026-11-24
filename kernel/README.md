@@ -293,3 +293,56 @@ host tools are missing, including the compilers.
 
 The kernel is deliberately left at the machine default until the question
 above is settled.
+
+## Decision, 2026-11-24: Xenomai 4, with the plain kernel as the fallback
+
+Taken by the hardware owner, with the plan stated in order:
+
+1. Build Xenomai 4 with the packet dump enabled.
+2. Exercise the link on it.
+3. If the link cannot be made to work, fall back to the plain kernel, which
+   carries all of this board's patches.
+4. If it does work, apply the remaining patches - peripheral express and the
+   rest - afterwards.
+
+The ordering matters: the fallback is chosen in advance rather than discovered
+under pressure, and the link is exercised before anything else is piled on.
+
+### What the build is configured with
+
+```
+MACHINE                            portenta-x8
+DISTRO                             lmp-base
+ACCEPT_FSL_EULA                    1
+PREFERRED_PROVIDER_virtual/kernel  linux-lmp-fslc-imx-xeno4
+IMAGE_INSTALL:append               xenomai4
+EXTRA_OEMAKE:append:pn-x8h7        CFLAGS_MODULE=-DDEBUG
+```
+
+Kernel 6.1.24 from the platform vendor's fork, branch `6.1-1.0.x-imx-xeno4`.
+The board currently runs 5.10.93, so this is a large jump as well as a
+different scheduling model.
+
+### The prediction worth writing down before the first boot
+
+This kernel does **not** get `0001-spi-test.patch`, because that patch is
+attached to the plain kernel's recipe name and a bbappend matches on name.
+Two consequences, and both change the link rather than the scheduler:
+
+- **The controller will use its transfer engine** instead of feeding the queue
+  a word at a time. The measured 1.79 microseconds per byte was that feeding,
+  so the inter-byte gaps should largely disappear and the link should get
+  faster and more regular.
+- **Chip-select returns to framework handling**, where the patch had stubbed
+  it out in favour of the peripheral's native behavior. The coprocessor
+  firmware takes slave-select rising edges as its phase boundaries, so this is
+  the part that could break: the framing it depends on is exactly what
+  changes.
+
+So the honest expectation is that the link's timing improves and its framing
+moves. Which of those dominates is the experiment.
+
+**The packet dump is what makes the experiment readable.** It prints the bytes
+the application processor actually read, which is the one thing no measurement
+on the coprocessor side could reach - and the reason three separate attempts
+at that diagnosis each stayed consistent with more than one explanation.
