@@ -8,6 +8,7 @@
 #include <st/h7/stm32h747Xi_m4.dtsi>
 #include <st/h7/stm32h747a(g-i)ix-pinctrl.dtsi>
 #include "arduino_portenta_x8-common.dtsi"
+#include <zephyr/dt-bindings/memory-attr/memory-attr-arm.h>
 
 / {
 	compatible = "arduino,portenta-x8";
@@ -60,27 +61,54 @@
 		zephyr,flash = &flash1;
 
 		/*
-		 * The channel to the other core. sram4 is the D3-domain memory,
-		 * reachable from both cores, and the hardware semaphore block is
-		 * the doorbell. Both sides must name the SAME region, which is
-		 * why this appears identically in the Cortex-M7 device tree.
-		 *
-		 * THIS PAIRS WITH A ZEPHYR CORTEX-M7, NOT THE VENDOR'S. The
-		 * vendor's bridge firmware runs its own asymmetric-multiprocessing
-		 * setup with its own shared-memory addresses and endpoint names,
-		 * so an image built against these settings will not find it.
-		 * docs/PROTOCOL.md records what that costs and the decision it
-		 * forces.
-		 */
-		zephyr,ipc_shm = &sram4;
-		zephyr,ipc = &mailbox;
-
-		/*
 		 * No console. The serial node in the common file is disabled
 		 * because its pins are unverified on this board, and this
 		 * core's real channel to the outside world is the link to the
 		 * application processor, not a wire.
 		 */
+	};
+
+	/*
+	 * ======================================================================
+	 * THE CHANNEL TO THE OTHER CORE. THE MIRROR IMAGE OF THE M7's.
+	 * ======================================================================
+	 *
+	 * Read the long explanation in the Cortex-M7 device tree; it is the
+	 * same mechanism and the same upstream source. What matters here is
+	 * that the two halves and the two semaphore channels are SWAPPED
+	 * relative to that file. The low half at 0x38000000 is what the other
+	 * core transmits into, so this core receives from it.
+	 *
+	 * THIS PAIRS WITH A ZEPHYR CORTEX-M7, NOT THE VENDOR'S. The vendor's
+	 * bridge firmware runs its own asymmetric-multiprocessing setup with
+	 * its own shared-memory addresses and endpoint names, so an image
+	 * built against these settings will not find it. docs/PROTOCOL.md
+	 * records what that costs.
+	 */
+	/delete-node/ memory@38000000;
+
+	ipc0: ipc0 {
+		compatible = "zephyr,ipc-icmsg";
+		tx-region = <&sram_tx>;
+		rx-region = <&sram_rx>;
+		mboxes = <&mailbox 10>, <&mailbox 11>;
+		mbox-names = "tx", "rx";
+		status = "okay";
+	};
+
+	/* The other core transmits at the low half, so this core reads it. */
+	sram_rx: memory@38000000 {
+		compatible = "zephyr,memory-region", "mmio-sram";
+		reg = <0x38000000 0x08000>;
+		zephyr,memory-region = "SRAM_RX";
+		zephyr,memory-attr = <DT_MEM_ARM(ATTR_MPU_RAM_NOCACHE)>;
+	};
+
+	sram_tx: memory@38008000 {
+		compatible = "zephyr,memory-region", "mmio-sram";
+		reg = <0x38008000 0x08000>;
+		zephyr,memory-region = "SRAM_TX";
+		zephyr,memory-attr = <DT_MEM_ARM(ATTR_MPU_RAM_NOCACHE)>;
 	};
 };
 

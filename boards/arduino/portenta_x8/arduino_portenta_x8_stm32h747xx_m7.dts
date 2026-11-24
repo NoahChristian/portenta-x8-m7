@@ -17,6 +17,7 @@
 #include <st/h7/stm32h747Xi_m7.dtsi>
 #include <st/h7/stm32h747a(g-i)ix-pinctrl.dtsi>
 #include "arduino_portenta_x8-common.dtsi"
+#include <zephyr/dt-bindings/memory-attr/memory-attr-arm.h>
 
 / {
 	compatible = "arduino,portenta-x8";
@@ -26,12 +27,65 @@
 		zephyr,sram = &sram0;		/* AXI SRAM, D1 domain, 512K */
 		zephyr,flash = &flash0;		/* flash bank 1 at 0x08000000 */
 
-		/* The same region and doorbell the Cortex-M4 names. Both sides
-		 * must agree, so these two lines are duplicated rather than
-		 * shared - a common file would hide a disagreement that
-		 * produces no build error and no working link. */
-		zephyr,ipc_shm = &sram4;
-		zephyr,ipc = &mailbox;
+	};
+
+	/*
+	 * ======================================================================
+	 * THE CHANNEL TO THE OTHER CORE. CROSSED ON PURPOSE.
+	 * ======================================================================
+	 *
+	 * Taken from Zephyr's own samples/subsys/ipc/ipc_service/icmsg
+	 * overlays for the STM32H747I discovery board, which is the SAME
+	 * silicon as this one. The addresses, the split and the two hardware
+	 * semaphore channels are upstream's, not invented here.
+	 *
+	 * HOW IT WORKS. D3-domain memory at 0x38000000 is reachable from both
+	 * cores and belongs to neither. It is cut into two 32 KB halves, and
+	 * each core calls the SAME half by a DIFFERENT name: what this core
+	 * transmits into is what the other core receives from. The halves are
+	 * therefore crossed between the two device trees, and the hardware
+	 * semaphore channels - 10 and 11 - are crossed with them.
+	 *
+	 * THE CROSSING IS IN THE BOARD DEFINITION RATHER THAN IN EACH
+	 * APPLICATION, which is where upstream puts it. Each core's device
+	 * tree already knows which core it is, so stating it once here means
+	 * an application cannot get the direction backwards. Getting it
+	 * backwards builds cleanly, flashes, and then both cores wait forever
+	 * for a doorbell the other one is not ringing.
+	 *
+	 * NOCACHE IS NOT OPTIONAL. This core has a data cache and the other
+	 * does not. Without the attribute, a write this core makes can sit in
+	 * its cache while the other core reads the stale memory underneath -
+	 * so messages arrive late, in the wrong order, or not at all,
+	 * depending on what else happened to evict a line.
+	 *
+	 * The node this replaces has to go first, because the memory it names
+	 * is the memory being re-declared here.
+	 */
+	/delete-node/ memory@38000000;
+
+	ipc0: ipc0 {
+		compatible = "zephyr,ipc-icmsg";
+		tx-region = <&sram_tx>;
+		rx-region = <&sram_rx>;
+		mboxes = <&mailbox 11>, <&mailbox 10>;
+		mbox-names = "tx", "rx";
+		status = "okay";
+	};
+
+	/* This core transmits at the low half. The Cortex-M4 receives there. */
+	sram_tx: memory@38000000 {
+		compatible = "zephyr,memory-region", "mmio-sram";
+		reg = <0x38000000 0x08000>;
+		zephyr,memory-region = "SRAM_TX";
+		zephyr,memory-attr = <DT_MEM_ARM(ATTR_MPU_RAM_NOCACHE)>;
+	};
+
+	sram_rx: memory@38008000 {
+		compatible = "zephyr,memory-region", "mmio-sram";
+		reg = <0x38008000 0x08000>;
+		zephyr,memory-region = "SRAM_RX";
+		zephyr,memory-attr = <DT_MEM_ARM(ATTR_MPU_RAM_NOCACHE)>;
 	};
 };
 

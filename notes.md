@@ -66,19 +66,69 @@ project. The synthetic source exists so this was never on the critical path,
 and it keeps earning its place afterwards: a triangle has a closed form, so a
 consumer's arithmetic can be checked against what the answer must be.
 
-### The decision waiting at the top of the next session
+### The inter-core channel — settled the same day, from upstream
 
-The inter-core channel is commented out in both images rather than guessed.
-A Zephyr Cortex-M7 paired with a Zephyr Cortex-M4 agrees on shared memory by
-construction, and Zephyr ships that for this exact part. A Zephyr Cortex-M4
-against the **vendor's** Cortex-M7 has to match a layout and endpoint names
-that are not documented.
+It was about to be deferred to the next session. It did not need to be: Zephyr
+already runs both cores of this exact part, and the channel between them is
+upstream with working overlays.
 
-**That inverts the plan's own staging.** Stage 2 was ordered before Stage 3
-because it did not touch the Cortex-M7, and for the framing and the verbs that
-held. For the transport it does not: pairing with the vendor's firmware is the
-harder integration, and replacing it is now the cheaper path - because the
-recovery it depended on has been exercised.
+**`stm32h747i_disco` is the same silicon as this board**, and
+`samples/subsys/ipc/ipc_service/icmsg` carries overlays for both of its cores.
+That is the recipe, and it was taken rather than invented:
+
+- **The small messaging backend**, not the asymmetric-multiprocessing stack.
+  No resource table and no virtual input/output layer to move a few hundred
+  bytes. What had been written here before was wired for the heavier one.
+- **D3-domain memory at 0x38000000**, cut into two 32 KB halves.
+- **Hardware semaphore channels 10 and 11** as the two doorbells.
+
+**The mechanism is a crossing, and that is the whole trick.** Each core calls
+the same half by a different name: what one transmits into is what the other
+receives from. The halves are swapped between the two device trees, and the
+doorbells are swapped with them.
+
+**Two things about it are easy to get wrong and produce no error.**
+
+The crossing itself. Reverse it and both device trees compile, both images
+link, both flash, and then each core waits for a doorbell the other is not
+ringing. Measured, not assumed: a deliberately reversed crossing **built
+clean** - 24040 bytes, zero errors, zero warnings.
+
+And the cache attribute. This core has a data cache and the other does not, so
+without `NOCACHE` a write can sit in one core's cache while the other reads the
+stale memory underneath. Nothing in the build has an opinion about it.
+
+So `tools/ipccheck.py` reads **the device trees the build generated** rather
+than the board files that were written - an application overlay can redefine
+any of it, after which the board file and the image say different things. It
+checks the crossing both ways, the doorbells both ways, that the two
+directions do not overlap, and that both regions are uncached. The reversed
+crossing above produced four findings by name.
+
+**Writing that checker caught a defect in the checker.** Its first version
+searched the generated tree for `ATTR_MPU_RAM_NOCACHE` and reported a
+correctly configured pair as broken, because the tree is run through the C
+preprocessor and the name never survives into it - the value is `0x200000`.
+The derivation is now in the file beside the constant. The same shape as the
+word-list lesson: a check is evidence only about the thing it actually looks
+at.
+
+**Both the crossing in the board definition, rather than in each application.**
+Upstream puts it in overlays; each core's device tree already knows which core
+it is, so stating it once per core means an application cannot get the
+direction backwards.
+
+### What this leaves for the next session
+
+The staging inverted, and the reason is worth keeping: Stage 2 was ordered
+before Stage 3 because it did not touch the Cortex-M7, and for the framing and
+the verbs that held. For the transport it does not. Pairing a Zephyr Cortex-M4
+with the **vendor's** Cortex-M7 means matching a layout and endpoint names that
+are not documented; pairing it with a Zephyr Cortex-M7 is four files from
+upstream. Replacing the vendor firmware is the cheaper path, and the recovery
+it depended on has been exercised.
+
+What is left is the bus driver and the converter, both described above.
 
 ---
 
