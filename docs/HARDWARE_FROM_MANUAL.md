@@ -171,6 +171,74 @@ floating-point unit, and the vendor's upload path runs over the Android Debug
 Bridge. This matches the `flash1` node Zephyr already declares for this part,
 so no partition work of our own is needed.
 
+## Carrier switches, and what they must be for this board
+
+From the carrier's datasheet, revision dated 19/11/2026. Three switches, and
+two of them have a required position for **this** board specifically rather
+than for the carrier's other supported modules.
+
+| Switch | Name | Required here |
+|---|---|---|
+| `SW1` | boot select | **all positions OFF** — normal operation. All positions ON selects boot mode |
+| `SW2` | controller area network (CAN) enable | either; it gates the onboard CAN transceiver to the screw terminal. OFF when CAN is unused |
+| `SW3` | Ethernet center tap | **all positions OFF** — this is what *enables* Ethernet on this board |
+
+Quoted exactly, because the polarity is easy to get backwards:
+
+> ETH CENTER TAP (SW3): All positions OFF to enable Ethernet for the Portenta
+> X8 board; for the Portenta C33 and H7 boards, Ethernet is always enabled
+> regardless of the switch positions
+>
+> BOOT SEL: All positions ON to enable BOOT mode, all positions OFF to enable
+> NORMAL operation mode
+
+Two things worth drawing out:
+
+**`SW3` is the only switch that decides whether this board has Ethernet at
+all.** The other two modules the carrier supports have Ethernet unconditionally,
+so a carrier set up for one of those, or left in a default, can leave this
+board with no network — and nothing about that failure points at a switch.
+
+**`SW1` is all-or-nothing.** The datasheet describes only "all ON" and "all
+OFF". A mixed setting is not documented, so it is not a described state.
+
+### No switch controls the universal serial bus role
+
+Checked deliberately, because a carrier forcing the port to host would explain
+a board that boots and never appears to a host. **The datasheet documents no
+such switch, jumper or selector.** What it does say:
+
+- `J13` is a USB-A 2.0 **female** connector — a host port on the carrier, "for
+  data logging operations".
+- The module's **own** USB-C connector is the one that carries video, and is
+  also a way to power the carrier: "Carrier powered through the USB-C port of
+  the connected Portenta family board to the carrier."
+
+So the two are separate connectors rather than one controller being switched
+between roles, and there is no documented setting that would stop the module's
+own connector acting as a device.
+
+**Not stated anywhere in the datasheet:** how many positions each switch has
+(the text only ever says "all positions"), the factory default of any switch,
+and anything at all about the Android Debug Bridge on this carrier.
+
+## The debug connector
+
+`J3`, a male JTAG connector, wired through to the high-density connector:
+
+| `J3` pin | Signal | High-density pin |
+|---|---|---|
+| 2 | `JTAG_SWD` | J1-75 |
+| 4 | `JTAG_SCK` | J1-77 |
+| 6 | `JTAG_SWO` | J1-79 |
+| 8 | `JTAG_TDI` | J1-78 |
+| 9 | `JTAG_TRST` | J1-80 |
+| 10 | `JTAG_RST` | J1-73 |
+
+Note what this reaches: the high-density pins carry the **STM32's** debug port,
+not the application processor's. So `J3` is useful for the microcontroller work
+in this project and is **not** a route into Linux.
+
 ### The board's USB identity
 
 The board enumerates as **`2341:0061`**, and that is its only identity in the

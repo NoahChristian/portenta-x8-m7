@@ -64,7 +64,14 @@ customization point; the checker is not.
 | `GNU` | GNU's Not Unix — the recursive name of the project behind the GPL |
 | `MX` | as in `i.MX`, NXP's applications-processor family |
 | `NXP` | the semiconductor manufacturer; the name is not an abbreviation of anything current |
+| `ETH` | Ethernet, as abbreviated on a carrier's silkscreen |
+| `CENTER` | not an abbreviation — part of a switch's silkscreen label (`ETH CENTER TAP`) |
+| `NORMAL` | not an abbreviation — a word capitalized inside a quoted datasheet switch table |
+| `TAP` | not an abbreviation here — part of the same silkscreen label, meaning the transformer center tap |
+| `SEL` | select, as abbreviated on a carrier's silkscreen (`BOOT SEL`) |
 | `UNO` | not an abbreviation — part of a board family name, and capitalized by its maker |
+| `USB-A` | the rectangular host-side universal serial bus connector |
+| `USB-C` | the reversible universal serial bus connector |
 | `XI` | STM32H747 package suffix — 168 pins. **Not** the one on this board |
 
 ## Processors, cores and buses
