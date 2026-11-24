@@ -17,6 +17,26 @@ particular.
 
 ---
 
+## 2026-11-23 — the carrier's boot-select switch has two positions, both off
+
+Read off the hardware. Worth recording because the carrier's datasheet
+describes this switch only as "all positions ON" or "all positions OFF" and
+never says how many positions there are.
+
+```
+BOOT SEL (SW1):  position 1 = OFF
+                 position 2 = OFF
+```
+
+All off is NORMAL operation mode, which is the setting this project wants, and
+it agrees with the board booting its operating system — two independent
+observations of the same thing.
+
+Still unread on this carrier: the Ethernet center-tap switch (SW3), which is
+the one that decides whether this board has a network at all.
+
+---
+
 ## 2026-11-23 — the board definition builds, and the launch check is satisfied
 
 Zephyr 4.5.99, software development kit 1.0.1. **Host-side build results
