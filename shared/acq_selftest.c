@@ -102,7 +102,8 @@ int acq_selftest(void)
 	CHECK(rc == ACQ_E_INTERVAL,
 	      "INVARIANT 3: MUST REFUSE a span past the upper bound");
 	CHECK(b.interval_us == 0u,
-	      "a refused block carries no interval, so it cannot be mistaken for data");
+	      "a refused block reports a zero interval, so a consumer dividing "
+	      "by it gets an obvious error rather than a plausible rate");
 	CHECK(stats.rejected == 1u, "a refusal is counted");
 	CHECK(stats.gap_us == 500000u,
 	      "INVARIANT 3: the refused time appears in the gap total");
@@ -180,8 +181,10 @@ int acq_selftest(void)
 	acq_slot_put(&slot, &b);
 	CHECK(slot.overwritten == 0u, "the first put overwrites nothing");
 
-	/* Put again without taking. This MUST succeed - a converter that can
-	 * be blocked by a slow consumer is the failure this slot prevents. */
+	/* Put again without taking. This MUST succeed: if it blocked, the
+	 * thread reading the converter would stop, the converter's buffer
+	 * would overrun, and samples would be lost at the source with every
+	 * timestamp after them shifted. */
 	acq_slot_put(&slot, &b);
 	CHECK(slot.overwritten == 1u,
 	      "INVARIANT 4: a put over an unread block succeeds and counts the loss");

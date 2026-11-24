@@ -11,6 +11,65 @@ account of getting there.
 
 ---
 
+## 2026-11-24 — a rule about comments, after writing fourteen bad ones
+
+This repository's comments borrow a register from older projects on this bench
+where it was earned: a hook that sat dead for weeks, six firmware images
+shipped with the wrong version, a scrub that reported clean because it read a
+filter rather than a tree. Those sentences are short because the cost behind
+them was long.
+
+**Writing in that voice without the cost behind it produces sentences that
+sound like evidence and are not.** Caught in review, the worst of them:
+
+> Not dropped quietly - that would hide the gap, and a gap nobody can see is
+> indistinguishable from data nobody collected.
+
+Two unobservables being indistinguishable is true by definition. It names no
+consequence, nothing to do, and nobody who would be affected. It is a
+tautology in the costume of a hard-won lesson.
+
+**And the real damage is not that one comment is empty.** It is that it sits
+beside the earned ones in the same voice, so a reader cannot tell which
+comments encode paid-for cost and which are decoration. That devalues the
+ones that are real — the same false-clean problem this bench keeps paying for,
+wearing prose instead of a gate.
+
+### The test: delete everything after "because"
+
+If what remains does not say what a person would wrongly conclude, the
+sentence is decoration.
+
+A comparison is not a consequence. **"worse than"**, **"indistinguishable
+from"**, **"is the failure this prevents"** and **"cannot be mistaken for"**
+all assert a ranking and stop. Compare one of the same session's comments that
+passes:
+
+> an unregistered token is worse than none, because a host will match on it
+> and be confidently wrong
+
+The clause after *because* names an actor and an outcome. That is the whole
+difference.
+
+### So, three rules
+
+1. **Name the observable consequence** — who reads what, and what they
+   wrongly conclude. Not a ranking of two options.
+2. **Where a test asserts the behavior, let the prose be thin and point at
+   the test.** The urge to write a maxim is strongest exactly where the code
+   cannot prove the claim, which is where it should be trusted least.
+3. **An incident is datable; an aphorism is not.** A comment recording a real
+   failure can carry a date, a repository or a measurement. One that cannot
+   should state the mechanism plainly rather than borrow the voice of one.
+
+Fixed the same day in `shared/acq.c`, `shared/acq_selftest.c` and
+`shared/linkframe.c`. The gap comment now says that a consumer integrating
+these blocks reports a total short by the missing span, and its reader sees a
+lower load rather than an incomplete measurement — which is a thing somebody
+can check, and act on.
+
+---
+
 ## 2026-11-23 — scaffolding, a board definition, and a board that never appeared
 
 First session. The repository was empty at the start of it.

@@ -62,8 +62,11 @@ int linkf_encode(uint8_t type, const void *payload, size_t payload_len,
 		return LINKF_E_ARG;
 	}
 	/* A length that cannot be legal is an error, NOT something to clamp.
-	 * Clamping would silently send a different message than was asked for,
-	 * which is worse than refusing. */
+	 * Clamping would put a shorter payload on the wire with a length field
+	 * agreeing with it and a correct check field, so the receiver accepts
+	 * a well-formed frame carrying truncated data and has no way to know
+	 * the sender meant to say more. The sender's own call returned
+	 * success. Nobody on either end can detect it. */
 	if (payload_len > LINKF_MAX_PAYLOAD) {
 		return LINKF_E_TOO_LONG;
 	}

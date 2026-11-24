@@ -67,9 +67,15 @@ int acq_close(struct acq_block *b, uint64_t t_end_us,
 
 	/*
 	 * INVARIANT 3. Outside the bounds, the block is refused and its time
-	 * becomes a visible gap. Not scaled - that would invent data. Not
-	 * dropped quietly - that would hide the gap, and a gap nobody can see
-	 * is indistinguishable from data nobody collected.
+	 * is added to gap_us.
+	 *
+	 * Scaling it would invent samples at positions nothing was measured
+	 * at. Dropping it quietly is the one that does real damage: a consumer
+	 * integrating these blocks - energy, charge, a count of events - would
+	 * produce a total short by whatever happened during the missing span,
+	 * with nothing in its output saying so. The reader of that total sees
+	 * a lower load, not an incomplete measurement, and has no way to tell
+	 * the difference. gap_us is what lets them tell.
 	 */
 	if (span < (uint64_t)limits->min_interval_us ||
 	    span > (uint64_t)limits->max_interval_us) {
@@ -247,9 +253,16 @@ void acq_slot_put(struct acq_slot *s, const struct acq_block *b)
 	if (s == NULL || b == NULL) {
 		return;
 	}
-	/* INVARIANT 4. Never fails, never waits. An unread block is replaced
-	 * and the loss is counted, because a stalled converter is worse than a
-	 * missing intermediate block. */
+	/*
+	 * INVARIANT 4. Never fails, never waits.
+	 *
+	 * The asymmetry is the argument. Blocking here would stall the thread
+	 * reading the converter, so the converter's own buffer overruns and
+	 * samples are lost AT THE SOURCE - unrecoverably, and the timestamps
+	 * of everything after shift by however long the consumer took.
+	 * Overwriting loses one already-captured block instead, which the
+	 * counter below reports and a consumer can account for.
+	 */
 	if (s->full) {
 		s->overwritten++;
 	}
