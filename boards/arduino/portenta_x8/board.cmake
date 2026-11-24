@@ -23,7 +23,9 @@
 #              flash bank 2.
 #
 # `west flash` therefore has nothing to do here and is deliberately left
-# unconfigured rather than pointed at a runner that cannot reach the part. A
-# runner that fails is better than one that silently targets the wrong device.
+# unconfigured. Naming a runner that cannot reach this part would mean
+# `west flash` either errors inside a tool nobody expected to be involved, or
+# programs whichever device that tool does find - and on this bench that is
+# another board sitting on the same hub.
 #
 # See docs/PROTOCOL.md for the update path this project actually uses.

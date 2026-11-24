@@ -142,8 +142,9 @@ size_t whoami_app_render(char *buf, size_t cap, int requested_major)
 		return 0;
 	}
 	if (!s_ready) {
-		/* Refusing is better than emitting a report of default values
-		 * that a reader would believe. */
+		/* A report built from the defaults would name a version of
+		 * "0.0.0-unset" and a board of "unknown", and a host reading
+		 * it would record those as this device's identity. */
 		return 0;
 	}
 

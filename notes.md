@@ -47,13 +47,59 @@ A comparison is not a consequence. These all assert a ranking and stop:
 - `is the failure this prevents`
 - `cannot be mistaken for`
 
-Compare one of the same session's comments that passes:
+### Corrected the same day: a reason does not rescue a ranking
+
+The first version of this rule allowed `worse than` whenever a clause
+explained it, and offered this as a passing example:
 
 > an unregistered token is worse than none, because a host will match on it
 > and be confidently wrong
 
-The clause after *because* names an actor and an outcome. That is the whole
-difference.
+That is still wrong, and the reviewer said why in one line:
+
+> guessing would be worse than refusing — they are both bad
+
+Both sides of every one of these comparisons is a failure, and the reader is
+not choosing between them. Ranking two defects contributes nothing even with
+a reason attached.
+
+**So delete the comparison. What remains has to be the whole explanation.**
+
+If a sentence needs the ranking to make sense, it is ranking defects instead
+of describing behavior. `tools/aphorismcheck.py` refuses these outright now,
+with no reason-attached exemption, and three of its cases exist specifically
+because they used to pass.
+
+### And then the replacement turned out to be false
+
+Deleting the comparison produced this, which was committed:
+
+> a host matches on whatever token arrives and is then confidently wrong
+> about which device it is holding
+
+The reviewer took it apart immediately: a host matching on tokens holds a list
+of the ones it cares about. An unregistered token is not in that list, so
+nothing matches and nothing acts. **No harm follows from what was written.**
+
+The real failure is collision, and the registry states it: two applications
+claiming one token means detection takes whichever answered first and
+everything downstream is confidently wrong. Registering is not what makes a
+token work — it is the only step that checks whether something else already
+claims it, because no device can see the others.
+
+**The caveat this earns, and it is the important part.** "Name a consequence"
+creates pressure to produce one. An invented consequence gets believed,
+repeated and reasoned from — somebody designs around a harm that does not
+exist, or dismisses a real one because the stated reason turned out to be
+wrong. Both of the sentences above were written in the same session, and the
+second was written *while fixing* the first.
+
+So the rule needs a second half: **the consequence has to be mechanically
+traceable, not merely plausible.** If the chain from the code to the harm
+cannot be followed step by step — this value reaches that function, which
+reports that number, which someone reads as this — then it is not known and
+should not be asserted. "I cannot name the consequence" is an available
+answer, and it is the honest one more often than it gets used.
 
 ### So, three rules
 

@@ -34,8 +34,9 @@ learned nothing and gets filed as a result.
     looks slow instead of looking dead.
   * stderr from the board is captured and shown, never swallowed.
   * every reachability failure is reported BY NAME and exits non-zero.
-  * when the capture fails, NO FILE IS WRITTEN. A truncated capture on disk is
-    worse than none, because it reads like evidence.
+  * when the capture fails, NO FILE IS WRITTEN. A partial capture sitting in
+    captures/ gets curated into docs/MEASURED.md and cited as a measurement,
+    and whoever reads it there has no way to know the run did not finish.
 
 NO PASSWORD LIVES IN THIS FILE. The stock image for this board family uses a
 well-known default account, which is public and not a secret, but a credential

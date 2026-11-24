@@ -25,11 +25,14 @@
  * a clock, so it compiles for the Cortex-M7, the Cortex-M4 and the
  * application processor's Linux side alike.
  *
- * THE TOKEN IS REGISTERED, NOT INVENTED. Two applications claiming one appid
- * token is a quiet failure: a host picks whichever answered first and
- * everything after it is confidently wrong. So the token comes from the
- * registry, one per firmware image, and a build for a target with no
- * registered token refuses to compile rather than guessing.
+ * THE TOKEN IS REGISTERED, NOT INVENTED. The registry's job is uniqueness,
+ * and nothing at runtime can do it: no device can see the others, so a
+ * collision only becomes visible in a file where every token is written down.
+ * Two images answering to one token means a host matching on it takes
+ * whichever replied first and attributes that board's identity to the other.
+ *
+ * So a build for a target with no token refuses to compile. Inventing one
+ * here would skip the only step that checks for a clash.
  */
 
 #ifndef WHOAMI_APP_H
@@ -58,9 +61,11 @@ extern "C" {
 #  elif defined(CONFIG_SOC_STM32H747XX_M4)
 #    define WHOAMI_APP_TOKEN "portenta-x8-m4"
 #  else
-#    error "No registered appid token for this target. Define WHOAMI_APP_TOKEN, \
-and register it first - an unregistered token is worse than none, because a \
-host will match on it and be confidently wrong."
+#    error "No appid token for this target. Define WHOAMI_APP_TOKEN, and add it \
+to the registry first - the registry is where a clash with a token some other \
+firmware already claims becomes visible. Two images answering to one token \
+means a host matching on it takes whichever replied first and reports that \
+board's identity for the other one."
 #  endif
 #endif
 

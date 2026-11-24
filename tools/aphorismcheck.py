@@ -53,22 +53,39 @@ import re
 import subprocess
 import sys
 
-# Whole content is a comparison of two bad outcomes. No reason rescues these.
+# Constructions that explain by ranking two outcomes.
+#
+# TIGHTENED 2026-11-24, AND THE FIRST VERSION OF THIS CHECKER WAS WRONG.
+# It allowed "worse than" whenever a reason was attached, on the theory that
+# the reason carried the content. It does not. Both sides of these comparisons
+# are failures, and the reader is not choosing between them - so the ranking
+# contributes nothing even when a reason follows it. The reviewer's words:
+# "guessing would be worse than refusing - they are both bad."
+#
+# The test that replaced it: delete the comparison. What remains has to be the
+# whole explanation. If the sentence needs the ranking to make sense, it is
+# ranking defects instead of describing behavior.
+#
+# This is why there is no longer a second tier. A reason is still required -
+# but it has to stand on its own, which means the comparison can simply go.
 ALWAYS = [
     "indistinguishable from",
     "is no different from",
     "amounts to the same thing",
     "might as well be",
-]
-
-# A ranking. Fine with a reason attached, empty without one.
-NEEDS_REASON = [
     "worse than",
+    "better than",
+    "preferable to",
     "cannot be mistaken for",
     "can not be mistaken for",
     "is the failure this",
     "is the failure that",
 ]
+
+# Kept empty on purpose. The tier existed and let the bad frame survive behind
+# a "because"; leaving the list here, empty, records that rather than hiding
+# it behind a deleted branch.
+NEEDS_REASON = []
 
 # What counts as naming a consequence.
 REASONS = [
@@ -143,13 +160,12 @@ def scan_lines(lines, label, out):
         for phrase in ALWAYS:
             if phrase in low:
                 out.append((label, i + 1, phrase,
-                            "compares two bad outcomes; say what a person "
-                            "wrongly concludes instead"))
+                            "explains by ranking two outcomes; delete the "
+                            "comparison and say what happens"))
         for phrase in NEEDS_REASON:
             if phrase in low and not has_reason(lines, i):
                 out.append((label, i + 1, phrase,
-                            "ranks two options with no reason attached; add a "
-                            "clause naming who is harmed and how"))
+                            "ranks two options with no reason attached"))
 
 
 def tracked_files():
@@ -212,13 +228,29 @@ def selftest():
         ("this is no different from not measuring at all", True),
         ("it cannot be mistaken for data", True),
         ("that is the failure this slot prevents", True),
-        # These must NOT flag: a reason is attached.
+        # STILL REFUSED EVEN WITH A REASON. Both sides are failures and the
+        # reader is not choosing between them, so the ranking adds nothing.
+        # These three were PASSING cases in the first version of this file.
         ("an unregistered token is worse than none, because a host will match "
-         "on it and be confidently wrong", False),
+         "on it and be confidently wrong", True),
         ("refusing is worse than clamping because the caller is told nothing",
+         True),
+        ("a stalled thread is better than a dropped block, because the block "
+         "is already captured", True),
+        # The shape to write instead: a traceable mechanism, no ranking.
+        #
+        # The first version of this case said "a host matches on an
+        # unregistered token and is confidently wrong about which device it
+        # holds" - which has no ranking in it and is also FALSE. A host
+        # matching on tokens holds a list of the ones it wants; an
+        # unregistered token is not in it, so nothing matches and nothing
+        # acts. Deleting a comparison does not make a sentence true, and the
+        # pressure to name a consequence is pressure to invent one.
+        ("two images answering to one token means a host takes whichever "
+         "replied first and attributes that board's identity to the other",
          False),
-        ("worse than nothing: the reader sees a lower load, so the operator "
-         "is billed for power never delivered", False),
+        ("the reader sees a lower load, so the operator is billed for power "
+         "never delivered", False),
         # Ordinary prose must not flag.
         ("the interval is measured from the same counter at both ends", False),
         ("a block arrives from firmware that may be a different version",
@@ -243,13 +275,15 @@ def selftest():
                      "flag" if got else "clean", text[:70]), file=sys.stderr)
             fails += 1
 
-    # A reason on the NEXT line must also count, since comments wrap.
+    # A reason on the next line no longer rescues a ranking: the comparison
+    # itself is the problem, so this MUST now flag.
     found = []
     scan_lines(["a stalled converter is worse than a dropped block,",
                 "because the converter's buffer overruns and samples are lost"],
                "case", found)
-    if found:
-        print("selftest FAIL: a reason on the following line was not seen",
+    if not found:
+        print("selftest FAIL: a ranking with a reason on the next line was "
+              "not flagged",
               file=sys.stderr)
         fails += 1
 

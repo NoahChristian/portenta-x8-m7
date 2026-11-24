@@ -67,9 +67,9 @@
  * runs. The failure modes that deadlock are the ones that expect a supply
  * from outside the chip, and none of those is selected here.
  *
- * RECOVERY, IF THIS IS WRONG ANYWAY. Better than on most boards: the
- * application processor can drive this part's boot-mode pin and its debug
- * lines directly, so system-memory boot and re-flashing are reachable from
+ * RECOVERY, IF THIS IS WRONG ANYWAY. The application processor can drive
+ * this part's boot-mode pin and its debug lines directly, so system-memory
+ * boot and re-flashing are reachable from
  * Linux with no probe and no cable.
  *
  * SETTLE THIS BEFORE THE FIRST CORTEX-M7 FLASH. It is listed in
