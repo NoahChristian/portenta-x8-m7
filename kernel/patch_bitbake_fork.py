@@ -3,9 +3,9 @@
 
 SPDX-License-Identifier: MIT
 
-THE PROBLEM. This host runs Python 3.14, which changed the default
-multiprocessing start method on Linux from `fork` to `forkserver`. The new
-default pickles the object handed to the child, and BitBake 2.0 - the version
+THE PROBLEM. Python 3.14 changed the default multiprocessing start method on
+Linux from `fork` to `forkserver`. The new default pickles the object handed
+to the child, and BitBake 2.0 - the version
 LmP's kirkstone release pins - keeps unpicklable lambdas in its parser state:
 
     _pickle.PicklingError: Can't pickle local object
@@ -13,7 +13,7 @@ LmP's kirkstone release pins - keeps unpicklable lambdas in its parser state:
     ...
     when serializing bb.cooker.Parser object
 
-BitBake cannot parse one recipe on this host. It is not a configuration fault:
+BitBake cannot parse a single recipe there. It is not a configuration fault:
 the build tool is older than the interpreter.
 
 WHY NOT sitecustomize.py. That was tried first. BitBake's own environment
@@ -21,8 +21,8 @@ handling means `PYTHONPATH` set before `setup-environment` is discarded, and
 the server process that does the parsing is not reliably reached that way
 either. Patching the entry point puts the selection where it cannot be lost.
 
-WHY NOT AN OLDER PYTHON. This release of the distribution carries only 3.14;
-no older interpreter is installable from its repositories.
+WHY NOT AN OLDER PYTHON. A current distribution may carry only 3.14, with no
+older interpreter installable from its repositories.
 
 WHY FORK IS THE RIGHT CHOICE DESPITE BEING DEPRECATED. Python moved away from
 it because forking a process holding threads or locks can deadlock the child.

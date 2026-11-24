@@ -127,8 +127,8 @@ decides which firmware is worth finishing.
 
 Done:
 
-- Build host: WSL2, Ubuntu 26.04, 22 cores, 954 GB free on ext4. Sources are
-  kept on ext4 and never on the Windows drive, which breaks hardlinks and
+- Build host: a Linux environment under WSL2. Sources are kept on its own
+  filesystem and never on the Windows drive, which breaks hardlinks and
   case sensitivity and is extremely slow through the translation layer.
 - `kernel/lmp_fetch.sh` - fetches the LmP kirkstone layers with `repo`. Needs
   no root, so it runs unattended. Done: 906 MB in `~/lmp`.
@@ -349,12 +349,12 @@ at that diagnosis each stayed consistent with more than one explanation.
 
 ## The build host had to change, and three bugs were mine
 
-### Ubuntu 26.04 is too new for this BitBake
+### A current distribution is too new for this BitBake
 
-The first host was Ubuntu 26.04 with Python 3.14. LmP's kirkstone release pins
-BitBake 2.0, from 2022. Python 3.14 changed the default multiprocessing start
-method on Linux from `fork` to `forkserver`, which pickles the object handed to
-the child, and BitBake's parser cannot be pickled:
+LmP's kirkstone release pins BitBake 2.0, from 2022. Python 3.14 changed the
+default multiprocessing start method on Linux from `fork` to `forkserver`,
+which pickles the object handed to the child, and BitBake's parser cannot be
+pickled:
 
 ```
 _pickle.PicklingError: Can't pickle local object
@@ -377,8 +377,8 @@ Three attempts at fixing that in place:
    unexpectedly`.
 
 Three patches in with no end in sight. Kirkstone's supported hosts are Ubuntu
-18.04 to 22.04 with Python 3.8 to 3.10, so the second host is Ubuntu 22.04
-with **Python 3.10.12** and the patching is unnecessary there.
+18.04 to 22.04 with Python 3.8 to 3.10. On a distribution inside that range
+the patching is unnecessary, so the build moved to one.
 
 **Which is the right way round.** Running a build tool on an interpreter five
 years newer than itself was the workaround; using a supported host is not.

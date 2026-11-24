@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: MIT
 #
-# WHY A SECOND DISTRO. The first one is Ubuntu 26.04 with Python 3.14, and the
+# WHY A SECOND DISTRO. A current distribution ships Python 3.14, and the
 # BitBake that LmP's kirkstone release pins is from 2022. Python 3.14 changed
 # the default multiprocessing start method, and fixing that only revealed the
 # next incompatibility - deprecated `re.sub` positional arguments, a resource
@@ -54,8 +54,8 @@ echo "--- build dependencies"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 # Same verified list as the other host, minus names that do not exist on this
-# release. `liblz4-tool` DOES exist here, unlike on 26.04 - the Yocto
-# reference list was written for releases like this one.
+# release. `liblz4-tool` exists here and not on newer ones - the Yocto
+# reference list was written for releases of this vintage.
 apt-get install -y \
 	gawk wget git diffstat unzip texinfo gcc g++ build-essential \
 	chrpath socat cpio python3 python3-pip python3-pexpect python3-git \

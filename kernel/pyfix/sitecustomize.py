@@ -2,7 +2,7 @@
 
 SPDX-License-Identifier: MIT
 
-WHY THIS EXISTS. This host runs Python 3.14, which changed the default
+WHY THIS EXISTS. Python 3.14 changed the default
 multiprocessing start method on Linux from `fork` to `forkserver`. The new
 default has to pickle the object it hands to the child, and BitBake 2.0 - the
 version LmP's kirkstone release pins - keeps unpicklable lambdas in its
@@ -13,7 +13,7 @@ parser state:
     ...
     when serializing bb.cooker.Parser object
 
-So bitbake cannot parse a single recipe on this host. It is not a
+So bitbake cannot parse a single recipe there. It is not a
 configuration fault and no amount of fixing bblayers.conf reaches it: the
 build tool is older than the interpreter it is being run on.
 

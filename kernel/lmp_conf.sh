@@ -64,8 +64,16 @@ if ! grep -q "$MARK" "$CONF/local.conf"; then
 		echo ""
 		echo '# Keep what was built, so a second build is minutes rather than hours.'
 		echo 'INHERIT += "rm_work"'
-		echo 'BB_NUMBER_THREADS = "22"'
-		echo 'PARALLEL_MAKE = "-j 22"'
+		echo ''
+		echo '# Parallelism is sized to AVAILABLE MEMORY, not to the core count.'
+		echo '# These two multiply: BB_NUMBER_THREADS recipes may each spawn'
+		echo '# PARALLEL_MAKE compilers. Setting both to the core count had the'
+		echo '# memory killer terminate cc1plus while compiling LLVM, whose'
+		echo '# heaviest translation units take a gigabyte or two each.'
+		echo 'BB_NUMBER_THREADS = "10"'
+		echo 'PARALLEL_MAKE = "-j 8"'
+		echo 'PARALLEL_MAKE:pn-clang-native = "-j 5"'
+		echo 'PARALLEL_MAKE:pn-clang = "-j 5"'
 	} >> "$CONF/local.conf"
 	echo "  written"
 else

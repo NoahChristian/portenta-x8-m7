@@ -37,7 +37,7 @@ LOGDIR="$WORK/buildlogs"
 mkdir -p "$LOGDIR"
 cd "$WORK"
 
-# This host runs Python 3.14, whose default multiprocessing start method
+# On Python 3.14 or newer the default multiprocessing start method
 # cannot carry BitBake 2.0's parser state - it dies with an unpicklable
 # lambda before parsing a single recipe. pyfix/sitecustomize.py puts the
 # start method back to the one this BitBake was written for, for this shell
