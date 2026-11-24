@@ -17,6 +17,7 @@
 #include "whoami_app.h"
 #include "acq.h"
 #include "x8h7.h"
+#include "x8h7_phase.h"
 
 /*
  * Emit encoded frames as hexadecimal so another implementation of this format
@@ -142,7 +143,9 @@ int main(void)
 	int whoami_fails = whoami_app_selftest();
 	int acq_fails = acq_selftest();
 	int x8h7_fails = x8h7_selftest();
-	int fails = frame_fails + verb_fails + whoami_fails + acq_fails + x8h7_fails;
+	int phase_fails = x8h7p_selftest();
+	int fails = frame_fails + verb_fails + whoami_fails + acq_fails + x8h7_fails +
+		    phase_fails;
 
 	dump_vectors();
 	dump_block_vectors();
@@ -202,6 +205,16 @@ int main(void)
 		printk("  first failing case: %s\n",
 		       x8h7_selftest_failed_case ? x8h7_selftest_failed_case
 						 : "(not recorded)");
+	}
+
+	printk("x8h7_phase selftest\n");
+	printk("  payload      %u bytes, constant so no parse in the window\n",
+	       (unsigned)X8H7P_PAYLOAD_BYTES);
+	printk("  failures     %d\n", phase_fails);
+	if (phase_fails != 0) {
+		printk("  first failing case: %s\n",
+		       x8h7p_selftest_failed_case ? x8h7p_selftest_failed_case
+						  : "(not recorded)");
 	}
 
 	printk("acq selftest\n");

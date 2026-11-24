@@ -107,18 +107,13 @@ static uint8_t verb_block(void *ctx, const uint8_t *args, uint16_t args_len,
 }
 
 /*
- * Declared here rather than in a header because the bus layer is the only
- * other file in this image and a header for two functions would be ceremony.
+ * The transport's counters. Declared here rather than in a header because the
+ * transport is the only other file in this image, and a header for two
+ * accessors would be ceremony.
  */
-#define BUS_TIMING_BUCKETS 8
-struct bus_timing {
-	uint32_t count[BUS_TIMING_BUCKETS];
-	uint32_t bytes[BUS_TIMING_BUCKETS];
-	uint64_t cycles[BUS_TIMING_BUCKETS];
-	uint32_t overflows;
-};
-const struct bus_timing *x8h7_bus_timing(void);
-uint32_t x8h7_bus_timing_hz(void);
+#include "x8h7_phase.h"
+const struct x8h7p_stats *x8h7_phase_stats(void);
+uint32_t x8h7_arm_failures(void);
 
 static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
                           uint8_t *out, size_t out_cap, size_t *out_len)
@@ -154,27 +149,33 @@ static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
 }
 
 /*
- * The wire timing, emitted RAW - counts, bytes and cycles per size bucket,
- * plus the cycle counter's frequency - and not as a computed rate.
+ * What the transport did, emitted raw.
  *
- * Deliberately raw, for two reasons. A rate computed here would have to pick
- * one bucket, and the whole point is the SLOPE across buckets: the fixed cost
- * and the per-byte cost cannot be separated from a single size. And a host
- * reading cycles can refit the line, weight the buckets, or discard one that
- * holds too few samples, none of which is possible once this side has
- * averaged them away.
+ * THESE ARE THE NUMBERS THAT DISTINGUISH THE FAILURE MODES, and each one was
+ * earned by a failure that looked like something else:
  *
- * Why anyone wants it: see the long note at the top of x8h7_bus.c. It is the
- * only measurement that sees the bus without the host's software stack in
- * front of it.
+ *   exchanges      both phases completed in order. Zero here with a busy
+ *                  controller means the arming window is being missed.
+ *   resyncs        a phase ended at an unexpected length. A few at startup are
+ *                  normal; a count that tracks `exchanges` means this side is
+ *                  losing step every time.
+ *   short_header   the controller released slave-select before four bytes.
+ *                  This is the signature of arming too late - on hardware it
+ *                  showed as TSIZE 4 with one frame outstanding.
+ *   short_payload  the controller skipped or truncated the payload phase,
+ *                  which it does deliberately when it has nothing to send and
+ *                  accidentally when it rejected our header's checksum.
+ *   overruns       an exchange finished before the next outgoing superframe
+ *                  was built, so the previous one was clocked again. Harmless
+ *                  once, and a sign the thread is starved if it accumulates.
+ *   arm_failures   the engine refused a reload. This side's fault, not the
+ *                  bus's, and it is counted separately for that reason.
  */
 static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
                          uint8_t *out, size_t out_cap, size_t *out_len)
 {
-	const struct bus_timing *t = x8h7_bus_timing();
-	size_t used = 0;
+	const struct x8h7p_stats *p = x8h7_phase_stats();
 	int n;
-	int i;
 
 	ARG_UNUSED(ctx);
 	ARG_UNUSED(args);
@@ -183,28 +184,18 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 		return LINKV_S_BAD_ARGS;
 	}
 
-	n = snprintk((char *)out, out_cap, "cycles_per_sec %u\nidle_skipped %u\n",
-	             (unsigned)x8h7_bus_timing_hz(), (unsigned)t->overflows);
+	n = snprintk((char *)out, out_cap,
+	             "exchanges %u\nresyncs %u\nshort_header %u\n"
+	             "short_payload %u\noverruns %u\narm_failures %u\n"
+	             "payload_bytes %u\n",
+	             (unsigned)p->exchanges, (unsigned)p->resyncs,
+	             (unsigned)p->short_header, (unsigned)p->short_payload,
+	             (unsigned)p->overruns, (unsigned)x8h7_arm_failures(),
+	             (unsigned)X8H7P_PAYLOAD_BYTES);
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}
-	used = (size_t)n;
-
-	for (i = 0; i < BUS_TIMING_BUCKETS; i++) {
-		if (t->count[i] == 0u) {
-			continue;
-		}
-		n = snprintk((char *)out + used, out_cap - used,
-		             "b%d %u %u %llu\n", i,
-		             (unsigned)t->count[i], (unsigned)t->bytes[i],
-		             (unsigned long long)t->cycles[i]);
-		if (n < 0 || (size_t)n >= out_cap - used) {
-			return LINKV_S_TOO_BIG;
-		}
-		used += (size_t)n;
-	}
-
-	*out_len = used;
+	*out_len = (size_t)n;
 	return LINKV_S_OK;
 }
 

@@ -1,0 +1,523 @@
+/*
+ * The slave-select edge driven transport. NOT YET RUN ON HARDWARE.
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * This replaces a transport built on Zephyr's serial peripheral interface API,
+ * which cannot express this protocol. The reasons are recorded in
+ * docs/MEASURED.md and are worth restating because they decide the shape of
+ * everything below:
+ *
+ *   - The controller sends one exchange as TWO slave-select phases, and the
+ *     protocol document requires this side to have direct memory access armed
+ *     "BEFORE the 2nd CS falling edge".
+ *   - Arming through that API costs a mutex and a peripheral reconfiguration.
+ *     Measured consequence: the peripheral armed too late and caught three of
+ *     four header bytes - TSIZE 4, CTSIZE 1 - then waited forever.
+ *   - `spi.h` has no slave-select callback of any kind for peripheral mode,
+ *     and `spi_stm32.c` exposes no slave-select edge. There is no hook to
+ *     re-arm at, and the peripheral path waits `K_FOREVER` by design.
+ *   - Direct memory access is refused outright in peripheral mode by that
+ *     driver: "SPI DMA is only supported for full-duplex controller mode".
+ *
+ * So the peripheral is driven directly here, and the phase boundary is an
+ * interrupt rather than something inferred from a completion.
+ *
+ * HOW THE EDGE IS AVAILABLE AT ALL. PA15 is the hardware slave-select input,
+ * muxed to the serial peripheral by pin control. The external interrupt
+ * controller watches a port and pin independently of that mux, and Zephyr's
+ * `gpio_pin_interrupt_configure` only programs the interrupt controller - it
+ * does NOT change the pin's mode, which was checked in `gpio_stm32.c` rather
+ * than assumed. So the pin stays slave-select for the peripheral AND delivers
+ * edges here.
+ *
+ *   `gpio_pin_configure_dt()` MUST NEVER BE CALLED ON THIS PIN. That is the
+ *   call that would re-mux it to a plain input and silently take slave-select
+ *   away from the peripheral.
+ *
+ * WHAT THE INTERRUPT DOES, AND WHAT IT REFUSES TO DO. It asks the phase state
+ * machine in shared/x8h7_phase.c what to arm next, then arms it. It does not
+ * parse, does not build, does not take a lock and does not touch the protocol
+ * layers. All of that happens on the thread, against the buffer set that is
+ * not being clocked - which is why there are two of each.
+ *
+ * THE BUFFERS ARE UNCACHED. This core has a data cache and the direct memory
+ * access engine does not see through it, so a cached buffer gives the far end
+ * stale bytes and gives this side bytes the engine already replaced. They are
+ * placed in the uncached section rather than flushed and invalidated by hand,
+ * because a flush in the arming path is exactly the work this design exists to
+ * remove.
+ */
+
+#include <zephyr/kernel.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/clock_control.h>
+#include <zephyr/drivers/clock_control/stm32_clock_control.h>
+#include <zephyr/drivers/dma.h>
+#include <zephyr/drivers/dma/dma_stm32.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/pinctrl.h>
+#include <zephyr/sys/barrier.h>
+
+#include <stm32_ll_spi.h>
+
+#include "x8h7.h"
+#include "x8h7_phase.h"
+
+/* Provided by main.c, which owns the protocol layers above this one. */
+size_t x8h7_build_outgoing(uint8_t *buf, size_t cap);
+void x8h7_consume_incoming(const uint8_t *payload, uint16_t size);
+int x8h7_bus_pending(void);
+
+#define BUS_NODE  DT_NODELABEL(spi3)
+#define USER_NODE DT_PATH(zephyr_user)
+
+#if !DT_NODE_HAS_STATUS(BUS_NODE, okay)
+#error "spi3 must be enabled: this transport drives its registers directly."
+#endif
+
+#if !DT_NODE_HAS_PROP(BUS_NODE, dmas)
+#error "spi3 needs tx and rx dmas: this transport arms them per phase, which \
+is the entire reason it exists."
+#endif
+
+/*
+ * The slave-select pin, named separately from the peripheral's pin control so
+ * that the edge and the mux are obviously two different uses of one pin.
+ */
+#define NSS_GPIOS_NODE DT_PHANDLE_BY_IDX(USER_NODE, x8h7_nss_gpios, 0)
+#if !DT_NODE_HAS_PROP(USER_NODE, x8h7_nss_gpios)
+#error "zephyr,user needs x8h7-nss-gpios naming the slave-select pin, so the \
+phase boundary can be taken as an interrupt."
+#endif
+
+static const struct gpio_dt_spec nss = GPIO_DT_SPEC_GET(USER_NODE, x8h7_nss_gpios);
+
+#if DT_NODE_HAS_PROP(USER_NODE, x8h7_req_gpios)
+#define HAVE_REQ_LINE 1
+static const struct gpio_dt_spec req_line =
+	GPIO_DT_SPEC_GET(USER_NODE, x8h7_req_gpios);
+#else
+#define HAVE_REQ_LINE 0
+#endif
+
+PINCTRL_DT_DEFINE(BUS_NODE);
+
+#define SPI_REG ((SPI_TypeDef *)DT_REG_ADDR(BUS_NODE))
+
+/* ------------------------------------------------------------- buffers */
+
+/*
+ * Two sets, so the thread never writes the bytes being clocked. Uncached for
+ * the reason in the file header.
+ */
+static uint8_t tx_buf[2][X8H7P_EXCHANGE_BYTES] __nocache __aligned(4);
+static uint8_t rx_buf[2][X8H7P_EXCHANGE_BYTES] __nocache __aligned(4);
+
+static struct x8h7p phase;
+static struct x8h7_stats bus_stats;
+static uint32_t arm_failures;
+
+/* Raised by the interrupt when an exchange finished; consumed by the thread. */
+static K_SEM_DEFINE(exchange_done, 0, 1);
+
+/* Which buffer set the completed exchange landed in, for the thread to read.
+ * Written in the interrupt, read on the thread, one word, so it needs no
+ * lock - but it does need to not be cached in a register across the wait. */
+static volatile uint8_t completed_buf;
+
+/* ----------------------------------------------------------------- DMA */
+
+static const struct device *dma_tx_dev =
+	DEVICE_DT_GET(DT_DMAS_CTLR_BY_NAME(BUS_NODE, tx));
+static const struct device *dma_rx_dev =
+	DEVICE_DT_GET(DT_DMAS_CTLR_BY_NAME(BUS_NODE, rx));
+
+#define DMA_TX_CHANNEL DT_DMAS_CELL_BY_NAME(BUS_NODE, tx, channel)
+#define DMA_RX_CHANNEL DT_DMAS_CELL_BY_NAME(BUS_NODE, rx, channel)
+#define DMA_TX_SLOT    DT_DMAS_CELL_BY_NAME(BUS_NODE, tx, slot)
+#define DMA_RX_SLOT    DT_DMAS_CELL_BY_NAME(BUS_NODE, rx, slot)
+
+static struct dma_block_config tx_block;
+static struct dma_block_config rx_block;
+static struct dma_config tx_cfg;
+static struct dma_config rx_cfg;
+
+/*
+ * Arm one phase: both directions, then start the peripheral's counter.
+ *
+ * CALLED FROM THE INTERRUPT. Everything here is register writes through
+ * `dma_reload`, which exists precisely so a configured channel can be given a
+ * new address and length without being reconfigured. `dma_config` is NOT on
+ * this path; it runs once at init.
+ */
+static void arm_phase(const struct x8h7p_arm *a)
+{
+	SPI_TypeDef *spi = SPI_REG;
+	int rc;
+
+	/* The peripheral must be disabled to change its transfer size, and
+	 * disabling it also clears any residue from a phase that ended early -
+	 * which is the case this whole design exists to survive. */
+	LL_SPI_Disable(spi);
+
+	rc = dma_reload(dma_rx_dev, DMA_RX_CHANNEL,
+			(uint32_t)LL_SPI_DMA_GetRxRegAddr(spi),
+			(uint32_t)&rx_buf[a->buf][a->offset], a->len);
+	if (rc < 0) {
+		arm_failures++;
+		return;
+	}
+
+	rc = dma_reload(dma_tx_dev, DMA_TX_CHANNEL,
+			(uint32_t)&tx_buf[a->buf][a->offset],
+			(uint32_t)LL_SPI_DMA_GetTxRegAddr(spi), a->len);
+	if (rc < 0) {
+		arm_failures++;
+		return;
+	}
+
+	LL_SPI_SetTransferSize(spi, a->len);
+
+	if (dma_start(dma_rx_dev, DMA_RX_CHANNEL) < 0 ||
+	    dma_start(dma_tx_dev, DMA_TX_CHANNEL) < 0) {
+		arm_failures++;
+		return;
+	}
+
+	LL_SPI_Enable(spi);
+
+	/*
+	 * In this peripheral a transfer is started by software even in slave
+	 * mode; the clock then comes from the controller. Without this the
+	 * peripheral sits enabled and ignores the bus.
+	 */
+	LL_SPI_StartMasterTransfer(spi);
+
+	/* The arming must be visible before the controller's next edge. */
+	barrier_dsync_fence_full();
+}
+
+/* --------------------------------------------------- the phase boundary */
+
+static struct gpio_callback nss_cb;
+
+/*
+ * Slave-select went high: a phase ended.
+ *
+ * HOW MANY BYTES MOVED IS READ FROM THE PERIPHERAL, not assumed from what was
+ * armed. The remaining-count register is what told us, on hardware, that a
+ * previous design had caught three of four header bytes - and a transport that
+ * assumed four would have reported a clean exchange of garbage.
+ */
+static void nss_rising(const struct device *port, struct gpio_callback *cb,
+		       gpio_port_pins_t pins)
+{
+	SPI_TypeDef *spi = SPI_REG;
+	struct x8h7p_arm next;
+	uint16_t armed;
+	uint16_t remaining;
+	uint16_t moved;
+	uint8_t finished_buf;
+
+	ARG_UNUSED(port);
+	ARG_UNUSED(cb);
+	ARG_UNUSED(pins);
+
+	armed = (uint16_t)LL_SPI_GetTransferSize(spi);
+	remaining = (uint16_t)LL_SPI_GetRemainingDataFrames(spi);
+	moved = (remaining > armed) ? 0u : (uint16_t)(armed - remaining);
+
+	finished_buf = phase.active;
+
+	if (x8h7p_phase_done(&phase, moved, &next)) {
+		completed_buf = finished_buf;
+		/*
+		 * Arm the next header BEFORE waking anyone. The controller may
+		 * start the following exchange immediately and does not wait
+		 * for a thread to be scheduled.
+		 */
+		arm_phase(&next);
+		k_sem_give(&exchange_done);
+		return;
+	}
+
+	arm_phase(&next);
+}
+
+/* -------------------------------------------------------- the request line */
+
+static void request_release(void)
+{
+#if HAVE_REQ_LINE
+	gpio_pin_set_dt(&req_line, 0);
+#endif
+}
+
+static void request_assert(void)
+{
+#if HAVE_REQ_LINE
+	/*
+	 * A deliberate falling edge. The controller's interrupt is edge
+	 * triggered - `/proc/interrupts` reports `Edge` for it, overriding
+	 * what the host device tree says - so asserting a line that is
+	 * already asserted produces nothing at all.
+	 */
+	gpio_pin_set_dt(&req_line, 0);
+	k_busy_wait(1);
+	gpio_pin_set_dt(&req_line, 1);
+#endif
+}
+
+/* ------------------------------------------------------------- the thread */
+
+#define SLAVE_STACK 2048
+#define SLAVE_PRIORITY 3
+
+static K_THREAD_STACK_DEFINE(slave_stack, SLAVE_STACK);
+static struct k_thread slave_thread;
+
+/*
+ * Build a superframe into a buffer set and declare the maximum payload.
+ *
+ * THE DECLARED LENGTH IS ALWAYS THE MAXIMUM, which is what makes the payload
+ * phase a constant size and therefore arming it free of any dependence on the
+ * bytes just received. The subframes are self-delimiting, so the trailing
+ * zeros are simply not subframes.
+ */
+static void build_into(uint8_t which)
+{
+	size_t total;
+	uint16_t payload;
+
+	total = x8h7_build_outgoing(tx_buf[which], X8H7P_EXCHANGE_BYTES);
+	if (total < X8H7_HDR_BYTES) {
+		total = X8H7_HDR_BYTES;
+	}
+	payload = (uint16_t)(total - X8H7_HDR_BYTES);
+
+	if (payload < X8H7P_PAYLOAD_BYTES) {
+		memset(&tx_buf[which][X8H7_HDR_BYTES + payload], 0,
+		       X8H7P_PAYLOAD_BYTES - payload);
+	}
+	x8h7_write_header(tx_buf[which], X8H7P_PAYLOAD_BYTES);
+}
+
+static void slave_loop(void *a, void *b, void *c)
+{
+	ARG_UNUSED(a);
+	ARG_UNUSED(b);
+	ARG_UNUSED(c);
+
+	for (;;) {
+		uint8_t done;
+		uint16_t their_payload = 0;
+
+		k_sem_take(&exchange_done, K_FOREVER);
+		done = completed_buf;
+
+		request_release();
+
+		/* Parse the header AFTER the fact, off the arming path. */
+		if (x8h7_parse_header(rx_buf[done], &their_payload,
+				      &bus_stats) == X8H7_OK &&
+		    their_payload > 0u) {
+			uint16_t got = their_payload > X8H7P_PAYLOAD_BYTES
+				     ? X8H7P_PAYLOAD_BYTES : their_payload;
+
+			x8h7_consume_incoming(&rx_buf[done][X8H7_HDR_BYTES], got);
+		}
+
+		/* Fill the set that is not being clocked, then publish it. */
+		build_into(x8h7p_build_target(&phase));
+		x8h7p_buffer_ready(&phase);
+
+		if (x8h7_bus_pending() != 0) {
+			request_assert();
+		}
+	}
+}
+
+/* ---------------------------------------------------------------- startup */
+
+static int configure_peripheral(void)
+{
+	SPI_TypeDef *spi = SPI_REG;
+	struct stm32_pclken pclken[] = STM32_DT_CLOCKS(BUS_NODE);
+	const struct device *clk = DEVICE_DT_GET(STM32_CLOCK_CONTROL_NODE);
+	int rc;
+
+	/*
+	 * The bus clock, and then the kernel clock source. The second entry
+	 * matters: the silicon's device tree points this peripheral's kernel
+	 * clock at a phase-locked loop, this board runs none, and selecting an
+	 * absent source is what made the stock driver refuse to initialize at
+	 * all. The board device tree re-points it; this applies that choice.
+	 */
+	rc = clock_control_on(clk, (clock_control_subsys_t)&pclken[0]);
+	if (rc < 0) {
+		return rc;
+	}
+	if (ARRAY_SIZE(pclken) > 1) {
+		rc = clock_control_configure(clk,
+					     (clock_control_subsys_t)&pclken[1],
+					     NULL);
+		if (rc < 0) {
+			return rc;
+		}
+	}
+
+	rc = pinctrl_apply_state(PINCTRL_DT_DEV_CONFIG_GET(BUS_NODE),
+				 PINCTRL_STATE_DEFAULT);
+	if (rc < 0) {
+		return rc;
+	}
+
+	LL_SPI_Disable(spi);
+
+	LL_SPI_SetMode(spi, LL_SPI_MODE_SLAVE);
+	LL_SPI_SetClockPolarity(spi, LL_SPI_POLARITY_LOW);     /* mode 0 */
+	LL_SPI_SetClockPhase(spi, LL_SPI_PHASE_1EDGE);
+	LL_SPI_SetTransferBitOrder(spi, LL_SPI_MSB_FIRST);
+	LL_SPI_SetDataWidth(spi, LL_SPI_DATAWIDTH_8BIT);
+	LL_SPI_SetTransferDirection(spi, LL_SPI_FULL_DUPLEX);
+	LL_SPI_DisableCRC(spi);
+
+	/*
+	 * HARDWARE SLAVE-SELECT. The peripheral frames each phase itself,
+	 * which is what makes a short phase recoverable rather than a
+	 * permanent loss of step - the counter restarts per phase instead of
+	 * running continuously through a buffer.
+	 */
+	LL_SPI_SetNSSMode(spi, LL_SPI_NSS_HARD_INPUT);
+
+	LL_SPI_EnableDMAReq_TX(spi);
+	LL_SPI_EnableDMAReq_RX(spi);
+
+	return 0;
+}
+
+static int configure_dma(void)
+{
+	if (!device_is_ready(dma_tx_dev) || !device_is_ready(dma_rx_dev)) {
+		return -ENODEV;
+	}
+
+	/*
+	 * Configured ONCE, here. Everything on the arming path afterwards is
+	 * `dma_reload`, which changes address and length on an already
+	 * configured channel. That distinction is the point of this file: a
+	 * reconfiguration inside the inter-phase gap is what was too slow.
+	 */
+	tx_block.source_address = (uint32_t)&tx_buf[0][0];
+	tx_block.dest_address = (uint32_t)LL_SPI_DMA_GetTxRegAddr(SPI_REG);
+	tx_block.block_size = X8H7_HDR_BYTES;
+	tx_block.source_addr_adj = DMA_ADDR_ADJ_INCREMENT;
+	tx_block.dest_addr_adj = DMA_ADDR_ADJ_NO_CHANGE;
+
+	tx_cfg.dma_slot = DMA_TX_SLOT;
+	tx_cfg.channel_direction = MEMORY_TO_PERIPHERAL;
+	tx_cfg.source_data_size = 1;
+	tx_cfg.dest_data_size = 1;
+	tx_cfg.source_burst_length = 1;
+	tx_cfg.dest_burst_length = 1;
+	tx_cfg.block_count = 1;
+	tx_cfg.head_block = &tx_block;
+	tx_cfg.complete_callback_en = 0;
+
+	rx_block.source_address = (uint32_t)LL_SPI_DMA_GetRxRegAddr(SPI_REG);
+	rx_block.dest_address = (uint32_t)&rx_buf[0][0];
+	rx_block.block_size = X8H7_HDR_BYTES;
+	rx_block.source_addr_adj = DMA_ADDR_ADJ_NO_CHANGE;
+	rx_block.dest_addr_adj = DMA_ADDR_ADJ_INCREMENT;
+
+	rx_cfg.dma_slot = DMA_RX_SLOT;
+	rx_cfg.channel_direction = PERIPHERAL_TO_MEMORY;
+	rx_cfg.source_data_size = 1;
+	rx_cfg.dest_data_size = 1;
+	rx_cfg.source_burst_length = 1;
+	rx_cfg.dest_burst_length = 1;
+	rx_cfg.block_count = 1;
+	rx_cfg.head_block = &rx_block;
+	rx_cfg.complete_callback_en = 0;
+
+	if (dma_config(dma_tx_dev, DMA_TX_CHANNEL, &tx_cfg) < 0) {
+		return -EIO;
+	}
+	if (dma_config(dma_rx_dev, DMA_RX_CHANNEL, &rx_cfg) < 0) {
+		return -EIO;
+	}
+	return 0;
+}
+
+int x8h7_bus_start(void)
+{
+	struct x8h7p_arm first;
+	int rc;
+
+	rc = configure_peripheral();
+	if (rc < 0) {
+		return rc;
+	}
+
+	rc = configure_dma();
+	if (rc < 0) {
+		return rc;
+	}
+
+	if (!gpio_is_ready_dt(&nss)) {
+		return -ENODEV;
+	}
+#if HAVE_REQ_LINE
+	if (!gpio_is_ready_dt(&req_line)) {
+		return -ENODEV;
+	}
+	if (gpio_pin_configure_dt(&req_line, GPIO_OUTPUT_INACTIVE) < 0) {
+		return -EIO;
+	}
+#endif
+
+	/*
+	 * BUILD BEFORE ARMING. The controller can clock a header phase at any
+	 * moment after this point, and an unbuilt buffer would be transmitted
+	 * as a superframe whose header and body disagree - which nothing in
+	 * this protocol can detect, since its only checksum covers the length.
+	 */
+	build_into(0);
+	x8h7p_init(&phase, &first);
+
+	/*
+	 * The edge, configured WITHOUT touching the pin's mode. Note there is
+	 * no `gpio_pin_configure_dt` on this pin anywhere in this file: that
+	 * call would re-mux it from slave-select to a plain input and take the
+	 * framing away from the peripheral. Checked in `gpio_stm32.c`, which
+	 * programs only the interrupt controller here.
+	 */
+	gpio_init_callback(&nss_cb, nss_rising, BIT(nss.pin));
+	rc = gpio_add_callback(nss.port, &nss_cb);
+	if (rc < 0) {
+		return rc;
+	}
+	rc = gpio_pin_interrupt_configure_dt(&nss, GPIO_INT_EDGE_RISING);
+	if (rc < 0) {
+		return rc;
+	}
+
+	arm_phase(&first);
+
+	k_thread_create(&slave_thread, slave_stack,
+			K_THREAD_STACK_SIZEOF(slave_stack), slave_loop,
+			NULL, NULL, NULL, SLAVE_PRIORITY, 0, K_NO_WAIT);
+	k_thread_name_set(&slave_thread, "x8h7_slave");
+	return 0;
+}
+
+const struct x8h7p_stats *x8h7_phase_stats(void)
+{
+	return &phase.stats;
+}
+
+uint32_t x8h7_arm_failures(void)
+{
+	return arm_failures;
+}

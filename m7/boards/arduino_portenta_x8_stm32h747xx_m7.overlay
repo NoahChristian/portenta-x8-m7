@@ -9,47 +9,53 @@
  */
 
 #include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/dma/stm32_dma.h>
 
 /*
+/*
  * ===========================================================================
- * NO DIRECT MEMORY ACCESS. THIS ZEPHYR REFUSES IT IN PERIPHERAL MODE.
+ * DIRECT MEMORY ACCESS, ARMED PER PHASE BY m7/src/x8h7_slave.c.
  * ===========================================================================
  *
- * It was added here and then taken back out, which is worth recording because
- * the reasoning for adding it was sound and the result was worse.
+ * Zephyr's serial peripheral interface driver refuses direct memory access in
+ * peripheral mode - "SPI DMA is only supported for full-duplex controller
+ * mode" - and that refusal was measured the expensive way: enabling it there
+ * made every transfer return an error before reaching the bus.
  *
- * The argument for it: the application processor sends an exchange as two
- * back-to-back transfers microseconds apart, and a software-armed peripheral
- * has to re-arm between them. The vendor's firmware uses direct memory access
- * in both directions and its protocol document says so.
+ * These channels are therefore NOT for that driver. This application drives
+ * the peripheral itself and arms these two channels at each slave-select
+ * phase boundary, which is what the protocol document requires - "should have
+ * configured their dmas BEFORE the 2nd CS falling edge". `CONFIG_SPI` is off
+ * for exactly that reason: the stock driver must not be bound to this node.
  *
- * WHY IT CANNOT BE USED ANYWAY. `spi_stm32.c` refuses the combination
- * outright - not at build time, where it would have been obvious, but on
- * every transfer:
+ * THE REQUEST LINES ARE READ, NOT GUESSED, from the vendor's own hardware
+ * abstraction header for this part:
  *
- *     if ((SPI_OP_MODE_GET(config->operation) == SPI_OP_MODE_CONTROLLER) &&
- *         (config->operation & SPI_HALF_DUPLEX) == 0U) {
- *             use_dma = ...;
- *     } else {
- *             LOG_ERR("SPI DMA is only supported for full-duplex controller mode");
- *             return -ENOTSUP;
- *     }
+ *     stm32h7xx_hal_dma.h:290   DMA_REQUEST_SPI3_RX   61
+ *     stm32h7xx_hal_dma.h:291   DMA_REQUEST_SPI3_TX   62
  *
- * This device is a peripheral, so with `CONFIG_SPI_STM32_DMA` enabled every
- * single transfer returns an error before touching the bus. Enabling it made
- * a non-working link into a link that could not work.
- *
- * WHAT THAT MEANS FOR THE RE-ARMING PROBLEM. It is unresolved rather than
- * solved. It is also not what was breaking the link - the serial peripheral
- * interface was failing to initialize at all, for a clock reason recorded in
- * the board's own Cortex-M7 device tree, so no transfer had ever been
- * attempted. If re-arming does turn out to be too slow once exchanges are
- * happening, the answer is upstream work on the driver or a hand-written
- * transfer path, not this property.
+ * Multiplexer channels 0 and 1 are free; nothing else in this image uses the
+ * engine. Both controllers are enabled explicitly because the silicon's own
+ * device tree leaves them disabled, and a reference to a disabled controller
+ * yields a device that is never ready.
  */
+
+&dma1 {
+	status = "okay";
+};
+
+&dmamux1 {
+	status = "okay";
+};
 
 &spi3 {
 	status = "okay";
+
+	dmas = <&dmamux1 0 62 (STM32_DMA_MEMORY_TO_PERIPH | STM32_DMA_MEM_INC |
+			       STM32_DMA_MEM_8BITS | STM32_DMA_PERIPH_8BITS)>,
+	       <&dmamux1 1 61 (STM32_DMA_PERIPH_TO_MEMORY | STM32_DMA_MEM_INC |
+			       STM32_DMA_MEM_8BITS | STM32_DMA_PERIPH_8BITS)>;
+	dma-names = "tx", "rx";
 };
 
 /*
@@ -100,5 +106,31 @@
 		 * other reason - or not at all. docs/MEASURED.md, 2026-11-24.
 		 */
 		x8h7-req-gpios = <&gpioc 1 GPIO_ACTIVE_LOW>;
+
+		/*
+		 * ==========================================================
+		 * THE SLAVE-SELECT PIN, NAMED A SECOND TIME ON PURPOSE.
+		 * ==========================================================
+		 *
+		 * PA15 is already the peripheral's hardware slave-select, set
+		 * by the pin control above, and it stays that way. This entry
+		 * does not re-assign the pin; it lets the application take the
+		 * same pin's EDGES from the interrupt controller, which
+		 * watches a port and pin regardless of what the pin is muxed
+		 * to.
+		 *
+		 * That is what makes a phase boundary an event instead of
+		 * something inferred from a completion, and it is the one
+		 * thing Zephyr's serial peripheral interface API cannot
+		 * provide - it has no slave-select callback for peripheral
+		 * mode at all.
+		 *
+		 * `gpio_pin_configure_dt()` MUST NEVER BE CALLED ON IT.
+		 * Configuring an interrupt leaves the mux alone - checked in
+		 * `gpio_stm32.c` - but configuring the PIN would turn it into
+		 * a plain input and silently take slave-select away from the
+		 * peripheral, which would look like a dead bus.
+		 */
+		x8h7-nss-gpios = <&gpioa 15 GPIO_ACTIVE_LOW>;
 	};
 };
