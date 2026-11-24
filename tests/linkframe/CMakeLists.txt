@@ -16,6 +16,8 @@ target_sources(app PRIVATE
 	src/main.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/linkframe.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/linkframe_selftest.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/linkverb.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/linkverb_selftest.c
 )
 target_include_directories(app PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/../../shared

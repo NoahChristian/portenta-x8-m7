@@ -12,6 +12,7 @@
 #include <zephyr/kernel.h>
 
 #include "linkframe.h"
+#include "linkverb.h"
 
 /*
  * Emit encoded frames as hexadecimal so another implementation of this format
@@ -74,7 +75,9 @@ static void dump_vectors(void)
 
 int main(void)
 {
-	int fails = linkf_selftest();
+	int frame_fails = linkf_selftest();
+	int verb_fails = linkv_selftest();
+	int fails = frame_fails + verb_fails;
 
 	dump_vectors();
 
@@ -82,16 +85,23 @@ int main(void)
 	printk("  max frame    %u bytes\n", (unsigned)LINKF_MAX_FRAME);
 	printk("  max payload  %u bytes\n", (unsigned)LINKF_MAX_PAYLOAD);
 	printk("  short form   up to %u bytes\n", (unsigned)LINKF_SHORT_MAX);
-	printk("  failures     %d\n", fails);
-
-	if (fails != 0) {
+	printk("  failures     %d\n", frame_fails);
+	if (frame_fails != 0) {
 		printk("  first failing case: %s\n",
 		       linkf_selftest_failed_case ? linkf_selftest_failed_case
 						  : "(not recorded)");
-		printk("RESULT fail\n");
-	} else {
-		printk("RESULT pass\n");
 	}
 
+	printk("linkverb selftest\n");
+	printk("  failures     %d\n", verb_fails);
+	if (verb_fails != 0) {
+		printk("  first failing case: %s\n",
+		       linkv_selftest_failed_case ? linkv_selftest_failed_case
+						  : "(not recorded)");
+	}
+
+	/* One verdict line, covering both. A harness greps for it, so a run
+	 * that dies partway cannot be mistaken for a pass. */
+	printk("RESULT %s\n", fails == 0 ? "pass" : "fail");
 	return 0;
 }

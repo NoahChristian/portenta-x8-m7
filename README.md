@@ -60,8 +60,9 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | Stock firmware self-reflash proved | not yet |
 | Zephyr board definition for this board | not yet — none exists anywhere, see below |
 | Framing library | done — C and host mirror, both proved, gate wired |
-| Verb table | not yet |
-| `whoami` negotiation | not yet |
+| Verb dispatch table | done — fail-closed authorization, proved |
+| `whoami` negotiation | pending an appid registration |
+
 | Converter board built up | not yet — one of three boards is populated and in use elsewhere |
 | M7 firmware, Zephyr | not yet |
 | Coordinated update demonstrated | not yet |
