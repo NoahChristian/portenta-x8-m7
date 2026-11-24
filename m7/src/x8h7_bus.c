@@ -230,10 +230,17 @@ static const struct spi_config bus_cfg = {
  * transfer is handed to direct memory access and must not move or be shared
  * with the thread that fills it.
  */
-static uint8_t tx_hdr[X8H7_HDR_BYTES];
-static uint8_t rx_hdr[X8H7_HDR_BYTES];
-static uint8_t tx_payload[X8H7_MAX_SUPERFRAME];
-static uint8_t rx_payload[X8H7_MAX_SUPERFRAME];
+/*
+ * The largest payload the far end accepts, and the total every exchange
+ * moves. The cap is the Linux driver's, not the protocol document's: the
+ * document allows 2048 and the driver truncates at 1024, so 1024 is the
+ * figure that matters (see shared/x8h7.h).
+ */
+#define X8H7_MAX_PAYLOAD      (X8H7_MAX_SUPERFRAME - X8H7_HDR_BYTES)
+#define X8H7_FIXED_EXCHANGE   X8H7_MAX_SUPERFRAME
+
+static uint8_t tx_buf[X8H7_FIXED_EXCHANGE];
+static uint8_t rx_buf[X8H7_FIXED_EXCHANGE];
 
 static struct x8h7_stats bus_stats;
 
@@ -373,116 +380,128 @@ static void bus_loop(void *a, void *b, void *c)
 		size_t our_total;
 		uint16_t our_payload;
 		uint16_t their_payload = 0;
-		size_t len;
 		int rc;
 
 		/*
-		 * Build our side BEFORE the header goes out, because the
-		 * header states the length and the length has to be true. A
-		 * build that happened after would announce one size and send
-		 * another, and the far end trusts the header's length field -
-		 * it is the only field in this protocol with a check on it.
+		 * ==========================================================
+		 * ARM EACH PHASE SEPARATELY. NOT TESTED AGAINST HARDWARE.
+		 * ==========================================================
+		 *
+		 * This has never completed an exchange on a board. It is the
+		 * design the evidence supports, written down so the next bench
+		 * session starts from it instead of from the one it replaces.
+		 *
+		 * WHAT IT REPLACES, AND WHY. A previous version armed ONE
+		 * transfer of the full superframe and let it cover both
+		 * chip-select phases, which removed the re-arming window
+		 * entirely. It cannot work, and the reason is in the
+		 * controller's own driver: a failed header checksum makes the
+		 * controller SKIP the payload phase. A single long armed
+		 * transfer has no notion of phase, so once this side's
+		 * position in its buffer diverges from the controller's phase
+		 * boundaries - one missed exchange at startup is enough - the
+		 * next header phase transmits bytes 4 to 7 instead of 0 to 3,
+		 * the checksum fails, the payload is skipped, and this side
+		 * waits forever for bytes that will never be sent. Nothing
+		 * realigns it. One slip is permanent.
+		 *
+		 * Arming per phase costs a re-arming window and bounds the
+		 * damage: every phase starts at a known offset, so a bad
+		 * exchange costs one exchange.
+		 *
+		 * THE CONSTANT LENGTH IS KEPT, and it is the useful half of
+		 * the refuted design. The controller clocks
+		 * max(our length, their length) in the payload phase, so
+		 * declaring the maximum every time makes that phase a constant
+		 * size - and the second arm therefore needs NO header parse to
+		 * size it. That takes the parse out of the window, which is
+		 * the part that has to be fast.
+		 *
+		 * WHAT IS STILL WRONG WITH IT. The window is still an entire
+		 * `spi_transceive` call, which takes a mutex and reconfigures
+		 * the peripheral. The vendor requires direct memory access
+		 * armed "BEFORE the 2nd CS falling edge", and the measured
+		 * failure was exactly that: TSIZE 4, CTSIZE 1, three of four
+		 * header bytes caught by a peripheral armed too late. This
+		 * code is unlikely to beat that window; it is here because it
+		 * is the right SHAPE, and because the real fix - a
+		 * slave-select-edge driven path that re-arms in register
+		 * writes - cannot be expressed through this API at all. See
+		 * docs/MEASURED.md.
 		 */
-		our_total = x8h7_build_outgoing(tx_payload, sizeof(tx_payload));
+		our_total = x8h7_build_outgoing(tx_buf, sizeof(tx_buf));
 		if (our_total < X8H7_HDR_BYTES) {
-			/* Nothing could be built. Announce an empty
-			 * superframe rather than skipping the exchange: the
-			 * controller is going to clock one either way. */
 			our_total = X8H7_HDR_BYTES;
-			x8h7_write_header(tx_payload, 0);
 		}
 		our_payload = (uint16_t)(our_total - X8H7_HDR_BYTES);
 
-		/* The header the builder already wrote, sent on its own. */
-		memcpy(tx_hdr, tx_payload, X8H7_HDR_BYTES);
+		/* Clear the tail BEFORE the exchange, never inside the window.
+		 * Without it the far end receives whatever the last exchange
+		 * left behind - protocol data from an earlier moment, which is
+		 * the worst kind of garbage because it parses cleanly. */
+		if (our_payload < X8H7_MAX_PAYLOAD) {
+			memset(&tx_buf[X8H7_HDR_BYTES + our_payload], 0,
+			       X8H7_MAX_PAYLOAD - our_payload);
+		}
 
-		/*
-		 * Ask for an exchange only when there is something to send. A
-		 * falling edge with nothing queued would wake the host to
-		 * collect an empty superframe.
-		 */
+		/* Declare the maximum, not what was built: it makes the
+		 * payload phase a constant size. The subframes are
+		 * self-delimiting, so trailing zeros are simply not
+		 * subframes and overstating the length misleads nobody. */
+		x8h7_write_header(tx_buf, X8H7_MAX_PAYLOAD);
+
 		if (our_payload > 0u || x8h7_bus_pending() != 0) {
 			request_assert();
 		}
 
-		/* --- transfer 1: four bytes each way, blocks until clocked - */
-		rc = exchange(tx_hdr, rx_hdr, X8H7_HDR_BYTES);
+		/* --- phase 1: the header, four bytes at offset zero -------- */
+		rc = exchange(tx_buf, rx_buf, X8H7_HDR_BYTES);
+		if (rc < 0) {
+			/* BACK OFF rather than spin. A bare `continue` here once
+			 * ran this thread flat out and starved the acquisition
+			 * thread from 329 blocks in three seconds to zero,
+			 * taking the rest of the firmware down with the link. */
+			bus_errors++;
+			k_msleep(1);
+			continue;
+		}
+
+		/* --- phase 2: a constant-size payload, no parse first ------
+		 *
+		 * Armed immediately and unconditionally. Nothing is examined
+		 * between the two calls, because anything examined here is
+		 * spent inside the window. The received header is parsed
+		 * afterwards, from bytes already in the buffer.
+		 */
+		rc = exchange(&tx_buf[X8H7_HDR_BYTES],
+			      &rx_buf[X8H7_HDR_BYTES], X8H7_MAX_PAYLOAD);
+
+		request_release();
+
 		if (rc < 0) {
 			bus_errors++;
-			/*
-			 * BACK OFF. A bare `continue` here spun this thread at
-			 * its own priority and starved everything below it:
-			 * with a misconfigured bus every transfer failed
-			 * instantly, and the acquisition thread went from 329
-			 * blocks in three seconds to ZERO. The link was broken
-			 * either way, and the busy loop hid that by taking the
-			 * rest of the firmware down with it.
-			 *
-			 * One millisecond is long enough to let a lower
-			 * priority thread run and short enough to be invisible
-			 * once the bus works - at which point this path is not
-			 * taken at all.
-			 */
 			k_msleep(1);
 			continue;
 		}
-		if ((size_t)rc < X8H7_HDR_BYTES) {
-			/* The controller clocked a partial header. There is no
-			 * length to trust, so nothing is parsed and the next
-			 * exchange starts clean. */
-			bus_stats.malformed++;
-			continue;
-		}
-		if (x8h7_parse_header(rx_hdr, &their_payload, &bus_stats) != X8H7_OK) {
-			/* Counted inside parse_header. The payload transfer
-			 * still has to happen, because the controller has
-			 * already decided how many bytes it is clocking and
-			 * refusing to participate desynchronizes the bus. */
-			their_payload = 0;
-		}
 
-		/* --- transfer 2: the longer of the two lengths ------------- */
-		len = (our_payload > their_payload) ? our_payload : their_payload;
-		if (len > X8H7_MAX_SUPERFRAME) {
-			len = X8H7_MAX_SUPERFRAME;
-		}
-		if (len == 0u) {
-			/* Both sides had nothing. The exchange is complete. */
-			request_release();
-			continue;
-		}
-
-		/* Anything past our own payload must be defined rather than
-		 * stale: without this the far end receives whatever the last
-		 * exchange left in the buffer, which is well-formed-looking
-		 * protocol data from an earlier moment. */
-		if (len > our_payload) {
-			memset(&tx_payload[X8H7_HDR_BYTES + our_payload], 0,
-			       len - our_payload);
-		}
-
-		rc = exchange(&tx_payload[X8H7_HDR_BYTES], rx_payload, len);
-		if (rc < 0) {
-			/* Same backoff as the header path, same reason. */
-			bus_errors++;
-			k_msleep(1);
+		/* Now the header, after the fact. */
+		if (x8h7_parse_header(rx_buf, &their_payload, &bus_stats) != X8H7_OK) {
 			continue;
 		}
 
 		/*
-		 * Our bytes are gone, so the request is withdrawn here and
-		 * not before. Withdrawing it earlier - at the header, say -
-		 * would release the line while the payload was still queued.
+		 * Walk only what arrived AND only what was declared. `rc` is
+		 * what the driver really moved, which can be short of what was
+		 * armed; the declared length can be shorter still. Trusting
+		 * either alone reads the previous exchange out of the tail.
 		 */
-		request_release();
-
-		/* Parse only what actually arrived, never the buffer's
-		 * length: a short transfer leaves the tail holding the
-		 * previous exchange's bytes. */
 		if (their_payload > 0u) {
-			uint16_t got = (uint16_t)(((size_t)rc < their_payload)
-						  ? (size_t)rc : their_payload);
-			x8h7_consume_incoming(rx_payload, got);
+			uint16_t got = (uint16_t)((size_t)rc < their_payload
+						 ? (size_t)rc : their_payload);
+
+			if (got > 0u) {
+				x8h7_consume_incoming(&rx_buf[X8H7_HDR_BYTES], got);
+			}
 		}
 	}
 }

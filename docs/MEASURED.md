@@ -1221,6 +1221,12 @@ After the first fix the core no longer double-faults. It also does not work:
 
 ### A hazard worth knowing before anybody repeats this
 
+> **Wrong, corrected 2026-11-24 — see "settled from source" at the end of
+> this file.** `x8h7_ui_write` cannot block; it enqueues, sends, and returns
+> `len`. What blocked was `x8h7_ui_read` waiting on a reply that never came,
+> and it is interruptible. The paragraph below describes the symptom
+> correctly and names the wrong call.
+
 **A write to the byte pipe against a dead coprocessor blocks uninterruptibly.**
 `timeout` cannot kill it and neither can a signal - the process sits in the
 driver waiting for an exchange that will never happen, and it takes the
@@ -1596,3 +1602,149 @@ could not produce it, and only reading the running system settled it.
 The link still does not carry a frame, for the reason in the previous entry.
 The request line matters for latency and for the idle case; the current
 failure is in the exchange itself.
+
+---
+
+## 2026-11-24 — settled from source, after too many flashes
+
+Stopped flashing and read the code instead, after a fair observation that a
+flash cycle is not a debugging tool. Roughly eight firmware flashes and five
+restores went into the preceding entries, and **at least two were guesses
+refutable for free**:
+
+- The direct-memory-access attempt. Added on a theory, flashed, and only then
+  was `spi_stm32.c` read - which says plainly that it supports direct memory
+  access for controller mode only. The answer was in the source before the
+  erase cycle was spent.
+- The single fixed-size transfer. Flashed without first establishing whether
+  an armed slave transfer can span two chip-select assertions, which is a
+  question about the part, not about this board.
+
+What follows cost nothing and settles more than the flashes did.
+
+### Correction: the write never blocked. The READ did.
+
+This matters because a whole diagnosis was built on it. The previous entries
+say a write to the byte pipe "blocks uninterruptibly" against a dead
+coprocessor. The driver this board runs says otherwise - `x8h7_ui_write` is
+three lines and cannot block:
+
+```c
+x8h7_pkt_enq(X8H7_UI_PERIPH, X8H7_UI_OC_DATA, len, data);
+x8h7_pkt_send();
+
+return len;
+```
+
+It enqueues, sends synchronously inside a mutex, and always returns `len`.
+
+**The blocking was in `x8h7_ui_read`**, which waits for a reply that never
+arrived:
+
+```c
+wait_event_interruptible(wq, priv->rx_len != 0);
+```
+
+And the relay's `O_NONBLOCK` bought nothing, because that wait does not
+consult the flag. So every "the write is blocked" reading in this file was a
+read waiting on a response, and the exchange itself may well have been
+happening. The right test writes and then checks the coprocessor's counters,
+rather than treating a hung reader as evidence about the writer.
+
+### What the master actually does, from the driver this board runs
+
+The earlier entry read `portentax8-x8h7` main, which is the one-transfer
+fixed-length variant this board does **not** run. The right source is the
+commit the protocol document itself links to, and it confirms the
+two-transfer variant:
+
+- **Two separate `spi_sync` calls**, two messages, one transfer each: a
+  header-sized one, then `spidev->x8h7_txb + sizeof(x8h7_pkthdr_t)`. Chip
+  select is therefore released between them, since the Linux serial
+  peripheral interface core deasserts at the end of each message and
+  `cs_change` is never set.
+- **`len = max(hdr->size, spidev->x8h7_txl)`** - the payload phase is the
+  larger of the two sides' declared lengths, as documented.
+- **A failed checksum skips the payload phase entirely:**
+
+```c
+if ((hdr->size != 0) && ((hdr->size ^ 0x5555) != hdr->checksum)) {
+  DBG_ERROR("Out of sync %x %x\n", hdr->size, hdr->checksum);
+  mutex_unlock(&spidev->buf_lock);
+  return -1;
+}
+```
+
+- A zero length also skips it, issuing another header-sized transfer instead.
+- `IRQF_TRIGGER_FALLING | IRQF_ONESHOT`, confirming the edge finding.
+- `X8H7_PKT_SIZE` is 1024.
+
+### Why the single fixed-size transfer cannot work, whatever the part does
+
+The idea was sound on its face: the payload phase is `max(ours, theirs)`, so a
+coprocessor that always declares the maximum forces a constant total, and one
+armed transfer could cover both phases with no re-arming window to lose.
+
+**It has a failure mode it can never recover from, and the driver quote above
+is why.** A single long armed transfer has no notion of phase. It shifts bytes
+out of one buffer continuously. So if the coprocessor's position within that
+buffer ever diverges from the controller's phase boundaries - one missed
+startup exchange is enough - then on the next header phase it transmits bytes
+4 to 7 of its buffer instead of bytes 0 to 3. The controller reads those as a
+header, the checksum fails, **it skips the payload phase**, and the
+coprocessor is left waiting for bytes that will never be sent. There is no
+subsequent event that realigns it. One slip is permanent.
+
+Per-phase arming does not have this property: every phase starts at a known
+buffer offset, so a bad exchange costs one exchange.
+
+**So the re-arming window is not avoidable.** The vendor says as much -
+"should have configured their dmas BEFORE the 2nd CS falling edge" - and the
+`CTSIZE = 1` of `TSIZE = 4` measured earlier is what missing that window looks
+like.
+
+### Which means the stock driver cannot express this protocol
+
+To re-arm reliably inside an inter-phase gap, the coprocessor has to know when
+a phase ended - that is, see the chip-select edge. Checked, and the answer is
+flat:
+
+- `include/zephyr/drivers/spi.h` has no chip-select or slave-select callback
+  of any kind for peripheral mode.
+- `spi_stm32.c` touches the suspend flag only on the controller path
+  (`LL_SPI_IsActiveMasterTransfer`), and never exposes a slave-select edge.
+
+So a peripheral-mode transfer in this API is framed by its own byte count and
+nothing else. There is no hook at which to re-arm, and no bounded wait - the
+peripheral path passes `K_FOREVER` by design, because a peripheral cannot know
+when a controller will arrive.
+
+### What that leaves, stated as a design rather than a bug
+
+A dedicated slave path in this repository, driven by the slave-select edge
+rather than by transfer completion:
+
+- Watch the slave-select pin as an interrupt, so each phase boundary is an
+  event rather than something inferred.
+- Re-arm from that handler in register writes, not through a driver call that
+  takes a mutex and reconfigures the peripheral.
+- Keep declaring the maximum payload, which survives from the refuted design
+  and is worth keeping: it makes the payload length constant, so re-arming
+  never waits on a header parse.
+- Treat any phase that does not match expectation as a resynchronization
+  point, and start the next exchange from a known offset.
+
+That is a real piece of work and it is the honest remaining scope. It is not a
+defect hunt.
+
+### Check at next flash
+
+Nothing below needs its own flash. Batched, for whenever the next image goes
+on:
+
+- The edge-triggered, correctly-polarised request line, already committed and
+  never yet exercised against hardware.
+- Per-phase arming with the maximum always declared.
+- Whether an armed transfer survives a chip-select release at all - still
+  unmeasured, and now only a curiosity rather than a design input.
+- The wire-timing verb, which has never had a completed exchange to measure.
