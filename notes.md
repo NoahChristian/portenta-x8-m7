@@ -11,6 +11,77 @@ account of getting there.
 
 ---
 
+## 2026-11-24 — end of the plan's software, and what the hardware still owes
+
+Everything in the plan that can be built and proved without a converter board
+and without replacing the vendor's bridge firmware is done. What remains is
+listed here so the next session starts from facts rather than from reading the
+tree.
+
+### Proved on hardware
+
+- The board answers over both routes, and the bring-up state is captured.
+- The link sustains **2380 exchanges per second**, which settles the design
+  question the plan deferred: batching is mandatory, bandwidth is not the
+  constraint, and raw sample blocks can cross if wanted.
+- The coprocessor was **erased, rewritten and restarted from Linux** while the
+  operating system kept running. That was the keystone the staging rested on,
+  and it is now a measurement rather than a claim.
+- Die temperature is 62 degrees Celsius at idle with the first throttle point
+  at 75, which makes thermal headroom a design input for anything streaming.
+
+### Proved under emulation, on the same compiler the firmware uses
+
+Five selftests, each with a defect planted deliberately to watch it fail:
+
+| layer | the planted defect it caught |
+|---|---|
+| superframe protocol | trusting the unprotected subframe length |
+| inner frames | flushing on resync instead of shifting one byte |
+| verb table | a missing authorization hook failing open |
+| identity | emitting a body after refusing a major |
+| acquisition seam | clamping an implausible interval instead of refusing |
+
+Plus three host suites, two of which check a Python implementation against
+bytes the C actually emitted.
+
+### Both firmware images build
+
+```
+m4  FLASH 19352 B (1.85%)  RAM 18052 B (6.12%)  sp=0x10003600  launch check PASS
+m7  FLASH 20464 B (1.95%)  RAM 19076 B (3.64%)  sp=0x24003A00  bank 1
+```
+
+### What the hardware still owes, and why neither is a software gap
+
+**The bus driver.** Serial peripheral interface 3 in slave mode with direct
+memory access, plus the interrupt line. It is the one piece no emulator can
+stand in for, and it is isolated behind a weak symbol so every layer above it
+is already reachable and tested. The default never exchanges anything, so a
+host sees a timeout from a board that is otherwise running and the `stats`
+counters stay at zero - which says the bus is the part that did not happen.
+
+**The converter.** One of three boards is populated and in use on another
+project. The synthetic source exists so this was never on the critical path,
+and it keeps earning its place afterwards: a triangle has a closed form, so a
+consumer's arithmetic can be checked against what the answer must be.
+
+### The decision waiting at the top of the next session
+
+The inter-core channel is commented out in both images rather than guessed.
+A Zephyr Cortex-M7 paired with a Zephyr Cortex-M4 agrees on shared memory by
+construction, and Zephyr ships that for this exact part. A Zephyr Cortex-M4
+against the **vendor's** Cortex-M7 has to match a layout and endpoint names
+that are not documented.
+
+**That inverts the plan's own staging.** Stage 2 was ordered before Stage 3
+because it did not touch the Cortex-M7, and for the framing and the verbs that
+held. For the transport it does not: pairing with the vendor's firmware is the
+harder integration, and replacing it is now the cheaper path - because the
+recovery it depended on has been exercised.
+
+---
+
 ## 2026-11-24 — a rule about comments, after writing fourteen bad ones
 
 This repository's comments borrow a register from older projects on this bench

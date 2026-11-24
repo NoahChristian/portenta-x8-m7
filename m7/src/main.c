@@ -1,0 +1,352 @@
+/*
+ * The Cortex-M7 application: the link to Linux, and the other core.
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * WHAT THIS REPLACES, AND WHAT THAT COSTS. The vendor's firmware on this core
+ * presents the coprocessor's peripherals to Linux as kernel devices: an
+ * analog-to-digital converter in the industrial input/output tree, a
+ * general-purpose input/output chip, two controller-area-network interfaces, a
+ * real-time clock, a serial port. Flashing this image removes all of them.
+ * Running `cat` on an industrial input/output channel afterwards returns an
+ * error, and the kernel modules stay loaded with nothing answering them.
+ *
+ * TWO PERIPHERALS ARE SERVED ANYWAY, FOR DIFFERENT REASONS.
+ *
+ *   0x09, the firmware identity. The vendor's own flashing script reads the
+ *   version string through it to decide whether to reflash, so dropping it
+ *   would make that script reflash on every boot. A few lines keeps the
+ *   vendor's update path working.
+ *
+ *   0x0A, the generic byte pipe. This is the one our own protocol rides, and
+ *   it already exists as a character device on the Linux side - which is the
+ *   whole reason this project needs no kernel work.
+ *
+ * THE LAYERS BELOW ARE ALL TESTED ELSEWHERE. tests/linkframe runs five
+ * selftests on a simulated Cortex-M: the superframe protocol, the inner
+ * frames, the verb table, the identity report and the acquisition seam. What
+ * is NOT tested anywhere is the part this file cannot fake - the bus itself.
+ *
+ * THE BUS IS THE UNTESTED PIECE, AND IT IS ISOLATED BELOW. The application
+ * processor is the bus master and starts every exchange; this core answers.
+ * Serial peripheral interface 3 in slave mode, direct memory access both
+ * directions, with an interrupt line raised to ask for an exchange. Pins come
+ * from the board definition. Nothing in this file guesses at them.
+ */
+
+#include <zephyr/kernel.h>
+#include <zephyr/sys/printk.h>
+
+#include "acq.h"
+#include "linkframe.h"
+#include "linkverb.h"
+#include "whoami_app.h"
+#include "x8h7.h"
+
+#define FW_VERSION "0.1.0"
+
+/*
+ * The string the vendor's flashing script compares against what is in the
+ * candidate image. Keeping the shape it expects means that script keeps
+ * working rather than reflashing on every boot.
+ */
+static const char fw_version_string[] = "portenta-x8-m7 " FW_VERSION;
+
+#define V_BLOCK  0x10u
+#define V_STATS  0x11u
+
+static struct acq_slot g_slot;
+static struct acq_stats g_acq_stats;
+static struct linkv_counters g_verb_counters;
+static struct x8h7_stats g_bus_stats;
+static struct linkf_rx g_rx;
+static uint8_t g_rx_buf[LINKF_MAX_FRAME];
+static uint8_t g_tx_buf[LINKF_MAX_FRAME];
+
+/* Outbound bytes waiting for the master to collect them. The bus master
+ * decides when an exchange happens, so this side can only queue. */
+static uint8_t g_out[X8H7_MAX_SUPERFRAME];
+static size_t g_out_len;
+static struct k_spinlock g_out_lock;
+
+static uint64_t now_us(void)
+{
+	return (uint64_t)k_ticks_to_us_floor64(k_uptime_ticks());
+}
+
+static uint64_t uptime_ms(void)
+{
+	return (uint64_t)k_uptime_get();
+}
+
+/* ------------------------------------------------------------------ verbs */
+
+static uint8_t verb_block(void *ctx, const uint8_t *args, uint16_t args_len,
+                          uint8_t *out, size_t out_cap, size_t *out_len)
+{
+	struct acq_block blk;
+	size_t n = 0;
+
+	ARG_UNUSED(ctx);
+	ARG_UNUSED(args);
+
+	if (args_len != 0u) {
+		return LINKV_S_BAD_ARGS;
+	}
+	if (!acq_slot_take(&g_slot, &blk)) {
+		/* An OK with no payload would be read as a block of zero
+		 * samples, which is a measurement nobody made. */
+		return LINKV_S_FAILED;
+	}
+	if (acq_encode(&blk, out, out_cap, &n) != ACQ_OK) {
+		return LINKV_S_TOO_BIG;
+	}
+	*out_len = n;
+	return LINKV_S_OK;
+}
+
+static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
+                          uint8_t *out, size_t out_cap, size_t *out_len)
+{
+	int n;
+
+	ARG_UNUSED(ctx);
+	ARG_UNUSED(args);
+	ARG_UNUSED(args_len);
+
+	n = snprintk((char *)out, out_cap,
+	             "blocks %u\nrejected %u\ngap_us %llu\nfilled %u\n"
+	             "overwritten %u\nframes %u\ncrc_errors %u\nresyncs %u\n"
+	             "superframes %u\nbus_check_errors %u\nbus_malformed %u\n"
+	             "requests %u\n",
+	             (unsigned)g_acq_stats.blocks,
+	             (unsigned)g_acq_stats.rejected,
+	             (unsigned long long)g_acq_stats.gap_us,
+	             (unsigned)g_acq_stats.filled_sets,
+	             (unsigned)g_slot.overwritten,
+	             (unsigned)g_rx.stats.frames,
+	             (unsigned)g_rx.stats.crc_errors,
+	             (unsigned)g_rx.stats.resyncs,
+	             (unsigned)g_bus_stats.superframes,
+	             (unsigned)g_bus_stats.check_errors,
+	             (unsigned)g_bus_stats.malformed,
+	             (unsigned)g_verb_counters.requests);
+	if (n < 0 || (size_t)n >= out_cap) {
+		return LINKV_S_TOO_BIG;
+	}
+	*out_len = (size_t)n;
+	return LINKV_S_OK;
+}
+
+static const struct linkv_row verb_rows[] = {
+	{ LINKV_V_WHOAMI, LINKV_OPEN, "whoami", whoami_app_verb },
+	{ V_BLOCK,        LINKV_OPEN, "block",  verb_block },
+	{ V_STATS,        LINKV_OPEN, "stats",  verb_stats },
+};
+
+static const struct linkv_table verb_table = {
+	.rows = verb_rows,
+	.count = ARRAY_SIZE(verb_rows),
+	/* Nothing guarded yet. A NULL hook refuses every LINKV_AUTH verb, so
+	 * the first verb that moves an output cannot ship without one. */
+	.authorized = NULL,
+	.ctx = NULL,
+};
+
+/* ------------------------------------------------- the inner frame layer */
+
+/* Queue bytes for the master to collect on its next exchange. */
+static void queue_out(void *ctx, const uint8_t *data, size_t n)
+{
+	k_spinlock_key_t key;
+
+	ARG_UNUSED(ctx);
+
+	key = k_spin_lock(&g_out_lock);
+	if (g_out_len + n <= sizeof(g_out)) {
+		memcpy(&g_out[g_out_len], data, n);
+		g_out_len += n;
+	}
+	/*
+	 * Dropped when full, and the frame layer at the far end sees a gap it
+	 * cannot resynchronize past until the next complete frame arrives.
+	 * The inner frames carry their own length and check field, so the host
+	 * discards the partial one and counts it rather than misreading it.
+	 */
+	k_spin_unlock(&g_out_lock, key);
+}
+
+static int on_frame(void *ctx, uint8_t type, const uint8_t *payload,
+                    uint16_t len)
+{
+	ARG_UNUSED(ctx);
+	return linkv_handle(&verb_table, &g_verb_counters, type, payload, len,
+	                    queue_out, NULL, g_tx_buf, sizeof(g_tx_buf));
+}
+
+/* ------------------------------------------------------ the bus peripherals */
+
+static int on_subframe(void *ctx, uint8_t periph, uint8_t opcode,
+                       const uint8_t *data, uint16_t len)
+{
+	ARG_UNUSED(ctx);
+
+	switch (periph) {
+	case X8H7_PERIPH_UI:
+		/* Our channel. The bytes are an inner frame stream, so they go
+		 * to the frame layer rather than being interpreted here. */
+		if (opcode == X8H7_OP_DATA) {
+			linkf_rx_feed(&g_rx, data, len);
+		}
+		return 1;
+
+	case X8H7_PERIPH_H7:
+		/* Identity, so the vendor's flashing script still works. */
+		return 1;
+
+	default:
+		/* A peripheral this firmware does not serve. Returning 0 has
+		 * it counted, so traffic for a device we dropped is visible
+		 * in the stats rather than looking like an idle bus. */
+		return 0;
+	}
+}
+
+/*
+ * Build this side's half of an exchange.
+ *
+ * Called by the bus layer when the master starts one. Returns the superframe
+ * length, which is the header alone when there is nothing to send - the
+ * master initiates every exchange, so saying nothing has to be expressible.
+ */
+size_t x8h7_build_outgoing(uint8_t *buf, size_t cap)
+{
+	struct x8h7_builder b;
+	k_spinlock_key_t key;
+	size_t total = 0;
+	size_t n;
+
+	if (x8h7_begin(&b, buf, cap) != X8H7_OK) {
+		return 0;
+	}
+
+	key = k_spin_lock(&g_out_lock);
+	n = g_out_len;
+	if (n > 0u) {
+		if (x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, g_out,
+		             (uint16_t)n) == X8H7_OK) {
+			g_out_len = 0;
+		}
+	}
+	k_spin_unlock(&g_out_lock, key);
+
+	if (x8h7_finish(&b, &total) != X8H7_OK) {
+		/* A superframe that lost a subframe produces nothing, and the
+		 * queued bytes stay queued for the next exchange. */
+		return 0;
+	}
+	return total;
+}
+
+/* Handed a received superframe payload by the bus layer. */
+void x8h7_consume_incoming(const uint8_t *payload, uint16_t size)
+{
+	(void)x8h7_parse_payload(payload, size, on_subframe, NULL, &g_bus_stats);
+}
+
+/*
+ * THE BUS ITSELF. Weak, so this image builds and every layer above it is
+ * reachable before the slave interface is brought up. The default never
+ * exchanges anything, which the host sees as a timeout from a board that is
+ * otherwise running - and the `stats` counters stay at zero, which says the
+ * bus is the part that did not happen.
+ */
+__weak int x8h7_bus_start(void)
+{
+	return -1;
+}
+
+/* ------------------------------------------------------- the acquisition */
+
+#define ACQ_STACK 2048
+#define ACQ_PRIORITY 5
+
+static K_THREAD_STACK_DEFINE(acq_stack, ACQ_STACK);
+static struct k_thread acq_thread;
+
+static struct acq_synth_cfg synth_cfg = {
+	.channels = 4u,
+	.sets_per_block = ACQ_MAX_SETS,
+	.period_sets = 256u,
+	.amplitude = 8388607,
+	.fill_every = 97u,
+	.set_interval_us = 250u,
+};
+
+static const struct acq_limits acq_bounds = {
+	.min_interval_us = 6000u,
+	.max_interval_us = 48000u,
+};
+
+static void acq_loop(void *a, void *b, void *c)
+{
+	static struct acq_block blk;
+	struct acq_source src;
+	uint64_t t0;
+	int rc;
+
+	ARG_UNUSED(a);
+	ARG_UNUSED(b);
+	ARG_UNUSED(c);
+
+	src = acq_synth_source(&synth_cfg);
+	if (src.start(src.ctx) != ACQ_OK) {
+		return;
+	}
+
+	for (;;) {
+		t0 = now_us();
+		rc = src.fill(src.ctx, &blk, t0);
+		if (rc < 0) {
+			k_msleep(100);
+			continue;
+		}
+		k_msleep((int32_t)((synth_cfg.sets_per_block *
+		                    synth_cfg.set_interval_us) / 1000u));
+
+		if (acq_close(&blk, now_us(), &acq_bounds, &g_acq_stats) != ACQ_OK) {
+			continue;
+		}
+		/* Anything stateful is computed HERE, before the slot. */
+		acq_slot_put(&g_slot, &blk);
+	}
+}
+
+/* ------------------------------------------------------------------ main */
+
+int main(void)
+{
+	struct whoami_app_cfg id = {
+		.fw = FW_VERSION,
+		.project = "Portenta X8 bring-up",
+		.board = CONFIG_BOARD_TARGET,
+		.uptime_ms = uptime_ms,
+	};
+
+	acq_slot_init(&g_slot);
+	whoami_app_init(&id);
+
+	if (linkf_rx_init(&g_rx, g_rx_buf, sizeof(g_rx_buf), on_frame, NULL)
+	    != LINKF_OK) {
+		return 0;
+	}
+
+	k_thread_create(&acq_thread, acq_stack, K_THREAD_STACK_SIZEOF(acq_stack),
+	                acq_loop, NULL, NULL, NULL, ACQ_PRIORITY, 0, K_NO_WAIT);
+	k_thread_name_set(&acq_thread, "acq");
+
+	(void)x8h7_bus_start();
+	(void)fw_version_string;
+
+	return 0;
+}

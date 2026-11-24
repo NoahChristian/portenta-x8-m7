@@ -61,14 +61,16 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | Zephyr board definition for this board | done — both cores build; none existed anywhere |
 | Acquisition seam | done — four invariants, each proved |
 | Host client and block reader | done — both checked against firmware output |
-| M4 firmware | builds; transport pending a decision, see below |
+| M4 firmware | builds — layers wired, bus driver and transport pending |
+| M7 firmware | builds — superframe protocol served, bus driver pending |
+| Superframe protocol | done — clean-room, bounds-checked, proved |
 | Framing library | done — C and host mirror, both proved, gate wired |
 | Verb dispatch table | done — fail-closed authorization, proved |
 | `whoami` negotiation | done — registered tokens, refusal proved |
 
 | Converter board built up | not yet — one of three boards is populated and in use elsewhere |
-| M7 firmware, Zephyr | not yet |
-| Coordinated update demonstrated | not yet |
+
+| Coordinated update demonstrated | not yet — needs both images flashed |
 
 ## Zephyr, not Mbed
 

@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: MIT
+#
+#   west build -b arduino_portenta_x8/stm32h747xx/m7 -d build/m7 m7 \
+#       -- -DBOARD_ROOT=<this repository>
+#
+# FLASHING THIS REPLACES THE VENDOR'S BRIDGE FIRMWARE, and Linux loses the
+# bridged analog, general-purpose input/output, controller-area-network, clock
+# and serial devices with it. The way back is the vendor's own flashing
+# script, which runs on the board and has been exercised - see
+# docs/MEASURED.md, 2026-11-24, where the coprocessor was erased, rewritten
+# and restarted while Linux kept running.
+#
+# MIT, not GPL. This is a clean-room implementation of the superframe protocol
+# from its published document rather than a fork of the vendor's firmware, so
+# nothing here inherits that firmware's license. See README.md.
+
+cmake_minimum_required(VERSION 3.20.0)
+
+find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+project(portenta_x8_m7)
+
+target_sources(app PRIVATE
+	src/main.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../shared/x8h7.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../shared/linkframe.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../shared/linkverb.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../shared/whoami_core.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../shared/whoami_app.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../shared/acq.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../shared/acq_synth.c
+)
+target_include_directories(app PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/../shared
+)
