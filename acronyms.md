@@ -106,6 +106,7 @@ customization point; the checker is not.
 | `DRDY` | data ready — the converter's conversion-complete output |
 | `MISO` | master in, slave out |
 | `MOSI` | master out, slave in |
+| `KB` | kilobyte |
 | `MB` | megabyte |
 | `NRST` | negative reset — the STM32's active-low reset input |
 | `NSS` | negative slave select |

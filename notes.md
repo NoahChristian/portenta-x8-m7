@@ -1,0 +1,139 @@
+# Notes
+
+A running log. Newest first. What belongs here is reasoning that is too
+specific to one working session to earn a place in `docs/`, but too expensive
+to rediscover — wrong turns, things that looked settled and were not, and the
+order in which facts arrived.
+
+Measured results go in `docs/MEASURED.md`. Facts read from a datasheet or a
+vendor source tree go in `docs/HARDWARE_FROM_MANUAL.md`. This file is for the
+account of getting there.
+
+---
+
+## 2026-11-23 — scaffolding, a board definition, and a board that never appeared
+
+First session. The repository was empty at the start of it.
+
+### What was established, none of which needed the board attached
+
+**A Zephyr board definition for this board, which did not exist anywhere.**
+Upstream Zephyr ships the 168-pin sibling module only. The vendor's own Zephyr
+core covers eight other boards in its range and does not list this one — read
+out of the installed package index rather than inferred. Both cores build.
+
+**The silent-no-boot trap, found and fixed.** This is the one worth the
+session on its own.
+
+`0x10000000` and `0x30000000` are the **same 288 KB** of domain-2 static
+random-access memory (SRAM), reached over two different buses — the advanced
+extensible interface (AXI) and the advanced high-performance bus (AHB).
+Zephyr's device tree for this part declares that memory at its AHB address.
+The Cortex-M7 decides whether to start the Cortex-M4 by testing the top byte
+of the image's first word, and it demands the AXI address.
+
+So a stock Zephyr Cortex-M4 image builds, links, flashes, and is then
+**ignored with no error, no log and no output**. The board does nothing and
+there is nothing to debug against.
+
+Cured with one device-tree node. Verified from the linked binary rather than
+assumed — initial stack pointer `0x100015C0`, top byte `0x10`, check passes.
+Then guarded with a build assertion, and the assertion was **proved to fire**
+by planting the mistake deliberately and watching the build refuse by name.
+
+**Package reality: general-purpose input/output (GPIO) ports A through H
+only.** Port I is absent as well, not just J and K. Counted by listing the pin
+node names in each package's pin-control file and comparing the sets, rather
+than taken from a summary — and the summary was what had it wrong. This
+invalidates more of the sibling board's device tree than the usual claim
+admits: its console receive pin, one of its serial peripheral interface
+buses, and a universal serial bus control pin are all on ports that do not
+exist here.
+
+**The core-supply line that could have deadlocked the part.** Zephyr's own
+binding warns that a value not matching the hardware deadlocks the chip during
+boot and prevents debugging or re-programming. The sibling board declares a
+switched-mode arrangement and it is entirely plausible this board matches —
+same vendor, same part, same form factor. That resemblance is exactly the bet
+the warning is about, so the conservative value was taken instead, the
+reasoning written down, and the question logged for verification before the
+first Cortex-M7 flash.
+
+**Four gates proved firing, and the identity layer confirmed live.** Spelling,
+secrets, abbreviations and one-line commit message were each tested by
+planting a violation and watching the commit be refused. Two of them caught
+real mistakes on their first firing rather than only the planted ones.
+
+The identity schema this project will vendor was also confirmed answering on
+two other boards on this bench, over two different transports — a console
+shell on one and a web request on the other, same schema, two renderings. That
+is better evidence than reading the specification, and it settled that the
+layer ports without modification.
+
+### What did not happen
+
+**The board never presented a universal serial bus (USB) device.** Not once,
+across every cable and connector arrangement tried: charge-only against data,
+type-C to type-C against type-C to type-A, through a hub against direct, the
+carrier's connector against the module's own.
+
+It boots — the light pattern that the vendor's documentation calls a
+successful boot was present throughout. So power and the operating-system
+image are fine, and the fault is on the board's own device-mode gadget rather
+than anywhere between it and the host. That cannot be diagnosed from the host
+at all; it needs the debug serial console or a network route to the board.
+
+The time that went into this was the single largest cost of the session and
+produced no information beyond the above. Worth remembering before spending
+another afternoon the same way: **once the board boots and still enumerates
+nothing on a known-good cable, stop changing cables.**
+
+A trap found while hunting it, which cost real time: the development
+environment's port list is **not filtered by the selected board**. A port
+belonging to an entirely different board can be selected for this one with no
+complaint, and an upload then goes to the wrong chip. Seeing a board named in
+a menu is not evidence that it is attached. This board has exactly one USB
+identity and it is written down in `docs/HARDWARE_FROM_MANUAL.md`.
+
+### Decisions taken
+
+- **Zephyr rather than the vendor's Mbed path.** Decided partway through, and
+  it improved the licensing position rather than only the tooling: a Zephyr
+  Cortex-M7 firmware is a clean-room implementation of a documented wire
+  protocol, not a fork of the vendor's copyleft bridge firmware, so the tree
+  stays permissively licensed throughout.
+- **Userspace only on the Linux side.** No kernel module, no device-tree
+  change, no operating-system image rebuild. The generic byte pipe the vendor's
+  kernel modules already expose is enough.
+- **Streaming rather than burst acquisition**, so the platform does not carry
+  a duty-cycle hole.
+- **The reduction boundary is deferred to measurement**, and the frame format
+  was chosen so that moving it later needs no flag day.
+
+### Still open
+
+The board being unreachable blocks everything that needs hardware. The
+specific open questions are listed with what settles each one at the end of
+`docs/MEASURED.md` — core supply, the actual Cortex-M4 clock, whether the
+console pins come out on this carrier, and the link measurement that decides
+where the reduction boundary goes.
+
+### The platform question, which is now worth asking out loud
+
+This project exists because the vendor's own split spends the fastest
+microcontroller core on message forwarding and gives user code the slowest.
+A session of bring-up has added to that rather than softened it: no Zephyr
+support in the vendor's own next-generation toolchain, an undocumented
+device-tree requirement that silently prevents booting, a supply setting that
+can lock the part, and a board that will not present itself to a host.
+
+The vendor's newer product in this space drops the hidden bridge core and lets
+the microcontroller run user code directly, which reads as an admission about
+the arrangement this board uses.
+
+Nothing in this repository is wasted either way. The frame format, the
+identity layer, the host-reflashes-coprocessor pattern and the
+reduction-boundary question are all platform-independent and would carry to a
+different system-on-chip with the transport swapped. Only the board definition
+and the link details are specific to this board. **That is worth deciding
+before building more on top of this particular one.**
