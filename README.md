@@ -56,7 +56,7 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | Board identity captured | done, over secure shell on Ethernet |
 | i.MX M4 availability settled | done — kernel ready, device tree not |
 | Both probe transports proved on hardware | done — debug bridge and secure shell |
-| Link latency and throughput measured | not yet |
+| Link cadence measured | done — 2380 exchanges/s, no throttling |
 | Stock firmware self-reflash proved | not yet |
 | Zephyr board definition for this board | not yet — none exists anywhere, see below |
 | Framing and verb table | not yet |

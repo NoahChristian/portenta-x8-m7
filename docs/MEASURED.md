@@ -17,6 +17,80 @@ particular.
 
 ---
 
+## 2026-11-24 — the link cadence, measured: 2380 exchanges per second
+
+`python tools/linkbench.py` — the measurement that decides where the
+reduction boundary goes. Each sample is one bridged-converter read, which the
+vendor's protocol document states is polled rather than cached, so one sysfs
+read is one request and one response across the link.
+
+```
+single channel, 2000 samples over 0.84 s
+  round trip   min    275.2 us   p50    302.5 us   p90    646.7 us
+               p99   1546.3 us   max   2220.2 us   mean    403.0 us
+  CADENCE      2380 round trips per second sustained
+
+all 8 channels in sequence, 200 sweeps over 0.73 s
+  per sweep    min   2369.8 us   p50   3042.4 us   max  18385.2 us
+  per channel     380.3 us  (p50 sweep / 8)
+  CADENCE      2200 channel reads per second sustained
+
+before:  die 62.0 C   throttle cpufreq=0 devfreq=0
+after:   die 61.0 C   throttle cpufreq=0 devfreq=0
+die temperature over the run: min 59.0 C  max 61.0 C
+did not throttle at any sample point, so the timing is the link's
+```
+
+**The part was not throttling**, and the temperature fell slightly during the
+run, so this is the link being measured and not the thermal situation wearing
+its clothes.
+
+### What it settles
+
+**Per-exchange fixed cost is roughly 275 microseconds.** That is the floor for
+a few bytes of payload, so it is overhead — driver, scheduling, bus setup and
+coprocessor turnaround — not wire time. Eight channels costing eight times one
+channel confirms the cost is per *exchange* and not per byte.
+
+**Derived, not measured:** 1024 bytes at the device tree's 20 megahertz is
+about 410 microseconds of wire time, so a full-payload exchange should cost
+roughly 275 + 410 = 685 microseconds, giving on the order of **1.4 to 1.5
+megabytes per second** of usable bulk transfer. Clearly labeled as arithmetic;
+it needs its own measurement with real payloads.
+
+**The decisive finding: batching is mandatory, and bandwidth is not the
+problem.**
+
+| Load | As blocks of 1024 bytes | Per sample |
+|---|---|---|
+| 4 channels at 4 kSPS, 4 bytes each = 64 kB/s | ~63 exchanges/s — **about 4% of capacity** | 4000 exchanges/s — **impossible** |
+| same at the converter's top rate = 512 kB/s | ~500 exchanges/s — **feasible** | far beyond reach |
+
+The ceiling is **2380 exchanges per second**. A design sending one exchange
+per sample set needs 4000 per second at only 4 kSPS and cannot have them. The
+same data in blocks costs about 4% of the link.
+
+So the earlier worry was aimed at the wrong thing. **Raw sample blocks can
+cross to Linux** — at the modest rate for a few percent of capacity, at the
+top rate for roughly a third — which means the math split is a free choice
+rather than something the transport forces. What the transport does force is
+blocking: never one exchange per sample.
+
+### The long tail, which any design has to absorb
+
+The median is 302 microseconds and the 99th percentile is 1546 — **five times
+worse** — with a single-channel maximum of 2220 and an eight-channel sweep
+reaching 18385 microseconds. That jitter is real and it is not rare enough to
+ignore.
+
+A block-based protocol behind a depth-one overwriting queue absorbs this
+without noticing. A per-sample protocol, or any filter with memory sitting
+downstream of the link, would not: it would see its own time constant change
+whenever the tail hit. Which is the reason the design already computes
+anything stateful where the data is produced and sends only results across.
+
+---
+
 ## 2026-11-24 — the board enumerated, both transports work, and one field settles it
 
 The board appeared on universal serial bus (USB) as `2341:0061` after a long
