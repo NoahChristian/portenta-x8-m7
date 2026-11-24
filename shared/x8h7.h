@@ -1,0 +1,169 @@
+/*
+ * x8h7 - the superframe protocol the application processor already speaks.
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * NOT OUR DESIGN, AND THAT IS THE POINT. This is the vendor's wire format
+ * between the application processor and this coprocessor, implemented here
+ * from its published protocol document so that the Linux kernel modules
+ * already on the board keep working against our firmware. A wire format is
+ * not copyrightable, so this is a clean-room implementation rather than a
+ * fork, which is what keeps this tree permissively licensed.
+ *
+ * THE FORMAT
+ *
+ *   Every exchange is two transfers, and the application processor starts
+ *   both. It is the bus master; this part answers and raises an interrupt
+ *   line when it wants an exchange.
+ *
+ *   header (4 bytes)   size      u16   total superframe length
+ *                      checksum  u16   size XOR 0x5555
+ *
+ *   superframe         zero or more subframes, concatenated
+ *     subframe         peripheral u8
+ *                      opcode     u8
+ *                      size       u16
+ *                      data       size bytes
+ *
+ *   The payload exchange is full duplex and its length is the LARGER of the
+ *   two sides' queued lengths, so a side with nothing to say still clocks
+ *   through the other side's bytes.
+ *
+ * WHAT IS NOT IN IT. No payload checksum, no acknowledgment, no retry. The
+ * only integrity field is the 2-byte header check, and it covers the length
+ * alone. A corrupted subframe therefore arrives looking valid - which is why
+ * our own traffic rides inside a framed channel with its own check field. The
+ * two layers are not redundant: this one delimits an exchange, and the inner
+ * one tells us whether its contents survived.
+ *
+ * THE SIZE LIMITS DISAGREE, AND THE SMALLER ONE WINS. The protocol document
+ * puts a superframe at up to 2048 bytes. The Linux driver truncates anything
+ * past 1024 and logs it, which means a 2048-byte superframe is legal by the
+ * document and unusable in practice. We cap at the driver's limit, because
+ * the limit that matters is the one the other end enforces.
+ *
+ * PLATFORM-FREE, like everything else in this directory: no clock, no
+ * allocation, no input or output. The caller owns the buffers and the bus.
+ */
+
+#ifndef X8H7_H
+#define X8H7_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define X8H7_HDR_BYTES      4u
+#define X8H7_SUBHDR_BYTES   4u
+
+/* The document's ceiling. */
+#define X8H7_DOC_MAX        2048u
+/* What the other end actually accepts. This is the one to respect. */
+#define X8H7_MAX_SUPERFRAME 1024u
+
+#define X8H7_CHECK_XOR      0x5555u
+
+/*
+ * Peripheral identifiers, from the vendor's Linux driver family. Ours is the
+ * generic byte pipe, which is why this project needs no kernel work: it is
+ * already exposed as a character device.
+ */
+#define X8H7_PERIPH_ADC     0x01u
+#define X8H7_PERIPH_PWM     0x02u
+#define X8H7_PERIPH_FDCAN1  0x03u
+#define X8H7_PERIPH_FDCAN2  0x04u
+#define X8H7_PERIPH_UART    0x05u
+#define X8H7_PERIPH_RTC     0x06u
+#define X8H7_PERIPH_GPIO    0x07u
+#define X8H7_PERIPH_H7      0x09u  /* firmware version and unique identifier */
+#define X8H7_PERIPH_UI      0x0Au  /* the generic byte pipe - ours */
+
+/* Opcodes on the H7 peripheral, which is the one a replacement firmware must
+ * answer whatever else it drops: the vendor's flashing script reads the
+ * version through it to decide whether to reflash. */
+#define X8H7_OP_FW_VERSION  0x10u
+#define X8H7_OP_BOOT_M4     0x77u
+#define X8H7_OP_GET_UID     0x78u
+
+/* The byte pipe carries data under one opcode. */
+#define X8H7_OP_DATA        0x01u
+
+#define X8H7_OK            0
+#define X8H7_E_ARG       (-1)
+#define X8H7_E_NO_ROOM   (-2)
+#define X8H7_E_CHECK     (-3)   /* header length and its check disagree */
+#define X8H7_E_TOO_LONG  (-4)
+#define X8H7_E_MALFORMED (-5)   /* a subframe runs past the superframe */
+
+/* --------------------------------------------------------------- building */
+
+/*
+ * Accumulate subframes into a buffer, then cap it with a header.
+ *
+ * The header cannot be written until the total is known, so the builder
+ * reserves room for it and fills it in at finish(). A caller that forgets to
+ * finish sends a superframe whose header still reads zero, so finish()
+ * returns the byte count and there is no way to get a length without it.
+ */
+struct x8h7_builder {
+	uint8_t *buf;
+	size_t cap;
+	size_t len;      /* bytes used, including the reserved header */
+	int overflowed;  /* a subframe did not fit; see x8h7_finish */
+};
+
+int x8h7_begin(struct x8h7_builder *b, uint8_t *buf, size_t cap);
+int x8h7_add(struct x8h7_builder *b, uint8_t peripheral, uint8_t opcode,
+             const void *data, uint16_t len);
+
+/*
+ * Write the header and return the total length through *total.
+ *
+ * Returns X8H7_E_NO_ROOM if any earlier add() did not fit. That is
+ * deliberate: the failure is reported once, at the end, rather than needing a
+ * caller to check every add - and a builder that overflowed produces nothing
+ * rather than a superframe missing whichever subframe happened to be last.
+ */
+int x8h7_finish(struct x8h7_builder *b, size_t *total);
+
+/* ---------------------------------------------------------------- parsing */
+
+/*
+ * Called for each subframe in a verified superframe. Return 1 if the
+ * peripheral was recognized, 0 if not, so the caller can count what it is
+ * ignoring.
+ */
+typedef int (*x8h7_sub_fn)(void *ctx, uint8_t peripheral, uint8_t opcode,
+                           const uint8_t *data, uint16_t len);
+
+struct x8h7_stats {
+	uint32_t superframes;
+	uint32_t subframes;
+	uint32_t unknown_periph;
+	uint32_t check_errors;   /* header length disagreed with its check */
+	uint32_t malformed;      /* a subframe ran past the superframe end */
+	uint32_t oversize;       /* a length past what the other end accepts */
+};
+
+/* Read a 4-byte header. Writes the superframe length through *size. */
+int x8h7_parse_header(const uint8_t *hdr, uint16_t *size,
+                      struct x8h7_stats *stats);
+
+/* Walk a superframe payload, delivering each subframe. */
+int x8h7_parse_payload(const uint8_t *payload, uint16_t size,
+                       x8h7_sub_fn cb, void *ctx, struct x8h7_stats *stats);
+
+/* Build a header for a payload of this length, into a 4-byte buffer. */
+void x8h7_write_header(uint8_t *hdr, uint16_t size);
+
+int x8h7_selftest(void);
+extern const char *x8h7_selftest_failed_case;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* X8H7_H */

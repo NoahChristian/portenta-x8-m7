@@ -16,6 +16,7 @@
 #include "linkverb.h"
 #include "whoami_app.h"
 #include "acq.h"
+#include "x8h7.h"
 
 /*
  * Emit encoded frames as hexadecimal so another implementation of this format
@@ -140,7 +141,8 @@ int main(void)
 	int verb_fails = linkv_selftest();
 	int whoami_fails = whoami_app_selftest();
 	int acq_fails = acq_selftest();
-	int fails = frame_fails + verb_fails + whoami_fails + acq_fails;
+	int x8h7_fails = x8h7_selftest();
+	int fails = frame_fails + verb_fails + whoami_fails + acq_fails + x8h7_fails;
 
 	dump_vectors();
 	dump_block_vectors();
@@ -190,6 +192,16 @@ int main(void)
 			printk("%s", rpt);
 		}
 		printk("REFUSAL-END\n");
+	}
+
+	printk("x8h7 selftest\n");
+	printk("  superframe   %u bytes max (document says %u; far end truncates)\n",
+	       (unsigned)X8H7_MAX_SUPERFRAME, (unsigned)X8H7_DOC_MAX);
+	printk("  failures     %d\n", x8h7_fails);
+	if (x8h7_fails != 0) {
+		printk("  first failing case: %s\n",
+		       x8h7_selftest_failed_case ? x8h7_selftest_failed_case
+						 : "(not recorded)");
 	}
 
 	printk("acq selftest\n");

@@ -1,0 +1,209 @@
+/*
+ * x8h7 - implementation. See x8h7.h for the format and where it came from.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "x8h7.h"
+
+#include <string.h>
+
+static void put16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)(v & 0xFFu);
+	p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static uint16_t get16(const uint8_t *p)
+{
+	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+void x8h7_write_header(uint8_t *hdr, uint16_t size)
+{
+	if (hdr == NULL) {
+		return;
+	}
+	put16(&hdr[0], size);
+	put16(&hdr[2], (uint16_t)(size ^ X8H7_CHECK_XOR));
+}
+
+/* --------------------------------------------------------------- building */
+
+int x8h7_begin(struct x8h7_builder *b, uint8_t *buf, size_t cap)
+{
+	if (b == NULL || buf == NULL) {
+		return X8H7_E_ARG;
+	}
+	if (cap < X8H7_HDR_BYTES) {
+		return X8H7_E_NO_ROOM;
+	}
+	b->buf = buf;
+	b->cap = cap;
+	b->len = X8H7_HDR_BYTES;   /* reserved; written by finish() */
+	b->overflowed = 0;
+	memset(buf, 0, X8H7_HDR_BYTES);
+	return X8H7_OK;
+}
+
+int x8h7_add(struct x8h7_builder *b, uint8_t peripheral, uint8_t opcode,
+             const void *data, uint16_t len)
+{
+	size_t need;
+
+	if (b == NULL || b->buf == NULL) {
+		return X8H7_E_ARG;
+	}
+	if (len > 0u && data == NULL) {
+		return X8H7_E_ARG;
+	}
+
+	need = X8H7_SUBHDR_BYTES + (size_t)len;
+
+	/*
+	 * Checked against what the other end accepts, not against the
+	 * document's larger figure. A superframe sized to the document is
+	 * truncated by the driver on the far side, and the subframe that falls
+	 * off the end is simply never delivered - so the sender has to be the
+	 * one that refuses.
+	 */
+	if (b->len + need > X8H7_MAX_SUPERFRAME || b->len + need > b->cap) {
+		b->overflowed = 1;
+		return X8H7_E_NO_ROOM;
+	}
+
+	b->buf[b->len++] = peripheral;
+	b->buf[b->len++] = opcode;
+	put16(&b->buf[b->len], len);
+	b->len += 2u;
+	if (len > 0u) {
+		memcpy(&b->buf[b->len], data, len);
+		b->len += len;
+	}
+	return X8H7_OK;
+}
+
+int x8h7_finish(struct x8h7_builder *b, size_t *total)
+{
+	uint16_t payload;
+
+	if (b == NULL || b->buf == NULL) {
+		return X8H7_E_ARG;
+	}
+	/*
+	 * An overflow earlier means this superframe is missing a subframe
+	 * somebody asked for. Reporting it here, once, produces nothing -
+	 * rather than a superframe that looks complete and is short whichever
+	 * subframe happened not to fit.
+	 */
+	if (b->overflowed) {
+		return X8H7_E_NO_ROOM;
+	}
+
+	payload = (uint16_t)(b->len - X8H7_HDR_BYTES);
+	x8h7_write_header(b->buf, payload);
+	if (total != NULL) {
+		*total = b->len;
+	}
+	return X8H7_OK;
+}
+
+/* ---------------------------------------------------------------- parsing */
+
+int x8h7_parse_header(const uint8_t *hdr, uint16_t *size,
+                      struct x8h7_stats *stats)
+{
+	uint16_t len;
+	uint16_t check;
+
+	if (hdr == NULL || size == NULL) {
+		return X8H7_E_ARG;
+	}
+
+	len = get16(&hdr[0]);
+	check = get16(&hdr[2]);
+
+	/*
+	 * The only integrity field in the whole protocol, and it protects the
+	 * length alone. A length that passes this is still only a claim about
+	 * what follows, which is why the payload walk below bounds every
+	 * subframe against it rather than trusting the subframe sizes.
+	 */
+	if ((uint16_t)(len ^ X8H7_CHECK_XOR) != check) {
+		if (stats != NULL) {
+			stats->check_errors++;
+		}
+		return X8H7_E_CHECK;
+	}
+	if (len > X8H7_MAX_SUPERFRAME) {
+		if (stats != NULL) {
+			stats->oversize++;
+		}
+		return X8H7_E_TOO_LONG;
+	}
+
+	*size = len;
+	return X8H7_OK;
+}
+
+int x8h7_parse_payload(const uint8_t *payload, uint16_t size,
+                       x8h7_sub_fn cb, void *ctx, struct x8h7_stats *stats)
+{
+	uint16_t pos = 0;
+
+	if (payload == NULL && size > 0u) {
+		return X8H7_E_ARG;
+	}
+	if (stats != NULL) {
+		stats->superframes++;
+	}
+
+	while (pos < size) {
+		uint8_t periph;
+		uint8_t opcode;
+		uint16_t len;
+
+		/* A subframe header must fit entirely inside what is left. */
+		if ((uint16_t)(size - pos) < X8H7_SUBHDR_BYTES) {
+			if (stats != NULL) {
+				stats->malformed++;
+			}
+			return X8H7_E_MALFORMED;
+		}
+
+		periph = payload[pos];
+		opcode = payload[pos + 1u];
+		len = get16(&payload[pos + 2u]);
+		pos += X8H7_SUBHDR_BYTES;
+
+		/*
+		 * The subframe's own length is checked against the remaining
+		 * superframe BEFORE it is used. The superframe length came
+		 * from a field with a checksum; these did not, so a subframe
+		 * claiming more than is left would read past the buffer.
+		 */
+		if (len > (uint16_t)(size - pos)) {
+			if (stats != NULL) {
+				stats->malformed++;
+			}
+			return X8H7_E_MALFORMED;
+		}
+
+		if (stats != NULL) {
+			stats->subframes++;
+		}
+		if (cb != NULL) {
+			if (cb(ctx, periph, opcode, &payload[pos], len) == 0) {
+				if (stats != NULL) {
+					stats->unknown_periph++;
+				}
+			}
+		} else if (stats != NULL) {
+			stats->unknown_periph++;
+		}
+
+		pos += len;
+	}
+
+	return X8H7_OK;
+}
