@@ -59,7 +59,8 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | Link cadence measured | done — 2380 exchanges/s, no throttling |
 | Stock firmware self-reflash proved | not yet |
 | Zephyr board definition for this board | not yet — none exists anywhere, see below |
-| Framing and verb table | not yet |
+| Framing library | done — C and host mirror, both proved, gate wired |
+| Verb table | not yet |
 | `whoami` negotiation | not yet |
 | Converter board built up | not yet — one of three boards is populated and in use elsewhere |
 | M7 firmware, Zephyr | not yet |
@@ -147,8 +148,13 @@ about how much it has been trusted.
 
 | File | What it does |
 |---|---|
+| `shared/linkframe.{h,c}` | the frame library — one implementation, three targets |
+| `tools/linkframe.py` | host mirror of it, checked against the C byte for byte |
+| `tools/test_linkframe.py` | proves the frame library; no hardware needed |
+| `tests/linkframe/` | runs the C selftest on a simulated Cortex-M |
 | `tools/bringup.sh` | runs on the board, read-only, prints the Stage 1 facts |
-| `tools/probe.py` | host side: pushes and runs the above, captures the output |
+| `tools/probe.py` | host side: pushes and runs the above over USB or the network |
+| `tools/linkbench.py` | the link cadence measurement, with die temperature |
 | `tools/acrocheck.py` | the abbreviations gate |
 
 ## License

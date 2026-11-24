@@ -41,10 +41,49 @@ Four properties, and they only work together:
 The first of those is what lets the reduction boundary move after measurement:
 sample-block frames can be added later and an older host simply skips them.
 
-Guards: a short-form length is capped well below the extended-form maximum, and
-both are capped below the link's own 1024-byte per-subframe ceiling. The
-short-form guard is a real check, not a comment — a previous implementation of
-this idea on this bench had one that was unreachable code.
+### Pinned specifics — implemented, and proved against both implementations
+
+| | |
+|---|---|
+| Synchronization | `A5 5A` |
+| Check field | CRC-16/CCITT-FALSE: polynomial `0x1021`, initial `0xFFFF`, no reflection, no final exclusive-or |
+| Check value | `0x29B1` over `123456789` — asserted by both selftests |
+| Check coverage | the type byte, the length field **exactly as transmitted** (one byte or three), and the payload. **Not** the synchronization bytes, which are fixed and carry nothing to protect |
+| Byte order | little-endian, for both the extended length and the check field |
+| Largest frame | 1024 bytes — the transport's own per-exchange ceiling |
+| Largest payload | 1016 bytes = 1024 − 8 bytes of extended-form overhead |
+| Short form | payload 0 to 254 bytes; `0xFF` is the escape, so 254 is the most |
+
+**One length has exactly one encoding.** An extended length that would fit the
+short form is rejected as malformed, not accepted as equivalent. Two encodings
+for one length means the check field protects a field that two senders
+disagree about.
+
+**A length that cannot be legal is refused, never clamped.** Clamping would
+send a different message than the caller asked for, which is worse than
+failing.
+
+Guards: both caps are checked on encode *and* on decode. The short-form guard
+is a real check, not a comment — a previous implementation of this idea on
+this bench had one that was unreachable code.
+
+### Where it lives, and why there is only one of it
+
+`shared/linkframe.{h,c}` is platform-free standard C: no real-time operating
+system, no vendor header, no allocation, no input or output, and **no clock**.
+That last one is why the idle timeout is reported by the caller through
+`linkf_rx_idle()` rather than read from a timer.
+
+The payoff is that the same file compiles unchanged for **all three** places
+the wire format exists — the Cortex-M7, the Cortex-M4, and the application
+processor's Linux side as an ordinary object file. A format implemented once
+cannot disagree with itself.
+
+`tools/linkframe.py` mirrors it for host tooling, where linking C is friction.
+It is explicitly **not** the reference: `tools/test_linkframe.py` checks it
+byte for byte against vectors the C implementation emitted, so a divergence is
+a test failure on a developer's machine rather than a corrupt frame reported
+from whichever end of the link is not being debugged.
 
 ## Frame types
 

@@ -109,6 +109,7 @@ customization point; the checker is not.
 
 | Term | Expansion |
 |---|---|
+| `CCITT-FALSE` | the name of one CRC-16 variant — International Telegraph and Telephone Consultative Committee polynomial, with the non-reflected initial value that the "FALSE" distinguishes |
 | `CRC` | cyclic redundancy check |
 | `DRDY` | data ready — the converter's conversion-complete output |
 | `MISO` | master in, slave out |
