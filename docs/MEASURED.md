@@ -1097,3 +1097,201 @@ The first version of the divider reader used it. The trimmed standard library
 that was missing `statistics` is missing `mmap` too; it was rewritten to use
 positioned reads, which need only `os`. Worth expecting for any future tool
 meant to run on the board.
+
+---
+
+## 2026-11-24 — the first flash of our own Cortex-M7 image. It does not run yet.
+
+Flashed, verified, and it does not work. Two real defects came out of it, one
+of them in the method used to check, and the recovery path was exercised twice
+more - once on an image that was genuinely dead rather than a reflash of a
+working one.
+
+**The headline: the image is written and verified and does not service the
+link.** Nothing in this section claims otherwise.
+
+### What went onto the board
+
+```
+size      31712 bytes
+sp        0x24005300      D1 AXI SRAM, correct for this core
+reset     0x08001D05      bank 1 at 0x08000000, correct
+md5       matched byte for byte after the push
+```
+
+```
+** Programming Started **
+** Programming Finished **
+** Verify Started **
+** Verified OK **
+** Resetting Target **
+```
+
+### Before and after, so the cost is on the record
+
+| | before | after our image |
+|---|---|---|
+| Linux uptime | 37706 s | 37745 s - **never restarted** |
+| firmware version | `0.0.2-next-0980463-20221013` | `Connection timed out` |
+| converter channel 0 | 5837, then 5813 | `-110` |
+| `can0 can1` | present | still listed, not answering |
+| `/dev/x8h7_ui` | present | present |
+| controller errors | 0 | 0 |
+
+The bridged devices went exactly as predicted. Linux did not notice.
+
+### Defect 1 — this image force-booted the other core into erased flash
+
+Zephyr sets `CONFIG_STM32H7_BOOT_M4_AT_INIT` to `y` by default whenever
+dual-core support is on, and nothing here had said otherwise. So this image
+called the force-boot instruction during initialization and started the
+Cortex-M4 unconditionally.
+
+Bank 2 was empty. Read over serial wire debug:
+
+```
+0x08100000: ffffffff ffffffff ffffffff ffffffff
+```
+
+The first word of an Arm vector table is the initial stack pointer. The
+Cortex-M4 started with a stack pointer of `0xFFFFFFFF` and faulted on its
+first push. This core then double-faulted:
+
+```
+Error: stm32h7x.cpu0 -- clearing lockup after double fault
+```
+
+**The vendor's firmware does not do this, and this repository already knew
+why.** The plan describes the vendor's launch check - test the first word of
+bank 2 and start the other core only if the top byte is `0x10` - and calls it
+"a trap that is now understood". This image took over that firmware's job and
+dropped the single check it had.
+
+Fixed with `CONFIG_STM32H7_BOOT_M4_AT_INIT=n` and a long comment saying why.
+**That removed the double fault**, which is how the diagnosis was confirmed
+rather than assumed.
+
+### Defect 2 — the method used to check was reading a freshly reset chip
+
+This one produced confident readings of the wrong thing, and they were acted
+on: the diagnosis moved to "the bus thread never ran" on the strength of them.
+
+The plan was sound: read the firmware's own counters out of memory over serial
+wire debug, since there is no console. The counters all read zero, which was
+taken as "the bus thread never ran".
+
+**They read zero because attaching resets the core.** The debugger's `init`
+resets the target - it says so in its own output, `external reset detected` -
+so every reading was taken microseconds after a restart, from memory that had
+just been cleared. Zero meant "just reset", not "never ran".
+
+Caught by stepping instead of halting:
+
+```
+pc 0x08001cf8   __start, first instruction
+pc 0x08001cfa   msr MSP
+pc 0x08001cfe   bl soc_reset_hook
+pc 0x080059ba   inside soc_reset_hook
+pc 0x08001d02   returned
+```
+
+The core executes correctly. It had been "at the reset vector" in every
+earlier reading because the reading itself put it there.
+
+**This is the false-clean shape again, in a third costume.** A dead hook never
+ran; a word list ran and reported on its own contents; this check ran,
+succeeded, and reported on a chip state it had created. The general form: when
+a measurement disturbs what it measures, the reading describes the disturbance.
+
+### What is still wrong, and it is not diagnosed
+
+After the first fix the core no longer double-faults. It also does not work:
+
+- Run it, wait two seconds, and it **cannot be halted** - the halt request
+  times out. No fault registers are set, no exception is active
+  (`ICSR = 0`, `CFSR = 0`, `IPSR = 0`).
+- Nothing services the link, which is what actually matters.
+
+### A hazard worth knowing before anybody repeats this
+
+**A write to the byte pipe against a dead coprocessor blocks uninterruptibly.**
+`timeout` cannot kill it and neither can a signal - the process sits in the
+driver waiting for an exchange that will never happen, and it takes the
+calling shell with it. Three diagnostic attempts returned nothing at all for
+this reason.
+
+It releases when the coprocessor answers again. After the vendor image was
+restored the stuck process count was zero without anything being killed.
+
+So: **do not touch `/dev/x8h7_ui` to test a coprocessor image until something
+else has shown that image is alive.**
+
+### Two things that were nearly "fixed" and were already right
+
+**The power supply.** The Portenta H7 - same silicon, same module family -
+uses `power-supply = "smps-ldo"` with a 1V8 output, while this board file says
+`"ldo"`, copied from the Giga. That looked like the bug: configure the wrong
+supply on an STM32H7 and the core voltage can collapse, which matches an
+unhaltable core precisely.
+
+Measured instead of assumed, from the firmware that works:
+
+```
+PWR_CR1  0xF000C000
+PWR_CSR1 0x00006000
+PWR_CR3  0x00000042      LDOEN set, SDEN CLEAR
+PWR_D3CR 0x00006000
+```
+
+`PWR_CR3` reset value on this part is `0x46`; this reads `0x42`, so the
+vendor's firmware has **cleared** the switched-mode enable and runs on the
+low-dropout regulator alone. `"ldo"` was correct. A plausible fix, inferred
+from a sibling board, would have changed a right answer into a wrong one.
+
+**The serial clock configuration.** `.frequency = 0` in the peripheral-mode
+configuration looked like a divide-by-zero waiting to happen, and the driver
+does contain `config->frequency / 2U`. It is guarded by
+`if (config->frequency >= 2U)`, and that function is for a different part
+family anyway.
+
+### The recovery path, exercised twice more and on a real failure
+
+The earlier proof rewrote the vendor image over itself, which tests the
+mechanism but not the situation. This time the coprocessor was genuinely dead
+- no bridge, no converter, a wedged kernel driver - and one command brought it
+back, twice:
+
+```
+openocd -f /usr/arduino/extra/openocd_script-imx_gpio.cfg \
+  -c "program /usr/arduino/extra/STM32H747AII6_CM7.bin verify reset exit 0x8000000"
+```
+
+Restored state, read back each time: firmware version present, converter
+channel live on fresh values (6160 then 6028), `can0 can1`, three real-time
+clocks, no stuck processes. **Linux ran continuously through all of it** -
+uptime 37706 s at the start, 38900 s at the end, with four full reflashes in
+between and no restart.
+
+**And a reboot would have done it too, which was not planned for and is worth
+keeping.** `stm32h7-program.service` runs `program-h7.sh` at boot, which
+compares a version string in the coprocessor against the one in the vendor
+image on disk and reflashes when they differ. Our image carries no such
+string, so any reboot restores the vendor firmware by itself. That is a free
+safety net and the reason this was never a one-way door.
+
+### Where the next session starts
+
+The remaining failure is undiagnosed, and the next step should isolate rather
+than guess. The most exotic thing in the image is the inter-core channel:
+`CONFIG_IPC_SERVICE_ICMSG_SHMEM_ACCESS_SYNC` is on, its workqueue runs at
+cooperative priority `-1`, and the peer it synchronizes with does not exist
+because the other core is now deliberately not started. A cooperative thread
+that never yields would starve every other thread, including the one serving
+the bus.
+
+So: **build with the inter-core channel disabled and flash once.** If the link
+answers, the channel's startup is the cause and the fix belongs there. If it
+does not, the bus driver itself is next, and it has never been exercised.
+
+Do that before anything else, and check it over the link rather than with the
+debugger - the debugger resets what it looks at.
