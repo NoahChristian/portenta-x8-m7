@@ -64,6 +64,7 @@ customization point; the checker is not.
 | `GNU` | GNU's Not Unix — the recursive name of the project behind the GPL |
 | `MX` | as in `i.MX`, NXP's applications-processor family |
 | `NXP` | the semiconductor manufacturer; the name is not an abbreviation of anything current |
+| `UNO` | not an abbreviation — part of a board family name, and capitalized by its maker |
 | `XI` | STM32H747 package suffix — 168 pins. **Not** the one on this board |
 
 ## Processors, cores and buses

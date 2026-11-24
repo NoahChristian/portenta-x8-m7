@@ -152,7 +152,38 @@ Source: `recipes-kernel/kernel-modules/x8h7/` — `x8h7.h`, `x8h7_drv.c`,
 | Target | Mechanism |
 |---|---|
 | STM32 Cortex-M7 | OpenOCD over bit-banged SWD from Linux, image at `0x08000000` |
-| STM32 Cortex-M4 | flash bank 2; the M7 checks a magic word in the first word and starts the core |
+| STM32 Cortex-M4 | flash bank 2 at `0x08100000`, 1 MB; the M7 checks the first word and starts the core |
+
+The Cortex-M4 address is confirmed independently by the vendor's own build
+configuration for this board, which is useful because it is a different source
+from the device header:
+
+```
+portenta_x8.build.extra_ldflags = -DCM4_BINARY_START=0x08100000 \
+                                  -DCM4_BINARY_END=0x08200000
+portenta_x8.build.mcu           = cortex-m4
+portenta_x8.build.fpu           = -mfpu=fpv4-sp-d16
+portenta_x8.upload.tool         = adb
+```
+
+So the Cortex-M4 owns a 1 MB window at `0x08100000`, has a single-precision
+floating-point unit, and the vendor's upload path runs over the Android Debug
+Bridge. This matches the `flash1` node Zephyr already declares for this part,
+so no partition work of our own is needed.
+
+### The board's USB identity
+
+The board enumerates as **`2341:0061`**, and that is its only identity in the
+vendor's board definition. Worth writing down because the Arduino development
+environment's port list is not filtered by the selected board, so a port
+belonging to something else can be selected for this board without complaint —
+and an upload then goes to the wrong chip.
+
+Nearby identities on this bench that are **not** this board: `2341:1002` is an
+UNO R4 WiFi presenting its debug-probe interface, and `2FE3:0004` is a Zephyr
+composite device, which several boards here enumerate as.
+
+Source: `mbed_portenta` `boards.txt` and `renesas_uno` `boards.txt`.
 
 The vendor's update script compares a version string read from a sysfs entry
 against a string found at a fixed offset inside the candidate image, and
