@@ -110,6 +110,9 @@ NOT_ACRONYMS = {
     'VERSION', 'WORKING', 'WORST', 'WOULD', 'WRONG', 'ZERO',
     # words the sequencer and the record use in caps as plain words
     'ARM', 'DONE', 'IDLE', 'OFF',
+    # 'NEW FILE' is git's own phrase for a created path, written in caps for
+    # emphasis.  'NEW' was already listed; 'FILE' was not, so the pair fired.
+    'FILE', 'FILES', 'HUNK', 'HUNKS',
     # file names written bare in prose - "the README", not an abbreviation.
     # ARCHITECTURE and MEMORY are longer than the candidate pattern allows and
     # never reach here, which is why only this one needs naming.

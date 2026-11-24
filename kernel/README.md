@@ -486,3 +486,42 @@ programmed input/output while the payload phase uses the engine - two phases
 of one exchange with different timing. The exact size predicate is elided in
 the patch's context, so it will be read from the kernel source once the build
 has unpacked it rather than guessed at here.
+
+## Arduino's u-boot patch is stale against this u-boot, and is fixed locally
+
+`0001-Added-Portenta-X8-hw-support-need-to-test.patch` in meta-partner-arduino
+was written against an older u-boot and fails two hunks on u-boot-fio
+imx-2023.04:
+
+```
+Hunk #1 FAILED at 981.   rejects in arch/arm/dts/Makefile
+Hunk #2 FAILED at 344.   rejects in arch/arm/mach-imx/imx8m/Kconfig
+```
+
+The context did not merely move - lines inside the context window changed, so
+fuzz cannot follow it. Three pure insertions are wanted: the device tree in
+the ARCH_IMX8M list, a `TARGET_PORTENTA_X8` stanza, and a `source` line for
+the board Kconfig.
+
+`kernel/fix_uboot_patch.py` regenerates those two hunks against the tree as
+fetched, anchored on unique lines rather than on line numbers. It keeps a
+timestamped backup, is idempotent, and **`repo sync` reverts it** - the same
+caveat as the BitBake patches above, and re-running it is the fix.
+
+Verify it with a dry run before spending a build on it:
+
+```sh
+cd <work>/u-boot-fio/imx-2023.04-r0/git
+patch -p1 --dry-run --fuzz=0 --forward < <layer>/...0001-Added-Portenta-X8....patch
+```
+
+Two defects were found that way rather than by building, and both exited 0
+while doing nothing:
+
+- Substituting `index 0000000..0000000` for the real blob hashes. An
+  all-zeros hash on the old side is how git encodes a NEW FILE, so `patch`
+  announced it would create `arch/arm/dts/Makefile`, asked `Assume -R?`, and
+  skipped both sections.
+- Emitting the hunks in the order they were declared rather than by line.
+  A unified diff must list them ascending; a hunk at 450 before one at 215
+  makes `patch` search forward and miss the second anchor entirely.
