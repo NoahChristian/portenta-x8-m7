@@ -53,8 +53,8 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | | |
 |---|---|
 | Repository scaffolding and gates | done, each gate proved to fire |
-| Board identity captured | not yet |
-| i.MX M4 availability settled | not yet |
+| Board identity captured | done, over secure shell on Ethernet |
+| i.MX M4 availability settled | done — kernel ready, device tree not |
 | Link latency and throughput measured | not yet |
 | Stock firmware self-reflash proved | not yet |
 | Zephyr board definition for this board | not yet — none exists anywhere, see below |

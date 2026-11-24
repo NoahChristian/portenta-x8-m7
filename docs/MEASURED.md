@@ -17,6 +17,189 @@ particular.
 
 ---
 
+## 2026-11-24 — the board answered, and the i.MX Cortex-M4 question is settled
+
+Reached over secure shell on Ethernet, after setting the carrier's Ethernet
+switch to all positions off. **Universal serial bus (USB) is still dead** and
+remains unexplained — the board has never once presented a USB device — but it
+no longer blocks anything.
+
+`python tools/probe.py --host <address>`
+
+Addresses and the board's unique hostname suffix are redacted here on purpose;
+they identify a specific unit and a specific network.
+
+### Why the obvious hostname never resolved
+
+```
+Linux portenta-x8-<16 hex digits> 5.10.93-lmp-standard #1 SMP PREEMPT aarch64
+DEFAULT_HOSTNAME="portenta-x8"
+```
+
+The *default* is `portenta-x8`, but the running hostname has a per-unit suffix
+appended. Every attempt at `portenta-x8.local` was therefore always going to
+fail, and that was a dead end rather than evidence about the network.
+
+### Image and processor
+
+```
+ID=lmp-xwayland       VERSION=4.0.3-674-88       IMAGE_VERSION=674
+LMP_MACHINE=portenta-x8   LMP_FACTORY=arduino   LMP_FACTORY_TAG=devel
+4 x aarch64, fp asimd aes pmull sha1 sha2 crc32
+Mem: 1.9Gi total, 1.1Gi free
+```
+
+### The bridge firmware is from 2022
+
+```
+$ cat /sys/kernel/x8h7_firmware/version
+0.0.2-next-0980463-20221013
+$ cat /sys/kernel/x8h7_firmware/chip_uid
+ABSENT
+```
+
+October 2022. Worth noting before any conclusion is drawn about vendor firmware
+behavior, because that is not a current build. The unique-identifier entry does
+not exist in this version at all, so the vendor flashing script's version
+comparison is the only sysfs field to rely on.
+
+### Every bridge kernel module is loaded, and the byte pipe exists
+
+```
+x8h7_drv   16384  8 x8h7_ui,x8h7_h7,x8h7_can,x8h7_gpio,x8h7_rtc,x8h7_pwm,x8h7_adc,x8h7_uart
+industrialio 65536 1 x8h7_adc
+
+crw-rw---- 1 root dialout 204, 5 /dev/ttyX0
+crw------- 1 root root    235, 0 /dev/x8h7_h7
+crw------- 1 root root    511, 0 /dev/x8h7_ui
+```
+
+**`/dev/x8h7_ui` is present**, which is the channel this project's whole design
+rides on. `/dev/ttyX0` is at major 204 minor 5 exactly as predicted from the
+driver source.
+
+**One design consequence, and it is not cosmetic: the byte pipe is
+`crw------- root root`.** The host client will need either privilege or a rule
+granting a group access to it. Better found now than when a client fails with
+a permission error that reads like a missing device.
+
+The bridged analog-to-digital converter is live as an industrial
+input/output device (`iio:device0 -> x8h7adc`), and the bridge's
+general-purpose input/output appears as `gpiochip160` — matching the base
+address in the vendor device tree.
+
+**The debug lines are already exported:** `gpio8`, `gpio10` and `gpio15` —
+which are the data, reset and clock lines the vendor's flashing script
+bit-bangs. So that path has been set up on this unit rather than merely being
+theoretically available.
+
+### The i.MX Cortex-M4: the kernel is ready, the device tree is not
+
+This was the open question, and it has a precise answer rather than a yes or
+no.
+
+```
+$ ls /sys/class/remoteproc/
+(directory exists and is EMPTY)
+
+$ zcat /proc/config.gz | grep -iE 'REMOTEPROC|RPMSG|MAILBOX'
+CONFIG_REMOTEPROC=y
+CONFIG_IMX_REMOTEPROC=y
+CONFIG_RPMSG=y
+CONFIG_RPMSG_VIRTIO=y
+CONFIG_RPMSG_NS=y
+CONFIG_HAVE_IMX_RPMSG=y
+CONFIG_MAILBOX=y
+CONFIG_IMX_RPMSG_PINGPONG=m
+CONFIG_IMX_RPMSG_TTY=m
+
+$ dmesg | grep -i rpmsg
+[    0.272904] imx rpmsg driver is registered.
+
+$ ls /proc/device-tree/reserved-memory/
+linux,cma   optee_core@be000000   optee_shm@bfe00000
+```
+
+So: **remote-processor and remote-processor-messaging support is compiled in
+and the driver registers at boot.** What is missing is the device-tree side —
+there is no Cortex-M4 node and no memory carve-out for it, only the
+trusted-execution and contiguous-allocator regions. With nothing described,
+no remote-processor instance is created, which is why the directory is empty.
+
+This **upgrades** the earlier reading. `HARDWARE_FROM_MANUAL.md` established
+only that the core is absent from the vendor's device-tree layer, and left open
+whether the shipped kernel could drive it. It can. The gap is a device-tree
+node plus a reserved-memory region — and two example clients ship as loadable
+modules — rather than a kernel rebuild.
+
+That does not make it free, and it stays out of scope here. But it changes the
+question from "is this even possible on the shipped image" to "is a
+device-tree overlay worth the effort", which is a different and much more
+answerable one.
+
+### Die temperature: 62 degrees Celsius at idle, and that is the finding
+
+```
+thermal_zone0  type=cpu-thermal  temp=62000      (millidegrees)
+cpu-thermal  trip_point_0_temp=75000  type=passive
+cpu-thermal  trip_point_1_temp=95000  type=critical
+cooling_device0  type=thermal-devfreq-0  cur=0  max=1
+cooling_device1  type=thermal-cpufreq-0  cur=0  max=1
+cpu0..3  cur=1200000/1600000  min=1200000  max=1600000  gov=ondemand
+available frequencies: 1200000 1600000
+load average: 0.09, 0.10, 0.04     up 7 min
+```
+
+**62 degrees Celsius at idle**, seven minutes from boot, load 0.09, nothing
+throttling. Not in danger — but only 13 degrees of headroom before the kernel
+starts reducing frequency, reached while doing nothing.
+
+**No fan and no heatsink on this unit.** There are no hardware-monitor entries
+and no fan cooling device. The only two cooling devices are frequency
+reducers, which is the kernel stating that its sole response to heat is to
+slow down. The carrier has a fan connector and this image carries the
+pulse-width-modulation fan driver as a loadable module, so a fan is supported
+and simply absent.
+
+**Why this is a design input rather than trivia.** The tenant planned for this
+platform streams continuously, which is sustained load rather than bursts. A
+part already at 62 degrees idle will reach the passive trip under that load
+and drop to the lower frequency step. The symptom would be the link cadence
+sagging — which looks exactly like a transport problem, and would send
+somebody hunting the polling rate before suspecting temperature.
+
+So the link measurement that decides the reduction boundary **must record die
+temperature and the throttling state alongside the throughput number**, or it
+will measure a thermally limited machine and call it a protocol limit.
+
+To watch rather than spot-check:
+
+```sh
+watch -n2 'cat /sys/class/thermal/thermal_zone0/temp \
+                /sys/class/thermal/cooling_device1/cur_state'
+```
+
+A non-zero second value is throttling.
+
+### Services and the flashing path
+
+```
+m4-proxy.service              active  running
+m4-led-forwarder.service      active  exited
+stm32h7-program.service       active  exited
+monitor-m4-elf-file.service   inactive dead
+```
+
+`/usr/arduino/extra/` holds the whole flashing kit: `program.sh`,
+`program-h7.sh`, `openocd_script-imx_gpio.cfg`, `reset.sh`,
+`load_modules_pre.sh`, `load_modules_post.sh`, `unload_modules.sh`, and
+`STM32H747AII6_CM7.bin`.
+
+**The image filename names the AI package**, independently confirming the
+112-pin part from a third source.
+
+---
+
 ## 2026-11-23 — the carrier's boot-select switch has two positions, both off
 
 Read off the hardware. Worth recording because the carrier's datasheet
