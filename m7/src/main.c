@@ -255,6 +255,35 @@ void x8h7_consume_incoming(const uint8_t *payload, uint16_t size)
 }
 
 /*
+ * The bus layer's counters live HERE, in the same object the subframe walk
+ * uses, so that one `stats` reply describes the whole path. Two separate
+ * counter structs would have the verb report the half it happened to hold,
+ * and the bus layer's own half - header check failures, short transfers -
+ * would be counted and never read by anyone.
+ */
+struct x8h7_stats *x8h7_stats_slot(void)
+{
+	return &g_bus_stats;
+}
+
+/*
+ * Whether anything is waiting to go out, for the bus layer's request line.
+ * Separate from the queue itself because the line has to be asserted while
+ * bytes are pending and released once they are gone, and only this file knows
+ * when that is.
+ */
+int x8h7_bus_pending(void)
+{
+	k_spinlock_key_t key;
+	int pending;
+
+	key = k_spin_lock(&g_out_lock);
+	pending = (g_out_len > 0u);
+	k_spin_unlock(&g_out_lock, key);
+	return pending;
+}
+
+/*
  * THE BUS ITSELF. Weak, so this image builds and every layer above it is
  * reachable before the slave interface is brought up. The default never
  * exchanges anything, which the host sees as a timeout from a board that is

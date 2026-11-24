@@ -61,8 +61,8 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | Zephyr board definition for this board | done — both cores build; none existed anywhere |
 | Acquisition seam | done — four invariants, each proved |
 | Host client and block reader | done — both checked against firmware output |
-| M4 firmware | builds — layers wired, bus driver pending |
-| M7 firmware | builds — superframe protocol served, bus driver pending |
+| M4 firmware | builds — layers wired |
+| M7 firmware | builds — superframe protocol served, bus driver written, never run |
 | Inter-core channel | done — upstream pattern, crossing checked by `tools/ipccheck.py` |
 | Superframe protocol | done — clean-room, bounds-checked, proved |
 | Framing library | done — C and host mirror, both proved, gate wired |

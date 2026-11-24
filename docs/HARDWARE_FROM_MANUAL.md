@@ -49,16 +49,79 @@ to ask for one.
 | | |
 |---|---|
 | i.MX peripheral | `ecspi3` |
-| `spi-max-frequency` in the device tree | 20 MHz |
-| Rate the Linux driver requests | 25 MHz |
+| `spi-max-frequency` in the device tree | **10 MHz** — read off this board, see below |
 | STM32 peripheral | SPI3, slave, mode 0, direct memory access (DMA) both directions |
 | STM32 pins | PA15 negative slave select (NSS), PC10 serial clock (SCK), PC12 master out slave in (MOSI), PC11 master in slave out (MISO) |
 | i.MX pads | `UART1_RXD` clock, `UART1_TXD` MOSI, `UART2_RXD` MISO, chip select software-driven on `UART2_TXD_GPIO5_IO25` |
 
-Raw ceiling at 20 MHz is about 2.5 MB/s before per-exchange overhead. **That
-number is arithmetic, not a measurement**, and the figure that matters is how
-many master-initiated round trips per second actually occur — see the open
-question in `MEASURED.md`.
+### Corrected 2026-11-24: the clock is 10 MHz, not 20
+
+This file previously recorded 20 MHz from the device tree with the Linux
+driver requesting 25 MHz. Both came from reading the vendor's repository
+rather than this board. Checked properly on 2026-11-24, they turn out to be
+one real disagreement and one claim with no source at all.
+
+**20 MHz is real, and it is the same property on the same node.** It is in the
+vendor's Yocto layer:
+
+```
+meta-partner-arduino, main branch
+recipes-bsp/device-tree/lmp-device-tree/portenta-x8/ov_som_x8h7.dts
+
+  x8h7: x8h7@0 {
+      compatible = "portenta,x8h7";
+      flow-ctrl-gpios = <&gpio1 14 GPIO_ACTIVE_LOW>;
+      spi-max-frequency = <20000000>;
+```
+
+**25 MHz has no source.** The driver holds no clock literal of any kind. It
+reads the property and uses it:
+
+```
+of_property_read_u32(spi->dev.of_node, "spi-max-frequency", &value)
+spidev->speed_hz = value;
+```
+
+So the driver cannot ask for more than the device tree gives it, and the
+"requests 25 MHz" line was an invention. It is removed rather than corrected.
+
+**And this board is not running that overlay.** The disagreement is not a
+mystery about one number - the node is a different shape. The overlay above
+declares `flow-ctrl-gpios`; a search of this board's entire live device tree
+finds no `flow-ctrl` property anywhere, and the live node carries
+`interrupts`/`interrupt-parent` instead. Image is `lmp-factory-image`
+4.0.3-674-88.
+
+Read from the running system:
+
+```
+/proc/device-tree/soc@0/bus@30800000/spi@30840000/x8h7@0/spi-max-frequency
+  00989680   = 10,000,000
+```
+
+Four bytes, one big-endian cell, exactly 10 MHz. Whatever a repository says
+about some configuration, the image on this unit is clocked at half of it.
+
+So the raw ceiling is about **1.25 MB/s**, not 2.5. `MEASURED.md` carries the
+revised arithmetic and what it does to the capacity figures — two conclusions
+survive it and one does not.
+
+**So the clock is a property of the image, not of the board** — and that is a
+design constraint rather than trivia. An image carrying the vendor's current
+overlay would clock this same silicon at 20 MHz and **double** every capacity
+figure in `MEASURED.md`. Anything tuned to 10 MHz is tuned to this image
+version.
+
+What follows for the reduction boundary: do not fit it to 10 MHz. Size it so
+the boundary can move, which is what the frame format was chosen for in the
+first place, and record the clock alongside any throughput number so a later
+reading can tell a faster link from a changed design.
+
+**The general form, and this file is named for it.** Everything here is read
+rather than observed, so a figure taken from a repository describes whatever
+configuration that repository was built for — possibly a newer one than the
+image in front of you. When one of these numbers can be read off the board
+instead, read it off the board, and say which image it was read from.
 
 All four STM32 pins exist on the AI package and are named in Zephyr's
 pin-control file for it, so the link needs no pin-control work of our own:
@@ -77,7 +140,7 @@ Source: `arduino/portentax8-stm32h7-fw` `doc/PROTOCOL.md` and `src/spi.c`;
 | `GPIO1_IO15` | STM32 SWCLK |
 | `GPIO1_IO10` | STM32 NRST |
 | `GPIO1_IO11` | STM32 BOOT0, pulled down, not driven by the stock OpenOCD configuration |
-| `GPIO1_IO9` | STM32 interrupt to the host, active low |
+| `GPIO1_IO9` | STM32 interrupt to the host — level-triggered, active low, confirmed on this board |
 | `GPIO1_IO14` | flow control, role not explained in the vendor source |
 
 **Linux reflashes the STM32 by bit-banging serial wire debug (SWD) over these

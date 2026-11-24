@@ -86,6 +86,7 @@ customization point; the checker is not.
 | `DMA` | direct memory access |
 | `FPU` | floating-point unit |
 | `GPIO` | general-purpose input/output |
+| `IRQ` | interrupt request — the line a device raises to ask for attention |
 | `HSEM` | hardware semaphore |
 | `ISR` | interrupt service routine |
 | `I2C` | inter-integrated circuit bus |

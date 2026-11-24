@@ -1,0 +1,45 @@
+/*
+ * The Cortex-M7 application's own additions to the board definition.
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * The board file declares the bus's pins and leaves it DISABLED, because
+ * which core owns the link is an application decision rather than a property
+ * of the board. This application owns it, so this is where it is turned on.
+ *
+ * NO `dmas` PROPERTY, DELIBERATELY. The vendor's firmware drives this bus
+ * with direct memory access both ways, and Zephyr's STM32 driver supports
+ * that - but only when the device tree names the channels, and the request
+ * identifiers for this part have not been confirmed. Zephyr's own
+ * peripheral-mode SPI test runs interrupt-driven on STM32 with no `dmas` at
+ * all, so that is what this starts as.
+ *
+ * What that costs is measurable rather than mysterious: an interrupt per
+ * frame instead of per transfer. Whether it matters at this board's 10 MHz is
+ * a question for the first run, and adding `dmas` later changes this file
+ * only.
+ */
+
+&spi3 {
+	status = "okay";
+
+	/*
+	 * THE REQUEST LINE IS NOT DECLARED, because nobody knows which pin it
+	 * is. The host end is exact - GPIO1 pin 9, level-triggered, active
+	 * low, read from this board's device tree - but the pin on THIS side
+	 * is a board trace that the protocol document does not name and a
+	 * search did not find.
+	 *
+	 * The driver treats it as optional and the link works without it: the
+	 * host polls, roughly 2400 exchanges per second unprompted, so this
+	 * core gets exchanges whether or not it can ask for one. The line
+	 * lowers latency when the host backs off.
+	 *
+	 * To add it once the pin is known, uncomment and correct this, and
+	 * record where the number came from in docs/MEASURED.md:
+	 *
+	 *   x8h7-req-gpios = <&gpiox N GPIO_ACTIVE_LOW>;
+	 *
+	 * Hold it, do not pulse it - it is level-triggered at the far end.
+	 */
+};

@@ -21,6 +21,7 @@ project(portenta_x8_m7)
 
 target_sources(app PRIVATE
 	src/main.c
+	src/x8h7_bus.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/x8h7.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/linkframe.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/linkverb.c

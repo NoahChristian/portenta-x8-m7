@@ -198,6 +198,12 @@ problem.**
 | 4 channels at 4 kSPS, 4 bytes each = 64 kB/s | ~63 exchanges/s — **about 4% of capacity** | 4000 exchanges/s — **impossible** |
 | same at the converter's top rate = 512 kB/s | ~500 exchanges/s — **feasible** | far beyond reach |
 
+> **Revised 2026-11-24 — the capacity column above is too generous.** The
+> percentages assumed a 20 MHz bus, which this board does not have: its device
+> tree says 10 MHz. The corrected arithmetic is in "the clock is half what was
+> recorded" below. The 64 kB/s row survives at about 7% instead of 4%; the
+> top-rate row moves from roughly a third of capacity to about 55%.
+
 The ceiling is **2380 exchanges per second**. A design sending one exchange
 per sample set needs 4000 per second at only 4 kSPS and cannot have them. The
 same data in blocks costs about 4% of the link.
@@ -710,6 +716,9 @@ names what has to be connected or run, and the number that settles it.
 - *The two targets that matter:* can it sustain roughly 64 kB/s, which is four
   channels at 4 kSPS and four bytes per sample; and can it sustain the
   converter's top rate, roughly 512 kB/s.
+- *Superseded 2026-11-24:* the 2.5 MB/s in the next line is wrong — the bus is
+  clocked at 10 MHz on this board, so the ceiling is about 1.25 MB/s. The
+  reasoning about round trips is unaffected.
 - *Why it matters:* the arithmetic ceiling of about 2.5 MB/s is not the binding
   constraint. The link is polled and capped at 1024 bytes per subframe, so
   64 kB/s needs about 64 round trips per second and the top rate needs about
@@ -782,3 +791,119 @@ names what has to be connected or run, and the number that settles it.
 - *Why it is listed here:* it is off the critical path on purpose. The link
   measurement and the protocol work run against a synthetic source behind the
   acquisition seam, so this build proceeds in parallel rather than blocking.
+
+---
+
+## 2026-11-24 — the clock is half what was recorded, and the request line is level-triggered
+
+Both facts were read off the running board's own device tree while looking for
+something else: which pin the coprocessor uses to ask for an exchange. Neither
+was observed on hardware before today, and one of them contradicts a figure
+this repository had been reasoning from since the plan was written.
+
+### The bus is clocked at 10 MHz
+
+```
+# /proc/device-tree/soc@0/bus@30800000/spi@30840000/x8h7@0/spi-max-frequency
+00989680          = 10,000,000
+```
+
+Four bytes, one big-endian cell, exactly 10 MHz. The plan and
+`HARDWARE_FROM_MANUAL.md` recorded 20 MHz from the device tree with the Linux
+driver asking for 25, both taken from the vendor's repository rather than from
+this unit.
+
+**Both of those were chased down the same day.** 20 MHz is real and sits on the
+same property of the same node, in `meta-partner-arduino`'s
+`ov_som_x8h7.dts`. 25 MHz has no source anywhere: the driver holds no clock
+literal and simply reads the device tree property, so it cannot ask for more
+than the tree gives it.
+
+**This board is not running that overlay, and the giveaway is not the number.**
+The overlay declares `flow-ctrl-gpios`; a search of this board's entire live
+device tree finds no `flow-ctrl` property at all, and the live node carries
+`interrupts`/`interrupt-parent` instead. Different node, not a different
+setting. Image is `lmp-factory-image` 4.0.3-674-88.
+
+**Which makes every figure below a property of this image.** An image with the
+vendor's current overlay would clock the same silicon at 20 MHz and double all
+of it. Record the clock beside any throughput number, or a later reading
+cannot tell a faster link from a changed design.
+
+**Read it carefully the first time.** The first read piped the value through
+`tr -d "\0"` to strip padding and printed `98 96 80` — three bytes, because
+that filter had eaten the leading zero of a four-byte cell. The number
+happened to be unchanged by the damage. A value one byte shorter than it
+should be is the kind of thing to confirm rather than accept, so it was read
+again as a 4-byte cell and unpacked explicitly.
+
+### What that does to the capacity figures
+
+| | recorded before | corrected |
+|---|---|---|
+| Bus clock | 20 MHz | **10 MHz** |
+| Raw wire ceiling | 2.5 MB/s | **1.25 MB/s** |
+| Clocking time for a 1024-byte payload | 410 us | **819 us** |
+| Fixed cost per exchange, measured | 275 us | 275 us |
+| Achievable rate at full payload | — | **about 910 exchanges/s, about 930 kB/s** |
+
+The 2380 exchanges per second measured earlier came from bridged-converter
+reads, which carry a few bytes each. That figure is a measurement of the
+**fixed cost** and it stands. It does not describe a link carrying full
+payloads: at 1024 bytes the clocking alone is three times the fixed cost, so
+the rate falls to about 910 per second.
+
+**Two conclusions survive and one does not.**
+
+Survives: **blocking is mandatory.** One exchange per sample set needs 4000
+per second at only 4 kSPS, which was never available and is further out of
+reach now.
+
+Survives: **raw sample blocks can still cross to Linux.** Four channels at
+4 kSPS is about 63 exchanges per second, roughly 7% of capacity rather than
+the 4% recorded. The math split stays a free choice at that rate.
+
+Does not survive: **the top rate is not comfortable.** 512 kB/s in full blocks
+is about 500 exchanges per second — roughly **55% of capacity**, not the
+"roughly a third" recorded earlier. And what binds there is the clock rather
+than the cadence, which is the opposite of the conclusion drawn from the
+cadence measurement alone. A design streaming at the converter's top rate over
+this link has about half the capacity spare, not two thirds, and should expect
+the reduction boundary to earn its place.
+
+### The request line is level-triggered and active low
+
+The question was which pin the coprocessor raises to ask for an exchange. The
+answer on the host side, resolved through the device tree rather than assumed:
+
+```
+# .../spi@30840000/x8h7@0/
+interrupt-parent:  0000006a        -> gpio@30200000, which is GPIO1
+interrupts:        00000009 00000008
+```
+
+Pin **9** on GPIO1, and flag **8**, which is `IRQ_TYPE_LEVEL_LOW`.
+
+**This settles a contradiction in favor of the file that was right.**
+`HARDWARE_FROM_MANUAL.md` recorded the line as active low. The vendor's own
+README says the coprocessor requests a transfer "by setting IRQ to 1", which
+reads as active high. The board's device tree is the authority over both, and
+it says level-triggered, active low.
+
+**Level rather than edge is a constraint on the firmware, not a detail.** A
+level-triggered request persists until it is withdrawn, so the coprocessor
+must **hold** the line low until the exchange happens and release it
+afterwards. A design that pulses it — which is what an edge-triggered line
+would want — can have the request arrive while the host is not looking and
+then be gone, leaving data queued on one side and a host that was never told.
+
+**Still unknown: which STM32 pin drives it.** The host side is now exact; the
+coprocessor side is a board trace that neither the protocol document nor the
+device tree names, and a web search did not find it. It is recorded as unknown
+rather than guessed, and `m7/src/x8h7_bus.c` treats the request line as an
+optional device-tree property that is absent until somebody confirms it.
+
+**Which costs less than it looks**, because the host polls. The measurement
+above is the host initiating thousands of exchanges per second on its own, so
+a coprocessor that never asks for one still gets them. The request line lowers
+latency when the host backs off; it is not what makes the link work.
