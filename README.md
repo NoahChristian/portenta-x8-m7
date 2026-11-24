@@ -155,6 +155,8 @@ about how much it has been trusted.
 | `tests/linkframe/` | runs the C selftest on a simulated Cortex-M |
 | `tools/bringup.sh` | runs on the board, read-only, prints the Stage 1 facts |
 | `tools/probe.py` | host side: pushes and runs the above over USB or the network |
+| `tools/x8link.py` | host client: verbs, identity, major negotiation |
+| `tools/test_x8link.py` | proves the client against the firmware's own output |
 | `tools/linkbench.py` | the link cadence measurement, with die temperature |
 | `tools/acrocheck.py` | the abbreviations gate |
 

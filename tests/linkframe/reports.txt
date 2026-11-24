@@ -1,0 +1,15 @@
+REPORT-BEGIN asked-for major 1
+schema     1.0005
+speaks     1
+appid      portenta-x8-m4 fw 0.1.0
+project    Portenta X8 bring-up
+board      arduino_portenta_x8
+built      Nov 23 2026 22:16:06
+uptime     0d 00:00:00
+attest     none
+link       x8h7 byte pipe, framed
+REPORT-END
+REFUSAL-BEGIN asked-for major 99
+schema     1.0005
+speaks     1
+REFUSAL-END

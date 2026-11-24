@@ -34,11 +34,24 @@ import sys
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VENDORED = os.path.join(REPO, "shared")
 
-# Relative to the upstream root.  Only the emitter is vendored: this board
-# writes reports and does not read them, and vendoring a parser nothing calls
-# would be a copy with no user to notice it drifting.
+# Relative to the upstream root.
+#
+# BOTH HALVES ARE VENDORED HERE, which differs from other consumers of this
+# reference on purpose. A board that only emits reports has no use for a
+# parser, and vendoring one nothing calls would be a copy with no user to
+# notice it drifting. This project is both ends: the firmware emits, and the
+# host tooling reads what came back in order to decide whether to talk to it
+# at all. So the parser has a caller, and therefore gets checked.
+#
+# The parser is deliberately the upstream one rather than something written
+# here. A report arrives from a device that has not been identified yet, so
+# every number in it is input - including the counts saying how far to read.
+# The upstream module bounds all of them. A hand-rolled reader would have to
+# re-derive that, and would get it wrong in a way that only shows up when
+# something malformed arrives.
 FILES = [("whoami_core.c", os.path.join("ref", "c", "whoami_core.c")),
-         ("whoami_core.h", os.path.join("ref", "c", "whoami_core.h"))]
+         ("whoami_core.h", os.path.join("ref", "c", "whoami_core.h")),
+         ("whoami.py", os.path.join("ref", "python", "whoami.py"))]
 
 # Searched in order.  Deliberately a sibling of the Arduino folder rather than
 # an absolute path: this file is read on other machines, where a path from
