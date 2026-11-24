@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Refuse comments that compare two bad outcomes instead of naming a consequence.
+
+    python tools/aphorismcheck.py                  every tracked text file
+    python tools/aphorismcheck.py --staged         added lines only, for the hook
+    python tools/aphorismcheck.py --paths a b c
+    python tools/aphorismcheck.py --selftest       both directions
+
+WHY THIS EXISTS, AND WHY IT IS A SCRIPT RATHER THAN A PARAGRAPH. The rule was
+written into the global instructions on 2026-11-24 after an agent filled this
+repository with sentences that sound like hard-won lessons and carry nothing to
+act on. The canonical one:
+
+    a gap nobody can see is indistinguishable from data nobody collected
+
+Within the same session, with that rule in place and the offending comments
+already fixed once, the same agent wrote:
+
+    an image blocking on a port nobody reads is indistinguishable from one
+    that crashed
+
+So the rule was read and not followed, which is this bench's most-documented
+failure: a rule with no gate is a paragraph. This is the gate.
+
+WHAT IT CHECKS. Two tiers, because the phrases differ in how salvageable they
+are.
+
+  ALWAYS REFUSED. Constructions whose entire content is that two bad things
+  resemble each other. "Indistinguishable from" cannot be rescued by adding a
+  reason, because the comparison itself is the problem - two unobservables
+  being alike is true by definition and tells a reader nothing to do.
+
+  REFUSED WITHOUT A REASON. "Worse than" and friends rank two options. That is
+  fine when a clause says who is harmed and how, and empty when it stops. So
+  these are allowed only when a justifier - "because", "so a", "which means" -
+  appears within the next couple of lines.
+
+WHICH WAY THE ERRORS FALL. A phrase missing from the lists below is a false
+CLEAN, and that is the weakness: this catches shapes, not emptiness in
+general. It is still worth having, because these particular shapes are the
+ones actually produced. A line wrongly flagged is loud and curable in one
+edit - add the reason, or mark it.
+
+DELIBERATE QUOTING IS EXEMPT, or this file could not describe its own rule.
+A line beginning with ">" is a quotation, and a line containing the marker
+"aphorism-ok" is an author saying they meant it. The marker is deliberately
+ugly so that reaching for it is a decision.
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+# Whole content is a comparison of two bad outcomes. No reason rescues these.
+ALWAYS = [
+    "indistinguishable from",
+    "is no different from",
+    "amounts to the same thing",
+    "might as well be",
+]
+
+# A ranking. Fine with a reason attached, empty without one.
+NEEDS_REASON = [
+    "worse than",
+    "cannot be mistaken for",
+    "can not be mistaken for",
+    "is the failure this",
+    "is the failure that",
+]
+
+# What counts as naming a consequence.
+REASONS = [
+    "because", "so that", "which means", "so a ", "so the ", "so an ",
+    "otherwise", "the cost is", "costs ", "and then", "leaving ",
+]
+
+LOOKAHEAD = 2        # lines a reason may appear on, after the phrase
+EXEMPT_MARK = "aphorism-ok"
+
+TEXT_EXT = (".c", ".h", ".py", ".md", ".conf", ".txt", ".dts", ".dtsi",
+            ".yaml", ".yml", ".cmake", ".sh", ".ps1")
+
+
+# Files this repository copies rather than writes. Editing them to satisfy a
+# local style rule would break the byte-comparison that keeps the copy honest,
+# and the upstream author's prose is not ours to rewrite.
+SKIP_FILES = (
+    "shared/whoami_core.c",
+    "shared/whoami_core.h",
+    "shared/whoami.py",
+    "tools/acrocheck.py",
+    "tools/whoami_vendor_check.py",
+)
+
+CODE_SPAN = re.compile(r"`[^`]*`")
+
+
+def skipped_file(path):
+    norm = path.replace("\\", "/")
+    return any(norm.endswith(s) for s in SKIP_FILES)
+
+
+def strip_spans(line):
+    """Blank out inline code spans.
+
+    A phrase inside backticks is being NAMED, not asserted - which is how a
+    document can list the constructions this checker refuses without tripping
+    it. Without this, the page defining the rule is its own first violation.
+    """
+    return CODE_SPAN.sub(lambda m: " " * len(m.group(0)), line)
+
+
+def exempt(line):
+    s = line.strip()
+    # A quotation, in markdown or in a C or shell comment.
+    if s.startswith(">") or s.startswith("* >") or s.startswith("# >"):
+        return True
+    return EXEMPT_MARK in line
+
+
+def has_reason(lines, i):
+    window = " ".join(strip_spans(l) for l in lines[i:i + 1 + LOOKAHEAD]).lower()
+    return any(r in window for r in REASONS)
+
+
+def scan_lines(lines, label, out):
+    if skipped_file(label):
+        return
+    for i, line in enumerate(lines):
+        if exempt(line):
+            continue
+        low = strip_spans(line).lower()
+        for phrase in ALWAYS:
+            if phrase in low:
+                out.append((label, i + 1, phrase,
+                            "compares two bad outcomes; say what a person "
+                            "wrongly concludes instead"))
+        for phrase in NEEDS_REASON:
+            if phrase in low and not has_reason(lines, i):
+                out.append((label, i + 1, phrase,
+                            "ranks two options with no reason attached; add a "
+                            "clause naming who is harmed and how"))
+
+
+def tracked_files():
+    try:
+        out = subprocess.run(["git", "ls-files"], capture_output=True,
+                             text=True, check=False)
+    except OSError:
+        return []
+    if out.returncode != 0:
+        return []
+    return [p for p in out.stdout.splitlines()
+            if p.lower().endswith(TEXT_EXT)]
+
+
+def staged_added():
+    """{path: [added lines]} from the staged diff."""
+    out = subprocess.run(["git", "diff", "--cached", "--unified=0",
+                          "--no-color"], capture_output=True, text=True,
+                         check=False)
+    if out.returncode != 0:
+        return {}
+    files = {}
+    path = None
+    for line in out.stdout.splitlines():
+        if line.startswith("+++ b/"):
+            path = line[6:]
+        elif line.startswith("+") and not line.startswith("+++") and path:
+            if path.lower().endswith(TEXT_EXT):
+                files.setdefault(path, []).append(line[1:])
+    return files
+
+
+def report(findings, what):
+    if not findings:
+        print("aphorismcheck: no comparison-only claims in %s" % what)
+        return 0
+    print("")
+    print("  Name the consequence, not a comparison. Delete everything after")
+    print('  "because" - if what remains does not say what a person would')
+    print("  wrongly conclude, rewrite it.")
+    print("")
+    for label, lineno, phrase, why in findings:
+        print("  %-44s %s" % ("%s:%s" % (label, lineno), phrase))
+        print("      %s" % why)
+    print("")
+    print("  %d finding(s). Quoting one deliberately? Begin the line with '>'"
+          % len(findings))
+    print("  or add the marker %s." % EXEMPT_MARK)
+    return 1
+
+
+def selftest():
+    cases = [
+        # (text, should_flag)
+        ("a gap nobody can see is indistinguishable from data nobody collected",
+         True),
+        ("an image blocking on a port nobody reads is indistinguishable from "
+         "one that crashed", True),
+        ("a stalled converter is worse than a dropped block.", True),
+        ("this is no different from not measuring at all", True),
+        ("it cannot be mistaken for data", True),
+        ("that is the failure this slot prevents", True),
+        # These must NOT flag: a reason is attached.
+        ("an unregistered token is worse than none, because a host will match "
+         "on it and be confidently wrong", False),
+        ("refusing is worse than clamping because the caller is told nothing",
+         False),
+        ("worse than nothing: the reader sees a lower load, so the operator "
+         "is billed for power never delivered", False),
+        # Ordinary prose must not flag.
+        ("the interval is measured from the same counter at both ends", False),
+        ("a block arrives from firmware that may be a different version",
+         False),
+        # Exemptions.
+        ("> a gap nobody can see is indistinguishable from data nobody "
+         "collected", False),
+        ("quoting the bad one: indistinguishable from  aphorism-ok", False),
+    ]
+
+    fails = 0
+    fires = 0
+    for text, should in cases:
+        found = []
+        scan_lines([text], "case", found)
+        got = bool(found)
+        if should:
+            fires += 1
+        if got != should:
+            print("selftest FAIL: expected %s, got %s for: %s"
+                  % ("flag" if should else "clean",
+                     "flag" if got else "clean", text[:70]), file=sys.stderr)
+            fails += 1
+
+    # A reason on the NEXT line must also count, since comments wrap.
+    found = []
+    scan_lines(["a stalled converter is worse than a dropped block,",
+                "because the converter's buffer overruns and samples are lost"],
+               "case", found)
+    if found:
+        print("selftest FAIL: a reason on the following line was not seen",
+              file=sys.stderr)
+        fails += 1
+
+    print("# %d case(s), %d failure(s); %d exist only to show it still fires"
+          % (len(cases) + 1, fails, fires))
+    print("# RESULT %s" % ("pass" if fails == 0 else "FAIL"))
+    return 1 if fails else 0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--staged", action="store_true")
+    ap.add_argument("--paths", nargs="*")
+    ap.add_argument("--selftest", action="store_true")
+    args = ap.parse_args()
+
+    if args.selftest:
+        return selftest()
+
+    findings = []
+    if args.staged:
+        files = staged_added()
+        for path, lines in sorted(files.items()):
+            scan_lines(lines, path, findings)
+        return report(findings, "the lines this commit adds")
+
+    paths = args.paths if args.paths else tracked_files()
+    if not paths:
+        # Nothing to read is not a pass; it is a run that checked nothing.
+        print("aphorismcheck: no files to check - this verified NOTHING",
+              file=sys.stderr)
+        return 2
+    for path in paths:
+        if not os.path.isfile(path):
+            continue
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            scan_lines(fh.read().splitlines(), path, findings)
+    return report(findings, "%d file(s)" % len(paths))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
