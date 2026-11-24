@@ -40,11 +40,15 @@ exec > >(tee -a "$LOG") 2>&1
 echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) setting up in $WORK, branch $BRANCH"
 
 echo "--- build dependencies"
-sudo -n true 2>/dev/null || echo "(sudo may prompt)"
-export DEBIAN_FRONTEND=noninteractive
-sudo -E apt-get update -qq
+echo "This needs your password. Run it from an interactive terminal:"
+echo "    wsl -d Ubuntu"
+echo "    ~/lmp/lmp_setup.sh"
+echo "Piping it through a non-interactive shell makes sudo time out, which is"
+echo "exactly how the first attempt failed."
+echo
+sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
 # The Yocto reference set for a Debian-family host, plus what LmP adds.
-sudo -E apt-get install -y -qq \
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
 	gawk wget git diffstat unzip texinfo gcc build-essential chrpath \
 	socat cpio python3 python3-pip python3-pexpect xz-utils \
 	debianutils iputils-ping python3-git python3-jinja2 \
