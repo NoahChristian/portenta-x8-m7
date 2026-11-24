@@ -33,25 +33,29 @@
  * whatever was in the buffer. A short header is discarded; a short payload is
  * parsed only up to what arrived.
  *
- * THE REQUEST LINE IS OPTIONAL, AND THAT IS NOT LAZINESS
+ * THE REQUEST LINE IS WHAT MAKES THIS USABLE, NOT A LATENCY TRICK
  *
- * The host end is exact, read from this board's own device tree on
- * 2026-11-24: GPIO1 pin 9, IRQ_TYPE_LEVEL_LOW. Which STM32 pin drives it is a
- * board trace that the protocol document does not name, the device tree does
- * not name, and a search did not find. So it is declared as an optional
- * device-tree property and is absent until somebody confirms it.
+ * PC1, from the board schematic - net `PC1_STM32` - and active low and
+ * level-triggered because the host's own device tree says so:
+ * `interrupts = <9 8>` under GPIO1, where flag 8 is IRQ_TYPE_LEVEL_LOW.
  *
- * LEVEL-TRIGGERED, SO IT IS HELD AND NOT PULSED. A level-triggered request
- * persists until withdrawn. This code drives the line low when there are
- * bytes queued and releases it once they have been handed over. Pulsing it
- * instead would let a request land while the host is not looking and then be
- * gone, leaving bytes queued here and a host that was never told about them.
+ * HELD, NOT PULSED. A level-triggered request persists until withdrawn, so
+ * this code drives the line low while bytes are queued and releases it only
+ * once they have been handed over. Pulsing it would let a request land while
+ * the host is not looking and then be gone, leaving bytes queued here and a
+ * host that was never told about them.
  *
- * AND THE LINK WORKS WITHOUT IT, which is why its absence does not block.
- * The host polls: the cadence measurement in docs/MEASURED.md is the host
- * initiating roughly 2400 exchanges per second unprompted. A coprocessor that
- * never asks still gets exchanges. The line lowers latency when the host
- * backs off.
+ * AND THE LINK IS NEARLY USELESS WITHOUT IT. An earlier version of this
+ * comment had it the other way round, on the strength of a cadence figure of
+ * roughly 2400 exchanges per second. That figure was measured while the link
+ * was being driven hard. At idle this board does **1.26 exchanges per
+ * second** - 45674 transfers across 36206 seconds of uptime - because the
+ * host exchanges when it has work and not otherwise. A coprocessor that
+ * cannot ask would wait most of a second, or indefinitely.
+ *
+ * The code still treats the property as optional, so the image builds and
+ * runs without it. That is a build-time convenience and not a statement that
+ * the line is spare.
  */
 
 #include <zephyr/kernel.h>
@@ -75,15 +79,21 @@ runs and cannot be reached."
 #endif
 
 /*
- * The request line, if the board declares one. `x8h7-req-gpios` is this
- * project's own property name rather than anything the vendor defines - see
- * the note at the top of this file about why it is absent.
+ * The request line. Read from `zephyr,user` rather than from the bus node,
+ * because Zephyr validates properties against each node's binding and the
+ * serial peripheral interface binding has no request line in it - putting it
+ * there fails the build.
  */
-#define HAVE_REQ_LINE DT_NODE_HAS_PROP(BUS_NODE, x8h7_req_gpios)
+#define USER_NODE DT_PATH(zephyr_user)
+#define HAVE_REQ_LINE DT_NODE_HAS_PROP(USER_NODE, x8h7_req_gpios)
 
 #if HAVE_REQ_LINE
 static const struct gpio_dt_spec req_line =
-	GPIO_DT_SPEC_GET(BUS_NODE, x8h7_req_gpios);
+	GPIO_DT_SPEC_GET(USER_NODE, x8h7_req_gpios);
+#else
+#warning "No x8h7-req-gpios: this image cannot ask for an exchange, and the \
+host only exchanges when it has work - about once a second at idle. It will \
+run, and anything it queues will leave late or not at all."
 #endif
 
 #define BUS_STACK 2048

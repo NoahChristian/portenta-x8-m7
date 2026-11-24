@@ -15,31 +15,60 @@
  * all, so that is what this starts as.
  *
  * What that costs is measurable rather than mysterious: an interrupt per
- * frame instead of per transfer. Whether it matters at this board's 10 MHz is
- * a question for the first run, and adding `dmas` later changes this file
- * only.
+ * frame instead of per transfer. Whether it matters is a question for the
+ * first run, and adding `dmas` later changes this file only.
  */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
 
 &spi3 {
 	status = "okay";
+};
 
-	/*
-	 * THE REQUEST LINE IS NOT DECLARED, because nobody knows which pin it
-	 * is. The host end is exact - GPIO1 pin 9, level-triggered, active
-	 * low, read from this board's device tree - but the pin on THIS side
-	 * is a board trace that the protocol document does not name and a
-	 * search did not find.
-	 *
-	 * The driver treats it as optional and the link works without it: the
-	 * host polls, roughly 2400 exchanges per second unprompted, so this
-	 * core gets exchanges whether or not it can ask for one. The line
-	 * lowers latency when the host backs off.
-	 *
-	 * To add it once the pin is known, uncomment and correct this, and
-	 * record where the number came from in docs/MEASURED.md:
-	 *
-	 *   x8h7-req-gpios = <&gpiox N GPIO_ACTIVE_LOW>;
-	 *
-	 * Hold it, do not pulse it - it is level-triggered at the far end.
-	 */
+/*
+ * THE REQUEST LINE LIVES UNDER `zephyr,user`, NOT ON THE BUS NODE. Zephyr
+ * validates every property against its node's binding, and the serial
+ * peripheral interface binding does not declare a request line - putting one
+ * there is refused at build time rather than quietly ignored, which is the
+ * right behavior and cost one failed build to remember. `zephyr,user` is the
+ * sanctioned place for a value belonging to the application rather than to a
+ * driver.
+ */
+/ {
+	zephyr,user {
+		/*
+		 * ==========================================================
+		 * THE REQUEST LINE. NOT OPTIONAL - A MEASUREMENT SETTLED IT.
+		 * ==========================================================
+		 *
+		 * PC1, from the board schematic: net `PC1_STM32`, sheet 1 of
+		 * ABX00049. PC1 exists on this 112-pin package - 18 pinmux
+		 * entries reference it - and nothing else here claims it. The
+		 * bus itself uses PA15, PC10, PC11 and PC12.
+		 *
+		 * ACTIVE LOW AND LEVEL-TRIGGERED, which is the far end's
+		 * requirement rather than a choice made here. The host's own
+		 * device tree says `interrupts = <9 8>` under GPIO1, and flag
+		 * 8 is IRQ_TYPE_LEVEL_LOW.
+		 *
+		 * So the driver HOLDS this line while bytes are queued and
+		 * releases it once they are gone. Pulsing it instead - what an
+		 * edge-triggered line would want - lets a request land while
+		 * the host is not looking and then be gone, leaving data here
+		 * and a host that was never told about it.
+		 *
+		 * WHY IT IS LOAD-BEARING. An earlier version of this file said
+		 * the host polls about 2400 times a second unprompted, so the
+		 * line only lowered latency. The board says otherwise: 45674
+		 * transfers across 36206 seconds of uptime is **1.26 exchanges
+		 * per second** at idle. The 2400 figure was measured while the
+		 * link was being driven hard, so it describes a busy link and
+		 * not a waiting one.
+		 *
+		 * A coprocessor with data and no way to ask would therefore
+		 * wait most of a second for an exchange that happens for some
+		 * other reason - or not at all. docs/MEASURED.md, 2026-11-24.
+		 */
+		x8h7-req-gpios = <&gpioc 1 GPIO_ACTIVE_LOW>;
+	};
 };

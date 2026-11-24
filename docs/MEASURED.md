@@ -198,11 +198,12 @@ problem.**
 | 4 channels at 4 kSPS, 4 bytes each = 64 kB/s | ~63 exchanges/s — **about 4% of capacity** | 4000 exchanges/s — **impossible** |
 | same at the converter's top rate = 512 kB/s | ~500 exchanges/s — **feasible** | far beyond reach |
 
-> **Revised 2026-11-24 — the capacity column above is too generous.** The
+> **Revised twice on 2026-11-24, and the second time by measurement.** The
 > percentages assumed a 20 MHz bus, which this board does not have: its device
 > tree says 10 MHz. The corrected arithmetic is in "the clock is half what was
 > recorded" below. The 64 kB/s row survives at about 7% instead of 4%; the
-> top-rate row moves from roughly a third of capacity to about 55%.
+> top-rate row moved to about 55% — and then the frequency sweep below
+> measured it at about 100%, which is the figure to use.
 
 The ceiling is **2380 exchanges per second**. A design sending one exchange
 per sample set needs 4000 per second at only 4 kSPS and cannot have them. The
@@ -907,3 +908,151 @@ optional device-tree property that is absent until somebody confirms it.
 above is the host initiating thousands of exchanges per second on its own, so
 a coprocessor that never asks for one still gets them. The request line lowers
 latency when the host backs off; it is not what makes the link work.
+
+---
+
+## 2026-11-24 — the frequency sweep, and the two things it overturned
+
+Prompted by a good objection: 20 MHz may be a **nominal** figure rather than a
+rate, so read the clock and time the bus instead of trusting a device-tree
+ceiling. Both turned out to be right, and the sweep overturned a conclusion
+and a claim that were already written down here.
+
+Root is needed for all of this. The vendor's documented default login works;
+no credential is recorded in this repository.
+
+### The requested rate is not achievable, which settles the objection
+
+```
+# /sys/kernel/debug/clk/clk_summary
+        ecspi3                 1  1  0   50000000
+        ecspi3_root_clk        2  2  0   50000000
+```
+
+The module clock is **50 MHz**, and the controller divides it. So the serial
+clock can only be 50/n: 50, 25, 16.67, 12.5, **10**, 8.33, 7.14, 6.25 and so
+on.
+
+**20 MHz is not on that list.** A device tree asking for 20 would get 16.67,
+because the driver picks the largest achievable rate at or below what was
+asked. A tree asking for 10 gets exactly 10, since 50/5 lands on it. So the
+vendor's 20 MHz is a ceiling that the hardware rounds down from, and this
+board's 10 MHz is a figure the hardware can actually produce.
+
+### The idle link is silent — 1.26 exchanges per second
+
+```
+/proc/uptime                                        36206.69
+/sys/class/spi_master/spi2/statistics/transfers        45674
+```
+
+**1.26 transfers per second**, averaged over ten hours of uptime.
+
+This repository has been saying the host polls roughly 2400 times a second
+unprompted. It does not. That figure was measured while the link was being
+driven hard with bridged converter reads, so it describes a busy link; the
+host exchanges when it has work and otherwise leaves the bus alone.
+
+**That changes the status of the request line from optimization to
+requirement.** A coprocessor with data and no way to ask would wait most of a
+second for an exchange that happens for some other reason, or indefinitely if
+nothing else needs the bus. The line is now wired - see below.
+
+### The sweep itself
+
+`tools/clocksweep_board.py`, 400 writes at each payload size through the
+generic byte pipe, reading the kernel's own controller statistics rather than
+guessing from wall time.
+
+**Every write produces exactly two transfers**, which the size histogram
+confirms rather than assumes: one bucket hit in 4-7 bytes, one in the bucket
+matching the payload. That is the protocol's header-then-payload pair, and it
+is also why the first fit attempted here was wrong - averaging a 4-byte
+transfer with a 1020-byte one halves the byte count and averages the times,
+which flattens the slope. Per **write**:
+
+| payload | us per write | bytes per write | useful MB/s |
+|---|---|---|---|
+| 4 | 80.0 | 12 | 0.050 |
+| 32 | 105.0 | 40 | 0.305 |
+| 64 | 282.5 | 72 | 0.227 |
+| 256 | 607.5 | 264 | 0.421 |
+| 512 | 1152.5 | 520 | 0.444 |
+| 1016 | 1982.5 | 1024 | **0.512** |
+
+Fitting the large sizes, where clocking dominates:
+
+```
+64 -> 1016    1.786 us per byte
+256 -> 1016   1.809 us per byte
+512 -> 1016   1.647 us per byte
+```
+
+So **about 1.79 us per byte, or 4.5 Mbit/s effective**, with a fixed cost near
+40 us per transfer - 80 us per write, since there are two.
+
+There is a discontinuity between 32 and 64 bytes that this does not explain:
+105 us jumps to 282 us for twice the bytes. Something changes in the driver's
+handling across that boundary. It is recorded rather than explained.
+
+### What the effective rate does to the two targets
+
+These replace the earlier arithmetic, which was derived from a clock rather
+than measured:
+
+| Load | Blocks of 1016 bytes | Share of the link |
+|---|---|---|
+| 4 channels at 4 kSPS, 4 bytes each = 64 kB/s | 63 per second | **12.5%** |
+| the converter's top rate = 512 kB/s | 504 per second | **about 100%** |
+
+The second row is the finding. A full-payload write carries 1016 useful bytes
+in 1982.5 us, which is **0.512 MB/s** - and the converter's top rate is
+512 kB/s. The link delivers almost exactly that and nothing more.
+
+**So the reduction boundary stops being a free choice at the top rate.** This
+file previously said raw sample blocks could cross "at the top rate for
+roughly a third" of capacity, then corrected that to 55% when the clock was
+found to be 10 MHz rather than 20. Measured, it is all of it. At the modest
+rate the choice is still free at 12.5%; at the top rate the Cortex-M7 must
+reduce, because there is no headroom to stream raw samples and nothing left
+over for anything else on the bus.
+
+### What could not be settled, and why
+
+**Whether the serial clock is 10 MHz at 45% duty or 4.17 MHz continuous.**
+1.79 us per byte is equally consistent with both: 8 bits at 10 MHz is 0.8 us
+of clocking, so a 10 MHz clock would be idle 55% of the time between bytes,
+and 50/12 = 4.17 MHz would be continuous. Timing cannot separate a clock from
+its duty cycle.
+
+The dividers would say, and they are unreadable:
+
+```
+CONFIG_STRICT_DEVMEM=y        # /dev/mem refuses device registers
+busybox devmem: applet not found
+```
+
+`tools/ecspi_divider_board.py` is kept because it is correct and will work on
+a kernel without that restriction. Its header documents the CONREG layout and
+the divider arithmetic.
+
+**The inference, stated as inference:** 10 MHz with gaps is much more likely.
+The driver asks for the device tree's rate, 50/5 lands exactly on 10 MHz, and
+nothing would lead a driver to pick n=12 for a 10 MHz request. Inter-byte gaps
+are also the known behavior of this controller when each word is its own
+burst. None of that is a measurement.
+
+**What would settle it:** the coprocessor itself, once this project's firmware
+runs on it. A peripheral-mode device sees the actual serial clock, and timing
+a known number of bytes against its own cycle counter measures the clock
+directly. That is the right instrument and it is firmware already being
+written, so the question is deferred to first run rather than left open.
+
+A scope on the serial clock would also do it in one look.
+
+### Incidentally, the board's Python has no `mmap` either
+
+The first version of the divider reader used it. The trimmed standard library
+that was missing `statistics` is missing `mmap` too; it was rewritten to use
+positioned reads, which need only `os`. Worth expecting for any future tool
+meant to run on the board.
