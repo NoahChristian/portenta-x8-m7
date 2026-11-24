@@ -26,6 +26,41 @@ real-time kernel needs that anyway, so one build serves both.
 Checked before any of this was set up, which is the only reason an hour was
 not spent building a module the kernel would have thrown away.
 
+### And there is no way to add a trusted key to the running kernel
+
+The obvious follow-up is whether a certificate from the vendor would help.
+Two reasons it would not, and the second is the one that matters.
+
+**The board has no mechanism to accept one:**
+
+```
+CONFIG_SYSTEM_TRUSTED_KEYRING=y
+# CONFIG_SECONDARY_TRUSTED_KEYRING is not set
+# CONFIG_SYSTEM_EXTRA_CERTIFICATE is not set
+```
+
+No secondary keyring, so nothing can be enrolled at runtime; and no reserved
+certificate space, so nothing can be spliced into the kernel image either.
+The only trusted key is the one embedded when that kernel was built.
+
+**And a public certificate cannot sign anything.** The public half is already
+in the kernel - that is how it verifies modules. Creating a signature needs
+the private half, which is never published, because publishing it would make
+module signing pointless. So there is no public certificate to want.
+
+### Which is moot, because the build makes its own key
+
+`CONFIG_MODULE_SIG_KEY="modsign_key.pem"` is a path relative to the kernel
+build tree. When it does not exist, the kernel's own `certs/Makefile`
+generates a fresh key pair during the build; `kernel.bbclass` then carries
+`certs/signing_key.*` through the rest of the build. Our kernel embeds our
+public key and our modules are signed with our private key, automatically and
+with nothing to obtain from anybody.
+
+So the signing obstacle was never "get the vendor's key". It was "a module
+cannot be modified for *their* kernel". Replacing the kernel removes it
+rather than solving it.
+
 ## Not LmP 97, and the reason is mechanical
 
 A newer release is the obvious instinct - do not deploy a 2022 image if a
@@ -109,6 +144,30 @@ Not done:
   for the machine, and `meta-freescale` for i.MX 8M Mini support. LmP's own
   board-support manifest carries only arm, intel, raspberrypi and yocto
   layers, so neither comes down with the fetch.
+
+- **Accepting the NXP license, which the memory controller forces.** This part
+  cannot bring its own memory up without proprietary training firmware:
+
+  ```
+  conf/machine/include/portenta-mx8mm.inc
+    MACHINEOVERRIDES =. "mx8:mx8m:mx8mm:imx8mm-lpddr4-evk:portenta-mx8mm:"
+    DDR_FIRMWARE_NAME = "lpddr4_pmu_train_1d_imem.bin lpddr4_pmu_train_1d_dmem.bin \
+                         lpddr4_pmu_train_2d_imem.bin lpddr4_pmu_train_2d_dmem.bin"
+  ```
+
+  Four binary blobs that the early boot loader hands to the memory interface's
+  own training engine, plus this board's timings on top - Arduino carry
+  `0017-Update-lpddr4-timings-with-DBI-enabled.patch` against the boot loader,
+  and the machine inherits from the chip vendor's evaluation board.
+
+  Those blobs are redistributed under the chip vendor's end-user license, so
+  the build needs `ACCEPT_FSL_EULA = "1"` in `local.conf` and will refuse
+  without it. **That is a license a person accepts, not a build flag to set on
+  someone's behalf**, and it also governs what may be done with the resulting
+  image.
+
+  Worth knowing even though the existing boot loader on the module is not being
+  replaced: a full image build produces these whether or not they are deployed.
 - **The real-time kernel selection**, and whether it is `linux-lmp-rt` on this
   release.
 - **The one-line debug patch** to the pinned driver revision.
