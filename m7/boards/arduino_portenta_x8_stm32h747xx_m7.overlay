@@ -6,20 +6,47 @@
  * The board file declares the bus's pins and leaves it DISABLED, because
  * which core owns the link is an application decision rather than a property
  * of the board. This application owns it, so this is where it is turned on.
- *
- * NO `dmas` PROPERTY, DELIBERATELY. The vendor's firmware drives this bus
- * with direct memory access both ways, and Zephyr's STM32 driver supports
- * that - but only when the device tree names the channels, and the request
- * identifiers for this part have not been confirmed. Zephyr's own
- * peripheral-mode SPI test runs interrupt-driven on STM32 with no `dmas` at
- * all, so that is what this starts as.
- *
- * What that costs is measurable rather than mysterious: an interrupt per
- * frame instead of per transfer. Whether it matters is a question for the
- * first run, and adding `dmas` later changes this file only.
  */
 
 #include <zephyr/dt-bindings/gpio/gpio.h>
+
+/*
+ * ===========================================================================
+ * NO DIRECT MEMORY ACCESS. THIS ZEPHYR REFUSES IT IN PERIPHERAL MODE.
+ * ===========================================================================
+ *
+ * It was added here and then taken back out, which is worth recording because
+ * the reasoning for adding it was sound and the result was worse.
+ *
+ * The argument for it: the application processor sends an exchange as two
+ * back-to-back transfers microseconds apart, and a software-armed peripheral
+ * has to re-arm between them. The vendor's firmware uses direct memory access
+ * in both directions and its protocol document says so.
+ *
+ * WHY IT CANNOT BE USED ANYWAY. `spi_stm32.c` refuses the combination
+ * outright - not at build time, where it would have been obvious, but on
+ * every transfer:
+ *
+ *     if ((SPI_OP_MODE_GET(config->operation) == SPI_OP_MODE_CONTROLLER) &&
+ *         (config->operation & SPI_HALF_DUPLEX) == 0U) {
+ *             use_dma = ...;
+ *     } else {
+ *             LOG_ERR("SPI DMA is only supported for full-duplex controller mode");
+ *             return -ENOTSUP;
+ *     }
+ *
+ * This device is a peripheral, so with `CONFIG_SPI_STM32_DMA` enabled every
+ * single transfer returns an error before touching the bus. Enabling it made
+ * a non-working link into a link that could not work.
+ *
+ * WHAT THAT MEANS FOR THE RE-ARMING PROBLEM. It is unresolved rather than
+ * solved. It is also not what was breaking the link - the serial peripheral
+ * interface was failing to initialize at all, for a clock reason recorded in
+ * the board's own Cortex-M7 device tree, so no transfer had ever been
+ * attempted. If re-arming does turn out to be too slow once exchanges are
+ * happening, the answer is upstream work on the driver or a hand-written
+ * transfer path, not this property.
+ */
 
 &spi3 {
 	status = "okay";

@@ -1295,3 +1295,173 @@ does not, the bus driver itself is next, and it has never been exercised.
 
 Do that before anything else, and check it over the link rather than with the
 debugger - the debugger resets what it looks at.
+
+---
+
+## 2026-11-24 — three defects fixed, and then a wall the driver puts up
+
+Continued from the first flash. Three real defects in this project's own code
+and configuration, each found by measurement and each fixed. The link still
+does not carry a frame, and the reason is now understood and is not a defect
+here - it is a limitation of the serial peripheral interface driver this
+firmware is built on.
+
+### Defect 3 — the serial peripheral interface never initialized
+
+The symptom was that nothing happened: no transfer, no error, no sign of the
+bus. The cause was found by reading the device's own stored initialization
+result out of memory, which is worth knowing how to do:
+
+```
+build/.../devicetree_generated.h   spi@40003c00 -> ORD 97
+nm zephyr.elf                      __devstate_dts_ord_97 -> 0x2400017e
+mdb 0x2400017e 2                   86 00
+```
+
+`init_res = 0x86 = 134`, `initialized = 0`. **134 is `ENOTSUP` in this
+toolchain's numbering, not Linux's** - Linux stops at 133, and picolibc puts
+`ENOTSUP` at 134. Chasing it as a Linux errno leads nowhere.
+
+The cause is a consequence of a deliberate choice made much earlier. This
+board's Cortex-M7 runs from the internal oscillator with **no phase-locked
+loop**, recorded at the time as the lowest-risk option because the crystal is
+unverified. But the silicon's own device tree gives the interface two clock
+entries, and the second - the kernel clock - defaults to the first loop:
+
+```
+clocks = <&rcc STM32_CLOCK(APB1, 15)>,
+         <&rcc STM32_SRC_PLL1_Q SPI123_SEL(0)>;
+```
+
+With two entries the driver asks the clock controller to select that source at
+initialization. The controller checks it against the loops actually running,
+finds none, and refuses. The device never becomes ready, so
+`x8h7_bus_start()` returned early and **never created the bus thread** -
+confirmed by reading the thread control block and finding it still zeroed
+while the acquisition thread beside it was populated.
+
+Fixed by pointing the kernel clock at `per_ck`, which can be fed from the
+internal oscillator and needs no loop:
+
+```
+&perck  { clocks = <&rcc STM32_SRC_HSI_KER CKPER_SEL(0)>; status = "okay"; };
+&spi3   { clocks = <&rcc STM32_CLOCK(APB1, 15)>,
+                   <&rcc STM32_SRC_CKPER SPI123_SEL(4)>; };
+```
+
+**Enabling the loop would also have worked and is what every other board for
+this part does.** It was not taken because the crystal is still unverified and
+that would add a second unknown to a link that had never worked once.
+
+### Defect 4 — a frequency of zero cannot be satisfied
+
+With the clock fixed the thread appeared and every transfer failed instantly.
+
+The configuration said `.frequency = 0`, with a comment explaining that the
+application processor owns the clock. That is true, and it still breaks: the
+driver searches the prescaler table for the first divider at or below the
+requested frequency, nothing is at or below zero, the search runs off the end,
+and it returns `-EINVAL`:
+
+```c
+for (br = 0; br < ARRAY_SIZE(scaler); ++br) {
+        uint32_t clk = clock >> (br + shift);
+        if (clk <= config->frequency) { break; }
+}
+if (br >= ARRAY_SIZE(scaler)) { return -EINVAL; }
+```
+
+The prescaler is then ignored, because a peripheral takes its clock from the
+controller. It still has to be computable. Set to the rate the bus actually
+runs at, so the number does not mislead a later reader.
+
+### Defect 5 — the error path was a busy loop, and it hid the failure
+
+This one is the most embarrassing and the most instructive.
+
+The loop did `continue` on a failed transfer with no delay. With every
+transfer failing instantly, that became a spin at the bus thread's own
+priority, which **starved the acquisition thread completely**: 329 blocks in
+three seconds before, and **zero** after. The link was broken either way; the
+busy loop took the rest of the firmware down with it and made one defect look
+like total failure.
+
+Now it counts the refusal and sleeps a millisecond. After the fix the
+acquisition thread was back to 249 blocks in three seconds and the refusal
+count was **1** rather than unbounded - which is how both fixes were confirmed
+in the same reading.
+
+### The wall: a software-armed peripheral cannot stay in step
+
+With all three fixed, the thread blocks in the driver exactly as intended, the
+controller clocks transfers, and **no transfer ever completes**. The
+peripheral's own registers say why:
+
+```
+CR1  0x00000001   enabled
+CR2  0x00000004   TSIZE = 4, the four header bytes this side armed
+CFG2 0x00000000   slave, mode 0, full duplex, most significant bit first
+SR   0x00010002   CTSIZE = 1, TXP set, OVR clear, UDR clear, EOT clear
+```
+
+`CTSIZE` counts down the bytes remaining. **Four were armed and one remains**,
+so three arrived and this side is waiting for a fourth that will never come.
+No overrun and no underrun: nothing was dropped on the floor, the count is
+simply out of step.
+
+**Why it cannot catch up.** The controller sends an exchange as two
+back-to-back transfers, four header bytes then the payload, microseconds
+apart. An interrupt-driven peripheral is armed by software: the thread returns
+from one transfer, parses it, computes the next length and calls the driver
+again. The controller does not wait. Once a byte is missed at the start, every
+later transfer supplies bytes that belong to the one after it, and the offset
+is permanent.
+
+**And the obvious fix is refused.** Direct memory access keeps the peripheral
+armed by hardware, which is why the vendor's firmware uses it both ways. It
+was wired here - request lines 61 and 62, read from the vendor's own hardware
+header - and `spi_stm32.c` rejects the combination on every transfer:
+
+```c
+LOG_ERR("SPI DMA is only supported for full-duplex controller mode");
+return -ENOTSUP;
+```
+
+So enabling it turned a link that did not work into one that could not. It was
+taken back out, and the overlay records why so nobody adds it again.
+
+### What is left, and it is a real decision rather than a bug hunt
+
+Three ways past this, and none of them is "try harder with the current API":
+
+- **Drive the peripheral directly**, bypassing the serial peripheral interface
+  API, with the direct memory access engine armed continuously. Most control,
+  most work, and it is the shape the vendor's firmware already has.
+- **Extend the upstream driver** to support direct memory access in peripheral
+  mode. Helps everyone, and is a patch to somebody else's tree on their
+  schedule.
+- **Change the framing so one transfer is one exchange**, if the controller
+  side can be made to send a single fixed-size transfer. That is a Linux-side
+  change, so it belongs with the image build rather than here.
+
+### Corrections to the earlier entry
+
+**The master was not hammering the bus.** An earlier reading said transfers
+jumped from 53,314 to 533,180 and concluded the controller was retrying
+furiously. That was two values printed on one line - 53,318 transfers and 0
+errors - run together by a `tail`. The controller did **four** transfers.
+Nothing was hammering anything.
+
+**And "the write blocks uninterruptibly" was too strong.** The process sits in
+`S` state, interruptible, and a signal does reach it. What is true is that it
+does not return while the coprocessor is silent, and that three attempts to
+read its output through the debug bridge produced nothing - which was the
+bridge session dying, not the board.
+
+### The recovery path, now used five times
+
+Including twice on genuinely dead images. **Linux ran continuously through all
+of it**: uptime 37,706 s at the first flash and 41,467 s at the last restore,
+with eight reflashes in between and no restart. Converter channel live on
+fresh values each time (6306 then 5904 on the last check), both controller-area
+network interfaces, three real-time clocks.

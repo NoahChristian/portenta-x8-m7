@@ -128,12 +128,57 @@
 };
 
 /*
+ * ======================================================================
+ * THE PERIPHERAL CLOCK MULTIPLEXER, WITHOUT WHICH THE LINK CANNOT START.
+ * ======================================================================
+ *
+ * This core runs from the internal oscillator with NO PHASE-LOCKED LOOP
+ * configured, which is the deliberate lowest-risk choice recorded above. The
+ * consequence was not obvious and cost a whole debugging session.
+ *
+ * The silicon's own device tree gives the serial peripheral interface TWO
+ * clock entries - a bus clock and a KERNEL clock - and the kernel clock
+ * defaults to the first loop's Q output:
+ *
+ *     clocks = <&rcc STM32_CLOCK(APB1, 15)>,
+ *              <&rcc STM32_SRC_PLL1_Q SPI123_SEL(0)>;
+ *
+ * With two entries the driver asks the clock controller to select that source
+ * during initialization. The controller checks the source against the loops
+ * that are actually running, finds none, and returns `-ENOTSUP`. The device
+ * then never becomes ready, and with no console there is nothing to read: the
+ * firmware runs perfectly, every other thread works, and the link is simply
+ * absent. It was found by reading the device's stored initialization result
+ * out of memory over serial wire debug - 134, which is `ENOTSUP` in this
+ * toolchain's numbering rather than the Linux one.
+ *
+ * THE CURE IS A SOURCE THAT EXISTS. The multiplexer field offers the loops,
+ * an external input, and `per_ck` - and `per_ck` can be fed from the internal
+ * oscillator, so it needs no loop and no crystal. That keeps the clock tree
+ * as simple as it was meant to be.
+ *
+ * The alternative was to enable the first loop, which is what every other
+ * board for this part does. It was not taken because this board's crystal is
+ * unverified and a loop would be one more unverified thing in the way of a
+ * link that had never once worked.
+ */
+&perck {
+	clocks = <&rcc STM32_SRC_HSI_KER CKPER_SEL(0)>;
+	status = "okay";
+};
+
+/*
  * This core owns the link to the application processor.
  *
  * Slave mode: the other chip is the master and initiates every transfer.
  * The pins come from the common file, where the reason each one was chosen
  * is recorded.
+ *
+ * The kernel clock is re-pointed at `per_ck`, selector value 4, for the
+ * reason above. The bus clock entry is unchanged.
  */
 &spi3 {
+	clocks = <&rcc STM32_CLOCK(APB1, 15)>,
+		 <&rcc STM32_SRC_CKPER SPI123_SEL(4)>;
 	status = "okay";
 };

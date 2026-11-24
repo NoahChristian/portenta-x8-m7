@@ -119,6 +119,14 @@ struct bus_timing {
 
 static struct bus_timing timing;
 
+/*
+ * Transfers the driver refused. Counted separately from anything the protocol
+ * layers see, because a refused transfer never reached the bus - treating it
+ * as a bus error would blame the far end for a configuration fault on this
+ * side, which is exactly the wrong place to look.
+ */
+static uint32_t bus_errors;
+
 /* Bucket by size, log2, so bucket n holds 2^n .. 2^(n+1)-1 bytes. */
 static int size_bucket(size_t len)
 {
@@ -180,13 +188,31 @@ static const struct device *bus_dev;
  * zero. Both are named here in a comment rather than in the expression so
  * that the configuration is not mistaken for an incomplete one.
  *
- * NO FREQUENCY IS REQUESTED. The application processor owns the clock, so
- * whatever it drives is what happens - this board's device tree says 10 MHz
- * for this image (docs/MEASURED.md, 2026-11-24), and a newer image could
- * double that without this file changing.
+ * A FREQUENCY MUST BE GIVEN EVEN THOUGH THIS SIDE DOES NOT DRIVE THE CLOCK.
+ * This was zero at first, with a comment explaining that the application
+ * processor owns the clock - which is true and still produced a link that
+ * could not work. `spi_stm32_configure` searches the prescaler table for the
+ * first divider whose output is at or below the requested frequency:
+ *
+ *     for (br = 0; br < ARRAY_SIZE(scaler); ++br) {
+ *             uint32_t clk = clock >> (br + shift);
+ *             if (clk <= config->frequency) { break; }
+ *     }
+ *     if (br >= ARRAY_SIZE(scaler)) { return -EINVAL; }
+ *
+ * Nothing is at or below zero, so the search runs off the end and EVERY
+ * transfer returns `-EINVAL` before touching the bus. The prescaler it
+ * computes is then ignored, because a peripheral takes its clock from the
+ * controller - but it has to be computable.
+ *
+ * So this is the rate the bus actually runs at, measured rather than assumed
+ * (docs/MEASURED.md, 2026-11-24). Any achievable value would do; a real one
+ * means the number does not mislead the next reader.
  */
+#define BUS_NOMINAL_HZ 10000000
+
 static const struct spi_config bus_cfg = {
-	.frequency = 0,
+	.frequency = BUS_NOMINAL_HZ,
 	.operation = SPI_OP_MODE_PERIPHERAL | SPI_WORD_SET(8) |
 		     SPI_TRANSFER_MSB,
 	.slave = 0,
@@ -323,6 +349,22 @@ static void bus_loop(void *a, void *b, void *c)
 		/* --- transfer 1: four bytes each way, blocks until clocked - */
 		rc = exchange(tx_hdr, rx_hdr, X8H7_HDR_BYTES);
 		if (rc < 0) {
+			bus_errors++;
+			/*
+			 * BACK OFF. A bare `continue` here spun this thread at
+			 * its own priority and starved everything below it:
+			 * with a misconfigured bus every transfer failed
+			 * instantly, and the acquisition thread went from 329
+			 * blocks in three seconds to ZERO. The link was broken
+			 * either way, and the busy loop hid that by taking the
+			 * rest of the firmware down with it.
+			 *
+			 * One millisecond is long enough to let a lower
+			 * priority thread run and short enough to be invisible
+			 * once the bus works - at which point this path is not
+			 * taken at all.
+			 */
+			k_msleep(1);
 			continue;
 		}
 		if ((size_t)rc < X8H7_HDR_BYTES) {
@@ -362,6 +404,9 @@ static void bus_loop(void *a, void *b, void *c)
 
 		rc = exchange(&tx_payload[X8H7_HDR_BYTES], rx_payload, len);
 		if (rc < 0) {
+			/* Same backoff as the header path, same reason. */
+			bus_errors++;
+			k_msleep(1);
 			continue;
 		}
 
