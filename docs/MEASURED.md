@@ -17,6 +17,70 @@ particular.
 
 ---
 
+## 2026-11-24 — the board enumerated, both transports work, and one field settles it
+
+The board appeared on universal serial bus (USB) as `2341:0061` after a long
+hunt, and the bring-up probe now works over **both** routes.
+
+```
+COM<n>   USB Serial Device    2341:0061  ser=<unit serial>
+adb devices:  <unit serial>   device  transport_id:1
+
+USB\VID_2341&PID_0061\<serial>          USB Composite Device
+USB\VID_2341&PID_0061&MI_00\...         USB Serial Device (COM<n>)
+USB\VID_2341&PID_0061&MI_02\...         ADB Interface
+```
+
+The gadget presents three interfaces: a composite parent, the serial function,
+and the debug-bridge interface. Both the serial port and the bridge appear
+together, because they are two functions of one gadget — so if one is missing
+the other will be too, and seeing neither says nothing about which is at fault.
+
+### The one field that tells you whether a host has enumerated the board
+
+This is the useful artifact from a long diagnosis, because almost everything
+else looks identical whether a host is attached or not:
+
+| Field | No host | Host attached |
+|---|---|---|
+| `/sys/class/udc/*/state` | `suspended` | **`configured`** |
+| `/sys/class/udc/*/current_speed` | `UNKNOWN` | **`high-speed`** |
+| `/sys/class/typec/port0/data_role` | `[device]` | `[device]` |
+| `/sys/class/typec/port0-partner` | present | present |
+| `/sys/kernel/config/usb_gadget/g1/UDC` | bound | bound |
+| `adbd` process | running | running |
+
+**Read `udc/*/state`. Nothing else discriminates.**
+
+### RETRACTED: the Type-C partner node is not evidence of a host
+
+An earlier reading in this session treated an empty `port0-partner` role
+attribute, and then the node's presence, as showing whether anything was
+attached. **Both readings were wrong.**
+
+The partner node exists whether or not a host has enumerated the board, and
+this driver leaves its `data_role` and `power_role` attributes empty either
+way. So the field moved while the conclusion drawn from it did not, which is
+the worst kind of indicator.
+
+Left here rather than deleted, because the reasoning that produced it — "the
+Type-C layer must know what is attached, so ask it" — is sound and will
+recur. The answer is that on this driver it does not report that usefully, and
+the device-controller state does.
+
+### Both probe transports proved against hardware
+
+```
+python tools/probe.py                      -> over the debug bridge, exit 0
+python tools/probe.py --host <address>     -> over secure shell, exit 0
+```
+
+Each produced a complete capture. Worth having both: the bridge is the
+vendor's documented route, and secure shell over Ethernet is what carried this
+project for the hours when USB would not appear at all.
+
+---
+
 ## 2026-11-24 — the board answered, and the i.MX Cortex-M4 question is settled
 
 Reached over secure shell on Ethernet, after setting the carrier's Ethernet
