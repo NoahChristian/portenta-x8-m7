@@ -368,6 +368,67 @@ watch -n2 'cat /sys/class/thermal/thermal_zone0/temp \
 
 A non-zero second value is throttling.
 
+### The platform runs containers, and that changes where our code should live
+
+```
+$ docker ps
+  x8-provisioning | hub.foundries.io/arduino/arduino-iot-cloud-provisioning | Up
+  x8-devel        | hub.foundries.io/arduino/arduino-ootb-python-devel      | Up
+  x8-webapp       | hub.foundries.io/arduino/arduino-ootb-webapp            | Up
+
+Docker version 20.10.14-ce
+m4-proxy.service  ExecStart=/usr/bin/m4_proxy        <- NATIVE, not a container
+```
+
+Three containers out of the box, including the web interface that answers on
+port 80. The coprocessor bridge daemon is a native binary, not containerized.
+
+The socket is root-only from the ordinary account, and `sudo` wants a
+password — so container inspection is not something a plain login can do.
+
+### The development container has the standard library the base image lacks
+
+This is the platform's answer to the trimmed base image, and it is worth
+knowing before anyone tries to add packages to the root filesystem — which
+cannot be done anyway, since `/usr` is mounted read-only and there is no
+package manager and no pip.
+
+| | base image | `x8-devel` container |
+|---|---|---|
+| Python | 3.10.4 | 3.9 |
+| `statistics` | **absent** | present |
+| pip | **absent** | 22.0.4 |
+| numpy | absent | absent, but installable |
+
+**So the idiom is: do not modify the base image, work in a container.**
+
+### What a container can and cannot see, which is a design constraint
+
+Checked from inside `x8-devel`:
+
+```
+/sys/bus/iio/devices/iio:device0      visible
+/sys/class/thermal/thermal_zone0      visible, read 64000
+/dev/x8h7_ui                          NOT VISIBLE
+```
+
+Sysfs comes through, so the bridged converter and the thermal zones are
+readable from a container with no special arrangement. **The byte pipe does
+not**, because character devices are not passed in by default.
+
+**Why this matters for this project.** The design has a Linux-side aggregator
+talking to the coprocessor over that byte pipe, and this platform's deployment
+model is a container. So the two have to be reconciled deliberately:
+
+- the device must be passed into the container explicitly, and
+- it is `crw------- root root`, so the container needs privilege or the device
+  needs a rule granting a group access.
+
+Neither is hard. Both are the kind of thing discovered at the worst moment if
+not written down now — a container that starts cleanly and then cannot open
+its only channel, reporting a permission error that reads like a missing
+device.
+
 ### Services and the flashing path
 
 ```
