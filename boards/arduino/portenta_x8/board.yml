@@ -1,0 +1,6 @@
+board:
+  name: arduino_portenta_x8
+  full_name: Arduino Portenta X8
+  vendor: arduino
+  socs:
+    - name: stm32h747xx

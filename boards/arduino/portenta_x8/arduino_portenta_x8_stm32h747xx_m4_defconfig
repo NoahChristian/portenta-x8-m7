@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+
+CONFIG_GPIO=y
+
+CONFIG_ARM_MPU=y
+CONFIG_HW_STACK_PROTECTION=y
+
+# NO CONSOLE BY DEFAULT, deliberately.
+#
+# The Portenta H7's equivalent turns on a serial console because its console
+# pins are known and brought out. On this board they are not: see the note on
+# usart1 in arduino_portenta_x8-common.dtsi. Enabling a console on
+# unverified pins produces an image that appears to hang, because it blocks
+# writing to a port nobody is reading.
+#
+# This core's channel to the outside world is the link to the application
+# processor. Turn these on locally, in an application's own configuration, if
+# and when a wire is confirmed.
+CONFIG_SERIAL=n
+CONFIG_CONSOLE=n
+CONFIG_UART_CONSOLE=n

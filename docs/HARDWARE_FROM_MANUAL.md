@@ -15,10 +15,27 @@ misread.
 | Application processor | NXP i.MX 8M Mini — 4 x Cortex-A53, plus a Cortex-M4 of its own |
 | Coprocessor | STMicroelectronics STM32H747AII6 — Cortex-M7 at 480 MHz, Cortex-M4 at 240 MHz |
 
-**The STM32 is the AI package, 112 pins — not the XI's 168.** Ports J and K do
-not exist on it at all. Any pin assignment for the converter must be checked
-against `stm32h747a(g-i)ix-pinctrl.dtsi` rather than against documentation for
-a carrier built around the larger package, where ports J and K are routine.
+**The STM32 is the AI package, 112 pins — not the XI's 168.**
+
+Counted from the two pin-control files rather than taken from a summary:
+
+| Package | GPIO ports present |
+|---|---|
+| AI — this board | A, B, C, D, E, F, G, H |
+| XI — the Portenta H7 | A, B, C, D, E, F, G, H, I, J, K |
+
+**Ports I, J and K are all absent here.** An earlier note on this page said
+"J and K", which was carried over from somebody else's analysis and was wrong
+about port I. Corrected 2026-11-23 by listing the pin node names in each file
+and comparing the sets.
+
+The practical consequence is that a pin assignment copied from documentation
+for the larger package names pins that do not exist, and the failure appears
+at bring-up rather than at compile time. In the Portenta H7's own Zephyr board
+files this costs `uart4` receive on PI9, `spi2` on PI0 and PI1, and the USB
+ULPI direction pin on PI11 — all unusable on this board.
+
+Check every pin against `stm32h747a(g-i)ix-pinctrl.dtsi`.
 
 Source: Arduino Portenta X8 datasheet ABX00049, sections 5.1 and 5.2; Zephyr
 pin-control device-tree include files.
@@ -42,6 +59,11 @@ Raw ceiling at 20 MHz is about 2.5 MB/s before per-exchange overhead. **That
 number is arithmetic, not a measurement**, and the figure that matters is how
 many master-initiated round trips per second actually occur — see the open
 question in `MEASURED.md`.
+
+All four STM32 pins exist on the AI package and are named in Zephyr's
+pin-control file for it, so the link needs no pin-control work of our own:
+`spi3_nss_pa15`, `spi3_sck_pc10`, `spi3_miso_pc11`, `spi3_mosi_pc12`. Checked
+2026-11-23 against `stm32h747a(g-i)ix-pinctrl.dtsi`.
 
 Source: `arduino/portentax8-stm32h7-fw` `doc/PROTOCOL.md` and `src/spi.c`;
 `arduino/meta-partner-arduino`

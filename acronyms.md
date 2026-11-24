@@ -94,6 +94,7 @@ customization point; the checker is not.
 | `SPI` | serial peripheral interface |
 | `SRAM` | static random-access memory |
 | `TCM` | tightly coupled memory |
+| `ULPI` | UTMI+ low pin interface — the universal serial bus transceiver interface |
 | `UART` | universal asynchronous receiver/transmitter |
 
 ## The inter-chip link
@@ -135,6 +136,7 @@ customization point; the checker is not.
 | `DFU` | device firmware upgrade |
 | `DT` | device tree |
 | `ELF` | executable and linkable format |
+| `FLASH` | not an abbreviation — the linker's name for the flash memory region, and it appears capitalized in captured build output. Listed so that a verbatim capture does not have to be edited to satisfy a checker |
 | `IIO` | industrial input/output — the Linux subsystem |
 | `JTAG` | joint test action group — the debug and boundary-scan interface |
 | `NVS` | non-volatile storage |

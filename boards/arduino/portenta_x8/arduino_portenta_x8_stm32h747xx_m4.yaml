@@ -1,0 +1,18 @@
+identifier: arduino_portenta_x8/stm32h747xx/m4
+name: Arduino Portenta X8 (M4)
+type: mcu
+arch: arm
+toolchain:
+  - zephyr
+  - gnuarmemb
+ram: 288
+flash: 1024
+supported:
+  - gpio
+  - spi
+testing:
+  ignore_tags:
+    - mpu
+    - nfc
+    - flash
+vendor: arduino

@@ -1,0 +1,78 @@
+/*
+ * Arduino Portenta X8 - Cortex-M7.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * STATUS: SKELETON. This target builds, but it has not been run and the
+ * clock tree is a deliberate lowest-risk guess rather than a known-good
+ * configuration. See the note on the oscillator below before using it for
+ * anything that cares about time.
+ *
+ * In the vendor arrangement this core runs the bridge firmware that presents
+ * this chip's peripherals to Linux. Replacing it is Stage 3 of this project,
+ * and doing so gives up those bridged devices on purpose - see README.md.
+ */
+
+/dts-v1/;
+#include <st/h7/stm32h747Xi_m7.dtsi>
+#include <st/h7/stm32h747a(g-i)ix-pinctrl.dtsi>
+#include "arduino_portenta_x8-common.dtsi"
+
+/ {
+	compatible = "arduino,portenta-x8";
+	model = "Arduino Portenta X8 (Cortex-M7)";
+
+	chosen {
+		zephyr,sram = &sram0;		/* AXI SRAM, D1 domain, 512K */
+		zephyr,flash = &flash0;		/* flash bank 1 at 0x08000000 */
+	};
+};
+
+/*
+ * ======================================================================
+ * THE OSCILLATOR IS UNVERIFIED, SO WE DO NOT USE IT.
+ * ======================================================================
+ *
+ * The Portenta H7 runs from a 25 MHz external crystal in bypass mode and
+ * multiplies up to 400 MHz. Whether THIS board fits the same part, at the
+ * same frequency, driven the same way, has NOT been confirmed from a
+ * schematic or measured on hardware.
+ *
+ * Guessing wrong there does not fail cleanly. A phase-locked loop configured
+ * against a crystal that is absent, or present at another frequency, gives
+ * you a core that either never starts or runs at an unannounced speed - and
+ * on this board there is no console to tell you which.
+ *
+ * So this starts on the INTERNAL oscillator, which needs no external part
+ * and cannot be wrong about the board. 64 MHz is slow for this core, and
+ * that is an accepted cost for a configuration that is certain to run.
+ *
+ * It is still fast enough for the job this core has at bring-up: the link to
+ * the application processor is a slave interface clocked by the other chip
+ * and served by direct memory access, so the core clock does not gate it.
+ *
+ * MOVING TO THE EXTERNAL CRYSTAL IS A MEASURED STEP, not a tidy-up. Confirm
+ * the part and its frequency, then change this and record the before and
+ * after in docs/MEASURED.md.
+ */
+&clk_hsi {
+	hsi-div = <1>;
+	status = "okay";
+};
+
+&rcc {
+	clocks = <&clk_hsi>;
+	clock-frequency = <DT_FREQ_M(64)>;
+	/* Bus prescalers are in the common file - both cores need them. */
+};
+
+/*
+ * This core owns the link to the application processor.
+ *
+ * Slave mode: the other chip is the master and initiates every transfer.
+ * The pins come from the common file, where the reason each one was chosen
+ * is recorded.
+ */
+&spi3 {
+	status = "okay";
+};

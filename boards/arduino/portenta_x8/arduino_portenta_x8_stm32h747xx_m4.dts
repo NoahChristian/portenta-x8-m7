@@ -1,0 +1,84 @@
+/*
+ * Arduino Portenta X8 - Cortex-M4.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/dts-v1/;
+#include <st/h7/stm32h747Xi_m4.dtsi>
+#include <st/h7/stm32h747a(g-i)ix-pinctrl.dtsi>
+#include "arduino_portenta_x8-common.dtsi"
+
+/ {
+	compatible = "arduino,portenta-x8";
+	model = "Arduino Portenta X8 (Cortex-M4)";
+
+	/*
+	 * ======================================================================
+	 * THE NODE THAT DECIDES WHETHER THIS IMAGE RUNS AT ALL.
+	 * ======================================================================
+	 *
+	 * The Cortex-M7 runs exactly ONE test before starting this core, and
+	 * there is no comment in the vendor source explaining it:
+	 *
+	 *   m4_app_valid = (((*(__IO uint32_t *) FLASH_BANK2_BASE)
+	 *                    & 0xFF000000) == 0x10000000);
+	 *
+	 * That is the whole check. No length, no checksum, no other magic.
+	 *
+	 * The first word of an Arm vector table is the initial stack pointer,
+	 * so the test says: THIS IMAGE'S STACK MUST LIVE IN 0x10xxxxxx. From
+	 * the silicon vendor's own device header:
+	 *
+	 *   D2_AXISRAM_BASE  0x10000000   up to 288KB, over AXI
+	 *   D2_AHBSRAM_BASE  0x30000000   the same 288KB, over the AXI->AHB
+	 *                                 bridge
+	 *
+	 * Two addresses, ONE physical memory.
+	 *
+	 * Zephyr's own device tree for this part declares that memory at its
+	 * AHB address, 0x30000000, as sram1/sram2/sram3. An image built that
+	 * way begins with 0x30xxxxxx, FAILS the top-byte test, and the
+	 * Cortex-M7 SILENTLY NEVER STARTS IT - no error, no log, no output,
+	 * nothing to debug against. The board simply sits there.
+	 *
+	 * So we declare the same memory at its AXI address and choose that
+	 * instead. Nothing is moved, relocated or wasted: it is the identical
+	 * 288 KB, reached over a different bus.
+	 *
+	 * DO NOT "SIMPLIFY" THIS BY POINTING zephyr,sram AT &sram1. It builds,
+	 * it links, it flashes, and it does not run.
+	 */
+	sram_d2_axi: memory@10000000 {
+		compatible = "zephyr,memory-region", "mmio-sram";
+		reg = <0x10000000 DT_SIZE_K(288)>;
+		zephyr,memory-region = "SRAM_D2_AXI";
+	};
+
+	chosen {
+		zephyr,sram = &sram_d2_axi;
+		zephyr,flash = &flash1;
+
+		/*
+		 * No console. The serial node in the common file is disabled
+		 * because its pins are unverified on this board, and this
+		 * core's real channel to the outside world is the link to the
+		 * application processor, not a wire.
+		 */
+	};
+};
+
+/*
+ * UNVERIFIED. The Cortex-M7 owns the clock tree and sets it up before
+ * releasing this core, so this number is a DECLARATION of what we expect to
+ * be running at, not a request. If it is wrong, everything still runs but
+ * every delay and timeout is wrong by the same ratio - which is a nasty class
+ * of bug precisely because nothing fails outright.
+ *
+ * 240 MHz is this part's maximum for this core and what the vendor firmware
+ * is believed to configure. CONFIRM IT against the running board before
+ * trusting any timing, and record the result in docs/MEASURED.md.
+ */
+&rcc {
+	clock-frequency = <DT_FREQ_M(240)>;
+};

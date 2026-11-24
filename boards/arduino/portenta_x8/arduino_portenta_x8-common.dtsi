@@ -1,0 +1,163 @@
+/*
+ * Arduino Portenta X8 - what both cores share.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * THIS IS NOT THE PORTENTA H7's BOARD FILE WITH A NEW NAME, and trying to
+ * make it one is the trap. The H7 and the X8 carry the same STM32H747 die,
+ * but on the X8 that part is an input/output expander sitting beside an
+ * application processor, and almost everything the H7's board file describes
+ * is either absent from this package or belongs to the other chip:
+ *
+ *   gone, wrong package   the three status light-emitting diodes (port K),
+ *                         the universal serial bus high-speed transceiver
+ *                         reset (port J), serial peripheral interface 2
+ *                         (port I)
+ *   gone, not fitted      the external synchronous dynamic memory, the
+ *                         quad serial peripheral interface flash
+ *   not ours              Ethernet, the radio on the secure digital
+ *                         interface, universal serial bus - all of these
+ *                         belong to the application processor on this board
+ *
+ * So this file is short on purpose. Anything added here must be something
+ * seen on THIS board, not inherited because the H7 had it.
+ *
+ * PACKAGE: 112-pin AI, which has general-purpose input/output ports A
+ * through H ONLY. Ports I, J and K do not exist. Checked by listing the pin
+ * node names in each package's pin-control file and comparing the sets; see
+ * docs/HARDWARE_FROM_MANUAL.md.
+ */
+
+#include <mem.h>
+
+/ {
+	aliases {
+		/*
+		 * Deliberately empty. The H7 defines led0..led2 and sdhc0 here;
+		 * none of that hardware is on this board.
+		 */
+	};
+};
+
+/*
+ * ======================================================================
+ * CORE SUPPLY - THE MOST DANGEROUS LINE IN THIS FILE. UNVERIFIED.
+ * ======================================================================
+ *
+ * Zephyr's own binding for this node warns, in capitals of its own:
+ *
+ *   "If this property's value does not match the target board's hardware
+ *    configuration, the product will deadlock during boot which prevents
+ *    debugging or re-programming."
+ *
+ * So this is not a tidy-up item. A wrong value here costs the part until it
+ * is booted from system memory instead of flash and the bad image erased.
+ *
+ * WHY "ldo" AND NOT THE SIBLING BOARD'S VALUE. The Portenta H7 declares
+ * "smps-ldo" with a 1V8 switched-mode output, and it is entirely plausible
+ * that this board is wired the same way - same vendor, same part, same
+ * module form factor. It has NOT been confirmed from a schematic or measured
+ * here, and copying it on resemblance is exactly the bet the warning above
+ * is about.
+ *
+ * "ldo" is the conservative choice: it is the part's own reset behavior,
+ * the internal regulator generates the core supply from the main rail, and
+ * the switched-mode regulator is simply left unused. On a board actually
+ * built for the switched-mode arrangement this is less efficient and still
+ * runs. The failure modes that deadlock are the ones that expect a supply
+ * from outside the chip, and none of those is selected here.
+ *
+ * RECOVERY, IF THIS IS WRONG ANYWAY. Better than on most boards: the
+ * application processor can drive this part's boot-mode pin and its debug
+ * lines directly, so system-memory boot and re-flashing are reachable from
+ * Linux with no probe and no cable.
+ *
+ * SETTLE THIS BEFORE THE FIRST CORTEX-M7 FLASH. It is listed in
+ * docs/MEASURED.md as an open question. The Cortex-M4 does not configure the
+ * supply - the Cortex-M7 has already done so before releasing it - so this
+ * is only a declaration on that core.
+ */
+&pwr {
+	power-supply = "ldo";
+};
+
+/*
+ * BUS PRESCALERS. Required by the clock-controller binding, so they must be
+ * present on BOTH cores or the device tree will not compile - which is how
+ * this block came to be here rather than in each core's own file.
+ *
+ * On the Cortex-M4 these are a DECLARATION, not a request: the Cortex-M7 owns
+ * the clock tree and has already configured it before this core is released.
+ * They describe the arrangement we expect to be running inside.
+ *
+ * Values follow the Portenta H7's, which is the nearest documented board
+ * using this part. UNVERIFIED on this board.
+ */
+&rcc {
+	d1cpre = <1>;
+	hpre = <2>;
+	d1ppre = <2>;
+	d2ppre1 = <2>;
+	d2ppre2 = <2>;
+	d3ppre = <2>;
+};
+
+/*
+ * THE LINK TO THE APPLICATION PROCESSOR.
+ *
+ * Serial peripheral interface 3, in SLAVE mode. The application processor is
+ * the master and initiates every transfer; this part answers and raises an
+ * interrupt line when it wants one.
+ *
+ * All four pins are confirmed present on the AI package and match what the
+ * vendor's own firmware uses, so no pin-control work of our own is needed:
+ *
+ *   PA15  negative slave select
+ *   PC10  serial clock
+ *   PC11  master in, slave out
+ *   PC12  master out, slave in
+ *
+ * NOTE PC10 IS SPOKEN FOR. Universal asynchronous receiver/transmitter 4 and
+ * universal synchronous/asynchronous receiver/transmitter 3 can also be
+ * routed to PC10 on this package. They must not be, on this board.
+ *
+ * Left disabled here and enabled by whichever core owns the link. In the
+ * vendor arrangement that is the Cortex-M7.
+ */
+&spi3 {
+	pinctrl-0 = <&spi3_nss_pa15 &spi3_sck_pc10
+		     &spi3_miso_pc11 &spi3_mosi_pc12>;
+	pinctrl-names = "default";
+	status = "disabled";
+};
+
+/*
+ * A SERIAL CONSOLE, AND AN HONEST WARNING ABOUT IT.
+ *
+ * PA9 and PA10 exist on this package, so this node is valid and will build.
+ * Whether those pins reach anything you can attach a cable to ON THIS BOARD
+ * is UNVERIFIED - it depends on the carrier, and it has not been checked
+ * against a schematic or seen on hardware.
+ *
+ * It is therefore left DISABLED and is NOT chosen as the console. Enable it
+ * only after confirming the pins come out somewhere, and record that in
+ * docs/MEASURED.md when you do.
+ *
+ * Do not be tempted to copy the H7's console pins instead: its "UART0" is
+ * universal asynchronous receiver/transmitter 4 on PA0 and PI9, and PI9 does
+ * not exist on this package.
+ */
+&usart1 {
+	pinctrl-0 = <&usart1_tx_pa9 &usart1_rx_pa10>;
+	pinctrl-names = "default";
+	current-speed = <115200>;
+	status = "disabled";
+};
+
+/*
+ * The hardware semaphore block, used for Cortex-M7 to Cortex-M4 messaging.
+ * Both cores need it, and it is on-die rather than a board feature.
+ */
+&mailbox {
+	status = "okay";
+};
