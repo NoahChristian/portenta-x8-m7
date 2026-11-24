@@ -525,3 +525,79 @@ while doing nothing:
 - Emitting the hunks in the order they were declared rather than by line.
   A unified diff must list them ascending; a hunk at 450 before one at 215
   makes `patch` search forward and miss the second anchor entirely.
+
+
+## The whole u-boot patch series, surveyed once instead of one build at a time
+
+`do_patch` reports only the FIRST patch that fails, because the task stops
+there. With 26 patches in the series, fixing one and rebuilding to discover
+the next costs a full dependency resolution per patch.
+`kernel/survey_uboot_patches.py` applies the series in `SRC_URI` order to a
+throwaway `git clone` of the fetched tree and reports every result at once.
+
+Two details make it trustworthy:
+
+- **The order comes from `SRC_URI`**, read out of the layer's own include
+  file, not from the file names. They agree here; the names are not the
+  contract.
+- **The patches are really applied, not dry-run.** They are cumulative -
+  0025 edits lines 0001 introduces - so a dry run would test every later
+  patch against an unpatched tree and fail for reasons that do not exist.
+  That is why it needs a copy and must not touch the tree BitBake owns.
+
+Result against u-boot-fio imx-2023.04, after the two local fixes below:
+
+```
+0 FAILED, 2 applied with fuzz, 24 clean
+  0025-Enables-boot-from-both-emmc-and-sdcard   fuzz  hunk 2 (fuzz 2)
+  0052-Modify-env-in-ram-only-if-carrier_custom fuzz  hunk 1 (fuzz 1)
+```
+
+The two `fuzz` results apply and are a warning rather than a problem: the
+patches and the tree have drifted, and the next upstream bump may turn either
+into a failure.
+
+## Patch 0025 needed a ported hunk, not a regenerated one
+
+`kernel/fix_uboot_0025.py`. The patch replaces a compile-time constant with a
+run-time call so one image boots from eMMC or SD card:
+
+```
+     err = spl_load_image_fat(spl_image, bootdev, mmc_get_blk_desc(mmc),
+ -                            CONFIG_SYS_MMCSD_FS_BOOT_PARTITION,
+ +                            spl_boot_device(),
+                              filename);
+```
+
+u-boot 2023.04 refactored that code for the same purpose, so the line the
+patch wants to REMOVE no longer exists - a local `partition` variable is
+passed instead. The hunk is stale in its removal line, not just its context,
+which is why fuzz cannot find it.
+
+**Upstream's own mechanism was not adopted.** Setting
+`CONFIG_SYS_MMCSD_FS_BOOT_PARTITION=-1` makes SPL scan for the first bootable
+MBR partition and arguably supersedes the patch. That is a different boot
+behavior from the one the rest of this board support was written against, and
+it is a bootloader change on a board with a single OSTree deployment and
+therefore no rollback slot - recovery is a full eMMC restore. The vendor's
+semantics were kept because they can be reasoned about from what already
+works.
+
+**The anchor matters more than the line number.** The argument appears at two
+call sites:
+
+```
+329  err = spl_load_image_fat(spl_image, bootdev, mmc_get_blk_desc(mmc),
+330                           partition,
+344  err = spl_load_image_ext(spl_image, bootdev, mmc_get_blk_desc(mmc),
+345                           partition,
+```
+
+The vendor changed only the FAT path. A uniqueness check caught the ambiguity
+instead of silently taking the first match, and the fix anchors on the CALL
+line, which is unique. Anchoring on the argument alone would have been a coin
+toss between the intended boot path and a different one.
+
+Both u-boot fixes are local patches to a fetched layer: **`repo sync` reverts
+them**, both are idempotent, and each keeps a timestamped backup. Verify with
+the survey before spending a build.

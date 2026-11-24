@@ -184,3 +184,14 @@ customization point; the checker is not.
 | `TCP` | transmission control protocol |
 | `UDP` | user datagram protocol |
 | `USB` | universal serial bus |
+
+## Boot and storage
+
+Terms that appear in the bootloader and image work.
+
+| Term | Expansion |
+|---|---|
+| `FAT` | file allocation table — the filesystem of the boot partition |
+| `MBR` | master boot record — the partition table SPL scans for a bootable entry |
+| `SD` | secure digital — the removable card this board can also boot from |
+| `SPL` | secondary program loader — u-boot's first stage, which loads the rest |

@@ -113,6 +113,12 @@ NOT_ACRONYMS = {
     # 'NEW FILE' is git's own phrase for a created path, written in caps for
     # emphasis.  'NEW' was already listed; 'FILE' was not, so the pair fired.
     'FILE', 'FILES', 'HUNK', 'HUNKS',
+    # emphasis while explaining which of two identical lines a patch anchors
+    # on: "anchor on the CALL line, not on the argument".
+    'CALL', 'CALLS', 'LINE', 'LINES',
+    # emphasis on what a diff does to a line: "the line the patch wants to
+    # REMOVE no longer exists".
+    'REMOVE', 'REMOVES', 'KEEP', 'KEEPS',
     # file names written bare in prose - "the README", not an abbreviation.
     # ARCHITECTURE and MEMORY are longer than the candidate pattern allows and
     # never reach here, which is why only this one needs naming.
