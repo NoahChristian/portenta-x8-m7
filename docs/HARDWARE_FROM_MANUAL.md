@@ -178,18 +178,69 @@ STM32H747 silicon** — only the package differs. A board definition derived
 from the Portenta H7's, with the 112-pin AI package pin control and this
 board's flash layout, is the work.
 
-Two things make the Cortex-M4 side easier than it sounds, and both are claims
-to verify on hardware rather than trust from here:
+**The vendor's Cortex-M4 flashing service consumes an ELF file**, which is
+exactly what a Zephyr build produces. The delivery path already accepts the
+artifact type.
 
-- **The vendor's Cortex-M4 flashing service consumes an ELF file**, which is
-  exactly what a Zephyr build produces. The delivery path already accepts the
-  artifact type.
-- **The Cortex-M7's launch check tests the first word of flash bank 2** for an
-  initial stack pointer in the `0x10000000` range, which is D2 static random
-  access memory on this part. A Zephyr Cortex-M4 image that places its stack
-  there satisfies the check without anything being added for it.
+### The Cortex-M4 launch check, and why a stock Zephyr image fails it
 
-Source: Zephyr board documentation; the Arduino package index, read locally.
+The Cortex-M7 decides whether to start the Cortex-M4 with one test, and there
+is no comment in the vendor source explaining it:
+
+```c
+int m4_app_valid = (((*(__IO uint32_t *) FLASH_BANK2_BASE) & 0xFF000000) == 0x10000000);
+```
+
+That is the only validity check on the Cortex-M4 image. No length, no checksum,
+no other magic value.
+
+The first word of an Arm vector table is the initial stack pointer, so the test
+says: *this image's stack must live somewhere in `0x10xxxxxx`*. From the
+manufacturer's own device header:
+
+```c
+#define D2_AXISRAM_BASE   (0x10000000UL) /* up to 288KB, accessible over AXI */
+#define FLASH_BANK2_BASE  (0x08100000UL)
+```
+
+So `0x10000000` is the **AXI alias of the D2 domain static random access
+memory (SRAM)**.
+
+**The trap:** Zephyr's STM32H747 Cortex-M4 device tree places `sram1` at
+`0x30000000`, which is the **AHB alias of that same physical memory**. Same
+RAM, different address. A stock Zephyr Cortex-M4 image therefore begins with
+`0x30xxxxxx`, fails the top-byte test, and **the Cortex-M7 silently never
+starts it** — no error, no log, nothing to debug against.
+
+**The cure is one device-tree node** in this board's definition: declare the
+memory at its AXI alias and choose it, rather than inheriting the AHB one.
+
+```dts
+/ {
+	soc {
+		sram_d2_axi: memory@10000000 {
+			compatible = "mmio-sram";
+			reg = <0x10000000 DT_SIZE_K(288)>;
+		};
+	};
+
+	chosen {
+		zephyr,sram = &sram_d2_axi;
+	};
+};
+```
+
+This is not a workaround for a vendor bug. The check is a cheap test for *was
+this image linked the way our toolchain links one*, and matching it costs
+nothing because the memory is identical either way.
+
+**Not yet verified on hardware.** The addresses and the check are read from
+the manufacturer's header and the vendor's source. That a Zephyr image built
+this way actually boots is a claim for `MEASURED.md`.
+
+Source: Zephyr board documentation and device-tree sources; the Arduino package
+index, read locally; `arduino/portentax8-stm32h7-fw` `src/m4_util.c`;
+STMicroelectronics `stm32h747xx.h`.
 
 ## Licensing of the firmware being forked
 

@@ -70,7 +70,9 @@ customization point; the checker is not.
 
 | Term | Expansion |
 |---|---|
+| `AHB` | advanced high-performance bus |
 | `AP` | application processor — here, the i.MX 8M Mini side |
+| `AXI` | advanced extensible interface |
 | `CAN` | controller area network |
 | `CS` | chip select |
 | `DMA` | direct memory access |
@@ -90,6 +92,7 @@ customization point; the checker is not.
 | `SDIO` | secure digital input/output |
 | `SoC` | system on chip |
 | `SPI` | serial peripheral interface |
+| `SRAM` | static random-access memory |
 | `TCM` | tightly coupled memory |
 | `UART` | universal asynchronous receiver/transmitter |
 
