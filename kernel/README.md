@@ -197,3 +197,99 @@ Not done:
   release.
 - **The one-line debug patch** to the pinned driver revision.
 - **Any compiling at all.** The first build is hours and tens of gigabytes.
+
+## The master side is patched in ways that explain a lot
+
+Found while locating the debug gate, and it reframes the coprocessor work.
+`meta-partner-arduino` carries `0001-spi-test.patch` against
+`drivers/spi/spi-imx.c` - the controller's own driver - for this machine.
+
+**Direct memory access is switched off on the controller.**
+
+```c
+static bool spi_imx_can_dma(struct spi_controller *controller,
+                            struct spi_device *spi,
+                            struct spi_transfer *transfer)
+{
+        return false;
+}
+```
+
+The real function is renamed `__spi_imx_can_dma` and left unreachable. So
+every transfer on this link is programmed input/output: the application
+processor feeds the transmit queue a word at a time from its own processor.
+
+**That settles a question `docs/MEASURED.md` left open.** The measured cost was
+about 1.79 microseconds per byte, where eight bits at 10 MHz is 0.8, and the
+two candidate explanations were a slower clock than the device tree claims or
+10 MHz with gaps between bytes. It is the gaps, they belong to the controller,
+and they are neither a slow clock nor anything the coprocessor does.
+
+Worth noting they tried to make the engine work first: the same patch adds
+temporary engine buffers and byte-swapping for 8- and 16-bit words before
+giving up and disabling it.
+
+**And chip-select is native, with the framework's handler stubbed out.**
+
+```c
+/* override set_cs from spi-bitbang.c for native CS.
+ * spi-bitbang.c tries to toggle CS itself when CS GPIO is not valid,
+ * introducing unneeded delay and CPU usage with two ndelay() calls */
+static void spi_imx_dummy_set_cs(struct spi_device *spi, bool enable)
+{
+}
+```
+
+with `mode_bits = SPI_CPOL | SPI_CPHA | SPI_CS_HIGH | SPI_NO_CS`.
+
+Chip-select is therefore driven by the controller peripheral itself and no
+software toggles it. **The coprocessor firmware in this repository takes
+slave-select rising edges as its phase boundaries**, so the peripheral's
+native behavior - not the framework's - is what defines those boundaries.
+That wants checking against the reference manual before the next flash,
+because the current design assumes one edge per phase.
+
+## The real-time kernel question has a different answer than expected
+
+`meta-partner-arduino` appends to these kernels:
+
+```
+linux-lmp-fslc-imx_%.bbappend         the plain i.MX kernel
+linux-lmp-fslc-imx-xeno4_%.bbappend   Xenomai 4
+linux-lmp-dev-mfgtool_%.bbappend
+```
+
+**There is no append for `linux-lmp-fslc-imx-rt`**, which does exist in
+meta-lmp. So selecting the preemption-based real-time kernel builds without
+this board's patches - and the plain kernel's patch list is not decoration:
+the device tree fragment, a voltage and frequency scaling patch, a peripheral
+express fix, modem support, and the serial interface patch above.
+
+Arduino's supported real-time path on this board is **Xenomai 4**, a co-kernel
+rather than a preemption model - different guarantees, different programming
+interface. Its append carries fewer board patches than the plain kernel: the
+Xenomai fragment, the board configuration, and one regulator patch. Notably
+**not** the serial interface patch, which means the link would behave
+differently under it.
+
+So "build the real-time kernel" turns out to be a choice between two things
+that are not interchangeable, and which one is wanted is recorded here rather
+than guessed at.
+
+## State of the build
+
+Configured and ready apart from one privileged step:
+
+- `MACHINE = portenta-x8`, `DISTRO = lmp-base`, confirmed by setup-environment.
+- All three extra layers registered in `bblayers.conf`.
+- `ACCEPT_FSL_EULA = "1"`, accepted by the hardware owner on 2026-11-24 with
+  the version and the use-not-redistribution clause on the record.
+- `EXTRA_OEMAKE:append:pn-x8h7 = " CFLAGS_MODULE=-DDEBUG"` - the packet dump,
+  enabled through a build flag so their source needs no patch.
+- 22 build threads.
+
+Blocked on: the package install, which needs a password. Twelve of nineteen
+host tools are missing, including the compilers.
+
+The kernel is deliberately left at the machine default until the question
+above is settled.
