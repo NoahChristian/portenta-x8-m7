@@ -168,6 +168,31 @@ Not done:
 
   Worth knowing even though the existing boot loader on the module is not being
   replaced: a full image build produces these whether or not they are deployed.
+
+  **Which license, exactly:** `kernel/NXP-EULA-v49-September-2023.txt`, copied
+  out of the layer revision this build actually uses, md5
+  `2827219e81f28aba7c6a569f7c437fa7`.
+
+  The version matters and was nearly recorded wrong. A separate clone of
+  meta-freescale's kirkstone branch tip carries **v39 August 2022**, which is
+  what this file first said. The revision the manifest brings down carries
+  **v49 September 2023**. The governing text is the one in the tree being
+  built, not the one at a branch tip - the same trap as anything that exists
+  in two copies.
+
+  **Use is granted; redistribution is not, by default.** From section 2:
+
+  > 2.1. If you are not expressly granted the distribution license in Section
+  > 2.3 in the Software Content Register, then you are only granted the rights
+  > in Section 2.2 and not in 2.3.
+
+  > You may not distribute or sublicense the Licensed Software to others under
+  > the license granted in this Section 2.2.
+
+  Building and running the image on hardware in hand is within that. Passing
+  the built image to anybody else is a separate grant - which matters for a
+  repository meant to be a template other people clone.
+
 - **The real-time kernel selection**, and whether it is `linux-lmp-rt` on this
   release.
 - **The one-line debug patch** to the pinned driver revision.

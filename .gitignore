@@ -53,3 +53,8 @@ __pycache__/
 *.pyc
 .vscode/
 .DS_Store
+
+# Firmware and boot-partition backups, pulled before replacing the Linux image.
+# Binary, so they are stored as-is rather than regenerated.
+!backup/*.bin
+!backup/*.img.gz
