@@ -301,13 +301,65 @@ uint32_t x8h7_bus_timing_hz(void)
 	return (uint32_t)sys_clock_hw_cycles_per_sec();
 }
 
-static void set_request(bool wanted)
+/*
+ * ===========================================================================
+ * THE REQUEST LINE IS EDGE-TRIGGERED. PULSE IT, DO NOT HOLD IT.
+ * ===========================================================================
+ *
+ * This had two bugs stacked on each other, and the first one hid the second.
+ *
+ * WRONG TRIGGER. The host's device tree says `interrupts = <9 8>`, and flag 8
+ * is `IRQ_TYPE_LEVEL_LOW`, so this code held the line asserted while bytes
+ * were queued. The device tree is not what the kernel ends up using: the
+ * driver asks for the interrupt with `IRQF_TRIGGER_FALLING`, which overrides
+ * the tree. The running system says so plainly:
+ *
+ *     $ grep x8h7 /proc/interrupts
+ *     78:  11454  0  0  0  gpio-mxc  9  Edge  x8h7
+ *                                       ^^^^
+ *
+ * `Edge`. Holding the line low therefore produces exactly ONE interrupt ever
+ * - the first assertion - and every request after it is silent, because there
+ * is no new falling edge to see.
+ *
+ * The earlier comment here had the reasoning backwards: it warned that
+ * pulsing "lets a request land while the host is not looking", which is the
+ * hazard for a LEVEL line. For an edge line the hazard is the opposite, and
+ * holding is the broken choice.
+ *
+ * WRONG POLARITY TOO. The pin is declared `GPIO_ACTIVE_LOW`, so Zephyr's
+ * logical 1 means asserted and drives the pin low. The old code asserted by
+ * writing 0, which released it instead. The two bugs together meant the line
+ * went high at boot and never moved again - and because the host also starts
+ * an exchange whenever something is queued, nothing obviously broke, which is
+ * how this survived three flashes.
+ *
+ * 11454 interrupts under the vendor's firmware is the measure of how much this
+ * line does. It is not decoration.
+ */
+
+static void request_release(void)
 {
 #if HAVE_REQ_LINE
-	/* Active low, and HELD rather than pulsed - see the top of this file. */
-	gpio_pin_set_dt(&req_line, wanted ? 0 : 1);
-#else
-	ARG_UNUSED(wanted);
+	/* Logical 0 on an active-low pin: released, driven high. */
+	gpio_pin_set_dt(&req_line, 0);
+#endif
+}
+
+static void request_assert(void)
+{
+#if HAVE_REQ_LINE
+	/*
+	 * A falling edge, built deliberately: make sure the line is high, let
+	 * it settle, then drive it low. Asserting a line that is already
+	 * asserted creates no edge at all, which is the bug above.
+	 *
+	 * One microsecond is far longer than this pin needs and far shorter
+	 * than anything that cares. It is spent once per exchange request.
+	 */
+	gpio_pin_set_dt(&req_line, 0);
+	k_busy_wait(1);
+	gpio_pin_set_dt(&req_line, 1);
 #endif
 }
 
@@ -344,7 +396,14 @@ static void bus_loop(void *a, void *b, void *c)
 		/* The header the builder already wrote, sent on its own. */
 		memcpy(tx_hdr, tx_payload, X8H7_HDR_BYTES);
 
-		set_request(our_payload > 0u || x8h7_bus_pending() != 0);
+		/*
+		 * Ask for an exchange only when there is something to send. A
+		 * falling edge with nothing queued would wake the host to
+		 * collect an empty superframe.
+		 */
+		if (our_payload > 0u || x8h7_bus_pending() != 0) {
+			request_assert();
+		}
 
 		/* --- transfer 1: four bytes each way, blocks until clocked - */
 		rc = exchange(tx_hdr, rx_hdr, X8H7_HDR_BYTES);
@@ -389,7 +448,7 @@ static void bus_loop(void *a, void *b, void *c)
 		}
 		if (len == 0u) {
 			/* Both sides had nothing. The exchange is complete. */
-			set_request(false);
+			request_release();
 			continue;
 		}
 
@@ -415,7 +474,7 @@ static void bus_loop(void *a, void *b, void *c)
 		 * not before. Withdrawing it earlier - at the header, say -
 		 * would release the line while the payload was still queued.
 		 */
-		set_request(false);
+		request_release();
 
 		/* Parse only what actually arrived, never the buffer's
 		 * length: a short transfer leaves the tail holding the
@@ -441,6 +500,9 @@ int x8h7_bus_start(void)
 	}
 	/* Starts released: there is nothing to send yet, and a line asserted
 	 * at boot asks for an exchange this firmware cannot yet fill. */
+	/* Starts released - high on an active-low pin - so the first real
+	 * request produces a genuine falling edge rather than relying on
+	 * whatever level the pin happened to come up at. */
 	if (gpio_pin_configure_dt(&req_line, GPIO_OUTPUT_INACTIVE) < 0) {
 		return -1;
 	}

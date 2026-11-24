@@ -73,16 +73,19 @@
 		 * entries reference it - and nothing else here claims it. The
 		 * bus itself uses PA15, PC10, PC11 and PC12.
 		 *
-		 * ACTIVE LOW AND LEVEL-TRIGGERED, which is the far end's
-		 * requirement rather than a choice made here. The host's own
-		 * device tree says `interrupts = <9 8>` under GPIO1, and flag
-		 * 8 is IRQ_TYPE_LEVEL_LOW.
+		 * ACTIVE LOW AND EDGE-TRIGGERED, and the second half of that
+		 * took a correction. The host's device tree says
+		 * `interrupts = <9 8>`, which is IRQ_TYPE_LEVEL_LOW - and the
+		 * kernel does not use it. The driver requests the interrupt
+		 * with IRQF_TRIGGER_FALLING, which overrides the tree, and the
+		 * running system is the authority:
 		 *
-		 * So the driver HOLDS this line while bytes are queued and
-		 * releases it once they are gone. Pulsing it instead - what an
-		 * edge-triggered line would want - lets a request land while
-		 * the host is not looking and then be gone, leaving data here
-		 * and a host that was never told about it.
+		 *   78:  11454  0  0  0  gpio-mxc  9  Edge  x8h7
+		 *
+		 * So the driver PULSES this line - releases, then drives low -
+		 * to make a falling edge per request. Holding it, which an
+		 * earlier version of this file did on the strength of the
+		 * device tree, produces exactly one interrupt ever.
 		 *
 		 * WHY IT IS LOAD-BEARING. An earlier version of this file said
 		 * the host polls about 2400 times a second unprompted, so the

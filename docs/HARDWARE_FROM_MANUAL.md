@@ -140,7 +140,7 @@ Source: `arduino/portentax8-stm32h7-fw` `doc/PROTOCOL.md` and `src/spi.c`;
 | `GPIO1_IO15` | STM32 SWCLK |
 | `GPIO1_IO10` | STM32 NRST |
 | `GPIO1_IO11` | STM32 BOOT0, pulled down, not driven by the stock OpenOCD configuration |
-| `GPIO1_IO9` | STM32 interrupt to the host — level-triggered, active low, confirmed on this board |
+| `GPIO1_IO9` | STM32 interrupt to the host — **edge-triggered (falling)**, from `/proc/interrupts`; the device tree says level and is overridden |
 | `GPIO1_IO14` | flow control, role not explained in the vendor source |
 
 **Linux reflashes the STM32 by bit-banging serial wire debug (SWD) over these

@@ -885,6 +885,13 @@ interrupts:        00000009 00000008
 
 Pin **9** on GPIO1, and flag **8**, which is `IRQ_TYPE_LEVEL_LOW`.
 
+> **Superseded 2026-11-24, later the same day.** The kernel overrides that
+> flag: the driver asks for `IRQF_TRIGGER_FALLING` and `/proc/interrupts`
+> reports the interrupt as `Edge`. The line must be **pulsed**, not held. See
+> "two protocol variants exist" at the end of this file. Everything below
+> about active-low and about the line being load-bearing still holds; only
+> level-versus-edge was wrong.
+
 **This settles a contradiction in favor of the file that was right.**
 `HARDWARE_FROM_MANUAL.md` recorded the line as active low. The vendor's own
 README says the coprocessor requests a transfer "by setting IRQ to 1", which
@@ -1465,3 +1472,127 @@ of it**: uptime 37,706 s at the first flash and 41,467 s at the last restore,
 with eight reflashes in between and no restart. Converter channel live on
 fresh values each time (6306 then 5904 on the last check), both controller-area
 network interfaces, three real-time clocks.
+
+---
+
+## 2026-11-24 — two protocol variants exist, and the request line is edge-triggered
+
+Prompted by a question worth more than the answer: does this link work the way
+the newer Arduino boards do, where the bus is a data stream and an interrupt
+asks for a transaction - and which side actually moves the data? Reading the
+master's code to answer it turned up a second protocol variant and a real
+defect in this project's firmware.
+
+### There are two different x8h7 protocols, and this board runs the older one
+
+The driver on `portentax8-x8h7` main does **one** transfer per exchange, of a
+constant size:
+
+```c
+t.len    = len;                       /* caller passes FIXED_PACKET_LEN */
+spi_message_init(&m);
+spi_message_add_tail(&t, &m);
+ret = spi_sync(spi, &m);
+```
+
+One `spi_message`, one `spi_transfer`, no `cs_change`, no header-then-payload
+split. The received header is read out of the buffer *after* the transfer, so
+it cannot affect a length already clocked.
+
+The protocol document describes the opposite, and says so deliberately:
+
+> this superframe is sent in two dinstinct SPI transfers: the header and the
+> effective payload
+
+> The only other available solution would have been to use a fixed packet
+> length: this was discarded by us.
+
+**So the document rejects the design the current driver uses.** They are two
+generations of the same protocol, and a reader who takes the document as a
+description of whatever driver they have in front of them will be wrong about
+the most basic question.
+
+**This board runs the two-transfer variant**, which is settled twice over:
+
+- `spi-fixed-length` is absent from the live device tree, so nothing selects a
+  constant length.
+- The sweep in this file already measured it. Every write produced **two**
+  transfers - one in the 4-7 byte bucket, one in the bucket matching the
+  payload - and the second bucket moved with payload size. A fixed-length
+  protocol would have put every transfer in one bucket.
+
+So the two-transfer model this firmware implements is the right one for this
+image. Which also means it will be the wrong one on a newer image, and the
+only honest way to tell is to look at the transfer-size histogram.
+
+### The document also confirms the re-arming window is real
+
+> which should have configured their dmas BEFORE the 2nd CS falling edge
+
+That is the vendor stating the constraint outright: the coprocessor must have
+direct memory access armed for the payload before chip-select falls the second
+time. Chip-select is therefore released between the two transfers, and the
+window to re-arm is one inter-transfer gap.
+
+It also settles the question the previous entry left open. `CTSIZE = 1` out of
+`TSIZE = 4` is a coprocessor that armed late and caught three of four bytes.
+The vendor requires direct memory access precisely so that cannot happen, and
+Zephyr's serial peripheral interface driver refuses direct memory access in
+peripheral mode. **That is not a bug to find; it is the shape of the problem.**
+
+### Defect 6 — the request line was held when it must be pulsed, and inverted
+
+Two bugs on one line, and the first hid the second.
+
+This firmware held the line asserted while bytes were queued, on the strength
+of the host device tree:
+
+```
+interrupts = <9 8>        flag 8 = IRQ_TYPE_LEVEL_LOW
+```
+
+**The kernel does not use that.** The driver requests the interrupt with
+`IRQF_TRIGGER_FALLING`, which overrides the device tree, and the running
+system says so:
+
+```
+$ grep x8h7 /proc/interrupts
+78:      11454          0          0          0  gpio-mxc   9  Edge      x8h7
+```
+
+`Edge`. Holding the line low produces exactly **one** interrupt - the first
+assertion - and every request after it is silent, because there is no new
+falling edge.
+
+And the polarity was backwards too. The pin is declared `GPIO_ACTIVE_LOW`, so
+Zephyr's logical 1 asserts and drives the pin low; the code asserted by
+writing 0, which released it. Together the two bugs meant the line went high
+at boot and never moved again. Nothing looked obviously broken because the
+host also starts an exchange whenever something is queued - which is how this
+survived three flashes without being noticed.
+
+Fixed by pulsing: release, settle a microsecond, drive low. The earlier
+comment in that file had the reasoning exactly inverted - it warned that
+pulsing "lets a request land while the host is not looking", which is the
+hazard for a level line and the opposite of what an edge line needs.
+
+**11454 interrupts under the vendor's firmware** is the measure of how much
+work that line does.
+
+### The general lesson, and it is this project's recurring one
+
+**A device tree is a request; `/proc/interrupts` is what happened.** The
+earlier entry in this file called the level-low reading "confirmed on this
+board" because it came from the board's own device tree rather than from a
+datasheet. That was the right instinct applied to the wrong artifact: the tree
+is still a description of intent, and a driver is free to override it. The
+authority for a configured trigger is the configured interrupt.
+
+Same shape as the clock, two entries above: the tree said 20 MHz, the hardware
+could not produce it, and only reading the running system settled it.
+
+### What this does not fix
+
+The link still does not carry a frame, for the reason in the previous entry.
+The request line matters for latency and for the idle case; the current
+failure is in the exchange itself.
