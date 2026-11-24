@@ -154,6 +154,8 @@ about how much it has been trusted.
 | `shared/acq_synth.c` | a synthetic source, so the seam runs before a converter exists |
 | `shared/linkframe.{h,c}` | the frame library — one implementation, three targets |
 | `tools/linkframe.py` | host mirror of it, checked against the C byte for byte |
+| `tools/acq.py` | host block reader, checked against the firmware's own blocks |
+| `tools/test_acq.py` | proves the block reader; no hardware needed |
 | `tools/test_linkframe.py` | proves the frame library; no hardware needed |
 | `tests/linkframe/` | runs the C selftest on a simulated Cortex-M |
 | `tools/bringup.sh` | runs on the board, read-only, prints the Stage 1 facts |

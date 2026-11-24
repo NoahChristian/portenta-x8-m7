@@ -75,6 +75,64 @@ static void dump_vectors(void)
 	printk("VECTORS-END\n");
 }
 
+/*
+ * Emit encoded acquisition blocks the same way, and for the same reason: the
+ * host has its own decoder, and two decoders of one layout drift silently.
+ * Small blocks on purpose, so the hexadecimal stays readable - the geometry
+ * and the flag placement are what a second implementation gets wrong, not the
+ * sample count.
+ */
+static void dump_block_vectors(void)
+{
+	static uint8_t wire[2048];
+	static struct acq_block b;
+	struct acq_limits limits = { .min_interval_us = 1u,
+				     .max_interval_us = 1000000u };
+	int32_t v[4];
+	size_t n = 0;
+	size_t i;
+
+	printk("BLOCKS-BEGIN\n");
+
+	/* Three sets, four channels, one of them reconstructed. Values chosen
+	 * to catch a byte-order or sign mistake: a negative, a large
+	 * positive, and the extremes. */
+	acq_begin(&b, 0x0102030405060708u, 4u);
+	v[0] = 1;          v[1] = -1;          v[2] = 65536;    v[3] = -65536;
+	acq_push(&b, v, ACQ_F_GOOD);
+	v[0] = 2147483647; v[1] = -2147483647; v[2] = 0;        v[3] = 255;
+	acq_push(&b, v, ACQ_F_FILLED);
+	v[0] = -2;         v[1] = 2;           v[2] = -1000000; v[3] = 1000000;
+	acq_push(&b, v, ACQ_F_CLIPPED | ACQ_F_SUSPECT);
+	acq_close(&b, 0x0102030405060708u + 750u, &limits, NULL);
+
+	if (acq_encode(&b, wire, sizeof(wire), &n) == ACQ_OK) {
+		printk("BLOCK %u %u %u |", (unsigned)b.sets, (unsigned)b.channels,
+		       (unsigned)b.interval_us);
+		for (i = 0; i < n; i++) {
+			printk(" %02x", wire[i]);
+		}
+		printk("\n");
+	}
+
+	/* A single set, one channel: the smallest legal block, which is where
+	 * an off-by-one in the flag offset shows up. */
+	acq_begin(&b, 0u, 1u);
+	v[0] = -559038737;   /* 0xDEADBEEF as a signed value */
+	acq_push(&b, v, ACQ_F_GOOD);
+	acq_close(&b, 250u, &limits, NULL);
+	if (acq_encode(&b, wire, sizeof(wire), &n) == ACQ_OK) {
+		printk("BLOCK %u %u %u |", (unsigned)b.sets, (unsigned)b.channels,
+		       (unsigned)b.interval_us);
+		for (i = 0; i < n; i++) {
+			printk(" %02x", wire[i]);
+		}
+		printk("\n");
+	}
+
+	printk("BLOCKS-END\n");
+}
+
 int main(void)
 {
 	int frame_fails = linkf_selftest();
@@ -84,6 +142,7 @@ int main(void)
 	int fails = frame_fails + verb_fails + whoami_fails + acq_fails;
 
 	dump_vectors();
+	dump_block_vectors();
 
 	printk("linkframe selftest\n");
 	printk("  max frame    %u bytes\n", (unsigned)LINKF_MAX_FRAME);
