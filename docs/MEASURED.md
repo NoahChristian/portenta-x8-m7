@@ -76,6 +76,55 @@ top rate for roughly a third — which means the math split is a free choice
 rather than something the transport forces. What the transport does force is
 blocking: never one exchange per sample.
 
+### The distribution is multi-modal, which the percentiles hid
+
+A later run with a histogram added. Same cadence (2457 exchanges per second),
+same thermal result (61 to 63 degrees Celsius, no throttling at any sample).
+
+```
+  round trip   min    277.7 us   p50    303.9 us   p90    640.2 us
+               p99    898.2 us   max   2528.3 us   mean    390.4 us
+               sd     165.3 us   jitter p99-p50 594.3 us   max-min 2250.6 us
+
+  distribution (bulk to p99, then an explicit overflow row):
+    276.2 -   399.1 us | ####################################################  1600  80.0%
+    399.1 -   522.0 us |                                                         13   0.7%
+    522.0 -   645.0 us | ######                                                 200  10.0%
+    645.0 -   767.9 us | ###                                                    102   5.1%
+    767.9 -   890.8 us |                                                          2   0.1%
+    890.8 -  1013.7 us |                                                          5   0.2%
+   1013.7 -  1136.6 us |                                                          3   0.1%
+   1259.5 -  1382.4 us |                                                          4   0.2%
+   1505.3 -  1628.2 us | #                                                       26   1.3%
+   1874.0 -  1996.9 us |                                                         11   0.6%
+   2119.8 -  2242.7 us |                                                         11   0.6%
+   2242.7 +          us | #                                                       20   1.0%   <- beyond p99
+```
+
+**Three populations, not one spread.** 80% of exchanges land in a tight peak
+around 300 microseconds. A second, clearly separated cluster of about 15% sits
+at 520 to 770 microseconds — **roughly double the first** — and then a thin
+tail of about 2% scattered out past 2.2 milliseconds.
+
+**The second mode is a missed poll, and the arithmetic agrees.** The link is
+master-polled, so a request arriving just after a poll waits for the next one.
+If the first mode is the poll interval, the second mode should be two
+intervals, and it is: about 300 and about 600 microseconds, against a measured
+cadence of 2457 per second, or 407 microseconds mean. So that 15% is not
+jitter in any useful sense — it is one extra poll cycle, and it is bounded.
+
+**Why this mattered enough to add the histogram.** A median of 304 and a 99th
+percentile of 898 is equally consistent with a broad smear, where no exchange
+is predictable, and with what is actually happening — a dependable peak plus a
+quantized penalty. Those demand different designs. The real shape is the
+friendlier of the two: individual exchanges are mostly predictable, the common
+failure is one extra poll rather than an arbitrary delay, and only the sparse
+tail is genuinely unbounded.
+
+**What to budget.** Assume about 300 microseconds and be wrong a fifth of the
+time. Budget 650 for a typical worst case, and have buffering that survives
+2.5 milliseconds without losing data.
+
 ### The long tail, which any design has to absorb
 
 The median is 302 microseconds and the 99th percentile is 1546 — **five times

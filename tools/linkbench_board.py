@@ -83,14 +83,66 @@ def percentiles(values):
         idx = min(n - 1, max(0, int(round(p * (n - 1)))))
         return s[idx]
 
+    mean = float(sum(s)) / n
+    # Standard deviation the long way. The 'statistics' module is not on this
+    # image, and two lines here beats depending on something absent.
+    var = sum((float(x) - mean) ** 2 for x in s) / n
+
     return {
         "min": s[0] / 1000.0,
         "p50": at(0.50) / 1000.0,
         "p90": at(0.90) / 1000.0,
         "p99": at(0.99) / 1000.0,
         "max": s[-1] / 1000.0,
-        "mean": (float(sum(s)) / n) / 1000.0,
+        "mean": mean / 1000.0,
+        "sd": (var ** 0.5) / 1000.0,
     }
+
+
+def histogram(values, buckets=16, width=52):
+    """A distribution, because percentiles hide the shape that matters here.
+
+    WHY THIS EARNS ITS PLACE. The median and the 99th percentile differ by a
+    factor of five on this link. Those two numbers are consistent with two
+    completely different situations: a broad smear, where every exchange is
+    unpredictable, or a tight peak with rare excursions, where almost every
+    exchange is dependable and a few are terrible. Those call for different
+    designs, and percentiles alone cannot tell them apart.
+
+    Bucketed from the minimum to the 99th percentile so the bulk of the
+    distribution is visible rather than compressed into one column by a
+    single outlier; everything beyond goes into an explicit overflow row,
+    which is where the interesting failures live.
+    """
+    s = sorted(values)
+    n = len(s)
+    lo = s[0]
+    hi = s[min(n - 1, int(round(0.99 * (n - 1))))]
+    if hi <= lo:
+        return ["(all samples identical: %.1f us)" % (lo / 1000.0)]
+
+    step = (hi - lo) / float(buckets)
+    counts = [0] * buckets
+    over = 0
+    for v in s:
+        if v > hi:
+            over += 1
+            continue
+        idx = int((v - lo) / step)
+        counts[min(idx, buckets - 1)] += 1
+
+    peak = max(max(counts), over) or 1
+    lines = []
+    for i, c in enumerate(counts):
+        edge_lo = (lo + i * step) / 1000.0
+        edge_hi = (lo + (i + 1) * step) / 1000.0
+        bar = "#" * int(round(width * c / float(peak)))
+        lines.append("  %7.1f - %7.1f us | %-*s %5d  %4.1f%%"
+                     % (edge_lo, edge_hi, width, bar, c, 100.0 * c / n))
+    bar = "#" * int(round(width * over / float(peak)))
+    lines.append("  %7.1f +          us | %-*s %5d  %4.1f%%   <- beyond p99"
+                 % (hi / 1000.0, width, bar, over, 100.0 * over / n))
+    return lines
 
 
 def main():
@@ -138,8 +190,14 @@ def main():
           % (p["min"], p["p50"], p["p90"]))
     print("               p99 %8.1f us   max %8.1f us   mean %8.1f us"
           % (p["p99"], p["max"], p["mean"]))
+    print("               sd  %8.1f us   jitter p99-p50 %.1f us   max-min %.1f us"
+          % (p["sd"], p["p99"] - p["p50"], p["max"] - p["min"]))
     print("  CADENCE      %.0f round trips per second sustained"
           % (SAMPLES / wall))
+    print("")
+    print("  distribution (bulk to p99, then an explicit overflow row):")
+    for line in histogram(samples):
+        print(line)
 
     # ---- all channels in sequence -------------------------------------
     # Whether cost is per-exchange or per-byte shows up here: eight channels
