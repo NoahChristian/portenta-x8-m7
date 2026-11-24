@@ -44,15 +44,10 @@ openocd -f "$CFG" \
 	-c "reset run" \
 	-c "sleep 8000" \
 	-c halt \
-	-c "echo === SPI3 CR1 CR2 CFG1 CFG2 IER SR ===" \
 	-c "mdw 0x40003c00 6" \
-	-c "echo === timing counts ===" \
 	-c "mdw $A_TIMING 8" \
-	-c "echo === bus stats ===" \
 	-c "mdw $A_BUSSTATS 6" \
-	-c "echo === acq blocks ===" \
 	-c "mdw $A_ACQ 1" \
-	-c "echo === bus errors ===" \
 	-c "mdw $A_ERRORS 1" \
 	-c resume -c exit >> "$OUT" 2>&1 &
 OCD=$!

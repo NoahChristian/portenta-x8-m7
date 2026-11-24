@@ -1748,3 +1748,111 @@ on:
 - Whether an armed transfer survives a chip-select release at all - still
   unmeasured, and now only a curiosity rather than a design input.
 - The wire-timing verb, which has never had a completed exchange to measure.
+
+---
+
+## 2026-11-24 — the slave-select edge transport runs, and the arming window is met
+
+First flash of the edge-driven transport, batched with the edge-triggered
+request line and the phase state machine. **The design works.** The link still
+does not carry data, and the remaining fault is in one specific place rather
+than anywhere.
+
+### The arming window is met. That was the whole question.
+
+Nine seconds of the link being driven hard, read from the coprocessor's own
+counters while it ran:
+
+```
+exchanges      35
+resyncs        35
+short_header    0      <- the one that matters
+short_payload  35
+overruns        1
+arm_failures    0
+acq blocks    649      (~8 s at 12 ms, so nothing starved)
+```
+
+**`short_header` is zero across thirty-five exchanges.** Every header phase
+delivered all four of its bytes. The previous transport could not manage one:
+it armed through the serial peripheral interface API and the hardware reported
+`TSIZE 4, CTSIZE 1` - three bytes caught, armed too late, waiting forever.
+Arming from the slave-select interrupt in register writes closes that window.
+
+**`arm_failures` is zero**, so every direct memory access reload and start
+succeeded on the interrupt path.
+
+And the peripheral is configured as intended, read back from its registers:
+
+```
+CR1  0x00000201   enabled, transfer started
+CR2  0x00000004   armed for a 4-byte header phase
+CFG1 0x0007C007   8-bit, both DMA requests enabled
+CFG2 0x00000000   slave, mode 0, full duplex, most significant bit first
+```
+
+### The request line works too
+
+The host's interrupt count moved 11460 -> 11461 when the coprocessor asked for
+an exchange. Edge-triggered and correctly polarised, after being held and
+inverted in the previous version.
+
+### What is still wrong, and it is narrow
+
+All thirty-five exchanges had a **short payload phase**. The controller's own
+code says what that means: a header whose checksum it rejects makes it skip
+the payload phase and send another header instead, which is exactly what a
+short payload phase looks like from this side.
+
+So the controller is not accepting the header this side sends.
+
+**The header is built correctly.** Read out of the transmit buffer in memory:
+
+```
+0x24000800: 56a903fc        bytes fc 03 a9 56
+```
+
+1020 little-endian, then 1020 XOR 0x5555 - precisely what the protocol wants.
+So the bytes are right and the problem is getting them onto the wire.
+
+### The hypothesis, labeled as one
+
+`arm_phase()` starts the transmit engine and then enables the peripheral. A
+peripheral's engine cannot write the transmit register until the peripheral is
+enabled, because the request comes from the peripheral - so the first byte is
+not in the shift register at the moment the peripheral is enabled. If the
+controller's chip-select falls immediately after, the first clocked byte is
+whatever was already there and this side's bytes arrive shifted by one.
+
+A one-byte shift would have the controller read `03 a9 56` plus a stray byte -
+size 0xA903, checksum almost certainly wrong - and reject it. That matches all
+thirty-five observations, and it matches `short_header` being zero: this side
+receives its four bytes correctly, while the controller receives garbage.
+
+**It is not proven.** The underrun flag was clear, which argues against the
+transmit path being starved, and that disagreement is not resolved. The next
+step is to fill the transmit register before the peripheral is enabled rather
+than after, and the reason to believe it is an argument rather than a
+measurement.
+
+### Check at next flash
+
+- Prime the transmit path before enabling the peripheral in `arm_phase()`.
+- Nothing else. One change, one flash, and the counters above already
+  distinguish the outcomes: `short_payload` should collapse toward zero and
+  `superframes` in the bus stats should start moving.
+
+### Two process notes worth more than the code
+
+**A self-matching guard, for the third time in this project.** A cleanup line
+`pkill -f "x8relay|linkprobe|openocd"` matched the command line of the shell
+running it and killed the session before it could launch anything - so a
+probe appeared to run and silently produced nothing, twice. The same shape as
+the credential check that contained the literal it searched for and the
+writing gate that flagged itself. Bracket the pattern, or do not grep for a
+string your own process is carrying.
+
+**The debugger's `echo` takes one argument.** Several arguments abort the whole
+command chain, so every dump after it is silently missing. That cost one
+confusing empty result, and it is the second time a special character in that
+command has done it.

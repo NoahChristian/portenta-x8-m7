@@ -62,7 +62,7 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | Acquisition seam | done — four invariants, each proved |
 | Host client and block reader | done — both checked against firmware output |
 | M4 firmware | builds — layers wired |
-| M7 firmware | slave-select edge transport, phase machine proved under emulation; **not yet run on hardware** |
+| M7 firmware | edge transport runs on hardware — 35 exchanges, arming window met; header not yet accepted by the host |
 | Inter-core channel | done — upstream pattern, crossing checked by `tools/ipccheck.py` |
 | Superframe protocol | done — clean-room, bounds-checked, proved |
 | Framing library | done — C and host mirror, both proved, gate wired |

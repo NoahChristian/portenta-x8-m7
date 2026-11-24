@@ -87,6 +87,7 @@ customization point; the checker is not.
 | `FPU` | floating-point unit |
 | `GPIO` | general-purpose input/output |
 | `IRQ` | interrupt request — the line a device raises to ask for attention |
+| `XOR` | exclusive or — the bitwise operation this protocol's only check field uses |
 | `CONREG` | control register — the ECSPI control register, which holds the clock dividers |
 | `HSEM` | hardware semaphore |
 | `ISR` | interrupt service routine |
