@@ -3,10 +3,11 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * THE EXIT MESSAGE IS THE CONTRACT. A harness greps for "RESULT pass", so a
- * run that crashes, hangs or is cut off cannot be mistaken for a pass - the
- * line simply is not there. Printing "ok" at the top and the verdict at the
- * bottom would let a truncated log look like a success.
+ * THE EXIT MESSAGE IS THE CONTRACT. A harness greps for "RESULT pass", and a
+ * run that crashes, hangs or is cut off never prints that line, so the grep
+ * finds nothing and the harness reports failure. Printing "ok" at the top
+ * instead would mean a log truncated after the first line satisfies the grep,
+ * and whoever reads the report files a pass for a run that never finished.
  */
 
 #include <zephyr/kernel.h>
@@ -210,8 +211,9 @@ int main(void)
 		       ? whoami_app_selftest_failed_case : "(not recorded)");
 	}
 
-	/* One verdict line covering all three. A harness greps for it, so a
-	 * run that dies partway cannot be mistaken for a pass. */
+	/* One verdict line covering all three, printed last. A run that dies
+	 * before here prints no verdict, so the harness's grep finds nothing
+	 * and reports failure. */
 	printk("RESULT %s\n", fails == 0 ? "pass" : "fail");
 	return 0;
 }

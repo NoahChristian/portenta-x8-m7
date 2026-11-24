@@ -48,10 +48,11 @@ BUILD_ASSERT((SRAM_BASE & 0xFF000000UL) == 0x10000000UL,
 int main(void)
 {
 	/*
-	 * No printing. There is no console on this board yet - the pins are
-	 * unverified - so anything written here would go nowhere, and a build
-	 * that blocks on an unread port is indistinguishable from one that
-	 * crashed.
+	 * No printing. This board's console pins have never been confirmed to
+	 * reach a connector, so anything written here goes to a pin that goes
+	 * nowhere - and whoever adds a print to find out why something is not
+	 * working sees nothing, concludes the code never ran, and goes looking
+	 * in the flash write and the launch check instead.
 	 *
 	 * Staying alive is the whole behavior. Whether this core is running
 	 * at all is answered over the link to the application processor, which

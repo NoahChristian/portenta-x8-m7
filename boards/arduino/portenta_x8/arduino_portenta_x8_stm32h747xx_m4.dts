@@ -60,6 +60,22 @@
 		zephyr,flash = &flash1;
 
 		/*
+		 * The channel to the other core. sram4 is the D3-domain memory,
+		 * reachable from both cores, and the hardware semaphore block is
+		 * the doorbell. Both sides must name the SAME region, which is
+		 * why this appears identically in the Cortex-M7 device tree.
+		 *
+		 * THIS PAIRS WITH A ZEPHYR CORTEX-M7, NOT THE VENDOR'S. The
+		 * vendor's bridge firmware runs its own asymmetric-multiprocessing
+		 * setup with its own shared-memory addresses and endpoint names,
+		 * so an image built against these settings will not find it.
+		 * docs/PROTOCOL.md records what that costs and the decision it
+		 * forces.
+		 */
+		zephyr,ipc_shm = &sram4;
+		zephyr,ipc = &mailbox;
+
+		/*
 		 * No console. The serial node in the common file is disabled
 		 * because its pins are unverified on this board, and this
 		 * core's real channel to the outside world is the link to the

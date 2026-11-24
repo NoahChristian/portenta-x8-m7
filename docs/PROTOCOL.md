@@ -59,9 +59,11 @@ short form is rejected as malformed, not accepted as equivalent. Two encodings
 for one length means the check field protects a field that two senders
 disagree about.
 
-**A length that cannot be legal is refused, never clamped.** Clamping would
-send a different message than the caller asked for, which is worse than
-failing.
+**A length that cannot be legal is refused, never clamped.** A clamped frame
+goes out with a length field matching its shortened payload and a correct
+check field, so the receiver accepts a well-formed frame carrying truncated
+data while the sender's own call returned success. Neither end has anything
+to notice.
 
 Guards: both caps are checked on encode *and* on decode. The short-form guard
 is a real check, not a comment — a previous implementation of this idea on

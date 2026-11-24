@@ -119,8 +119,9 @@ void whoami_app_init(const struct whoami_app_cfg *cfg)
 
 	/*
 	 * No capabilities are attested yet. "none" is a valid and common
-	 * value, and is honest - claiming an attestation that nothing verifies
-	 * would be worse than claiming nothing.
+	 * value. Naming an attestation that nothing on this board verifies
+	 * would let a host decide it may trust this device's measurements on
+	 * the strength of a string we typed.
 	 */
 	s_info.attest = "none";
 
@@ -208,7 +209,8 @@ uint8_t whoami_app_verb(void *ctx, const uint8_t *args, uint16_t args_len,
 	/*
 	 * No argument means "the major you speak". One byte names a requested
 	 * major. More than one byte is a caller using a protocol we do not
-	 * have, and guessing which byte it meant would be worse than refusing.
+	 * have; picking one of its bytes would answer a question it did not
+	 * ask, and it would believe the answer.
 	 */
 	if (args_len == 1u && args != NULL) {
 		requested = (int)args[0];

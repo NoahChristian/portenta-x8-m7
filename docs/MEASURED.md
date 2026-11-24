@@ -686,8 +686,10 @@ names what has to be connected or run, and the number that settles it.
 
 - *Needs:* the carrier pinout.
 - *Settles:* whether `usart1` on PA9/PA10 comes out anywhere. It is declared
-  but **disabled**, and no console is configured, because an image blocking on
-  a port nobody reads is indistinguishable from one that crashed.
+  but **disabled**, and no console is configured — otherwise whoever adds a
+  print to find out why something is not working sees nothing, concludes that
+  code never ran, and goes looking in the flash write and the launch check
+  while the code was executing the whole time.
 - *Note:* the sibling board's console pins cannot be copied — its "UART0" uses
   PI9, and port I does not exist on this package.
 

@@ -87,6 +87,14 @@ TEXT_EXT = (".c", ".h", ".py", ".md", ".conf", ".txt", ".dts", ".dtsi",
 # local style rule would break the byte-comparison that keeps the copy honest,
 # and the upstream author's prose is not ours to rewrite.
 SKIP_FILES = (
+    # ITSELF. The file defining the refused constructions necessarily contains
+    # every one of them - in the lists, in the docstring and in the selftest
+    # cases. Without this it reports eighteen findings against itself, which
+    # is the second self-matching gate written in one session: a guard against
+    # literal passwords in another file here flagged its own search string the
+    # same way. The shape recurs, so it is worth naming: a checker that reads
+    # source is source.
+    "tools/aphorismcheck.py",
     "shared/whoami_core.c",
     "shared/whoami_core.h",
     "shared/whoami.py",

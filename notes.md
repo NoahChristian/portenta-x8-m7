@@ -40,10 +40,14 @@ wearing prose instead of a gate.
 If what remains does not say what a person would wrongly conclude, the
 sentence is decoration.
 
-A comparison is not a consequence. **"worse than"**, **"indistinguishable
-from"**, **"is the failure this prevents"** and **"cannot be mistaken for"**
-all assert a ranking and stop. Compare one of the same session's comments that
-passes:
+A comparison is not a consequence. These all assert a ranking and stop:
+
+- `worse than`
+- `indistinguishable from`
+- `is the failure this prevents`
+- `cannot be mistaken for`
+
+Compare one of the same session's comments that passes:
 
 > an unregistered token is worse than none, because a host will match on it
 > and be confidently wrong

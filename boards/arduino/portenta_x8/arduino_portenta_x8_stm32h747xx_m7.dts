@@ -25,6 +25,13 @@
 	chosen {
 		zephyr,sram = &sram0;		/* AXI SRAM, D1 domain, 512K */
 		zephyr,flash = &flash0;		/* flash bank 1 at 0x08000000 */
+
+		/* The same region and doorbell the Cortex-M4 names. Both sides
+		 * must agree, so these two lines are duplicated rather than
+		 * shared - a common file would hide a disagreement that
+		 * produces no build error and no working link. */
+		zephyr,ipc_shm = &sram4;
+		zephyr,ipc = &mailbox;
 	};
 };
 

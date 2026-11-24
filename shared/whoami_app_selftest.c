@@ -176,8 +176,9 @@ int whoami_app_selftest(void)
 	      "an unsupported major is answered, not errored - the preamble IS the answer");
 	CHECK(out_len > 0u && memchr(out, 'a', out_len) != NULL, "and it is non-empty");
 
-	/* MUST REFUSE: two argument bytes is a protocol we do not have, and
-	 * guessing which one was meant would be worse than refusing. */
+	/* MUST REFUSE: two argument bytes is a protocol we do not have.
+	 * Picking one of them would answer a question the caller did not ask,
+	 * and the caller would believe the answer. */
 	{
 		uint8_t two[2] = { 1u, 2u };
 
