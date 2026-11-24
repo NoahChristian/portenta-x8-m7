@@ -88,6 +88,8 @@ customization point; the checker is not.
 | `GPIO` | general-purpose input/output |
 | `IRQ` | interrupt request — the line a device raises to ask for attention |
 | `XOR` | exclusive or — the bitwise operation this protocol's only check field uses |
+| `GB` | gigabyte |
+| `WSL` | Windows Subsystem for Linux — the Linux environment the image is built in |
 | `CONREG` | control register — the ECSPI control register, which holds the clock dividers |
 | `HSEM` | hardware semaphore |
 | `ISR` | interrupt service routine |
