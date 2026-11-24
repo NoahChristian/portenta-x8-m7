@@ -1,0 +1,55 @@
+# Kept byte-identical across every branch, deliberately. Ignore rules are
+# tracked, therefore per-branch, which is how a file ignored on one branch gets
+# committed from another. If you add a rule here, add it on every branch.
+#
+# `git add -A` is the wrong command in this repository - stage named paths. An
+# untracked tree surviving a checkout is how unrelated work lands in a commit.
+
+build/
+
+# Firmware images, BY EXTENSION AS WELL AS BY DIRECTORY. `build/` is one
+# --build-path argument away from not applying, and an image carries every
+# compiled-in secret verbatim in plaintext. A .map additionally leaks the
+# builder's home directory on every line.
+*.bin
+*.elf
+*.hex
+*.map
+*.uf2
+
+# Signed images land beside the build output and are one careless `git add`
+# away from entering history as a megabyte of binary.
+signed-*.bin
+*.signed.bin
+
+# Signing keys. The private half never enters the repository. Ignored by name
+# AND by extension, because a backup under another name is the same secret.
+# The PUBLIC half is committed on purpose, as a header, so that checksig
+# verifies against the key the firmware actually carries.
+*_private_key.pem
+*.pem
+
+# Secrets. The pre-commit hook refuses these by name as well; this is advice,
+# the hook is the gate.
+arduino_secrets.h
+secrets.h
+api_token.h
+
+# Bench captures land here before they are curated into docs/.
+captures/
+*.raw.txt
+
+# NOT ignored, and that is the point: generated headers and generated
+# documents are committed, because a --check gate can only compare against a
+# committed copy. A generated file that is ignored makes its checker useless.
+
+# Editor and agent settings. `.claude/settings.json` IS tracked - it is this
+# repository's own permission rules and belongs with it - while the .local.
+# one is personal overrides and is the file that collects machine-specific
+# paths and anything a session was told once.
+.claude/settings.local.json
+
+__pycache__/
+*.pyc
+.vscode/
+.DS_Store

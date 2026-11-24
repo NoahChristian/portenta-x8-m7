@@ -1,0 +1,136 @@
+# Portenta X8 — a compute-on-every-core acquisition platform
+
+## The problem this exists to solve
+
+The Portenta X8 carries two processors and four programmable cores, and ships
+in a configuration that uses one of them for application code.
+
+An NXP i.MX 8M Mini runs Linux on four Cortex-A53 cores and has a Cortex-M4 of
+its own. An STMicroelectronics STM32H747 sits beside it with a 480 MHz
+Cortex-M7 and a 240 MHz Cortex-M4. In the stock arrangement the M7 runs
+Arduino's bridge firmware, whose job is to present the STM32's peripherals to
+Linux as kernel devices; user sketches go on the slower M4; and the i.MX's own
+M4 is not wired up at all.
+
+So the fastest microcontroller unit (MCU) core on the board forwards messages,
+and the application runs on the slowest.
+
+This repository builds the inverse split:
+
+| Core | Stock role | Role here |
+|---|---|---|
+| 4 x Cortex-A53, Linux | everything | aggregate, store, report, own both MCU flashes |
+| Cortex-M7, 480 MHz | peripheral bridge | acquisition and signal processing |
+| Cortex-M4, 240 MHz | user sketch | hard real time |
+| i.MX Cortex-M4 | unused | unresolved — see `docs/MEASURED.md` |
+
+**Only what is worth sending crosses the link.** Versions are held together by
+a `whoami` handshake, and because Linux owns the flash of both STM32 cores over
+serial wire debug (SWD), a version mismatch is repaired rather than merely
+refused.
+
+## What this is, and what it is not
+
+**It is a template taken to proof of concept.** The transport, identity,
+dispatch and coordinated-reflash layers are the product. Later projects clone
+this and drop a tenant into the acquisition seam.
+
+The demonstration tenant is a high-resolution streaming acquisition platform: a
+24-bit simultaneous-sampling converter on the M7, streaming continuously, with
+the reduction boundary placed where measurement says it belongs rather than
+where it was guessed.
+
+**It is not a finished instrument.**
+Nothing here controls what it measures. The line is between
+*measuring* and *acting on what is measured*, and this repository stays on the
+measuring side of it.
+
+## Status
+
+Nothing in this table may be taken on faith; each row is claimed only once
+`docs/MEASURED.md` carries the capture that proves it.
+
+| | |
+|---|---|
+| Repository scaffolding and gates | in progress |
+| Board identity captured | not yet |
+| i.MX M4 availability settled | not yet |
+| Link latency and throughput measured | not yet |
+| Stock firmware self-reflash proved | not yet |
+| Framing and verb table | not yet |
+| `whoami` negotiation | not yet |
+| Converter board built up | not yet — one of three boards is populated and in use elsewhere |
+| M7 fork, additive | not yet |
+| Coordinated update demonstrated | not yet |
+
+## How the pieces fit
+
+The inter-chip link already exists and is worth using rather than replacing.
+The i.MX is the serial peripheral interface (SPI) master, the STM32 is the
+slave, and Linux kernel modules demultiplex a small framed protocol into
+ordinary Linux devices. One of those modules exposes a generic byte pipe at
+`/dev/x8h7_ui`, which is what lets this project carry an application protocol
+with no kernel module, no device-tree change and no operating-system image
+rebuild.
+
+The application protocol rides inside that byte pipe. The pipe gives no message
+boundaries of its own, so frames self-delimit:
+
+```
+A5 5A | type | len | payload (len bytes) | CRC16
+         len = 0xFF escapes to a 16-bit extended length
+```
+
+Four properties together are what make this extensible without a flag day:
+`len` counts the bytes between header and cyclic redundancy check (CRC) so an
+unknown frame type is skippable rather than fatal; resync shifts one byte
+rather than discarding the buffer; an inter-frame idle timeout bounds a partial
+frame; and unknown types are counted rather than dropped silently.
+
+Full detail, including the verb table and the acquisition seam, is in
+`docs/PROTOCOL.md`.
+
+## Licensing, and where the boundary falls
+
+This tree is MIT except for `m7-fw/`, which will hold a fork of Arduino's
+STM32H747 bridge firmware and is GPL-3.0-or-later because that firmware is.
+
+**The boundary is the binary.** The M7 image is one statically linked
+bare-metal binary, so anything compiled into it is governed by the GNU General
+Public License (GPL). The host tools are separate programs in separate
+processes talking through a device node, and the M4 firmware is a separate
+binary in a separate flash bank on a separate core — neither is covered.
+
+Copyleft triggers on distribution, not on use, so a bench proof of concept that
+is never conveyed to anyone carries no obligation at all.
+
+A `shared/` directory compiled into both the GPL M7 image and the MIT M4 image
+is legal and normal: we hold copyright on our own files and may license them
+under MIT in this tree while also linking them into the GPL binary. It is
+recorded here so that it stays a decision rather than becoming a discovery.
+
+## The documents
+
+| File | What belongs in it |
+|---|---|
+| `docs/MEASURED.md` | observed here, with the command that produced it |
+| `docs/HARDWARE_FROM_MANUAL.md` | read from a datasheet, never seen on hardware |
+| `docs/PROTOCOL.md` | frame format, verb table, acquisition seam |
+| `acronyms.md` | the glossary, and the list `tools/acrocheck.py` reads |
+
+Moving a fact up that ladder means **deleting it from the page below**, not
+copying it. A fact has exactly one home, and which page it is on is a statement
+about how much it has been trusted.
+
+## Tools
+
+| File | What it does |
+|---|---|
+| `tools/bringup.sh` | runs on the board, read-only, prints the Stage 1 facts |
+| `tools/probe.py` | host side: pushes and runs the above, captures the output |
+| `tools/acrocheck.py` | the abbreviations gate |
+
+## License
+
+MIT, except `m7-fw/` — see "Licensing, and where the boundary falls" above and
+the `LICENSE` file in each location.

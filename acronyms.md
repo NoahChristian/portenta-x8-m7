@@ -1,0 +1,165 @@
+# Terms used in this repository
+
+**Abbreviations are expanded on first use in each file and then used in short
+form.** The file is the unit, not the repository, because a reader opens one
+file. This list is the place a term can be looked up when that fails, and it is
+also what `tools/acrocheck.py` reads:
+
+```
+python tools/acrocheck.py                     every tracked .md
+python tools/acrocheck.py --list              undefined terms, with counts
+python tools/acrocheck.py --first-use README.md
+python tools/acrocheck.py --selftest          both directions
+```
+
+The default check asks only *is this term defined anywhere a reader can reach*,
+which is a fact about this file rather than a judgment about prose. Whether a
+document expands a term at its own first use is the stricter `--first-use`
+question, and it is asked of `README.md` only — not of dated captures under
+`docs/`, where the convention is to leave a measured result as it was written.
+
+## The gate, and installing it in a fresh clone
+
+`--staged` runs from this repository's `.git/hooks/pre-commit`, after the
+secrets and spelling gates. **A hook is per-clone and is not tracked**, so a
+fresh clone has the checker and no gate. The global `installhooks.py` wires
+only the secrets and one-line-message gates, so this one is added by hand.
+
+Add these lines to `.git/hooks/pre-commit` with an editor — not by piping them
+through a shell, which mangles backslashed paths on this bench:
+
+```sh
+if [ ! -f "tools/acrocheck.py" ]; then
+  echo "pre-commit: checker missing, refusing the commit:" >&2
+  echo "  tools/acrocheck.py" >&2
+  exit 1
+fi
+python tools/acrocheck.py --staged || exit 1
+```
+
+They go **above every `exit 0` and every `exec`** in that file, or they land
+below one and never run. A missing `tools/acrocheck.py` refuses the commit
+rather than skipping; so does a missing `acronyms.md` — *nothing was checked*
+is not a pass. Then prove it fires rather than reading it: plant an undefined
+term in a staged document, watch the commit be refused by name, remove it. A
+control that has never been seen to fire has not been tested.
+
+Identifiers as they appear in code are not in scope and never will be:
+`X8H7_PKT_SIZE` is a name, not a word. Neither are part and register numbers —
+`ADS131M04`, `STM32H747`, `GPIO1_IO9` — which the checker exempts by pattern.
+
+## Part, package and vendor designators
+
+These are names rather than abbreviations, and they are listed because a reader
+still has to be able to look them up — not because they expand into anything
+useful. They are cured here rather than by editing `tools/acrocheck.py`,
+because that checker now exists in more than one repository on this bench and
+the copies have to stay byte-identical. The glossary is the per-repository
+customization point; the checker is not.
+
+| Term | What it is |
+|---|---|
+| `AI` | STM32H747 package suffix — 112 pins. The one on this board |
+| `CMSIS` | Cortex Microcontroller Software Interface Standard |
+| `GNU` | GNU's Not Unix — the recursive name of the project behind the GPL |
+| `MX` | as in `i.MX`, NXP's applications-processor family |
+| `NXP` | the semiconductor manufacturer; the name is not an abbreviation of anything current |
+| `XI` | STM32H747 package suffix — 168 pins. **Not** the one on this board |
+
+## Processors, cores and buses
+
+| Term | Expansion |
+|---|---|
+| `AP` | application processor — here, the i.MX 8M Mini side |
+| `CAN` | controller area network |
+| `CS` | chip select |
+| `DMA` | direct memory access |
+| `FPU` | floating-point unit |
+| `GPIO` | general-purpose input/output |
+| `HSEM` | hardware semaphore |
+| `ISR` | interrupt service routine |
+| `I2C` | inter-integrated circuit bus |
+| `MCU` | microcontroller unit |
+| `MPU` | microprocessor unit |
+| `OCRAM` | on-chip random-access memory |
+| `PWM` | pulse-width modulation |
+| `RAM` | random-access memory |
+| `ROM` | read-only memory |
+| `RTC` | real-time clock |
+| `RTOS` | real-time operating system |
+| `SDIO` | secure digital input/output |
+| `SoC` | system on chip |
+| `SPI` | serial peripheral interface |
+| `TCM` | tightly coupled memory |
+| `UART` | universal asynchronous receiver/transmitter |
+
+## The inter-chip link
+
+| Term | Expansion |
+|---|---|
+| `CRC` | cyclic redundancy check |
+| `DRDY` | data ready — the converter's conversion-complete output |
+| `MISO` | master in, slave out |
+| `MOSI` | master out, slave in |
+| `MB` | megabyte |
+| `NRST` | negative reset — the STM32's active-low reset input |
+| `NSS` | negative slave select |
+| `SWCLK` | serial wire debug clock |
+| `SWDIO` | serial wire debug data input/output |
+| `TBD` | to be determined |
+| `OpenAMP` | open asymmetric multiprocessing — the framework carrying RPMsg |
+| `RPC` | remote procedure call |
+| `RPMsg` | remote processor messaging |
+| `SCK` | serial clock |
+
+## Measurement and signal processing
+
+| Term | Expansion |
+|---|---|
+| `ADC` | analog-to-digital converter |
+| `DFT` | discrete Fourier transform |
+| `DSP` | digital signal processing |
+| `FFT` | fast Fourier transform |
+| `IIR` | infinite impulse response |
+| `OSR` | oversampling ratio |
+| `RMS` | root mean square |
+| `SPS` | samples per second |
+
+## Debug, flashing and updates
+
+| Term | Expansion |
+|---|---|
+| `DFU` | device firmware upgrade |
+| `DT` | device tree |
+| `IIO` | industrial input/output — the Linux subsystem |
+| `JTAG` | joint test action group — the debug and boundary-scan interface |
+| `NVS` | non-volatile storage |
+| `OTA` | over the air |
+| `SWD` | serial wire debug |
+
+## Cryptography and licensing
+
+| Term | Expansion |
+|---|---|
+| `DER` | distinguished encoding rules |
+| `ECDSA` | elliptic curve digital signature algorithm |
+| `GPL` | GNU General Public License |
+| `HMAC` | hash-based message authentication code |
+| `LGPL` | GNU Lesser General Public License |
+| `MIT` | Massachusetts Institute of Technology License |
+| `PEM` | privacy-enhanced mail — the base64 key container format |
+| `SHA` | secure hash algorithm |
+
+## Host side and networking
+
+| Term | Expansion |
+|---|---|
+| `ACM` | abstract control model |
+| `API` | application programming interface |
+| `CDC` | communications device class |
+| `HTTP` | hypertext transfer protocol |
+| `LED` | light-emitting diode |
+| `mDNS` | multicast domain name system |
+| `TCP` | transmission control protocol |
+| `UDP` | user datagram protocol |
+| `USB` | universal serial bus |

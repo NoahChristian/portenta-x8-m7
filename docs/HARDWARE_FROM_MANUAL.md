@@ -1,0 +1,170 @@
+# Read from documentation, never observed on this board
+
+Everything on this page came from a datasheet or from a vendor's published
+source tree. **None of it has been seen on hardware here.** When a fact is
+confirmed by measurement it moves to `MEASURED.md` and is *deleted* from this
+page, because a fact with two homes eventually has two values.
+
+Sources are named per section so a wrong entry can be traced to what was
+misread.
+
+## The two processors
+
+| | |
+|---|---|
+| Application processor | NXP i.MX 8M Mini — 4 x Cortex-A53, plus a Cortex-M4 of its own |
+| Coprocessor | STMicroelectronics STM32H747AII6 — Cortex-M7 at 480 MHz, Cortex-M4 at 240 MHz |
+
+**The STM32 is the AI package, 112 pins — not the XI's 168.** Ports J and K do
+not exist on it at all. Any pin assignment for the converter must be checked
+against `stm32h747a(g-i)ix-pinctrl.dtsi` rather than against documentation for
+a carrier built around the larger package, where ports J and K are routine.
+
+Source: Arduino Portenta X8 datasheet ABX00049, sections 5.1 and 5.2; Zephyr
+pin-control device-tree include files.
+
+## The inter-chip link
+
+The i.MX is the serial peripheral interface (SPI) master and the STM32 is the
+slave. Every transfer is master-initiated; the STM32 raises an interrupt line
+to ask for one.
+
+| | |
+|---|---|
+| i.MX peripheral | `ecspi3` |
+| `spi-max-frequency` in the device tree | 20 MHz |
+| Rate the Linux driver requests | 25 MHz |
+| STM32 peripheral | SPI3, slave, mode 0, direct memory access (DMA) both directions |
+| STM32 pins | PA15 negative slave select (NSS), PC10 serial clock (SCK), PC12 master out slave in (MOSI), PC11 master in slave out (MISO) |
+| i.MX pads | `UART1_RXD` clock, `UART1_TXD` MOSI, `UART2_RXD` MISO, chip select software-driven on `UART2_TXD_GPIO5_IO25` |
+
+Raw ceiling at 20 MHz is about 2.5 MB/s before per-exchange overhead. **That
+number is arithmetic, not a measurement**, and the figure that matters is how
+many master-initiated round trips per second actually occur — see the open
+question in `MEASURED.md`.
+
+Source: `arduino/portentax8-stm32h7-fw` `doc/PROTOCOL.md` and `src/spi.c`;
+`arduino/meta-partner-arduino`
+`recipes-bsp/device-tree/lmp-device-tree/portenta-x8/ov_som_x8h7.dts`.
+
+## Control and debug lines between the chips
+
+| i.MX line | Function |
+|---|---|
+| `GPIO1_IO8` | STM32 SWDIO |
+| `GPIO1_IO15` | STM32 SWCLK |
+| `GPIO1_IO10` | STM32 NRST |
+| `GPIO1_IO11` | STM32 BOOT0, pulled down, not driven by the stock OpenOCD configuration |
+| `GPIO1_IO9` | STM32 interrupt to the host, active low |
+| `GPIO1_IO14` | flow control, role not explained in the vendor source |
+
+**Linux reflashes the STM32 by bit-banging serial wire debug (SWD) over these
+general-purpose input/output (GPIO) lines**, using OpenOCD running on the i.MX
+with the `imx_gpio` adapter driver. No external probe and no cable are
+involved. SWD does not depend on the Cortex-M7 executing, which is what makes a
+bad M7 image recoverable rather than a bench visit.
+
+One caution carried from the vendor configuration: its timing coefficients
+carry a comment saying they were calibrated for a different i.MX part at a
+different clock. They evidently work, but they are not tuned for this chip.
+
+Source: `arduino/portentax8-stm32h7-fw` `openocd/openocd_script-imx_gpio.cfg`,
+`scripts/program.sh`, `scripts/program-h7.sh`, and the device-tree excerpt in
+`doc/PROTOCOL.md`.
+
+## Wire format
+
+Each exchange is two SPI transfers. First a 4-byte header, then one full-duplex
+payload exchange whose length is the larger of the two sides' queued lengths.
+
+```
+header    size   u16   total superframe length, maximum 2048 bytes
+          check  u16   the length XOR 0x5555
+
+superframe = zero or more subframes, concatenated
+subframe   peripheral u8
+           opcode     u8
+           size       u16
+           data       size bytes
+```
+
+There is no payload cyclic redundancy check (CRC), no acknowledgment and no
+retry. The only integrity field is the 2-byte header check.
+
+**The Linux driver truncates at 1024 bytes**, so although the documented
+superframe limit is 2048, the practical per-subframe ceiling is 1024.
+
+Source: `arduino/portentax8-stm32h7-fw` `doc/PROTOCOL.md`;
+`arduino/meta-partner-arduino` `recipes-kernel/kernel-modules/x8h7/x8h7_drv.c`
+(`X8H7_PKT_SIZE`).
+
+## Peripheral identifiers
+
+The Linux hook table has 16 entries; the STM32 dispatcher allows 20. A subframe
+whose identifier has no registered Linux hook is dropped silently.
+
+| Identifier | Owner |
+|---|---|
+| `0x01` | analog-to-digital converter (ADC), exposed as industrial input/output (IIO) |
+| `0x02` | pulse-width modulation (PWM) |
+| `0x03`, `0x04` | controller area network (CAN) controllers 1 and 2 |
+| `0x05` | universal asynchronous receiver/transmitter (UART), a tty device |
+| `0x06` | real-time clock (RTC) |
+| `0x07` | general-purpose input/output |
+| `0x09` | STM32 firmware version and unique identifier, `/dev/x8h7_h7` |
+| `0x0A` | generic byte pipe, `/dev/x8h7_ui` |
+
+Free below 16: `0x08` and `0x0B` through `0x0F`.
+
+**`0x0A` is the one this project rides.** Its Linux module is a plain character
+device: a write becomes one subframe with opcode `0x01`, a read blocks until
+data arrives. Up to 1024 bytes per write; a packet that would overflow the
+buffer is dropped. In stock firmware the STM32's M7 forwards this channel to
+its M4 over remote processor messaging (RPMsg).
+
+Source: `recipes-kernel/kernel-modules/x8h7/` — `x8h7.h`, `x8h7_drv.c`,
+`x8h7_ui.c`, `x8h7_h7.c`, `x8h7_adc.c`, `x8h7_uart.c`.
+
+## Flashing paths
+
+| Target | Mechanism |
+|---|---|
+| STM32 Cortex-M7 | OpenOCD over bit-banged SWD from Linux, image at `0x08000000` |
+| STM32 Cortex-M4 | flash bank 2; the M7 checks a magic word in the first word and starts the core |
+
+The vendor's update script compares a version string read from a sysfs entry
+against a string found at a fixed offset inside the candidate image, and
+reflashes only on a difference.
+
+One discrepancy worth knowing before following the vendor instructions: the
+documented manual copy target and the path the flashing script actually reads
+are different directories. Copy the image to the path the script reads.
+
+Source: `arduino/portentax8-stm32h7-fw` `README.md`, `scripts/program.sh`,
+`scripts/program-h7.sh`, `src/m4_util.c`.
+
+## The i.MX Cortex-M4: absent from the vendor layer, not proven unavailable
+
+There is **no** remote-processor node, no mailbox node and no reserved-memory
+carve-out in Arduino's board device-tree sources, and the board's kernel
+configuration fragment is seven lines containing nothing about remote
+processors or RPMsg.
+
+That establishes "absent from Arduino's layer". It does **not** establish
+"unavailable on the shipped image", because the NXP base device-tree include
+and the upstream default configuration were not read. The distinction matters
+and the question is settled on the running board, not here.
+
+Source: `arduino/meta-partner-arduino`
+`recipes-bsp/device-tree/lmp-device-tree/portenta-x8/arduino_portenta-x8.dts`,
+`recipes-bsp/device-tree/lmp-device-tree/portenta-mx8mm/arduino_portenta-mx8mm.dtsi`,
+`recipes-kernel/linux/linux-lmp-fslc-imx/portenta-x8/portenta-x8.cfg`.
+
+## Licensing of the firmware being forked
+
+Arduino's STM32H747 bridge firmware is GPL-3.0-or-later, stated on its
+repository page and in the header of every source file read. Its dependencies —
+the STMicroelectronics hardware abstraction layer, CMSIS, and OpenAMP — are
+permissive and compatible with it.
+
+Source: `arduino/portentax8-stm32h7-fw` repository page and source headers.
