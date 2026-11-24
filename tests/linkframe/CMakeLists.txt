@@ -18,7 +18,15 @@ target_sources(app PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/linkframe_selftest.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/linkverb.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/linkverb_selftest.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/whoami_core.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/whoami_app.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/whoami_app_selftest.c
 )
+
+# The emulated target is neither Cortex-M core, so it has no token of its own.
+# It is given the Cortex-M4 one on purpose: this test exercises the real code
+# path, and a made-up token here would be testing something nobody ships.
+target_compile_definitions(app PRIVATE WHOAMI_APP_TOKEN="portenta-x8-m4")
 target_include_directories(app PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/../../shared
 )

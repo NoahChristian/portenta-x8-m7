@@ -13,6 +13,7 @@
 
 #include "linkframe.h"
 #include "linkverb.h"
+#include "whoami_app.h"
 
 /*
  * Emit encoded frames as hexadecimal so another implementation of this format
@@ -77,7 +78,8 @@ int main(void)
 {
 	int frame_fails = linkf_selftest();
 	int verb_fails = linkv_selftest();
-	int fails = frame_fails + verb_fails;
+	int whoami_fails = whoami_app_selftest();
+	int fails = frame_fails + verb_fails + whoami_fails;
 
 	dump_vectors();
 
@@ -100,8 +102,45 @@ int main(void)
 						  : "(not recorded)");
 	}
 
-	/* One verdict line, covering both. A harness greps for it, so a run
-	 * that dies partway cannot be mistaken for a pass. */
+	/* Print the real thing, both ways round. A test that only counts
+	 * assertions leaves nobody able to see what the device actually says,
+	 * and the refusal in particular is easier to trust when it is visible
+	 * that the body really is absent. */
+	{
+		static char rpt[1024];
+		struct whoami_app_cfg cfg = {
+			.fw = "0.1.0",
+			.project = "Portenta X8 bring-up",
+			.board = "arduino_portenta_x8",
+			.uptime_ms = NULL,
+		};
+
+		whoami_app_init(&cfg);
+
+		printk("REPORT-BEGIN asked-for major %d\n", WHOAMI_CORE_MAJOR);
+		if (whoami_app_render(rpt, sizeof(rpt), WHOAMI_CORE_MAJOR) > 0u) {
+			printk("%s", rpt);
+		}
+		printk("REPORT-END\n");
+
+		printk("REFUSAL-BEGIN asked-for major 99\n");
+		if (whoami_app_render(rpt, sizeof(rpt), 99) > 0u) {
+			printk("%s", rpt);
+		}
+		printk("REFUSAL-END\n");
+	}
+
+	printk("whoami_app selftest\n");
+	printk("  token        %s\n", WHOAMI_APP_TOKEN);
+	printk("  failures     %d\n", whoami_fails);
+	if (whoami_fails != 0) {
+		printk("  first failing case: %s\n",
+		       whoami_app_selftest_failed_case
+		       ? whoami_app_selftest_failed_case : "(not recorded)");
+	}
+
+	/* One verdict line covering all three. A harness greps for it, so a
+	 * run that dies partway cannot be mistaken for a pass. */
 	printk("RESULT %s\n", fails == 0 ? "pass" : "fail");
 	return 0;
 }

@@ -1,0 +1,230 @@
+/*
+ * whoami_app - implementation. See whoami_app.h for the rules.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "whoami_app.h"
+
+#include <stdio.h>
+#include <string.h>
+
+/* The fixed parts, assembled once at init. */
+static struct whoami_info s_info;
+static struct whoami_app_cfg s_cfg;
+static int s_ready;
+
+/* Preformatted, because the core does no time arithmetic of its own. */
+static char s_uptime[24];
+
+/*
+ * The emit target. The core hands us one line at a time with no newline, so
+ * this appends the separator.
+ *
+ * OVERFLOW TRUNCATES AT A LINE BOUNDARY AND RECORDS THAT IT DID. A report cut
+ * mid-line would be parsed by position and silently misread, which is worse
+ * than a short one - so the sink stops cleanly and the caller can tell.
+ *
+ * THE BUFFER IS ALWAYS TERMINATED, AND ONE BYTE IS RESERVED FOR IT. The first
+ * version of this returned a length and left the buffer unterminated, which
+ * is defensible on paper and wrong in practice: anything handed a char buffer
+ * gets printed with %s eventually. It was found by doing exactly that - a
+ * short refusal printed the previous, longer report's leftover bytes, and
+ * looked like the device leaking a body it had refused to send. The selftest
+ * did not catch it because the selftest cleared the buffer first, which real
+ * callers do not.
+ */
+struct sink {
+	char *buf;
+	size_t cap;
+	size_t len;
+	int overflowed;
+};
+
+static void sink_line(void *ctx, const char *line)
+{
+	struct sink *s = (struct sink *)ctx;
+	size_t n;
+
+	if (s == NULL || s->overflowed) {
+		return;
+	}
+	n = strlen(line);
+	/* +1 for the newline, +1 for the terminator this sink always leaves
+	 * room for. */
+	if (s->len + n + 2u > s->cap) {
+		s->overflowed = 1;
+		return;
+	}
+	memcpy(&s->buf[s->len], line, n);
+	s->len += n;
+	s->buf[s->len++] = '\n';
+}
+
+static void format_uptime(void)
+{
+	uint64_t ms = 0;
+	uint64_t total;
+	unsigned days;
+	unsigned hours;
+	unsigned mins;
+	unsigned secs;
+
+	if (s_cfg.uptime_ms != NULL) {
+		ms = s_cfg.uptime_ms();
+	}
+	total = ms / 1000u;
+	days = (unsigned)(total / 86400u);
+	hours = (unsigned)((total / 3600u) % 24u);
+	mins = (unsigned)((total / 60u) % 60u);
+	secs = (unsigned)(total % 60u);
+
+	(void)snprintf(s_uptime, sizeof(s_uptime), "%ud %02u:%02u:%02u",
+	               days, hours, mins, secs);
+}
+
+void whoami_app_init(const struct whoami_app_cfg *cfg)
+{
+	memset(&s_info, 0, sizeof(s_info));
+	memset(&s_cfg, 0, sizeof(s_cfg));
+
+	if (cfg != NULL) {
+		s_cfg = *cfg;
+	}
+
+	s_info.token = WHOAMI_APP_TOKEN;
+
+	/*
+	 * A negative unit omits the field entirely, which is what the registry
+	 * says a one-board project must do. This project is one board, so the
+	 * field never appears - and that is a contract with readers, not a
+	 * style choice.
+	 */
+	s_info.unit = -1;
+
+	s_info.fw = (s_cfg.fw != NULL) ? s_cfg.fw : "0.0.0-unset";
+	s_info.project = (s_cfg.project != NULL) ? s_cfg.project
+	                                         : "Portenta X8 bring-up";
+	s_info.board = (s_cfg.board != NULL) ? s_cfg.board : "unknown";
+
+	/*
+	 * When THIS translation unit was compiled. Deliberately not a
+	 * timestamp of the core or the toolchain: reporting the second as the
+	 * first is how a November image claims September.
+	 */
+	s_info.built = __DATE__ " " __TIME__;
+
+	format_uptime();
+	s_info.uptime = s_uptime;
+
+	/*
+	 * No capabilities are attested yet. "none" is a valid and common
+	 * value, and is honest - claiming an attestation that nothing verifies
+	 * would be worse than claiming nothing.
+	 */
+	s_info.attest = "none";
+
+	/* NULL speaks means "this core's major only", which is this project's
+	 * situation and needs no array. */
+	s_info.speaks = NULL;
+	s_info.speaks_count = 0;
+
+	s_ready = 1;
+}
+
+size_t whoami_app_render(char *buf, size_t cap, int requested_major)
+{
+	struct sink s;
+	int rc;
+
+	if (buf == NULL || cap == 0u) {
+		return 0;
+	}
+	if (!s_ready) {
+		/* Refusing is better than emitting a report of default values
+		 * that a reader would believe. */
+		return 0;
+	}
+
+	/* The only per-request work, and it is arithmetic on a counter. */
+	format_uptime();
+
+	s.buf = buf;
+	s.cap = cap;
+	s.len = 0;
+	s.overflowed = 0;
+	buf[0] = '\0';   /* terminated even on every early return below */
+
+	rc = whoami_render(sink_line, &s, &s_info, requested_major);
+
+	/*
+	 * rc == 0 is the CONFORMANT REFUSAL: the preamble has been emitted and
+	 * we must add nothing further. That is not an error and the preamble is
+	 * exactly what the caller needs - it says which schema and which majors
+	 * this device speaks, so a reader that asked for the wrong one learns
+	 * what to ask for instead of timing out.
+	 *
+	 * rc == -1 cannot happen while speaks is NULL, but is handled rather
+	 * than assumed away: it would mean the caller owns the body for a major
+	 * we declared and this core does not emit, and emitting our own fields
+	 * underneath that preamble would hand them a body they already said
+	 * they cannot parse.
+	 */
+	if (rc != 1) {
+		if (s.overflowed) {
+			buf[0] = '\0';
+			return 0u;
+		}
+		buf[s.len] = '\0';
+		return s.len;
+	}
+
+	/* This project's own extras, in the same columns as the required
+	 * fields because whoami_field keeps the grid. */
+	whoami_field(sink_line, &s, "link", "x8h7 byte pipe, framed");
+
+	if (s.overflowed) {
+		/* Report nothing rather than something cut short: a reader
+		 * parses by position and would misread a truncated grid. */
+		buf[0] = '\0';
+		return 0;
+	}
+	buf[s.len] = '\0';
+	return s.len;
+}
+
+uint8_t whoami_app_verb(void *ctx, const uint8_t *args, uint16_t args_len,
+                        uint8_t *out, size_t out_cap, size_t *out_len)
+{
+	int requested = WHOAMI_CORE_MAJOR;
+	size_t n;
+
+	(void)ctx;
+
+	if (out == NULL || out_len == NULL) {
+		return LINKV_S_FAILED;
+	}
+
+	/*
+	 * No argument means "the major you speak". One byte names a requested
+	 * major. More than one byte is a caller using a protocol we do not
+	 * have, and guessing which byte it meant would be worse than refusing.
+	 */
+	if (args_len == 1u && args != NULL) {
+		requested = (int)args[0];
+	} else if (args_len > 1u) {
+		n = strlen("expected no argument or one major byte");
+		if (n <= out_cap) {
+			memcpy(out, "expected no argument or one major byte", n);
+			*out_len = n;
+		}
+		return LINKV_S_BAD_ARGS;
+	}
+
+	n = whoami_app_render((char *)out, out_cap, requested);
+	if (n == 0u) {
+		return LINKV_S_TOO_BIG;
+	}
+	*out_len = n;
+	return LINKV_S_OK;
+}

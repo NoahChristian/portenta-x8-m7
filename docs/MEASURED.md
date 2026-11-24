@@ -17,6 +17,56 @@ particular.
 
 ---
 
+## 2026-11-24 — identity answers, and refuses correctly
+
+Run on a simulated Cortex-M using the same compiler the firmware uses. Granted
+and refused, side by side, because the refusal is the half that is easy to get
+wrong and impossible to check by reading.
+
+```
+REPORT-BEGIN asked-for major 1          REFUSAL-BEGIN asked-for major 99
+schema     1.0005                       schema     1.0005
+speaks     1                            speaks     1
+appid      portenta-x8-m4 fw 0.1.0      REFUSAL-END
+project    Portenta X8 bring-up
+board      arduino_portenta_x8
+built      Nov 23 2026 22:16:06
+uptime     0d 00:00:00
+attest     none
+link       x8h7 byte pipe, framed
+REPORT-END
+```
+
+**Nine lines granted, two refused.** Asked for a major it does not speak, the
+device emits the frozen preamble and stops. A caller then knows which schema
+and which majors it is talking to, instead of hitting a parse failure or a
+timeout — and the specification calls emitting the body anyway the violation,
+not a kindness.
+
+The `unit` field is absent, which is correct and deliberate: the registry
+records this as a one-board project, and a report carrying `unit 1` would
+disagree with the registry about what this project is.
+
+### A bug this found that the selftest did not
+
+`whoami_app_render` filled the buffer and returned a length without
+terminating it. Defensible on paper. In practice anything handed a character
+buffer is eventually printed with `%s` — and when a short refusal was rendered
+into a buffer still holding the previous, longer report, the leftover bytes
+printed too. **It looked exactly like a device leaking a body it had just
+refused to send.**
+
+Every existing assertion missed it because they all cleared the buffer first,
+which real callers do not. Fixed by always terminating, and covered by new
+cases that deliberately fill the buffer with junk and require
+`strlen(buf) == returned length` — plus one requiring a refusal to be strictly
+shorter than a granted report, since equal lengths would mean a body went out.
+
+**The lesson is the general one: printing the real output found what counting
+assertions did not.** The test was green through the whole bug.
+
+---
+
 ## 2026-11-24 — the link cadence, measured: 2380 exchanges per second
 
 `python tools/linkbench.py` — the measurement that decides where the

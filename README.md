@@ -61,7 +61,7 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | Zephyr board definition for this board | not yet — none exists anywhere, see below |
 | Framing library | done — C and host mirror, both proved, gate wired |
 | Verb dispatch table | done — fail-closed authorization, proved |
-| `whoami` negotiation | pending an appid registration |
+| `whoami` negotiation | done — registered tokens, refusal proved |
 
 | Converter board built up | not yet — one of three boards is populated and in use elsewhere |
 | M7 firmware, Zephyr | not yet |
