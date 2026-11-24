@@ -62,8 +62,74 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/spi.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/timing/timing.h>
 
 #include "x8h7.h"
+
+/*
+ * ==========================================================================
+ * TIMING THE WIRE, WHICH ONLY THIS SIDE CAN DO
+ * ==========================================================================
+ *
+ * THE QUESTION. A sweep run from Linux measured about 1.79 microseconds per
+ * byte across this link (docs/MEASURED.md, 2026-11-24). Eight bits at 10 MHz
+ * is 0.8 microseconds, so either the serial clock is slower than the device
+ * tree's 10 MHz, or it is 10 MHz and something is idle more than half the
+ * time. Timing a whole transfer cannot tell those apart, and the controller's
+ * divider registers would - but `CONFIG_STRICT_DEVMEM` on this image refuses
+ * to map them and the serial clock is a buried net between two ball-grid
+ * packages with nowhere to put a probe.
+ *
+ * WHY THIS SIDE IS THE RIGHT INSTRUMENT, AND NOT MERELY THE LAST ONE. That
+ * 1.79 figure was measured around a `write()` call, so it contains the
+ * driver, the bridge and the scheduler as well as the bus. This core sees
+ * only the bus: a peripheral-mode transfer begins when the controller starts
+ * clocking and ends when the last bit lands. Measuring here subtracts the
+ * entire host software stack from the number by construction.
+ *
+ * SO THE TWO OUTCOMES MEAN DIFFERENT THINGS. Around 0.8 microseconds per byte
+ * here says the wire is near-continuous at 10 MHz and the rest of the 1.79
+ * was host overhead - in which case the link has roughly twice the headroom
+ * this project has been assuming, and the saturation figure is pessimistic.
+ * Around 1.8 says the cost really is on the wire.
+ *
+ * HOW. Zephyr's timing functions, which on this core read the debug watchpoint
+ * unit's cycle counter. This core runs from the internal oscillator at 64 MHz,
+ * so one cycle is about 15.6 nanoseconds and a byte at 10 MHz is roughly 51
+ * cycles - coarse enough to see, fine enough to separate 0.8 from 1.8.
+ *
+ * WHAT IS RECORDED. Counts, bytes and cycles per size bucket, so a slope can
+ * be fitted. The slope is what answers the question; a single size cannot,
+ * which is the same trap the first Linux sweep fell into. Buckets mirror the
+ * kernel's own histogram so the two sides can be compared directly.
+ *
+ * NOT A DEBUG EXTRA. This stays in the shipping image. It costs two counter
+ * reads per transfer, and it is the only way anybody will ever see what this
+ * bus actually does.
+ */
+
+#define TIMING_BUCKETS 8
+
+struct bus_timing {
+	uint32_t count[TIMING_BUCKETS];
+	uint32_t bytes[TIMING_BUCKETS];
+	uint64_t cycles[TIMING_BUCKETS];
+	uint32_t overflows;
+};
+
+static struct bus_timing timing;
+
+/* Bucket by size, log2, so bucket n holds 2^n .. 2^(n+1)-1 bytes. */
+static int size_bucket(size_t len)
+{
+	int b = 0;
+
+	while (len > 1u && b < TIMING_BUCKETS - 1) {
+		len >>= 1;
+		b++;
+	}
+	return b;
+}
 
 /* Provided by main.c, which owns the layers above this one. */
 size_t x8h7_build_outgoing(uint8_t *buf, size_t cap);
@@ -151,8 +217,62 @@ static int exchange(uint8_t *tx, uint8_t *rx, size_t len)
 	const struct spi_buf rxb = { .buf = rx, .len = len };
 	const struct spi_buf_set txs = { .buffers = &txb, .count = 1 };
 	const struct spi_buf_set rxs = { .buffers = &rxb, .count = 1 };
+	timing_t t0, t1;
+	uint64_t elapsed;
+	int rc;
+	int b;
 
-	return spi_transceive(bus_dev, &bus_cfg, &txs, &rxs);
+	/*
+	 * The counter is read as late and as early as possible around the
+	 * call. Everything between the two reads is the driver arming the
+	 * peripheral and then BLOCKING until the controller clocks - and that
+	 * block is most of it, since this side waits for a bus it does not
+	 * drive. So this interval is dominated by the controller's own
+	 * timing rather than by anything measurable here, which is exactly
+	 * what makes it the wire measurement.
+	 */
+	t0 = timing_counter_get();
+	rc = spi_transceive(bus_dev, &bus_cfg, &txs, &rxs);
+	t1 = timing_counter_get();
+
+	if (rc < 0) {
+		return rc;
+	}
+
+	elapsed = timing_cycles_get(&t0, &t1);
+	b = size_bucket(len);
+
+	/*
+	 * A transfer that waited a long time for the controller to arrive
+	 * tells us nothing about the clock - it measures how idle the bus was.
+	 * Those are counted separately rather than averaged in, because a
+	 * single idle wait of a second would swamp thousands of real
+	 * measurements and the mean would then describe the wait.
+	 *
+	 * The threshold is one millisecond, which is far longer than any
+	 * legitimate transfer here: 1024 bytes at even 1 MHz is 8 ms, so this
+	 * does admit a pathologically slow clock. It is a guard against idle
+	 * waits, not a correctness check.
+	 */
+	if (elapsed > (uint64_t)sys_clock_hw_cycles_per_sec() / 1000u) {
+		timing.overflows++;
+		return rc;
+	}
+
+	timing.count[b]++;
+	timing.bytes[b] += (uint32_t)len;
+	timing.cycles[b] += elapsed;
+	return rc;
+}
+
+const struct bus_timing *x8h7_bus_timing(void)
+{
+	return &timing;
+}
+
+uint32_t x8h7_bus_timing_hz(void)
+{
+	return (uint32_t)sys_clock_hw_cycles_per_sec();
 }
 
 static void set_request(bool wanted)
@@ -280,6 +400,14 @@ int x8h7_bus_start(void)
 		return -1;
 	}
 #endif
+
+	/*
+	 * Started before the thread, so no transfer can be timed against an
+	 * uninitialized counter. A counter that was never started reads zero
+	 * forever, which would make every transfer look instantaneous.
+	 */
+	timing_init();
+	timing_start();
 
 	k_thread_create(&bus_thread, bus_stack, K_THREAD_STACK_SIZEOF(bus_stack),
 			bus_loop, NULL, NULL, NULL, BUS_PRIORITY, 0, K_NO_WAIT);

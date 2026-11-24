@@ -1042,13 +1042,54 @@ nothing would lead a driver to pick n=12 for a 10 MHz request. Inter-byte gaps
 are also the known behavior of this controller when each word is its own
 burst. None of that is a measurement.
 
-**What would settle it:** the coprocessor itself, once this project's firmware
-runs on it. A peripheral-mode device sees the actual serial clock, and timing
-a known number of bytes against its own cycle counter measures the clock
-directly. That is the right instrument and it is firmware already being
-written, so the question is deferred to first run rather than left open.
+**A scope is not available.** The serial clock is a net between two ball-grid
+packages with no test point, so there is nowhere to put a probe.
 
-A scope on the serial clock would also do it in one look.
+### So the instrument was built into the firmware instead
+
+And it answers a question the Linux-side sweep could not have, which only
+became clear once the scope was ruled out. **The 1.79 microseconds per byte was
+measured around a `write()` call**, so it contains the driver, the bridge
+daemon and the scheduler along with the bus. The coprocessor sees only the
+bus: a peripheral-mode transfer begins when the controller starts clocking and
+ends when the last bit lands. Measuring there subtracts the whole host
+software stack by construction.
+
+Which means the two outcomes say different things, and one of them would
+retract a conclusion made above:
+
+| measured on the coprocessor | what it means |
+|---|---|
+| about 0.8 us/byte | the wire is near-continuous at 10 MHz, most of the 1.79 was host software, and **the saturation finding above is pessimistic** - the link has roughly twice the headroom |
+| about 1.8 us/byte | the cost is genuinely on the bus, and the saturation finding stands |
+
+**What was built.** A `wire` verb, 0x12, on the Cortex-M7. The bus layer reads
+the debug watchpoint unit's cycle counter around every transfer and
+accumulates counts, bytes and cycles per size bucket. This core runs from the
+internal oscillator at 64 MHz, so a cycle is 15.6 nanoseconds and a byte at
+10 MHz is about 51 cycles - coarse enough to be cheap, fine enough to separate
+0.8 from 1.8.
+
+**Buckets rather than an average, for the reason the first sweep taught.** A
+single size gives a mean and no way to split it into a fixed cost and a
+per-byte cost. The verb therefore emits raw counts and lets the host fit the
+line, which also lets a host discard a bucket with too few samples.
+
+**Idle waits are counted separately, not averaged in.** This side blocks until
+the controller arrives, and at idle that is most of a second. One such wait
+would swamp thousands of real measurements, so anything over a millisecond is
+tallied as `idle_skipped` and excluded.
+
+**`tools/wirefit.py` does the fit, and it is already tested** - which matters,
+because the firmware cannot run yet. Its selftest synthesizes replies for a
+*chosen* fixed cost and per-byte cost and requires the tool to recover them,
+so the analysis is trustworthy before the data exists. 11 checks, 5 of them
+refusals the tool must make, and it was proved by planting two defects: a fit
+forced through the origin was caught on the fixed cost alone, and a true
+through-origin fit was caught on all three recovery cases.
+
+So the question is deferred to first run with the instrument already in place,
+rather than left open.
 
 ### Incidentally, the board's Python has no `mmap` either
 

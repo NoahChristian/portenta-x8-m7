@@ -54,6 +54,7 @@ static const char fw_version_string[] = "portenta-x8-m7 " FW_VERSION;
 
 #define V_BLOCK  0x10u
 #define V_STATS  0x11u
+#define V_WIRE   0x12u
 
 static struct acq_slot g_slot;
 static struct acq_stats g_acq_stats;
@@ -105,6 +106,20 @@ static uint8_t verb_block(void *ctx, const uint8_t *args, uint16_t args_len,
 	return LINKV_S_OK;
 }
 
+/*
+ * Declared here rather than in a header because the bus layer is the only
+ * other file in this image and a header for two functions would be ceremony.
+ */
+#define BUS_TIMING_BUCKETS 8
+struct bus_timing {
+	uint32_t count[BUS_TIMING_BUCKETS];
+	uint32_t bytes[BUS_TIMING_BUCKETS];
+	uint64_t cycles[BUS_TIMING_BUCKETS];
+	uint32_t overflows;
+};
+const struct bus_timing *x8h7_bus_timing(void);
+uint32_t x8h7_bus_timing_hz(void);
+
 static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
                           uint8_t *out, size_t out_cap, size_t *out_len)
 {
@@ -138,10 +153,66 @@ static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
 	return LINKV_S_OK;
 }
 
+/*
+ * The wire timing, emitted RAW - counts, bytes and cycles per size bucket,
+ * plus the cycle counter's frequency - and not as a computed rate.
+ *
+ * Deliberately raw, for two reasons. A rate computed here would have to pick
+ * one bucket, and the whole point is the SLOPE across buckets: the fixed cost
+ * and the per-byte cost cannot be separated from a single size. And a host
+ * reading cycles can refit the line, weight the buckets, or discard one that
+ * holds too few samples, none of which is possible once this side has
+ * averaged them away.
+ *
+ * Why anyone wants it: see the long note at the top of x8h7_bus.c. It is the
+ * only measurement that sees the bus without the host's software stack in
+ * front of it.
+ */
+static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
+                         uint8_t *out, size_t out_cap, size_t *out_len)
+{
+	const struct bus_timing *t = x8h7_bus_timing();
+	size_t used = 0;
+	int n;
+	int i;
+
+	ARG_UNUSED(ctx);
+	ARG_UNUSED(args);
+
+	if (args_len != 0u) {
+		return LINKV_S_BAD_ARGS;
+	}
+
+	n = snprintk((char *)out, out_cap, "cycles_per_sec %u\nidle_skipped %u\n",
+	             (unsigned)x8h7_bus_timing_hz(), (unsigned)t->overflows);
+	if (n < 0 || (size_t)n >= out_cap) {
+		return LINKV_S_TOO_BIG;
+	}
+	used = (size_t)n;
+
+	for (i = 0; i < BUS_TIMING_BUCKETS; i++) {
+		if (t->count[i] == 0u) {
+			continue;
+		}
+		n = snprintk((char *)out + used, out_cap - used,
+		             "b%d %u %u %llu\n", i,
+		             (unsigned)t->count[i], (unsigned)t->bytes[i],
+		             (unsigned long long)t->cycles[i]);
+		if (n < 0 || (size_t)n >= out_cap - used) {
+			return LINKV_S_TOO_BIG;
+		}
+		used += (size_t)n;
+	}
+
+	*out_len = used;
+	return LINKV_S_OK;
+}
+
 static const struct linkv_row verb_rows[] = {
 	{ LINKV_V_WHOAMI, LINKV_OPEN, "whoami", whoami_app_verb },
 	{ V_BLOCK,        LINKV_OPEN, "block",  verb_block },
 	{ V_STATS,        LINKV_OPEN, "stats",  verb_stats },
+	{ V_WIRE,         LINKV_OPEN, "wire",   verb_wire },
 };
 
 static const struct linkv_table verb_table = {
