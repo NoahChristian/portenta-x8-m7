@@ -30,6 +30,7 @@ supposed to leave alone.
 
 import argparse
 import datetime
+import os
 import pathlib
 import shutil
 import subprocess
@@ -48,16 +49,52 @@ class ProbeError(Exception):
     """Anything that means the capture did not happen. Always fatal."""
 
 
+def arduino15_dir():
+    """Where the Arduino tooling keeps its packages, per platform.
+
+    Derived from the environment rather than written down, so that no account
+    name ends up in a tracked file.
+    """
+    if sys.platform.startswith("win"):
+        base = os.environ.get("LOCALAPPDATA")
+        return pathlib.Path(base) / "Arduino15" if base else None
+    if sys.platform == "darwin":
+        return pathlib.Path.home() / "Library" / "Arduino15"
+    return pathlib.Path.home() / ".arduino15"
+
+
+def bundled_adbs():
+    """Every adb the Arduino Portenta core has installed, newest version last."""
+    root = arduino15_dir()
+    if not root:
+        return []
+    pattern = "packages/arduino/tools/adb/*/adb" + (".exe" if sys.platform.startswith("win") else "")
+    return sorted(root.glob(pattern))
+
+
 def adb_path():
-    """Locate the Android Debug Bridge, or say plainly that it is missing."""
+    """Locate the Android Debug Bridge, or say plainly that it is missing.
+
+    PATH first, so that a deliberately installed adb wins. Otherwise the copy
+    the Arduino Portenta core ships, which is the one matched to this board.
+
+    ONE adb, NOT TWO. adb runs a background server on a fixed port and two
+    different builds fighting over it produce a confusing 'server version
+    mismatch' that looks like a board fault. If a system adb is present it is
+    used for everything; the bundled one is a fallback, never a supplement.
+    """
     found = shutil.which("adb")
-    if not found:
-        raise ProbeError(
-            "the Android Debug Bridge ('adb') is not on PATH.\n"
-            "  It ships with the Arduino Portenta X8 tooling and with the\n"
-            "  Android platform tools. Install it or add it to PATH."
-        )
-    return found
+    if found:
+        return found
+    bundled = bundled_adbs()
+    if bundled:
+        return str(bundled[-1])
+    raise ProbeError(
+        "the Android Debug Bridge ('adb') was not found.\n"
+        "  Not on PATH, and not under the Arduino packages directory.\n"
+        "  Install the Portenta core, which bundles one:\n"
+        "    arduino-cli core install arduino:mbed_portenta"
+    )
 
 
 def adb_base(serial):

@@ -52,16 +52,35 @@ Nothing in this table may be taken on faith; each row is claimed only once
 
 | | |
 |---|---|
-| Repository scaffolding and gates | in progress |
+| Repository scaffolding and gates | done, each gate proved to fire |
 | Board identity captured | not yet |
 | i.MX M4 availability settled | not yet |
 | Link latency and throughput measured | not yet |
 | Stock firmware self-reflash proved | not yet |
+| Zephyr board definition for this board | not yet — none exists anywhere, see below |
 | Framing and verb table | not yet |
 | `whoami` negotiation | not yet |
 | Converter board built up | not yet — one of three boards is populated and in use elsewhere |
-| M7 fork, additive | not yet |
+| M7 firmware, Zephyr | not yet |
 | Coordinated update demonstrated | not yet |
+
+## Zephyr, not Mbed
+
+Arduino's supported path for this board's Cortex-M4 is Mbed. This project
+targets Zephyr instead, and **there is no Zephyr board definition for the
+Portenta X8 from any source** — upstream Zephyr has the Portenta H7, and
+Arduino's Zephyr core does not list the X8.
+
+That is a gap to fill rather than a wall: it is the same STM32H747 silicon, so
+the work is a board definition derived from the H7's, with the 112-pin AI
+package pin control and this board's flash layout.
+
+It is worth the detour for a reason beyond preference. A Zephyr Cortex-M7
+firmware is a clean-room implementation of a documented wire protocol rather
+than a fork of Arduino's GPL-licensed bridge firmware, so the whole tree stays
+MIT. The cost is that nothing answers the vendor's peripheral identifiers any
+more, and Linux gives up the bridged peripherals — a deliberate reduction that
+`docs/PROTOCOL.md` records rather than a side effect.
 
 ## How the pieces fit
 

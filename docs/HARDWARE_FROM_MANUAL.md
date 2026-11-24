@@ -160,6 +160,37 @@ Source: `arduino/meta-partner-arduino`
 `recipes-bsp/device-tree/lmp-device-tree/portenta-mx8mm/arduino_portenta-mx8mm.dtsi`,
 `recipes-kernel/linux/linux-lmp-fslc-imx/portenta-x8/portenta-x8.cfg`.
 
+## Zephyr board support: does not exist for this board
+
+Checked 2026-11-23. **There is no Zephyr board definition for the Portenta
+X8**, from any source.
+
+- Upstream Zephyr has `arduino_portenta_h7/stm32h747xx/m4` and `.../m7`. Those
+  are the Portenta H7 — the 168-pin XI package on a different carrier.
+- Arduino's own Zephyr core covers the Giga R1, the Nano family, the Nicla
+  family, Opta, the Portenta C33 and the Portenta H7. **The X8 is not in it.**
+  Its board list was read out of the package index, not inferred.
+- Arduino's supported path for the X8's Cortex-M4 is Mbed, through the
+  `arduino:mbed_portenta:portenta_x8` board.
+
+This is a gap to fill rather than a wall, because **it is the same
+STM32H747 silicon** — only the package differs. A board definition derived
+from the Portenta H7's, with the 112-pin AI package pin control and this
+board's flash layout, is the work.
+
+Two things make the Cortex-M4 side easier than it sounds, and both are claims
+to verify on hardware rather than trust from here:
+
+- **The vendor's Cortex-M4 flashing service consumes an ELF file**, which is
+  exactly what a Zephyr build produces. The delivery path already accepts the
+  artifact type.
+- **The Cortex-M7's launch check tests the first word of flash bank 2** for an
+  initial stack pointer in the `0x10000000` range, which is D2 static random
+  access memory on this part. A Zephyr Cortex-M4 image that places its stack
+  there satisfies the check without anything being added for it.
+
+Source: Zephyr board documentation; the Arduino package index, read locally.
+
 ## Licensing of the firmware being forked
 
 Arduino's STM32H747 bridge firmware is GPL-3.0-or-later, stated on its

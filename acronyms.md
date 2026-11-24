@@ -131,6 +131,7 @@ customization point; the checker is not.
 |---|---|
 | `DFU` | device firmware upgrade |
 | `DT` | device tree |
+| `ELF` | executable and linkable format |
 | `IIO` | industrial input/output — the Linux subsystem |
 | `JTAG` | joint test action group — the debug and boundary-scan interface |
 | `NVS` | non-volatile storage |
