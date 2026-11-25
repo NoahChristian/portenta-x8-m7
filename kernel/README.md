@@ -829,20 +829,72 @@ names, and only the assembly step is missing. Fixing it means setting
 every one of those filenames - a further round of discovery, in service of a
 bootloader this project does not need to replace.
 
-**Not fixed, deliberately.** The deployment route chosen instead is kernel
-and modules onto the board's existing deployment, keeping the bootloader that
-already works. The relevant artifacts were already built and packaged before
-any of this: the 6.1.24 `Image`, and
-`kernel-module-x8h7-drv-6.1.24-lmp-xeno4` which is the module carrying
-`pkt_dump`.
+### Fixed, after a kernel-only deployment turned out to be impossible
 
-**That route also holds the M7 by construction**, which is worth more than
-the mechanism written for it. `program-h7.sh` compares the M7's running
-version against the firmware binary in the *rootfs*; leaving the rootfs alone
-leaves that binary at `0.0.2-next-0980463-20221013`, which is what the M7 is
-already running, so the comparison matches and nothing is reflashed.
-`kernel/hold_m7_firmware.py` remains for the case where a full image IS
-built, where the rootfs would carry 0.0.5 and the hold has to be explicit.
+The first attempt was to avoid this entirely by putting the kernel and
+modules onto the board's existing deployment and keeping the bootloader that
+works. **The signature chain makes that impossible**, and the measurement is
+in `docs/MEASURED_signing.md`: u-boot's own control device tree, read out of
+the eMMC backup, carries
+
+```
+key-ubootdev {
+    required = "conf";
+    algo = "sha256,rsa2048";
+};
+```
+
+`required = "conf"` means every FIT configuration must verify against a key
+whose private half nobody here has. So no self-built kernel can boot under
+the board's current bootloader, and replacing the bootloader is the only way
+in - which puts `imx-boot` back on the critical path.
+
+**Why neither local.conf nor a class could set `UBOOT_CONFIG`.** Both were
+tried, and the second failure is the more interesting one.
+`uboot-config.bbclass` refuses the two styles together, so `UBOOT_MACHINE`
+has to be empty first:
+
+- A plain `UBOOT_MACHINE = ""` loses to the machine's
+  `UBOOT_MACHINE:portenta-x8 = ...`, because bitbake resolves by override
+  specificity and not by which file was read last. Measured: `imx-boot was
+  skipped: You cannot use UBOOT_MACHINE and UBOOT_CONFIG at the same time.`
+- An override of equal specificity, or `:forcevariable`, WOULD win and would
+  break u-boot instead. The class rebuilds the variable with
+  `d.appendVar('UBOOT_MACHINE', ...)`, which appends to the base name, and
+  any override assignment masks that at expansion - so `UBOOT_MACHINE` would
+  expand empty and u-boot's own `for config in ${UBOOT_MACHINE}` would run
+  zero times. The same silent no-op, moved from the bootloader image to the
+  bootloader.
+
+So the choice belongs in the machine configuration, and
+`kernel/fix_uboot_config_style.py` edits that line, with `--revert`. Two
+details that would have caused quiet damage:
+
+- **The type is named `emmc`, never `fspi` or `nand`.** Both `imx-boot` and
+  this machine branch on those exact words to select a different build
+  target, so reusing one would change what gets built without saying so.
+- **The flag's second field is left empty.** `UBOOT_CONFIG[type]` is
+  `"config,images,binary"` and the second field is appended to
+  `IMAGE_FSTYPES`, so writing anything there adds an image type to the build
+  as a side effect of naming a bootloader config.
+
+Verified by parse rather than by hope, since the failure being fixed was
+itself a task that reported success: `UBOOT_CONFIG="emmc"` and
+`UBOOT_MACHINE=" portenta-x8_config"` on both recipes, `IMXBOOT_TARGETS` and
+`IMAGE_FSTYPES` unchanged. Then `imx-boot-portenta-x8-emmc.bin-flash_evk_spl`
+really appeared, at 213,504 bytes.
+
+One thing improves as a side effect: the `UBOOT_CONFIG` branch of u-boot's
+`do_configure` does not call `cml1_do_configure`, so the `yes '' | make
+oldconfig` path - the one that spent 10.8 GB on a prompt it could not answer
+- is no longer used at all.
+
+**The M7 hold is now explicit rather than structural.** A full image carries
+firmware 0.0.5 in its rootfs, so `program-h7.sh` would see a mismatch against
+the board's 0.0.2 and reflash on first boot. That is what
+`kernel/hold_m7_firmware.py` is for, and on this route it is load-bearing -
+unlike the kernel-only route, where leaving the rootfs alone would have held
+the M7 by itself.
 
 ## The M7 firmware recipe only ever built on a contaminated host
 
