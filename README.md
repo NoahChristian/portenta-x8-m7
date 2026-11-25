@@ -24,6 +24,21 @@ This repository builds the inverse split:
 | Cortex-M4, 240 MHz | user sketch | hard real time |
 | i.MX Cortex-M4 | unused | unresolved — see `docs/MEASURED.md` |
 
+**The two columns are exclusive — one or the other, never a mixture.** In the
+stock arrangement both STM32 cores belong to Arduino's ecosystem: the M7
+operates the STM32's own peripherals on Linux's behalf and ferries the M4's
+data across the link, and the M4 runs the sketch. Here both belong to ours. So
+the cores change role together, and the choice is of a whole arrangement
+rather than of a role per core.
+
+**That exclusivity is a consequence of the Zephyr decision below, not a
+property of the board.** A middle arrangement exists: fork Arduino's firmware,
+keep every peripheral handler, and add application opcodes beside them, so the
+M7 bridges and computes at once. It was declined because that firmware's
+license would then govern the whole M7 image. Once the M7 is Zephyr instead,
+nothing answers the vendor peripheral identifiers and no Mbed sketch has an
+inter-core channel to reach, which is what removes the middle.
+
 **Only what is worth sending crosses the link.** Versions are held together by
 a `whoami` handshake, and because Linux owns the flash of both STM32 cores over
 serial wire debug (SWD), a version mismatch is repaired rather than merely
