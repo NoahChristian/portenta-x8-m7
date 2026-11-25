@@ -184,6 +184,81 @@ One near-miss worth keeping: `git ls-remote` reported that revision
 than any of them. Taken at face value that would have condemned the correct
 host.
 
+## What signing cost, concretely
+
+It is worth separating the principle from the bill. Verified boot is a good
+property and the vendor was right to ship it. What it cost here was a day,
+and the cost landed in a specific shape worth recognizing before anyone
+repeats it.
+
+**It made the cheap deployment route impossible, and only measurement showed
+that.** The obvious plan was to leave the working bootloader and the working
+userspace alone and put only a kernel and its modules onto the board - small,
+reversible, no bootloader risk. That plan is dead on arrival, because the
+bootloader will not load a kernel container it cannot verify, and the key is
+not available. No amount of care on the kernel side changes it.
+
+**The failure would not have announced itself.** Nothing in the build warns
+that the kernel it produces cannot boot on the target. A flash would have
+succeeded, and the board would have come up on its old kernel or not at all,
+with the cause three layers away from anything on screen. It was found by
+decompiling the bootloader's own control device tree out of the eMMC backup -
+which is not where anyone looks first.
+
+**It forced a larger change than the goal required.** Because the trust
+anchor lives inside the bootloader, replacing the kernel meant replacing the
+bootloader, and replacing the bootloader meant flashing a whole image:
+bootloader, kernel, device trees and userspace together, on a board whose
+only recovery is a full eMMC restore. The goal was to observe one link. The
+blast radius became the entire system image.
+
+**And the key is unobtainable rather than merely unavailable.** It is
+generated at build time by whoever built the shipped image. There is no
+customer-facing way to request it, and there should not be - a development
+signing key that could be handed out would not be a signing key. So the
+options really were "replace the chain of trust with one you control" or
+"never run your own kernel".
+
+## How to turn signing back on
+
+The configuration supports it; it is off because this bench needed to boot
+its own kernel, not because it is hard. The variables already exist, and the
+key name already matches what the vendor's bootloader looks for:
+
+```
+UBOOT_SIGN_ENABLE  = "0"      <- off
+SPL_SIGN_ENABLE    = "0"      <- off
+UBOOT_SIGN_KEYNAME = "ubootdev"
+UBOOT_SIGN_KEYDIR  = "<build>/conf/keys"
+FIT_GENERATE_KEYS  = "0"
+FIT_KEY_GENRSA_ARGS = "-F4"
+```
+
+To sign with a chain you own:
+
+1. **Make keys**, RSA-2048, one per stage - `ubootdev` for the bootloader
+   verifying the kernel, `spldev` for the loader verifying the bootloader -
+   and put them in `UBOOT_SIGN_KEYDIR`. Setting `FIT_GENERATE_KEYS = "1"`
+   lets the build create them instead; take that only if you accept keys
+   whose generation you did not witness.
+2. **Enable both stages**: `UBOOT_SIGN_ENABLE = "1"` and
+   `SPL_SIGN_ENABLE = "1"`. Signing only the kernel leaves the loader
+   accepting any bootloader, which verifies the lock and leaves the door off.
+3. **Flash the bootloader and the kernel as a set.** The public key is
+   embedded in the bootloader's control device tree, so a kernel signed with
+   a new key will not boot under an old bootloader, and vice versa. This is
+   the step that bites: they are one unit from now on.
+4. **Keep the private keys out of the repository.** `*.pem` is already
+   ignored by name and by extension. A key committed once is a key to
+   regenerate, and every image signed with it to re-sign.
+
+The thing to understand before choosing: **signing moves the recovery
+problem.** Today a bad image is recoverable because the loader will run
+anything. Once the chain is closed, a mistake in the signing configuration
+is recoverable only through the serial download path, because the board will
+refuse everything else - including the image you just built. That is the
+property you are buying, working exactly as intended.
+
 ## What is reversible, and how
 
 `fw_setenv` works from Linux against `/mnt/boot/uboot.env`, so the boot

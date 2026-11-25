@@ -56,3 +56,16 @@ The full device needs the board in serial-download mode and NXP's update
 utility, or an external card reader. That path has NOT been exercised, and an
 unexercised recovery path is not a recovery path - see docs/MEASURED.md on
 why the coprocessor one was tested deliberately.
+
+## Whose binaries these are
+
+Both files here were read off the board as it shipped, so neither is a build
+of anything in this repository. They are kept because they are the way back.
+
+The coprocessor firmware is **Arduino's**, licensed GPL-3.0-or-later. That
+license travels with the binary, so it governs this copy too. The
+corresponding source is Arduino's to publish and they do - look for their
+`portentax8-stm32h7-fw` repository rather than here. This repository does not
+mirror it, and nothing here is derived from it.
+
+The boot partition image is likewise the vendor's, captured unmodified.

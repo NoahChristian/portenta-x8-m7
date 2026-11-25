@@ -139,6 +139,10 @@ the bootloader proper out of the same file at offset `0x57c00`, and the
 SPL-only container is smaller than that offset, so the upload runs off the
 end. The size alone tells you which file you have.
 
+**This flashes a bootloader with verified boot switched off.** That is what
+makes a self-built kernel bootable at all; `MEASURED_signing.md` says why,
+and how to turn signing back on if you want it.
+
 ## 5. Verify on the board
 
 ```
