@@ -18,12 +18,27 @@
 # and a failure at stage 1 costs minutes rather than an afternoon.
 #
 #   stage 1  parse everything and show the configuration bitbake really has
+#   fetch    download every source the image needs, before compiling any
 #   stage 2  the kernel alone - does the Xenomai variant build for this board
 #   stage 3  the x8h7 module alone - and does the debug flag reach it
 #   stage 4  the image
 #
+# WHY A SEPARATE FETCH STAGE, ADDED AFTER IT WAS NEEDED. Each stage above
+# fetches only its own target's dependency tree, on demand, so sources arrive
+# scattered across hours of building. That cost an afternoon: the Xenomai
+# userspace library entered the graph only at stage 4, by which time its
+# upstream host was returning 502, and the build had already compiled
+# thousands of tasks before finding out. Fetching everything first means a
+# dependency on an unreachable server is discovered in minutes, and means the
+# rest of the build can run with the network down.
+#
+# `-k` is the point of it: without that, the first unreachable host hides
+# every other one, and the fetch problems get discovered one build at a time
+# rather than all at once.
+#
 # Usage:  lmp_build.sh [stage]      default: all stages in order
 #         lmp_build.sh 2            just the kernel
+#         lmp_build.sh fetch        just download, compile nothing
 
 set -euo pipefail
 
@@ -97,13 +112,21 @@ stage3() {
 
 stage4() { bitbake "$IMAGE"; }
 
+stagefetch() {
+	# Every source for the whole image, and nothing compiled. -k so that one
+	# unreachable host reports alongside the others instead of masking them.
+	bitbake --runall=fetch -k "$IMAGE"
+}
+
 case "$STAGE" in
 1) run_stage 1 "parse and show configuration" stage1 ;;
+fetch) run_stage fetch "download all sources for $IMAGE" stagefetch ;;
 2) run_stage 2 "kernel $KERNEL" stage2 ;;
 3) run_stage 3 "x8h7 module" stage3 ;;
 4) run_stage 4 "image $IMAGE" stage4 ;;
 all)
 	run_stage 1 "parse and show configuration" stage1
+	run_stage fetch "download all sources for $IMAGE" stagefetch
 	run_stage 2 "kernel $KERNEL" stage2
 	run_stage 3 "x8h7 module" stage3
 	run_stage 4 "image $IMAGE" stage4
