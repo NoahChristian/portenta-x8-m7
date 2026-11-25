@@ -699,3 +699,112 @@ something the check asserts rather than something it fell into: the first
 version of that comparison was a shell loop whose variable never expanded, so
 it tested all 189 symbols against an empty pattern and pronounced every one
 of them present, including the missing link address.
+
+### And that check was still looking at the wrong thing
+
+`make portenta-x8_defconfig` is not what the recipe runs. The real sequence
+is three steps, and only the first is the one being reproduced above:
+
+```
+oe_runmake portenta-x8_config                      # defconfig -> .config
+merge_config.sh -m .config <lmp fragments>         # LmP merges its own
+cml1_do_configure  ->  yes '' | oe_runmake oldconfig
+```
+
+Two things follow that the defconfig alone cannot show.
+
+**The display rename is inert here, and the earlier worry about it was
+misplaced.** `lmp-base-common.cfg` carries `# CONFIG_VIDEO is not set`, and
+the fragments merge *after* the defconfig, so LmP turns the display off
+deliberately whatever the board asks for. Renaming the dead gate is still
+right - the defconfig should say what it means - but it changes nothing in
+the configuration that gets built, so it carries none of the compile risk
+flagged above. The link-address rename is in neither fragment and does take
+effect, confirmed in the merged result: `CONFIG_TEXT_BASE=0x40200000`.
+
+**The third step can loop forever.** `yes ''` answers every new symbol with
+"take the default", which works for a bool and for any hex that HAS a
+default. `CONFIG_SPL_BSS_MAX_SIZE` has none on this part - its defaults cover
+only `ARCH_MX6`, `RISCV`, `ARCH_OMAP2PLUS` and `ARCH_SUNXI`, and
+`SPL_BSS_LIMIT` is y - so Kconfig
+rejects the empty answer and asks again, forever:
+
+```
+Out of memory: Killed process 6973 (u-boot-fio:conf)
+    total-vm:27226036kB, anon-rss:10870288kB
+```
+
+That arrived as `do_configure` exit code **137**, which reads as a memory
+problem and is not one. A Kconfig front end at 10.8 GB resident is a runaway,
+and it would have died at any cap. Bounded at 45 seconds it asked **199,971
+times**; the cure is one value, taken from the two NXP reference boards in
+the same tree that both set `CONFIG_SPL_BSS_MAX_SIZE=0x2000`. It is a safe
+one to set because the symbol only arms a linker assertion, so a wrong number
+breaks the build rather than shipping a bootloader that misbehaves.
+
+**Collect every prompt before fixing any of them**, the same reasoning as
+surveying the patch series. Bound the loop, capture the output, and count the
+distinct symbols. Of the thirteen it asks about, twelve arrive with a usable
+default; two others print an empty `[]` and are harmless because they are
+*strings*, where empty is a valid answer — `CONFIG_SPL_TARGET=""` and
+`CONFIG_DEVICE_TREE_INCLUDES=""`. **The count is the evidence, not the empty
+bracket:** one symbol asked 199,971 times and the rest asked once each. After
+the fix the capture is 421 lines and ends `configuration written to .config`.
+
+## The M7 firmware recipe only ever built on a contaminated host
+
+```
+/bin/bash: line 1: arm-none-eabi-gcc: command not found
+make: *** [Makefile:228: ...] Error 127
+```
+
+This recipe matters more than its size suggests: besides the bridge firmware
+binary it installs `program.sh`, `program-h7.sh`, `reset.sh` and
+`openocd_script-imx_gpio.cfg` — the bit-banged debug path from Linux into the
+STM32, which is this project's whole way back from a bad firmware image.
+
+The recipe is not missing the dependency. It declares
+`DEPENDS += " gcc-arm-none-eabi-native "`, and the compiler really is staged:
+
+```
+recipe-sysroot-native/usr/share/gcc-arm-none-eabi/bin/arm-none-eabi-gcc
+```
+
+`PATH` reaches `recipe-sysroot-native/usr/bin`, not that. The toolchain recipe
+is `inherit native` over an include that copies the unpacked vendor tarball
+into `${datadir}`, and stages nothing into `bindir` — deliberately, with
+consumers expected to point at it. The only other consumer of it in the layer
+that provides it does exactly that, with `CROSS_COMPILE=`. So this recipe has
+only ever worked where the bare-metal toolchain happened to be installed
+system-wide, which is the contamination Yocto exists to prevent and is
+invisible on a machine that has the tool. Installing it into the build
+environment would make the build work and leave the recipe just as dependent
+on the environment, so the staged path is used instead.
+
+**`EXTRA_OEMAKE` would do nothing here** — the recipe calls plain `make`, not
+`oe_runmake`, so that variable is never read. The override goes on the make
+line. One variable covers everything, because the Makefile derives `CC`,
+`CXX`, `AS` and `OBJCOPY` all from `$(CROSS_COMPILE)` and the string
+`arm-none-eabi` appears nowhere else in it. The plain `make` is kept: the
+recipe unsets `LDFLAGS`, `CFLAGS`, `CPPFLAGS` and `CFLAGS_ASM` first, so
+switching to `oe_runmake` would hand those flags back to a bare-metal build
+for no reason connected to this failure.
+
+### What that recipe will do to the board on first boot
+
+`stm32h7-program.service` runs `program-h7.sh` at `sysinit.target`, before
+`docker.service`. That script compares the M7's running version from
+`/sys/kernel/x8h7_firmware/version` against the string embedded at offset
+`0x40000` of the image it ships, and on any difference runs OpenOCD and
+**reflashes the M7 automatically**.
+
+| | version |
+|---|---|
+| on the board now | `0.0.2-next-0980463-20221013` |
+| in this build | `0.0.5-next-53df799-20250314:072359` |
+
+So booting this image reflashes the M7 without being asked. That is the
+vendor's supported path and it keeps the pair consistent, but it moves the
+M7 at the same moment the kernel moves — two changes at once underneath an
+experiment whose entire purpose is to find out which side of the link is
+rejecting a header. Decide it deliberately; do not discover it.
