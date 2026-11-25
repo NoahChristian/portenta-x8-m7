@@ -49,6 +49,14 @@ loads in the same order; only the flashing step is replaced. An empty
 `ExecStart=` resets the list, and one harmless command is supplied after it
 because a service needs something to run.
 
+It lands beside the unit, under ${systemd_system_unitdir}. Confirmed in the
+built image at
+/usr/lib/systemd/system/stm32h7-program.service.d/hold-m7.conf, 341 bytes,
+with the expected empty `ExecStart=`. That is the vendor drop-in directory
+rather than the administrator one under /etc; systemd reads both, and the
+only difference is precedence - an /etc drop-in added later would override
+this one.
+
 WHY A CLASS AND NOT JUST local.conf. The first version of this put the shell
 function straight into local.conf and bitbake refused to parse the file:
 
