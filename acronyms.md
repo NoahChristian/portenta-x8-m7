@@ -78,6 +78,7 @@ customization point; the checker is not.
 
 | Term | Expansion |
 |---|---|
+| `ABI` | application binary interface — the layout and calling rules compiled code agrees on |
 | `AHB` | advanced high-performance bus |
 | `AP` | application processor — here, the i.MX 8M Mini side |
 | `AXI` | advanced extensible interface |
@@ -151,6 +152,7 @@ customization point; the checker is not.
 | `DFU` | device firmware upgrade |
 | `DT` | device tree |
 | `ELF` | executable and linkable format |
+| `ERROR` | not an abbreviation — a word the x8h7 driver prints capitalized in its header dump, kept verbatim so a captured measurement does not have to be edited to satisfy a checker |
 | `FLASH` | not an abbreviation — the linker's name for the flash memory region, and it appears capitalized in captured build output. Listed so that a verbatim capture does not have to be edited to satisfy a checker |
 | `IIO` | industrial input/output — the Linux subsystem |
 | `JTAG` | joint test action group — the debug and boundary-scan interface |
