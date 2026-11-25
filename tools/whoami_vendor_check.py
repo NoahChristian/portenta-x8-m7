@@ -53,13 +53,20 @@ FILES = [("whoami_core.c", os.path.join("ref", "c", "whoami_core.c")),
          ("whoami_core.h", os.path.join("ref", "c", "whoami_core.h")),
          ("whoami.py", os.path.join("ref", "python", "whoami.py"))]
 
-# Searched in order.  Deliberately a sibling of the Arduino folder rather than
-# an absolute path: this file is read on other machines, where a path from
-# this workstation's drive root is useless.
-DEFAULT_UPSTREAM = [
-    os.path.join(os.path.dirname(REPO), "identity-reference"),
-    os.path.join(REPO, "..", "identity-reference"),
-]
+# WHERE THE REFERENCE LIVES IS NOT WRITTEN HERE.
+#
+# It is a separate repository, and naming it in this file would put that name
+# into every commit that carries this file - which is a scrub waiting to
+# happen the day this repository's visibility changes, performed later and
+# under time pressure by someone guessing which mentions were load-bearing.
+# A relative path is no better than an absolute one for that purpose: the
+# directory name IS the project name.
+#
+# So the location is supplied, by --upstream or by this environment variable,
+# and the check reports SKIPPED rather than inventing a guess. A skip is exit
+# 2 and not a pass, so an unset path cannot be mistaken for a clean result.
+UPSTREAM_ENV = "WHOAMI_UPSTREAM"
+DEFAULT_UPSTREAM = [p for p in (os.environ.get(UPSTREAM_ENV),) if p]
 
 
 def sha(path):
@@ -79,9 +86,14 @@ def main():
 
     if root is None:
         print("whoami-vendor: SKIPPED - no reference checkout found.")
-        print("               Looked in:")
-        for r in roots:
-            print("                 %s" % os.path.normpath(r))
+        if roots:
+            print("               Looked in:")
+            for r in roots:
+                print("                 %s" % os.path.normpath(r))
+        else:
+            print("               No location was given. Pass --upstream, or")
+            print("               set %s to the reference checkout."
+                  % UPSTREAM_ENV)
         print("               NOTHING WAS CHECKED.  This is exit 2, not a pass.")
         return 2
 
