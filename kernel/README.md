@@ -751,6 +751,99 @@ default; two others print an empty `[]` and are harmless because they are
 bracket:** one symbol asked 199,971 times and the rest asked once each. After
 the fix the capture is 421 lines and ends `configuration written to .config`.
 
+## None of the six u-boot fixes are applied, and that is the point
+
+Everything in the two sections above is recorded because it was learned, not
+because it is in use. After the sixth failure of the same shape, the question
+stopped being "what is the next symbol" and became "why is every symbol
+wrong". The answer was the version:
+
+```
+layers/meta-lmp/meta-lmp-base/recipes-bsp/u-boot/u-boot-fio_imx-2022.04.bb
+layers/meta-lmp/meta-lmp-base/recipes-bsp/u-boot/u-boot-fio_imx-2023.04.bb
+
+lmp-machine-custom.inc:356
+    PREFERRED_VERSION_u-boot-fio:mx8mm-nxp-bsp ?= "imx-2023.04"
+```
+
+Arduino's series was written against the older one. Every failure found sat
+on the far side of a rename that landed between the two.
+
+**Measured, with every local fix reverted so the series was pristine:**
+
+|                 | imx-2023.04          | imx-2022.04 |
+|---|---|---|
+| failed hunks    | 2 patches            | 0 |
+| rejects         | yes                  | 0 |
+| fuzzed hunks    | 2                    | 1 |
+| `do_patch`      | failed               | Succeeded |
+| `do_configure`  | failed twice         | Succeeded |
+| `do_compile`    | failed               | Succeeded |
+
+And the symbols that had to be renamed are simply correct there, because the
+vendor's spellings are the live ones - `CONFIG_SYS_TEXT_BASE=0x40200000` with
+`CONFIG_HAVE_SYS_TEXT_BASE=y`, and `CONFIG_DM_VIDEO=y` bringing the whole
+display stack with it. On the newer u-boot the display gate was a dead name
+and then explicitly disabled by an LmP fragment, so the bootloader was coming
+out headless and nobody had decided that.
+
+`kernel/pin_uboot_version.py` applies the pin. It repeats the machine
+override, because bitbake resolves by override specificity rather than file
+order and a plain `PREFERRED_VERSION_u-boot-fio` in `local.conf` would
+silently lose to the layer's.
+
+**The lesson is about when to stop fixing.** Each of the six fixes was
+mechanical and backed by a reference board in the same tree, so each looked
+like the last one needed. What made them a class rather than a list was that
+they were being discovered one build at a time - and that is the signal to go
+looking for the shared cause instead of the next instance.
+
+## The bootloader is assembled by a loop that never runs
+
+Reached after the pin, and NOT caused by it - `UBOOT_CONFIG` is unset
+whichever u-boot is selected, so this was always waiting.
+
+`imx-boot` reported `do_compile: Succeeded` having done nothing at all: its
+log is two lines, with no `make` in between. Both its compile and deploy
+bodies iterate `for type in ${UBOOT_CONFIG}`, and that variable is never set
+for this machine, so the loop runs zero times and no boot image is built.
+`do_deploy` then fails on the first thing it installs unconditionally:
+
+```
+install: cannot stat '.../git/iMX8M/mkimage_imx8': No such file or directory
+```
+
+The deployed filenames show the same emptiness, consistently, and this is
+what makes it survivable rather than loud - every stage interpolates
+`${UBOOT_CONFIG}` into its names and they all agree on nothing:
+
+```
+u-boot-portenta-x8.bin-
+u-boot-spl.bin-portenta-x8-
+imx-boot-tools/u-boot-spl-nodtb.bin-portenta-x8-
+```
+
+So u-boot deploys, `copy_uboot_spl` finds its inputs by those trailing-dash
+names, and only the assembly step is missing. Fixing it means setting
+`UBOOT_CONFIG` in its flags form, which changes u-boot's build layout and
+every one of those filenames - a further round of discovery, in service of a
+bootloader this project does not need to replace.
+
+**Not fixed, deliberately.** The deployment route chosen instead is kernel
+and modules onto the board's existing deployment, keeping the bootloader that
+already works. The relevant artifacts were already built and packaged before
+any of this: the 6.1.24 `Image`, and
+`kernel-module-x8h7-drv-6.1.24-lmp-xeno4` which is the module carrying
+`pkt_dump`.
+
+**That route also holds the M7 by construction**, which is worth more than
+the mechanism written for it. `program-h7.sh` compares the M7's running
+version against the firmware binary in the *rootfs*; leaving the rootfs alone
+leaves that binary at `0.0.2-next-0980463-20221013`, which is what the M7 is
+already running, so the comparison matches and nothing is reflashed.
+`kernel/hold_m7_firmware.py` remains for the case where a full image IS
+built, where the rootfs would carry 0.0.5 and the hold has to be explicit.
+
 ## The M7 firmware recipe only ever built on a contaminated host
 
 ```
