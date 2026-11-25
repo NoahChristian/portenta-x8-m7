@@ -71,12 +71,22 @@ def main(argv):
 
     # Replace the direct package request with the feature declaration, so the
     # package arrives through the mechanism that also satisfies its gate.
-    if OLD_INSTALL in text:
-        text = text.replace(
-            OLD_INSTALL,
-            "# superseded by the xeno4 machine feature below:\n"
-            "# " + OLD_INSTALL, 1)
-        changed.append("commented out the direct IMAGE_INSTALL request")
+    #
+    # LINE-WISE, AND ONLY WHERE THE LINE IS NOT ALREADY COMMENTED. This was a
+    # substring test, which matched the commented-out copy this script had
+    # written itself: every re-run prefixed another "# ", added one more line
+    # to local.conf, and reported a change it had not needed to make. Found
+    # by kernel/apply_local_fixes.py, which runs each step twice. A tree that
+    # ran the old version more than once carries one stray comment line per
+    # extra run; they are comments, so the build has always ignored them.
+    lines = text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(OLD_INSTALL):
+            lines[i] = ("# superseded by the xeno4 machine feature below:\n"
+                        "# " + line)
+            text = "".join(lines)
+            changed.append("commented out the direct IMAGE_INSTALL request")
+            break
 
     if FEATURE not in text:
         text = text.rstrip("\n") + "\n" + NOTE + FEATURE + "\n"

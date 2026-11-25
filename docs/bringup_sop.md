@@ -62,8 +62,24 @@ procedure end to end leaves all of them true at once.
 
 ## 1. Reapply the local fixes, in this order
 
-Order matters where noted. Each script takes `--check` first and is safe to
-re-run.
+`kernel/apply_local_fixes.py` runs all eleven in order:
+
+```
+python3 apply_local_fixes.py --check --mac AA:BB:CC:11:22:33 --pubkey <path>
+python3 apply_local_fixes.py --mac AA:BB:CC:11:22:33 --pubkey <path>
+```
+
+It stops at the first step that reports a state it did not expect, says which
+step and how to resume (`--from N`), and refuses to start at all when the
+build configuration is absent or step 9 has neither an address nor a key - so
+a missing argument surfaces before eight steps have written rather than
+after. Exit 3 means every step that could be completed was and only step 11's
+patch is still owed; that is a result, not a failure.
+
+Order matters where noted, and every script is safe to re-run. **Nine of the
+eleven take `--check`; steps 1 and 2 do not have one** and write whenever they
+run, which is why the driver names them and does not call them in check mode -
+a dry run that called them would change the tree it was asked to leave alone.
 
 | # | script | what it changes | reverted by `repo sync`? |
 |---|---|---|---|
@@ -239,10 +255,21 @@ board was flashed.
 
 - **Step 0 is unordered.** The first-session environment scripts are present
   and individually documented; their sequence is not recorded.
-- **There is no single entry point.** This file is a list a person follows.
-  A script that applies steps 1 through 11 in order, reports what changed and
-  what was already applied, and is safe to re-run after a sync, is the
-  obvious next piece of work.
+- **The entry point does not report what was already applied.**
+  `kernel/apply_local_fixes.py` applies steps 1 through 11 in order and is
+  safe to re-run after a sync. What it does not do is classify a step as
+  already-applied, because all nine `--check` modes exit 0 whether the change
+  is present or absent and only each script's own wording separates the two.
+  Reading that wording would rest the answer on nine pieces of prose, and the
+  first reworded message would report a step applied that was not. So the
+  driver believes exit codes, and each script says for itself what it found.
+- **Five of the eleven have not been applied through the driver.** Steps 1,
+  2, 3, 5, 8 and 10 were run twice over a throwaway build tree and the second
+  run left it byte-identical. Steps 4, 6, 7, 9 and 11 reach layer files or
+  unpacked source that a throwaway tree does not have, so for those only
+  `--check` has been run through the driver - against a real build tree, with
+  two checksum sets afterwards confirming it wrote nothing. Each of the five
+  has been applied by hand; what is unexercised is the driver applying them.
 - **The handshake is not implemented.** The driver clocks the bus without
   consulting either handshake line, and the flow-control line's meaning is
   unknown - see `MEASURED_link.md`.

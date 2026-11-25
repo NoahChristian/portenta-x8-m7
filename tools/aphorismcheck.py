@@ -156,14 +156,31 @@ def scan_lines(lines, label, out):
     for i, line in enumerate(lines):
         if exempt(line):
             continue
-        low = strip_spans(line).lower()
+
+        # TWO LINES, NOT ONE. Phrase matching read a single line, so a
+        # construction split by a line wrap matched nothing: "is worse" ending
+        # one line and "than none" opening the next passed this gate, in a
+        # file written in the same session that fixed the rule, and was caught
+        # by reading. Comments here are wrapped at 79 columns, so a two-word
+        # phrase straddling the wrap is routine rather than unlucky.
+        head = strip_spans(line).lower()
+        window = head
+        if i + 1 < len(lines) and not exempt(lines[i + 1]):
+            window = head + " " + strip_spans(lines[i + 1]).lower()
+
         for phrase in ALWAYS:
-            if phrase in low:
+            pos = window.find(phrase)
+            # Only a match that BEGINS on this line is reported from this
+            # window. A phrase sitting wholly on the next line is found when
+            # the loop reaches it, and reporting it from both windows would
+            # print one finding twice, which reads as two.
+            if 0 <= pos < len(head):
                 out.append((label, i + 1, phrase,
                             "explains by ranking two outcomes; delete the "
                             "comparison and say what happens"))
         for phrase in NEEDS_REASON:
-            if phrase in low and not has_reason(lines, i):
+            pos = window.find(phrase)
+            if 0 <= pos < len(head) and not has_reason(lines, i):
                 out.append((label, i + 1, phrase,
                             "ranks two options with no reason attached"))
 
@@ -287,8 +304,32 @@ def selftest():
               file=sys.stderr)
         fails += 1
 
+    # A phrase BROKEN BY THE LINE WRAP. This is what the single-line match
+    # missed, so it exists only to show the gate now fires.
+    extra = 1
+    found = []
+    scan_lines(["an option honored for two steps out of eleven is worse",
+                "than none, and the other nine keep writing the old tree"],
+               "case", found)
+    if not found:
+        print("selftest FAIL: a comparison split across a line wrap was not "
+              "flagged", file=sys.stderr)
+        fails += 1
+    fires += 1
+
+    # And it must be reported ONCE, from the line the phrase starts on.
+    extra += 1
+    found = []
+    scan_lines(["the first line says nothing at all",
+                "a stalled converter is worse than a dropped block",
+                "and the third line says nothing either"], "case", found)
+    if len(found) != 1 or found[0][1] != 2:
+        print("selftest FAIL: expected one finding on line 2, got %r"
+              % (found,), file=sys.stderr)
+        fails += 1
+
     print("# %d case(s), %d failure(s); %d exist only to show it still fires"
-          % (len(cases) + 1, fails, fires))
+          % (len(cases) + 1 + extra, fails, fires))
     print("# RESULT %s" % ("pass" if fails == 0 else "FAIL"))
     return 1 if fails else 0
 
