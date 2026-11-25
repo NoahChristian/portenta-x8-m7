@@ -27,7 +27,7 @@ WHY 0xFFFF, AND WHY IT MATTERS. When the coprocessor does not drive the bus,
 the master clocks an idle line held high by its pull-ups and reads 0xFF in
 every byte. The first four become size 0xFFFF, checksum 0xFFFF. Both are
 nonsense - 0xFFFF XOR 0x5555 is 0xAAAA, and a 65535-byte payload cannot
-arrive in a 248-byte buffer - and the driver proceeds on both. So a peer that
+arrive in a 256-byte buffer - and the driver proceeds on both. So a peer that
 sends nothing is reported as a peer that sent 64 KB, and the fault was
 described for months as "the master rejects the coprocessor's header" when
 the coprocessor had not transmitted at all.
@@ -36,8 +36,17 @@ WHAT THIS CHANGES. Two tests, in the order that makes the reason legible:
 
   - the checksum, which proves the header was framed by something that knows
     the protocol rather than sampled off an idle wire
-  - the length against X8H7_PKT_SIZE, which is 248 here - the plan's note
-    that it is 1024 does not match this revision of the driver
+  - the length against the space the packet header leaves, which is 252
+
+CORRECTED 2026-11-25, AFTER READING THE DRIVER RATHER THAN A SYMPTOM. The
+length test compared hdr->size against X8H7_PKT_SIZE, and that is the wrong
+limit by four bytes. X8H7_PKT_SIZE is BUF_SIZE - 8, subtracting the packet
+header and one subframe header, so it bounds ONE SUBFRAME'S PAYLOAD at 248.
+hdr->size counts the subframe headers as well, so a frame carrying a single
+maximal subframe declares 252 and the old test would have discarded it and
+counted it against the peer. The driver source was absent while this was
+written - rm_work removes it - and 248 was taken from the plan rather than
+read. It is now kept unpacked; see docs/MEASURED.md and .gitignore.
 
 A header failing either is counted and reported, and NOT parsed. The
 unresponsive case then reads as what it is: nothing received.
@@ -114,12 +123,20 @@ NEW = """  hdr = (x8h7_pkthdr_t*)spidev->x8h7_rxb;
         ", discarded (%lu so far)\\n",
         hdr->checksum, hdr->size, (uint16_t)(hdr->size ^ 0x5555),
         spidev->rx_bad_checksum);
-    } else if (hdr->size > X8H7_PKT_SIZE) {
+    } else if (hdr->size > (X8H7_BUF_SIZE - sizeof(x8h7_pkthdr_t))) {
+      /* NOT X8H7_PKT_SIZE. That is BUF_SIZE - 8, which subtracts the packet
+       * header AND one subframe header, so it bounds a single subframe's
+       * payload - and hdr->size counts the subframe headers too. The largest
+       * legal frame therefore carries hdr->size == 252, and comparing it
+       * against 248 rejects that frame and credits the loss to the peer.
+       */
       spidev->rx_oversize++;
       printk_ratelimited(KERN_WARNING
         "x8h7: header claims %u bytes, buffer holds %u, discarded"
         " (%lu so far)\\n",
-        hdr->size, (unsigned)X8H7_PKT_SIZE, spidev->rx_oversize);
+        hdr->size,
+        (unsigned)(X8H7_BUF_SIZE - sizeof(x8h7_pkthdr_t)),
+        spidev->rx_oversize);
     } else if (x8h7_dbg) {
       x8h7_dbg(x8h7_dbg_priv, spidev->x8h7_rxb, hdr->size);
     } else {
