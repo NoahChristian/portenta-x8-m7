@@ -64,7 +64,7 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | M4 firmware | builds — layers wired |
 | M7 firmware | builds and has been flashed and proved resident; the board currently carries vendor `0.0.5` instead, with our image preserved |
 | Why the link carries nothing | **diagnosed** — the kernel's bridge driver does one fixed 256-byte transfer and every vendor firmware this image ships does two, so no vendor firmware will talk to this kernel; the fix is a recipe revision, not a firmware change |
-| Vendor state restorable | done — vendor firmware and the automatic reflash on mismatch both restored and exercised from a cold boot |
+| Vendor state restorable | done — vendor firmware and the automatic reflash both restored and exercised from a cold boot, then the reflash held again, which is the resting state |
 | Inter-core channel | done — upstream pattern, crossing checked by `tools/ipccheck.py` |
 | Superframe protocol | done — clean-room, bounds-checked, proved |
 | Framing library | done — C and host mirror, both proved, gate wired |

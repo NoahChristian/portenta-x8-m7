@@ -322,10 +322,38 @@ Until then the board has vendor firmware and a silent bridge.
 | | |
 |---|---|
 | Cortex-M7 firmware | vendor `0.0.5-next-53df799-20250314:072359`, verified from the silicon |
-| automatic reflash on mismatch | restored, and exercised once at boot |
+| automatic reflash on mismatch | exercised once at boot, then **held again** — see below |
 | Linux | our debug kernel `6.1.24-lmp-xeno4`, unchanged |
 | the bridge link | silent — kernel driver is the other protocol variant |
 | our own Cortex-M7 image | preserved, `md5 799b239e335f5ffcd64b8b48bc7c58d3` |
+
+### The hold went back on, same day, and that is the resting state
+
+Leaving the vendor update path live costs an erase cycle per reboot and makes
+our own image unkeepable: the chip's version is read over a link this kernel
+cannot speak, so the comparison sees an empty string and flashes every boot.
+
+The shadow in `/etc` was deleted, which puts the shipped
+`/usr/lib/systemd/system/stm32h7-program.service.d/hold-m7.conf` back in
+force. The image file was never edited, so no local policy file exists on the
+board at all now. Proved across a cold boot rather than from the unit file:
+
+```
+# uptime:  21:27:21  up   0:00
+# journalctl -u stm32h7-program.service -b
+Starting Program stm32h7 on Portenta-X8 boards...
+echo[382]: stm32h7: automatic reflash held by local policy
+Finished Program stm32h7 on Portenta-X8 boards.
+
+# no "Performing Update" or "Programming Started" anywhere in this boot's log
+# DropInPaths=/usr/lib/systemd/system/stm32h7-program.service.d/hold-m7.conf
+# 0x08000000: 24080000 0800d771      <- vendor 0.0.5 still resident
+```
+
+**So the two states are a switch, not a spectrum.** Vendor defaults and
+running our own Cortex-M7 image cannot both hold, because the vendor path
+reflashes on every boot while the link is mismatched. Deleting one file in
+`/etc` moves between them.
 
 ---
 
