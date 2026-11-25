@@ -133,6 +133,11 @@ NOT_ACRONYMS = {
     # finding turned on: the host refuses on LENGTH, and the VENDOR firmware
     # was resident.
     'LENGTH', 'VENDOR', 'OTHER', 'OUR',
+    # Same class again, this time from QUOTING a source comment whose title is
+    # shouted: "THE SIZE LIMITS DISAGREE, AND THIS FILE GOT IT WRONG". Quoting
+    # a capitalized heading verbatim is how this class will keep arriving, and
+    # rewording the quotation to satisfy the checker would misquote the file.
+    'LIMITS', 'GOT',
 }
 
 
@@ -490,8 +495,45 @@ def selftest():
     return 1 if fails else 0
 
 
+USAGE = """\
+acrocheck.py [--staged | --first-use FILE... | --selftest | --list]
+
+  (no option)   check every documented file in the tree
+  --staged      check only the lines this commit adds
+  --first-use   report first use of each term in the named files
+  --selftest    run the built-in cases
+  --list        list the files that would be checked
+
+It takes no bare file arguments. To check one file, use --first-use, or
+check the tree.
+"""
+
+
 def main():
     argv = sys.argv[1:]
+
+    # REFUSE WHAT IS NOT UNDERSTOOD, rather than falling through to the
+    # whole-tree scan. Every unrecognized argument used to be discarded
+    # silently, so `acrocheck.py docs/MEASURED.md` scanned the default set
+    # instead and printed a clean result - a clean result about files the
+    # caller had not asked about. That happened twice in one session and was
+    # read as the named file passing.
+    known = {'--staged', '--selftest', '--list', '--first-use',
+             '--help', '-h'}
+    if '--first-use' in argv:
+        extra = argv[:argv.index('--first-use')]
+    else:
+        extra = argv
+    unknown = [a for a in extra if a not in known]
+    if unknown:
+        sys.stderr.write('acrocheck: unrecognized argument(s): %s\n'
+                         % ' '.join(unknown))
+        sys.stderr.write(USAGE)
+        return 2
+    if '--help' in argv or '-h' in argv:
+        sys.stdout.write(USAGE)
+        return 0
+
     if '--selftest' in argv:
         return selftest()
     root = repo_root()
