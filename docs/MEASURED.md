@@ -1427,6 +1427,21 @@ image on disk and reflashes when they differ. Our image carries no such
 string, so any reboot restores the vendor firmware by itself. That is a free
 safety net and the reason this was never a one-way door.
 
+> **No longer true, measured 2026-11-25.** The image now on the board carries
+> the hold from `kernel/hold_m7_firmware.py`, read from the running system:
+> `/usr/lib/systemd/system/stm32h7-program.service.d/hold-m7.conf` sets
+> `ExecStart=` and replaces it with an echo. The service is enabled and
+> active and the module-loading steps still run, so the only thing removed is
+> the reflash. **Our coprocessor image therefore survives a reboot, and the
+> automatic restore described above does not happen.** The two are the same
+> switch seen from opposite sides: the hold is what makes our image persist
+> and what takes the free rollback away. Recovery is now the explicit openocd
+> command against the vendor binary, which is on the board as a symbolic link
+> from `/usr/arduino/extra/` into `/usr/lib/firmware/arduino/stm32h7-fw/`.
+> Observed from the unit configuration rather than across an actual restart;
+> the cheap confirmation is to look for that echo line in the journal after
+> the next boot.
+
 ### Where the next session starts
 
 The remaining failure is undiagnosed, and the next step should isolate rather
