@@ -22,6 +22,18 @@ STATS=/sys/class/spi_master/spi2/statistics
 OUT=/tmp/linktest.out
 RELAY=/home/fio/x8relay_board.py
 
+# THE OUTPUT PATH IS PREDICTABLE AND /tmp IS WORLD-WRITABLE, so check what is
+# there before writing to it as root. A symlink waiting at this path would
+# redirect every write below into whatever it points at. The path itself is
+# kept rather than randomized because the documented workflow reads it back by
+# name; this closes the hazard without changing that contract. One account on
+# this board makes the risk small - the shape is what gets copied elsewhere.
+if [ -L "$OUT" ] || { [ -e "$OUT" ] && [ ! -f "$OUT" ]; }; then
+	echo "refusing to write $OUT: it already exists and is not a regular file" >&2
+	exit 1
+fi
+rm -f -- "$OUT"
+
 # whoami: sync a5 5a, type 0x83, len 2, verb 0x01, sequence 0x01, then the
 # check field. Built by tools/linkframe.py on the host, which is the tested
 # encoder - this script does not compute frames.

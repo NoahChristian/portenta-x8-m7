@@ -54,12 +54,27 @@ __pycache__/
 .vscode/
 .DS_Store
 
-# Firmware and boot-partition backups, pulled before replacing the Linux image.
-# Binary, so they are stored as-is rather than regenerated.
-!backup/*.bin
-!backup/*.img.gz
-
-# The full eMMC image is gigabytes; it is a disaster-recovery artifact, not
-# source. The small ones above (bridge firmware, boot partition) stay tracked.
-backup/*emmc*.img.*
-backup/*.img.zst
+# BACKUPS: EXCLUDE EVERYTHING, THEN NAME THE TWO EXCEPTIONS.
+#
+# Ordered this way on purpose. It used to be two negations followed by an
+# exclusion, so the full eMMC image was kept out ONLY because its line came
+# after `!backup/*.img.gz`. Grouping the negations at the bottom - an
+# ordinary tidy-up - would have re-included it, and `git check-ignore -v`
+# confirmed that one line was all that stood between a 941 MB image and the
+# repository.
+#
+# AND THE REASON IS NOT SIZE. The earlier comment said "gigabytes", which
+# tells a later reader the rule is about bandwidth and invites them to
+# compress it and commit it anyway. What the full image actually contains is
+# the vendor's signed bootloader, NXP's DDR training firmware under a
+# separate license file, the entire vendor root filesystem, and /var from a
+# RUNNING system - device registration material, container state and logs.
+# It is a credential-bearing, third-party-licensed disk image of one board.
+#
+# So: every image form is excluded, and the two files that are deliberately
+# tracked are named in full. A new backup is ignored by default and has to be
+# added here on purpose.
+backup/*
+!backup/README.md
+!backup/STM32H747AII6_CM7-lmp-4.0.3-674-88.bin
+!backup/mmcblk2p1-boot-4.0.3-674-88.img.gz

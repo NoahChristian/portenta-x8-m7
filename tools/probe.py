@@ -43,6 +43,15 @@ well-known default account, which is public and not a secret, but a credential
 written into a tracked file is a habit that eventually writes down one that
 is. Supply it with --password, or in the X8_PASSWORD environment variable, or
 let the prompt ask.
+
+THOSE THREE CHANNELS ARE NOT EQUIVALENT, AND ONLY THE PROMPT IS CLEAN.
+--password puts the value in this process's argument list, where every local
+user can read it out of the process table and where the shell's history file
+keeps it afterwards. X8_PASSWORD is readable through /proc for the life of
+the process and is inherited by every child, which here includes the debug
+bridge. The prompt is the only one of the three that leaks neither way, so
+it is the default for a reason; the other two exist for scripted runs, and
+on a shared machine that is a trade rather than a convenience.
 """
 
 import argparse
@@ -53,6 +62,9 @@ import pathlib
 import shutil
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sshtrust  # noqa: E402  - same directory, deliberate
 
 REMOTE_DIR_ADB = "/home/fio"
 REMOTE_DIR_SSH = "/tmp"
@@ -251,23 +263,49 @@ def run_over_ssh(host, user, password):
         port = int(p)
 
     client = paramiko.SSHClient()
-    client.load_system_host_keys()
-    # A bench board is reinstalled often enough that its host key changes, and
-    # refusing on a changed key would make this unusable. Stated rather than
-    # hidden: this trusts the network, which is acceptable on a local segment
-    # and would not be anywhere else.
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    # First contact with a board is accepted and RECORDED; a later change of
+    # key then fails rather than being accepted silently. sshtrust.py explains
+    # what the previous policy did instead, which was no verification at all
+    # on every run. The limits of this are documented there too - it is a
+    # trusted-segment measure, not authentication.
+    sshtrust.configure(client, paramiko)
 
     try:
         client.connect(hostname=host, port=port, username=user,
                        password=password, timeout=15,
                        allow_agent=False, look_for_keys=False)
+    except paramiko.BadHostKeyException as exc:
+        # Deliberately a separate branch: this is the case where the password
+        # must NOT be retried against whatever answered.
+        raise ProbeError("the host key for %s changed - refusing to send the\n"
+                         "  password.\n  %s"
+                         % (host, sshtrust.changed_key_help(host)))
     except Exception as exc:
         raise ProbeError("could not open a secure shell to %s@%s:%d\n  %s: %s"
                          % (user, host, port, type(exc).__name__, exc))
 
     try:
-        remote = "%s/%s" % (REMOTE_DIR_SSH, SCRIPT_NAME)
+        # A PRIVATE DIRECTORY, NOT A FIXED PATH IN A SHARED ONE.
+        #
+        # This used to write /tmp/bringup.sh and then run it. On this board
+        # that is close to harmless - it has one account - but the shape is
+        # a local privilege-escalation recipe wherever it is copied to: a
+        # world-writable directory, a predictable name, and the file then
+        # executed with privilege. sftp's "wb" follows a symlink, so anyone
+        # able to create that path first chooses what runs.
+        #
+        # mktemp -d makes the directory 0700 and unpredictable, so neither
+        # half of that works.
+        stdin, stdout, stderr = client.exec_command(
+            "mktemp -d /tmp/bringup.XXXXXXXX", timeout=30)
+        stdin.close()
+        tmpdir = stdout.read().decode("utf-8", "replace").strip()
+        if stdout.channel.recv_exit_status() != 0 or not tmpdir:
+            err = stderr.read().decode("utf-8", "replace").strip()
+            raise ProbeError("could not make a private directory on the board\n"
+                             "  %s" % (err or "mktemp produced no path"))
+
+        remote = "%s/%s" % (tmpdir, SCRIPT_NAME)
         try:
             sftp = client.open_sftp()
             try:
@@ -288,6 +326,13 @@ def run_over_ssh(host, user, password):
             print(line, flush=True)
             lines.append(line)
         code = stdout.channel.recv_exit_status()
+        # Tidy up before deciding the outcome, so a failing probe does not
+        # leave the directory behind. Best effort: a board that would not
+        # delete it is not a reason to fail a run that otherwise worked.
+        try:
+            client.exec_command("rm -rf -- %s" % tmpdir, timeout=30)
+        except Exception:
+            pass
         if code != 0:
             raise ProbeError("the probe exited %d on the board. Output above is\n"
                              "  incomplete and no capture file was written." % code)

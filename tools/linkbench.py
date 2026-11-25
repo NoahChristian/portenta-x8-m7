@@ -31,6 +31,7 @@ REMOTE = "/tmp/linkbench_board.py"
 
 sys.path.insert(0, str(HERE))
 import probe  # noqa: E402  - same directory, deliberate
+import sshtrust  # noqa: E402  - same directory, deliberate
 
 
 def run_over_adb(serial):
@@ -89,11 +90,16 @@ def run_over_ssh(host, user, password):
         port = int(p)
 
     client = paramiko.SSHClient()
-    client.load_system_host_keys()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    # Shared with probe.py so the two cannot drift. See sshtrust.py for what
+    # this replaced and why the previous version verified nothing at all.
+    sshtrust.configure(client, paramiko)
     try:
         client.connect(hostname=host, port=port, username=user, password=password,
                        timeout=15, allow_agent=False, look_for_keys=False)
+    except paramiko.BadHostKeyException:
+        raise probe.ProbeError("the host key for %s changed - refusing to send\n"
+                               "  the password.\n  %s"
+                               % (host, sshtrust.changed_key_help(host)))
     except Exception as exc:
         raise probe.ProbeError("could not open a secure shell to %s@%s:%d\n  %s: %s"
                                % (user, host, port, type(exc).__name__, exc))

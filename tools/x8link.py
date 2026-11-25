@@ -113,20 +113,53 @@ class AdbDevice:
         self.base = [adb] + (["-s", serial] if serial else [])
         self.password = password or os.environ.get("X8_PASSWORD")
 
-    def _shell(self, cmd):
+    def _shell(self, cmd, stdin_bytes=None):
         import subprocess
         return subprocess.run(self.base + ["shell", cmd],
+                              input=stdin_bytes,
                               capture_output=True, check=False)
 
     def write(self, data):
-        # The node is root-owned, so this needs elevation. Written as one
-        # shell line because the bridge gives no persistent session.
+        """Hand one frame to the byte pipe, elevating to reach the node.
+
+        THE PASSWORD GOES ON STDIN, NEVER INTO THE COMMAND STRING.
+
+        It used to be interpolated - `"echo %s | sudo -S" % self.password` -
+        which was four defects in one line:
+
+          - it put the secret in two process tables, the bridge's argv here
+            and the remote shell's argv on the board, readable by any local
+            user for the duration and captured by shell history;
+          - it was unquoted, so a password containing a space, a semicolon,
+            a pipe, a dollar or a quote either broke the command or injected
+            a second one INTO A ROOT SHELL, which an ordinary strong
+            password is entirely likely to do;
+          - a None password became the literal string "None", so a missing
+            credential failed as a permission problem instead of as a
+            missing credential;
+          - and the result was discarded, so every one of the above was
+            silent.
+
+        `sudo -S` reads the password from ITS stdin, so handing it to the
+        bridge's stdin keeps it out of both argv lists. The frame bytes
+        cannot share that channel, so they travel as hex inside the command
+        where they are harmless - hex has no shell metacharacters by
+        construction.
+        """
         import binascii
+        if not self.password:
+            raise LinkError(
+                "no password for the elevation this path needs.\n"
+                "  Pass --password, or set X8_PASSWORD. Note that both are\n"
+                "  readable by other local users; see the module docstring.")
         hexed = binascii.hexlify(bytes(data)).decode()
-        cmd = ("printf '%s' " + hexed + " >/dev/null; echo " + hexed +
-               " | xxd -r -p | " +
-               ("echo %s | sudo -S tee %s >/dev/null" % (self.password, DEVICE)))
-        self._shell(cmd)
+        cmd = "echo %s | xxd -r -p | sudo -S tee %s >/dev/null" % (hexed, DEVICE)
+        res = self._shell(cmd, stdin_bytes=(self.password + "\n").encode())
+        if res.returncode != 0:
+            err = (res.stderr or b"").decode("utf-8", "replace").strip()
+            raise LinkError(
+                "writing a frame to %s on the board failed (exit %d).\n  %s"
+                % (DEVICE, res.returncode, err or "no error output"))
 
     def read(self, limit=4096, timeout=1.0):
         del limit, timeout

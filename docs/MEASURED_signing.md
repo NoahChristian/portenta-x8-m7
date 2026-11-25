@@ -86,6 +86,28 @@ instrument that is acceptable and it is reversible, because the stock
 bootloader is in the backup; it is recorded here so that it is a decision
 rather than a side effect.
 
+### What switching it off actually changes, which is narrower than it sounds
+
+**Against someone holding the board, nothing.** Both boot switches ON puts
+the chip in serial download mode, where the eMMC is ignored entirely and it
+waits to be handed code over the cable - which is how this board gets
+flashed and how it gets recovered. Nothing here indicates the chip's secure
+boot fuses are closed, and this project has never closed them. With that
+path open, signature enforcement in the bootloader was never an obstacle to
+anybody with physical access and a cable.
+
+**Against a remote attacker, a great deal.** With `required = "conf"`
+enforced, someone who gets root once cannot leave a kernel of their own
+behind: the bootloader refuses it at the next boot, so the compromise does
+not survive a power cycle. With enforcement off, that same one-time root
+becomes permanent and sits below the operating system. Given that the board
+ships with a guessable default login that grants root - see
+`bringup_sop.md` - that is the realistic path, not the cable.
+
+So the property being given up is **resistance to persistence after a
+remote compromise**, and the mitigation for it is the network posture in the
+runbook rather than anything in the bootloader.
+
 ## Why the modules cannot be loaded into the running kernel instead
 
 ```

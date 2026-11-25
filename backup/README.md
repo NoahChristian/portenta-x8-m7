@@ -61,11 +61,59 @@ why the coprocessor one was tested deliberately.
 
 Both files here were read off the board as it shipped, so neither is a build
 of anything in this repository. They are kept because they are the way back.
+Distribution is what triggers a copyleft obligation, and publishing this
+repository is distribution - so the provenance of each is recorded here
+rather than worked out later.
 
-The coprocessor firmware is **Arduino's**, licensed GPL-3.0-or-later. That
-license travels with the binary, so it governs this copy too. The
-corresponding source is Arduino's to publish and they do - look for their
-`portentax8-stm32h7-fw` repository rather than here. This repository does not
-mirror it, and nothing here is derived from it.
+### The coprocessor firmware: Arduino's, GPL-3.0
 
-The boot partition image is likewise the vendor's, captured unmodified.
+`STM32H747AII6_CM7-lmp-4.0.3-674-88.bin` is Arduino's, from
+
+    https://github.com/arduino/portentax8-stm32h7-fw
+
+which GitHub reports as GPL-3.0. That license travels with the binary, so it
+governs this copy, and anyone receiving it is entitled to the corresponding
+source for **this** version rather than to whatever the branch holds today.
+
+**Which version, and how that was established.** The file name carries the
+Linux image version it was pulled from, not the firmware's own. The firmware
+reports `0.0.2` - read from the running board, and later read back from
+silicon over the debug interface - and upstream publishes tags `0.0.1`
+through `0.0.5`, so `0.0.2` is the corresponding tag. That is an
+identification from two independent reads plus the upstream tag list, not an
+assumption; if it ever has to be settled exactly, Arduino is the party who
+can.
+
+This repository does not mirror that source and nothing here is derived
+from it.
+
+### The boot partition: two vendor files, and no U-Boot in it
+
+`mmcblk2p1-boot-4.0.3-674-88.img.gz` is a FAT16 filesystem holding exactly
+two files:
+
+| file | what it is |
+|---|---|
+| `BOOT.ITB` | a flattened image tree whose single image is of type `script` - the boot script, in U-Boot's own script language |
+| `UBOOT~1.ENV` | the boot environment: variable assignments |
+
+**It contains no U-Boot program and no U-Boot source.** That is worth
+stating because a scan of this file finds the string "U-Boot" four times and
+the obvious reading of that is wrong: every occurrence is descriptive
+metadata inside the image tree - "U-Boot boot script", "Boot using U-Boot
+boot script". The bootloader itself lives in the raw sectors ahead of the
+partition table, from the offset the machine configuration names
+(`IMX_BOOT_SEEK = "33"`), which is in the full-device image and **not** in
+this one. Searched and found absent, in the decompressed 87 MB: zero
+occurrences of `GPL`, `General Public License`, `Copyright`, or any
+upstream project's name.
+
+So what this file carries is the vendor's boot configuration - data that
+U-Boot reads, not code taken from it. Arduino holds whatever rights attach
+to it; they do not state a license for it and this repository does not
+assert one on their behalf. It is reproduced unmodified, as a recovery
+artifact for one board, and `## Restoring` above describes how to read a
+fresh copy off any board rather than depend on this one.
+
+The full-device image is **not** tracked, deliberately - see `.gitignore`,
+where the reason is recorded as licensing and credentials rather than size.

@@ -30,6 +30,25 @@ after the first flash and again after the second, both times discovered only
 when a key-based connection was refused. Installing it from the build removes
 the step entirely.
 
+EVERY IMAGE THIS BUILD PRODUCES IS NOW CREDENTIAL-BEARING. The installation
+runs from ROOTFS_POSTPROCESS_COMMAND, which fires for every image the build
+makes, so from here on each .wic carries whoever's key was passed in. An
+image handed to a colleague, attached to a bug report or published as a
+demonstration grants that key's holder a login on the recipient's board, and
+nothing in the build says so - the only thing that reveals it is looking,
+with the wic ls line further down this file.
+
+So: the key is per-person and per-bench, and an image built with one is not
+a thing to pass around.
+
+AND IF THIS PATTERN IS COPIED, COPY THE BOUNDARY WITH IT. What it
+generalizes to is "bake a credential into an image at build time", and the
+next step people take with that is a key whose private half is shared across
+a team or a fleet. At that point one lost laptop is every unit, and there is
+no revocation short of reflashing all of them. A fleet wants a per-unit key
+or a provisioning step on first boot; a build-time constant is right only
+while the audience is one bench and one person.
+
 HOW THE ADDRESS IS SET, AND WHY THERE. `ethaddr` goes into uEnv.txt, which
 the boot script reads first:
 

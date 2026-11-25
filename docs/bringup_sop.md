@@ -13,6 +13,44 @@ was missing was the order and the inventory.
 address and the authorized key are arguments to the scripts, because they
 identify this bench. Substitute your own wherever a placeholder appears.
 
+## Read this before you put the board on a network
+
+That line above is about what this repository discloses. This section is
+about what the board does, which is a different question and the more
+important one.
+
+**THE BOARD COMES UP WITH A KNOWN USERNAME AND PASSWORD, AND THEY ARE
+COMPLETELY GUESSABLE.** They are the vendor's documented defaults, the same
+on every unit shipped, published in the vendor's own getting-started
+material and therefore known to everyone including anyone scanning your
+network. The password grants `sudo`, so it is root. Nothing in this
+procedure changes it, and step 9 installing a key does not disable it -
+password login still works afterwards.
+
+**Run this on a trusted, isolated private network.** Not a shared office
+network, not a lab network with other people's machines on it, and not
+anything reachable from the internet. An adversary with a foothold anywhere
+on the same local area network needs no exploit and no skill to take this
+board: they need the manufacturer's documentation. Everything below
+compounds it -
+
+- the board answers ssh,
+- it serves the vendor's web application on port 80,
+- step 9 pins the hardware address so the board stops moving, which spares
+  an attacker the trouble of finding it as surely as it spares you,
+- and the bootloader this procedure flashes has verified boot off, so a
+  one-time compromise can install a kernel that survives every reboot.
+
+**Minimum hardening, and do it before the board is reachable by anything
+else:** change the default password, and once key login is proved working
+from step 9, set `PasswordAuthentication no` in the board's ssh
+configuration. That ordering matters - proving the key first means a changed
+password cannot lock you out.
+
+None of the individual facts here are secret; all of them are in the
+vendor's documentation. What is easy to miss is that following this
+procedure end to end leaves all of them true at once.
+
 ## 0. What has to be true first
 
 - A build host with the layers fetched, and `bitbake` parsing (`lmp_build.sh 1`).
@@ -208,3 +246,14 @@ board was flashed.
 - **The handshake is not implemented.** The driver clocks the bus without
   consulting either handshake line, and the flow-control line's meaning is
   unknown - see `MEASURED_link.md`.
+- **The host-key change is not exercised.** `tools/sshtrust.py` replaces a
+  policy that recorded nothing, so a reflashed board's new key should now be
+  refused rather than accepted silently. paramiko is not installed on the
+  machine that wrote it, so that refusal has never been seen to happen. The
+  three-step check is in that file's docstring; do it on the next run against
+  a board.
+- **The minimum hardening at the top of this file is advice, not a step.**
+  Changing the default password and disabling password authentication are
+  described but not performed by any script here, so a board built from this
+  procedure still has both until someone does it by hand.
+

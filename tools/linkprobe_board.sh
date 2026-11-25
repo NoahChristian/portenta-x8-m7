@@ -24,7 +24,21 @@ CFG=/usr/arduino/extra/openocd_script-imx_gpio.cfg
 RELAY=/home/fio/x8relay_board.py
 STATS=/sys/class/spi_master/spi2/statistics
 OUT=/tmp/linkprobe.out
+REPLY=/tmp/linkprobe.reply
 FRAME=${1:-a55a83020101548f}
+
+# Both output paths are predictable and /tmp is world-writable, so check what
+# is there before writing to either as root - a symlink left at one of these
+# names would redirect the write. The names are kept because the documented
+# workflow reads them back; see linktest_board.sh for the same guard and the
+# same reasoning.
+for p in "$OUT" "$REPLY"; do
+	if [ -L "$p" ] || { [ -e "$p" ] && [ ! -f "$p" ]; }; then
+		echo "refusing to write $p: it already exists and is not a regular file" >&2
+		exit 1
+	fi
+	rm -f -- "$p"
+done
 
 # Counter addresses, from `nm zephyr.elf`. These move with every build, so the
 # caller passes them in rather than this script guessing.
@@ -55,12 +69,12 @@ OCD=$!
 # Two seconds for the core to boot and arm its first transfer, then one
 # exchange driven at it from the Linux side, inside the debugger's window.
 sleep 2
-( python3 "$RELAY" "$FRAME" 4.0 > /tmp/linkprobe.reply 2>&1; \
-  echo "relay_rc $?" >> /tmp/linkprobe.reply ) &
+( python3 "$RELAY" "$FRAME" 4.0 > "$REPLY" 2>&1; \
+  echo "relay_rc $?" >> "$REPLY" ) &
 
 wait $OCD
 
 echo "transfers_after $(cat $STATS/transfers)" >> "$OUT"
 echo "--- relay ---" >> "$OUT"
-cat /tmp/linkprobe.reply >> "$OUT" 2>/dev/null || echo "(relay still blocked)" >> "$OUT"
+cat "$REPLY" >> "$OUT" 2>/dev/null || echo "(relay still blocked)" >> "$OUT"
 echo DONE >> "$OUT"

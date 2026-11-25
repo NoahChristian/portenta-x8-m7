@@ -123,6 +123,12 @@ NOT_ACRONYMS = {
     # ARCHITECTURE and MEMORY are longer than the candidate pattern allows and
     # never reach here, which is why only this one needs naming.
     'README',
+    # a whole sentence in caps, where the warning has to be unmissable: "THE
+    # BOARD COMES UP WITH A KNOWN USERNAME AND PASSWORD, AND THEY ARE
+    # COMPLETELY GUESSABLE".  Capitalizing one word is emphasis the checker
+    # already knows; capitalizing a sentence sweeps in ordinary words that had
+    # never appeared that way before.
+    'BOARD', 'COMES', 'KNOWN', 'THEY',
 }
 
 
