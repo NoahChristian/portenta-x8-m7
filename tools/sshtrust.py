@@ -46,19 +46,27 @@ segment that is an acceptable trade and the window is one connection; on a
 shared network it is not, and the answer there is to place the board's key
 in the file deliberately rather than to let first contact do it.
 
-NOT YET EXERCISED. paramiko is not installed on the machine where this was
-written, so `configure()` has never run and no key has ever been recorded by
-it. What is established is the reason the previous code could not work -
-`load_system_host_keys()` does not set `_host_keys_filename`, and
-`AutoAddPolicy` writes only when it is set - and that this calls
-`load_host_keys()`, which does. That is a reading of the library, not a
-test of this file, and the difference is worth stating in the one place
-someone would otherwise assume otherwise.
+PARTLY EXERCISED, 2026-11-25. The earlier note here said paramiko was not
+installed on this machine and so none of this had run. paramiko 5.1.0 is
+installed, and `configure()` has now been called against it:
 
-To settle it on first use: connect once, confirm `tools/known_hosts` gains a
-line, then connect again and confirm it is not re-added. A changed key can
-be rehearsed by editing that line by hand - the connection must then refuse
-rather than prompt.
+  - `load_system_host_keys()` leaves `_host_keys_filename` as None, measured
+    on 5.1.0 rather than read from documentation. So the previous code gave
+    `AutoAddPolicy` nowhere to write, which is why it recorded nothing.
+  - after this function runs, `_host_keys_filename` holds the path below and
+    the policy in place is `AutoAddPolicy`.
+
+STILL NOT EXERCISED: a real connection. No key has been recorded by an
+actual handshake, and no changed key has been refused, because that needs a
+board. The three steps, on the next run against one: connect once and
+confirm `tools/known_hosts` gains a line, connect again and confirm it is
+not re-added, then edit that line by hand and confirm the connection refuses
+rather than prompts.
+
+THE FILE THIS WRITES IS IGNORED BY GIT, deliberately. It names the board and
+carries its key, and this repository keeps bench identifiers out of
+committed files. It was unignored until the day this paragraph was written,
+with nothing between it and a commit but the warning against `git add -A`.
 
 WHY IT MATTERS MORE THAN A LOGIN.
 

@@ -273,12 +273,14 @@ board was flashed.
 - **The handshake is not implemented.** The driver clocks the bus without
   consulting either handshake line, and the flow-control line's meaning is
   unknown - see `MEASURED_link.md`.
-- **The host-key change is not exercised.** `tools/sshtrust.py` replaces a
+- **The host-key refusal is not exercised.** `tools/sshtrust.py` replaces a
   policy that recorded nothing, so a reflashed board's new key should now be
-  refused rather than accepted silently. paramiko is not installed on the
-  machine that wrote it, so that refusal has never been seen to happen. The
-  three-step check is in that file's docstring; do it on the next run against
-  a board.
+  refused rather than accepted silently. The claim here used to be that
+  paramiko was not installed; it is - 5.1.0 - and `configure()` has now been
+  run against it, confirming it sets the field the old code left unset. What
+  has still never happened is a real handshake recording a key and a changed
+  key being refused, because that needs a board. The three-step check is in
+  that file's docstring; do it on the next run against one.
 - **The minimum hardening at the top of this file is advice, not a step.**
   Changing the default password and disabling password authentication are
   described but not performed by any script here, so a board built from this

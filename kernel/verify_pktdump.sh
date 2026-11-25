@@ -41,6 +41,87 @@ countmatch() {
 	printf '%s' "${n:-0}"
 }
 
+# THE SYMBOL'S SIZE, BECAUSE ITS PRESENCE DECIDES NOTHING. The driver defines
+# pkt_dump twice - a real implementation and an empty stub - on the two sides
+# of `#if defined(DEBUG)`. So the symbol is exported either way, and this
+# script used to answer "a dump symbol is present - debug output is compiled
+# in" for a build whose dump had been preprocessed to a stub. The runbook had
+# recorded size as the discriminator since before this script was written;
+# the script tested presence anyway. Measured on this bench: the real one is
+# 0x178 bytes, the stub 0x018.
+#
+# Prints the size in bytes, or nothing when nm reports no size for it.
+dump_bytes() {
+	local hex
+	hex=$(nm -S "$1" 2>/dev/null \
+		| awk '$NF == "pkt_dump" && NF == 4 { print $2; exit }')
+	[ -n "$hex" ] || return 0
+	printf '%s' "$((16#$hex))"
+}
+
+# Well clear of every measured value, so a legitimate change in the real
+# implementation's length does not move the verdict. Measured: the real dump
+# 0x178 (376), this driver's stub 0x018 (24), and an empty function with the
+# same signature compiled at -O2 just 5. The size is printed either way, so a
+# later reader can re-decide rather than trust this number.
+STUB_MAX=64
+
+
+# The verdict for a measured size, kept apart from the measuring so the stub
+# branch can be exercised at all. Producing a package whose dump is really
+# stubbed means a second kernel build, so without this the refusal path would
+# ship having never run, and a mistake in it would surface as a board session
+# spent reading a link that dumps nothing. Run `verify_pktdump.sh --selftest`.
+verdict_for() {
+	local b="${1:-}"
+	if [ -z "$b" ]; then
+		echo "  VERDICT: CANNOT DETERMINE - a dump symbol is present but nm"
+		echo "           reports no size for it, so the real implementation"
+		echo "           and the stub cannot be told apart. Check the flags."
+		return 2
+	fi
+	if [ "$b" -gt "$STUB_MAX" ]; then
+		printf '  pkt_dump in the core driver is %s bytes (0x%x)\n' "$b" "$b"
+		echo "  VERDICT: the REAL dump is compiled in - the link is observable"
+		return 0
+	fi
+	printf '  pkt_dump in the core driver is only %s bytes (0x%x)\n' "$b" "$b"
+	echo "  VERDICT: that is the EMPTY STUB. The symbol exists and does"
+	echo "           nothing, so the modules will load and dump no packets."
+	echo "           -DDEBUG did not reach the compiler; rebuild before"
+	echo "           spending a board session on an unobservable link."
+	return 1
+}
+
+
+selftest() {
+	# (size, expected exit). The stub and no-size cases exist only to show
+	# the refusal still happens.
+	set -- "376:0" "24:1" "5:1" "65:0" "64:1" ":2"
+	fails=0
+	for case in "$@"; do
+		size=${case%:*}
+		want=${case#*:}
+		verdict_for "$size" >/dev/null
+		got=$?
+		if [ "$got" != "$want" ]; then
+			printf 'selftest FAIL: size %s expected exit %s, got %s\n' \
+				"${size:-<none>}" "$want" "$got" >&2
+			fails=$((fails + 1))
+		fi
+	done
+	printf '# 6 case(s), %s failure(s); 4 exist only to show it still refuses\n' \
+		"$fails"
+	printf '# RESULT %s\n' "$([ "$fails" -eq 0 ] && echo pass || echo FAIL)"
+	[ "$fails" -eq 0 ]
+}
+
+
+if [ "${1:-}" = "--selftest" ]; then
+	selftest
+	exit $?
+fi
+
 echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 echo "--- build result"
@@ -98,11 +179,12 @@ while IFS= read -r ko; do
 	dumpsym=$(nm "$ko" 2>/dev/null | countmatch 'dump')
 	dyn=$(objdump -h "$ko" 2>/dev/null | countmatch '__dyndbg')
 	dbgstr=$(strings "$ko" 2>/dev/null | countmatch 'dump|hdr|pkt .*len|rx |tx ')
-	printf '  %-22s %7s B   dump-syms=%s  __dyndbg=%s  dbg-strings=%s\n' \
-		"$name" "$size" "$dumpsym" "$dyn" "$dbgstr"
+	dumpb=$(dump_bytes "$ko")
+	printf '  %-22s %7s B   dump-syms=%s  pkt_dump=%s  __dyndbg=%s  dbg-strings=%s\n' \
+		"$name" "$size" "$dumpsym" "${dumpb:-none}" "$dyn" "$dbgstr"
 	if [ "$dumpsym" -gt 0 ]; then
 		any_dump=1
-		nm "$ko" 2>/dev/null | grep -iE 'dump' | head -3 | sed 's/^/        /'
+		nm -S "$ko" 2>/dev/null | grep -iE 'dump' | head -3 | sed 's/^/        /'
 	fi
 	[ "$dyn" -gt 0 ] && any_dyndbg=1
 done <<< "$KOS"
@@ -121,8 +203,10 @@ strings "$DRV" 2>/dev/null | grep -iE 'dump|hdr|len=|rx |tx ' | head -10 \
 	| sed 's/^/      /'
 
 echo
-if [ "$any_dump" -eq 1 ]; then
-	echo "  VERDICT: a dump symbol is present - debug output is compiled in"
+DRVB=$(dump_bytes "$DRV")
+if [ -n "$DRVB" ] || [ "$any_dump" -eq 1 ]; then
+	verdict_for "$DRVB"
+	exit $?
 elif [ "$any_dyndbg" -eq 1 ]; then
 	echo "  VERDICT: dynamic-debug call sites are registered; enable at"
 	echo "           runtime with /sys/kernel/debug/dynamic_debug/control"

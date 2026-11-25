@@ -35,6 +35,15 @@ arduino_secrets.h
 secrets.h
 api_token.h
 
+# The host-key record tools/sshtrust.py writes. It names the bench board and
+# carries its key, which is a bench identifier, and this repository keeps
+# those out of committed files. It was unignored until 2026-11-25: the file
+# is created by the first run of any tool that opens a connection, and the
+# only thing keeping it out of a commit was the warning at the top of this
+# file against `git add -A`. The checker above refuses secrets by name; it
+# knows nothing about this one.
+tools/known_hosts
+
 # Bench captures land here before they are curated into docs/.
 captures/
 *.raw.txt
