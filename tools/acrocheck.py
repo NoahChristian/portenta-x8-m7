@@ -132,7 +132,7 @@ NOT_ACRONYMS = {
     # Same class, from a measurement entry that capitalized the word the
     # finding turned on: the host refuses on LENGTH, and the VENDOR firmware
     # was resident.
-    'LENGTH', 'VENDOR',
+    'LENGTH', 'VENDOR', 'OTHER', 'OUR',
 }
 
 

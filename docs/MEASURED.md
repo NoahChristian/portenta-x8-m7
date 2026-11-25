@@ -17,6 +17,139 @@ particular.
 
 ---
 
+## 2026-11-25 — our kernel runs the OTHER protocol variant, and that explains both sides
+
+Read from the running system, image `lmp-base` 4.0.22 with kernel
+`6.1.24-lmp-xeno4`. **Three statements in this file were measured on the
+vendor image and do not hold on ours.** They are retracted here rather than
+edited in place.
+
+### The driver on this image does one transfer per exchange, not two
+
+The controller counts transfers per size bucket, so one exchange against two
+is directly observable:
+
+```
+before:  transfer_bytes_histo_256-511 = 17    transfers = 17
+after one exchange:
+         transfer_bytes_histo_256-511 = 18    transfers = 18
+```
+
+**One transfer, in the 256-511 bucket, and nothing in the 4-7 bucket at
+all.** The packet dump agrees: `TX: len = 256` and `RX: len = 256`, a 4-byte
+header followed by padding, every time.
+
+The entry "two protocol variants exist" measured the opposite on the vendor
+image - "every write produced **two** transfers - one in the 4-7 byte bucket,
+one in the bucket matching the payload" - and concluded "this board runs the
+two-transfer variant". That was true of the image it was taken on. **This
+image runs the fixed-length variant**, which is the one the protocol document
+explicitly rejects.
+
+The recipe says why, and it was never a mystery once looked at:
+
+```
+SRC_URI = git://github.com/arduino/portentax8-x8h7.git;branch=main
+SRCREV  = c0b3550691d234c043b5cd69b36275154cb19a8f
+```
+
+The same entry already recorded that the driver on that project's `main` does
+one transfer of a constant size. Our build pins `main`. The vendor's shipped
+image did not.
+
+**`spi-fixed-length` is absent from this device tree and the driver uses a
+constant length anyway**, so the inference that its absence selects the
+two-transfer model does not hold for this revision. Whether this driver has a
+device-tree switch at all is unresolved: `INHERIT += "rm_work"` removed the
+fetched source after the build, and `bitbake -c unpack x8h7` restores it.
+
+### What that does to this morning's diagnosis
+
+The earlier entry today recorded a second defect, "only the first byte
+survives", and called it a transmit reload fault. **The variant mismatch
+accounts for it without a second fault.** Our coprocessor firmware arms a
+4-byte header phase, expects chip-select to lift, and arms a payload phase
+for the length the header declared. The host instead clocks 256 bytes inside
+one chip-select assertion. So the first four bytes - the header phase - go out
+correctly and are received correctly, and the remaining 252 are clocked out of
+a peripheral with nothing armed behind it. After that the two sides are a
+phase apart, which is when only the leading byte arrives.
+
+That also makes the length rejection a symptom rather than the disease. 1020
+is what a payload-phase design declares; the fixed-length host has 248 bytes
+of usable buffer in a 256-byte frame and could never accept it.
+
+### And it explains why the vendor firmware was silent on this kernel
+
+`MEASURED_link.md`, taken this morning before our image was flashed, recorded
+the vendor firmware 0.0.2 resident, healthy, idling in `wfi`, and the link
+carrying nothing but `0xFF`. That firmware implements the two-transfer
+protocol its own document describes. This kernel's driver does not speak it.
+
+**So restoring the vendor firmware does not restore the bridge on this
+kernel**, and the timeout from the firmware-version attribute is the measured
+form of that. One caution: a variant mismatch predicts the coprocessor's
+header bytes arriving and the rest being wrong, which is what OUR firmware
+produced. The vendor firmware produced total silence instead. Both are
+consistent with a mismatch and the second is not explained by it in detail,
+so this is the best available account rather than a settled mechanism.
+
+### The bus is configured for 20 MHz on this image, not 10
+
+```
+spi-max-frequency = 01 31 2d 00   = 20,000,000
+```
+
+The entry "the clock is half what was recorded" measured 10 MHz and corrected
+every capacity figure in this file downward on the strength of it. **That was
+the vendor image.** It also predicted this exactly: "An image with the
+vendor's current overlay would clock the same silicon at 20 MHz and double all
+of it. Record the clock beside any throughput number, or a later reading cannot
+tell a faster link from a changed design."
+
+The prediction is now the situation. The module clock is 50 MHz and divides
+only by integers, so a request for 20 yields 16.67 MHz rather than 20. **Every
+throughput and cadence number in this file was taken at 10 MHz on the other
+image and none of them describe this one.** They are not corrected here,
+because correcting them by arithmetic would replace measurements with
+estimates; they need retaking.
+
+### The overlay on this image is the newer one
+
+The x8h7 node, read from the live tree:
+
+```
+compatible         "portenta,x8h7"
+flow-ctrl-gpios    00 00 00 5b  00 00 00 0e  00 00 00 01
+interrupt-parent   00 00 00 5b
+interrupts         00 00 00 09  00 00 00 08
+spi-max-frequency  01 31 2d 00
+```
+
+`flow-ctrl-gpios` is **present**, alongside `interrupts` and
+`interrupt-parent`. The clock entry recorded "a search of this board's entire
+live device tree finds no `flow-ctrl` property at all" and used that to
+identify the image as the older overlay. True there; this image has both.
+
+### A symbolic link defeated two probes in a row
+
+`find /proc/device-tree -name "x8h7*"` returned nothing, twice, and was
+reported here as "no x8h7 node in the live device tree" while the driver was
+bound to that very node. `/proc/device-tree` is a symbolic link to
+`/sys/firmware/devicetree/base`, and `find` treats a symbolic link as a leaf
+unless given `-L`. The same command with `-L` lists six x8h7 nodes.
+
+The binding was what gave it away, because it names the node outright:
+
+```
+spi2.0   driver: x8h7   of_node: .../spi@30840000/x8h7@0
+```
+
+**Ask the thing that is working what it is attached to**, rather than
+searching the tree for where it ought to be.
+
+---
+
 ## 2026-11-25 — our image is flashed, and the host refuses it on LENGTH
 
 Taken against our Cortex-M7 image, 28384 bytes, md5
