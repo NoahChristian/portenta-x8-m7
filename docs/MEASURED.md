@@ -17,6 +17,144 @@ particular.
 
 ---
 
+## 2026-11-25 — reverted to vendor firmware, and the prediction that it would fix the link was wrong
+
+Image `lmp-base` 4.0.22, kernel `6.1.24-lmp-xeno4` — the debug kernel is kept.
+Only the Cortex-M7 and the update policy were returned to vendor defaults.
+
+### Which firmware is "vendor default" turned out to be a decision
+
+The board shipped with `0.0.2-next-0980463-20221013`. **The firmware this
+image ships is not that one:**
+
+```
+# /usr/arduino/extra/STM32H747AII6_CM7.bin -> ../../../usr/lib/firmware/arduino/stm32h7-fw/STM32H747AII6_CM7.bin
+size: 272208   md5: d6993523e8ed875ca8e763d3b963c111
+version (offset 0x40000): 0.0.5-next-53df799-20250314:072359
+vector table: 24080000 0800d771
+```
+
+March 2025 against the board's October 2022. **The shipped file was chosen,
+because the service being restored compares the chip against that file and
+reflashes on a mismatch** — so writing the 2022 readback would have been
+reverted by the restored mechanism at the next boot. A local 461220-byte
+readback of the 2022 firmware is kept under `backup/`, untracked.
+
+Worth recording: flash at `0x08040000` still decoded to the 2022 version
+string while the vector table at `0x08000000` was ours. Our 28384-byte image
+never erased that far, so the old string sat there as a leftover. **Reading a
+version out of flash would therefore have reported firmware that could not
+run**, which is why the version that matters is the one the chip answers with
+over the link.
+
+### The hold was shadowed rather than deleted
+
+The drop-in emptying `ExecStart` ships inside the image at
+`/usr/lib/systemd/system/stm32h7-program.service.d/hold-m7.conf`, which is
+what the 2026-11-25 retraction established. A drop-in of the same name in
+`/etc` takes precedence, so one was written there restoring the vendor
+`ExecStart`. The image file is untouched and deleting the `/etc` copy puts the
+hold back.
+
+### A systemctl restart can never do this, and that is in the vendor script
+
+The first attempt restarted the service and it failed without flashing:
+
+```
+sh[3674]: insmod: ERROR: could not insert module .../x8h7_drv.ko: File exists
+sh[3675]: insmod: ERROR: could not insert module .../x8h7_h7.ko: File exists
+stm32h7-program.service: Control process exited, code=exited, status=1/FAILURE
+```
+
+`ExecStartPre` runs `load_modules_pre.sh`, which uses `insmod` rather than
+`modprobe`. Once the modules are loaded that exits 1, `ExecStartPre` fails and
+systemd never reaches `ExecStart`. **The vendor flashing path only runs from a
+cold boot.** So the revert was done by rebooting, which also proves the
+restored mechanism works rather than flashing by hand beside it.
+
+Also found: a backgrounded `nohup sh -c "sleep 2; reboot"` never fired, the
+child not outliving the closing channel. `systemctl --no-block reboot` hands
+the reboot to systemd and does. The probe polled for the board going **down**
+before polling for it coming back, so the failed attempt reported "never went
+down" instead of matching the still-running system and claiming success.
+
+### The service did it, and the silicon confirms it
+
+```
+sh[388]: Firmware on H7 does not match firmware stored on X8. Performing Update.
+sh[388]: Version(H7)=
+sh[388]: Version(M8)=0.0.5-next-53df799-20250314:072359
+sh[448]: Info : Padding image section 0 at 0x08042750 with 16 bytes (bank write end alignment)
+sh[448]: Warn : Adding extra erase range, 0x08042760 .. 0x0805ffff
+sh[448]: ** Programming Finished **
+sh[448]: ** Verify Started **
+sh[448]: ** Verified OK **
+sh[448]: ** Resetting Target **
+systemd[1]: Finished Program stm32h7 on Portenta-X8 boards.
+```
+
+`Version(H7)=` is empty because the chip's version is read over the link and
+timed out ten times. An unresponsive coprocessor compares unequal to anything,
+so the vendor script flashes — that is its behavior for this case, not a
+special path invoked to force the issue.
+
+Read back from the silicon afterward, which is the check that does not trust
+the flashing tool:
+
+```
+0x08000000: 24080000 0800d771
+```
+
+Exactly the shipped file's vector table. **The Cortex-M7 is on vendor firmware
+0.0.5 and the vendor update path is live again.**
+
+### RETRACTED BEFORE IT WAS BELIEVED: 0.0.5 does not match our driver
+
+**The prediction was that it would.** This kernel's driver is the fixed packet
+length variant pinned at `portentax8-x8h7` `main`, the 2022 firmware spoke the
+two-transfer protocol, and a 2025 firmware looked likely to be the matching
+half of the driver change. It is not:
+
+```
+version    cat: /sys/kernel/x8h7_firmware/version: Connection timed out
+chip_uid   cat: /sys/kernel/x8h7_firmware/chip_uid: Bad address
+iio:device0  name=x8h7adc
+    in_voltage0_raw            -110
+    in_voltage1_raw            -110
+
+transfers: 21   bytes: 5376
+transfer_bytes_histo_256-511                       21
+  47:          6          0          0          0  gpio-mxc   9 Edge          x8h7
+```
+
+Still one constant 256-byte transfer per exchange, so the driver is unchanged
+and still the wrong variant. `-110` from both converter channels is
+`ETIMEDOUT` formatted as a reading, which is its own defect in that driver —
+a timeout presented as a measurement.
+
+Two things did change and neither is the link working: `chip_uid` now returns
+`Bad address` where it previously timed out, and the coprocessor's request line
+has fired 6 times, so the vendor firmware is asking for exchanges. **The host
+is not answering them in a form it understands.**
+
+**So the variant mismatch is confirmed from the other direction.** It is not
+specific to the 2022 firmware, and no vendor firmware this image ships will
+talk to this kernel. The remaining step is the recipe: pin `x8h7` to a
+revision whose driver does two transfers, rebuild the modules, and reflash.
+Until then the board has vendor firmware and a silent bridge.
+
+### What the board is now
+
+| | |
+|---|---|
+| Cortex-M7 firmware | vendor `0.0.5-next-53df799-20250314:072359`, verified from the silicon |
+| automatic reflash on mismatch | restored, and exercised once at boot |
+| Linux | our debug kernel `6.1.24-lmp-xeno4`, unchanged |
+| the bridge link | silent — kernel driver is the other protocol variant |
+| our own Cortex-M7 image | preserved, `md5 799b239e335f5ffcd64b8b48bc7c58d3` |
+
+---
+
 ## 2026-11-25 — the link already uses direct memory access, and turning it off changes nothing
 
 Read from the running system, image `lmp-base` 4.0.22 with kernel
