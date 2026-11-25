@@ -17,6 +17,70 @@ particular.
 
 ---
 
+## The frame layout
+
+A standing reference rather than an observation, and it is at the top because
+the same four bytes have been miscounted three times — in `shared/x8h7.h`, in
+`kernel/fix_x8h7_header_check.py`, and in a design answer that was one commit
+away from becoming a constant.
+
+Read from `tdir/x8h7-c0b3550/`, the bridge driver source this image is built
+from, revision `c0b3550691d234c043b5cd69b36275154cb19a8f`. That tree is kept
+unpacked and is untracked; `.gitignore` says why.
+
+```c
+#define X8H7_BUF_SIZE     (256)
+#define FIXED_PACKET_LEN  X8H7_BUF_SIZE
+#define X8H7_PKT_SIZE     (X8H7_BUF_SIZE - 8)    /* 248 */
+
+typedef struct __attribute__((packed, aligned(4))) {
+  uint16_t  size;        /* subframe headers are counted in this */
+  uint16_t  checksum;    /* size ^ 0x5555 */
+} x8h7_pkthdr_t;         /* 4 bytes */
+
+typedef struct __attribute__((packed, aligned(4))) {
+  uint8_t   peripheral;
+  uint8_t   opcode;
+  uint16_t  size;        /* this subframe's payload alone */
+} x8h7_subpkt_t;         /* 4 bytes */
+```
+
+So the `- 8` is two headers, and a single maximal subframe fills the constant
+transfer exactly:
+
+```
+ offset   0       4       8                                      256
+          +-------+-------+--------------------------------------+
+          | pkt   | sub   | payload                              |
+          | hdr 4 | hdr 4 | 248                                  |
+          +-------+-------+--------------------------------------+
+                  |<------ hdr->size = 4 + 248 = 252 ----------->|
+          |<------- transfer = 4 + 252 = 256 ------------------->|
+```
+
+| name | value | what it bounds |
+|---|---|---|
+| `X8H7_PKT_SIZE` | 248 | a single subframe's payload; enforced on receive |
+| largest `hdr->size` | 252 | the packet header's own field, headers included |
+| `FIXED_PACKET_LEN` | 256 | the whole transfer, constant in this revision |
+
+**248 and 252 are different limits and neither stands in for the other.**
+Using 248 as the superframe cap gives away four bytes on every exchange and
+shows no symptom, because nothing refuses a frame for being too small. Using
+252 as the subframe cap writes past the receive buffer.
+
+**Ours, therefore:** `X8H7_MAX_SUPERFRAME` is 252, and the per-subframe
+payload cap is 248.
+
+`X8H7_UI_DATA_MAX` in that driver is 1024. It describes the character
+device's interface and not what the link can carry, and it is where this
+project's 1020-byte declaration came from.
+
+Full derivation, provenance, and the two defects reading it exposed: the
+2026-11-25 entry immediately below.
+
+---
+
 ## 2026-11-25 — the frame layout, read from the driver instead of inferred: 248 is a SUBFRAME limit
 
 Read from the driver source this image is built from, unpacked with
