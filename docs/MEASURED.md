@@ -17,6 +17,116 @@ particular.
 
 ---
 
+## 2026-11-25 — the frame layout, read from the driver instead of inferred: 248 is a SUBFRAME limit
+
+Read from the driver source this image is built from, unpacked with
+`bitbake -c unpack x8h7` and kept at **`tdir/x8h7-c0b3550/`** — untracked, see
+`.gitignore` for why. Revision `c0b3550691d234c043b5cd69b36275154cb19a8f`,
+`2024-08-01 Fix: update path to location of *.ko kernel modules.`, which is
+what `x8h7.bb` pins.
+
+**This entry exists because arithmetic was about to be written into a
+constant.** The working figure was "248 payload plus a 4-byte header", and
+248 + 4 is 252, not the 256 the histogram measures. The four unaccounted
+bytes were a second header.
+
+### The whole of it, from `x8h7.h`
+
+```c
+#define X8H7_BUF_SIZE   (256)
+#define FIXED_PACKET_LEN  X8H7_BUF_SIZE
+#define X8H7_PKT_SIZE   (X8H7_BUF_SIZE - 8)
+```
+
+Both structures are `__attribute__((packed, aligned(4)))` and both are four
+bytes, so the `- 8` is **two headers**:
+
+```c
+typedef struct ... { uint16_t size; uint16_t checksum; } x8h7_pkthdr_t;
+typedef struct ... { uint8_t peripheral; uint8_t opcode; uint16_t size; } x8h7_subpkt_t;
+```
+
+```
+256 = 4 (packet header) + 4 (subframe header) + 248 (subframe payload)
+```
+
+### So the two numbers are different, and this is the correction
+
+`hdr->size` counts `sizeof(x8h7_subpkt_t) + size` summed over subframes, from
+the enqueue path — it **includes the subframe headers**:
+
+```c
+hdr->size += sizeof(x8h7_subpkt_t) + size;
+hdr->checksum = hdr->size ^ 0x5555;
+```
+
+| | value | what it limits |
+|---|---|---|
+| `X8H7_PKT_SIZE` | **248** | one subframe's payload, enforced on receive |
+| largest legal `hdr->size` | **252** | the packet header's size field, for one maximal subframe |
+| wire transfer | **256** | `sizeof(pkthdr) + hdr->size`, constant |
+
+**`X8H7_MAX_SUPERFRAME` is therefore 252, and the per-subframe payload cap is
+248.** Setting the superframe cap to 248 would have cost four bytes per
+exchange forever and been invisible, because nothing refuses a frame for
+being too small.
+
+### A defect in our own unapplied patch, found by this
+
+`kernel/fix_x8h7_header_check.py` compares the superframe length against the
+subframe limit:
+
+```c
+} else if (hdr->size > X8H7_PKT_SIZE) {      /* 248 */
+```
+
+A legal maximal frame carries `hdr->size == 252`, so the patch **would have
+refused the largest valid frame** and the rejection counter would have blamed
+the peer. Corrected to `X8H7_BUF_SIZE - sizeof(x8h7_pkthdr_t)` in the same
+commit as this entry.
+
+This is the third appearance of one confusion. `shared/x8h7.h` carries a
+comment block titled "THE SIZE LIMITS DISAGREE, AND THIS FILE GOT IT WRONG"
+describing it for the two-transfer revision, the patch reproduced it, and the
+chat answer reproduced it again from the other direction. **The cure was
+reading two lines of the driver, and the reason it took a day is that
+`rm_work` had deleted them.** Hence keeping the tree.
+
+### A latent buffer overrun in the vendor driver, 1 to 3 bytes
+
+The enqueue admission test omits the packet header:
+
+```c
+if ((hdr->size + sizeof(x8h7_subpkt_t) + size) < X8H7_BUF_SIZE) {
+  ptr += sizeof(x8h7_pkthdr_t) + hdr->size;      /* writes 4 bytes further on */
+```
+
+The test allows `hdr->size + size <= 251`; the bytes written end at
+`4 + hdr->size + 4 + size`, so fitting a 256-byte buffer needs
+`hdr->size + size <= 248`. The buffer is `devm_kzalloc(&spi->dev,
+X8H7_BUF_SIZE, ...)`, so a write of 249, 250 or 251 bytes into an empty
+transmit buffer runs 1, 2 or 3 bytes past the allocation. 252 and above are
+correctly refused with `-ENOMEM`.
+
+**Reachable, and bounded:** `x8h7_ui_write` clamps to `X8H7_UI_DATA_MAX`,
+which is `1 * 1024` — four times the buffer that has to carry it — so the
+byte pipe accepts the sizes that trigger it. `/dev/x8h7_ui` is
+`crw------- root root`, which is what keeps this a defect rather than a
+vulnerability.
+
+**Not patched.** It is upstream code, the fix is theirs to make, and our own
+side simply never declares more than 248. Recorded so that nobody later
+"discovers" headroom between 248 and 251 and uses it.
+
+### Also settled: where the 1020 came from
+
+`X8H7_UI_DATA_MAX` is 1024 and sits in the same header family as a 256-byte
+transport. The plan's note that the byte pipe takes "up to 1024 bytes per
+write" was read off that constant and is true of the character device's
+interface and false of what the link can carry in this revision.
+
+---
+
 ## 2026-11-25 — reverted to vendor firmware, and the prediction that it would fix the link was wrong
 
 Image `lmp-base` 4.0.22, kernel `6.1.24-lmp-xeno4` — the debug kernel is kept.

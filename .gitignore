@@ -48,6 +48,23 @@ tools/known_hosts
 captures/
 *.raw.txt
 
+# Third-party source unpacked for reading, kept rather than re-fetched.
+#
+# WHAT IS IN IT. `tdir/x8h7-c0b3550/` is the vendor bridge driver at the
+# revision this image pins, produced by `bitbake -c unpack x8h7` and copied
+# out of the build tree. rm_work deletes the build tree's copy after any
+# later build, and that deletion is what made the frame size unanswerable
+# for a day - the constants had to be inferred from a refusal message
+# instead of read. Keeping a copy costs 228 KB.
+#
+# WHY IT IS NOT COMMITTED. It is GPL-2.0 third-party code with its own
+# history, and vendoring it here would put a second copy of someone else's
+# tree under this repository's license boundary and make `repo sync` and this
+# repository disagree about which is authoritative. docs/MEASURED.md cites it
+# by path and records every number read out of it, so the evidence is
+# tracked even though the tree is not.
+tdir/
+
 # NOT ignored, and that is the point: generated headers and generated
 # documents are committed, because a --check gate can only compare against a
 # committed copy. A generated file that is ignored makes its checker useless.
