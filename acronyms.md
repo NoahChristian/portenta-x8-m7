@@ -183,6 +183,7 @@ customization point; the checker is not.
 | `mDNS` | multicast domain name system |
 | `TCP` | transmission control protocol |
 | `UDP` | user datagram protocol |
+| `URL` | uniform resource locator |
 | `USB` | universal serial bus |
 
 ## Boot and storage

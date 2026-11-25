@@ -142,6 +142,48 @@ with no help from Linux. But `fw_printenv` shows **no `altbootcmd`**, so the
 and then fails verification fails later, inside `bootm`. Recovery for that
 case is the eMMC restore, not the counter.
 
+## An aside that cost three diagnoses: a 502 that was not a server fault
+
+Recorded here because the failure mode is worth recognizing rather than
+because it touches signing. The Xenomai 4 userspace would not fetch:
+
+    git clone --bare --mirror https://source.denx.de/.../libevl.git
+        failed with exit code 128, no output
+
+Read as an upstream outage first - wrong, the host answers. Then as broken
+IPv6, because the build environment resolved only an address of that family -
+wrong, forcing either family gives the same result and both environments
+reach the same address. What it is:
+
+    default client identification (curl, git):  http 502
+    browser-like identification:                http 200
+
+Five attempts each way. The host runs a proof-of-work gate that answers
+browsers and refuses automated clients, and reports that refusal as a
+gateway error. So the message said the server was failing when the server was
+fine and the client was being turned away.
+
+**The gate was not worked around.** Two reasons, and the second is the one
+that mattered: defeating it is what it exists to prevent, and it would not
+have fixed anything, because the host is being retired - its operator
+announced a wind-down and entered liquidation in July 2025. The URL was
+stale, not blocked.
+
+The project's current location is GitLab, and the move was **verified as the
+same history rather than as a URL that works**, because a fork or a re-import
+would also fetch and would build different sources under the same revision
+name:
+
+```
+git cat-file -e 49beb39a88fbb7bca43ab27ac9e53abbb1695262   present
+merge-base --is-ancestor <that> refs/heads/master          yes
+```
+
+One near-miss worth keeping: `git ls-remote` reported that revision
+**absent**, because it lists only ref tips and the pinned commit is older
+than any of them. Taken at face value that would have condemned the correct
+host.
+
 ## What is reversible, and how
 
 `fw_setenv` works from Linux against `/mnt/boot/uboot.env`, so the boot
