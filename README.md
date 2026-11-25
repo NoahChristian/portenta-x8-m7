@@ -62,7 +62,8 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | Acquisition seam | done — four invariants, each proved |
 | Host client and block reader | done — both checked against firmware output |
 | M4 firmware | builds — layers wired |
-| M7 firmware | edge transport runs — 150 exchanges, arming met, receive path proved; host still rejects our header |
+| M7 firmware | flashed and resident, verified from the silicon; the host reads our header intact and refuses the 1020-byte payload it declares against a 248-byte buffer |
+| Why the link carries nothing | **diagnosed** — a length the host cannot accept, not a bad checksum; plus a separate transmit reload that delivers only the first header byte after the first exchange |
 | Inter-core channel | done — upstream pattern, crossing checked by `tools/ipccheck.py` |
 | Superframe protocol | done — clean-room, bounds-checked, proved |
 | Framing library | done — C and host mirror, both proved, gate wired |
