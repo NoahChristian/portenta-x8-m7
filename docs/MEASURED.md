@@ -350,10 +350,12 @@ Finished Program stm32h7 on Portenta-X8 boards.
 # 0x08000000: 24080000 0800d771      <- vendor 0.0.5 still resident
 ```
 
-**So the two states are a switch, not a spectrum.** Vendor defaults and
-running our own Cortex-M7 image cannot both hold, because the vendor path
-reflashes on every boot while the link is mismatched. Deleting one file in
-`/etc` moves between them.
+**There is no intermediate configuration, and the board is always in one of
+the two.** While the link is mismatched the vendor service reads an empty
+version string, concludes a mismatch and reflashes on every boot — so whatever
+is on the chip, it is the vendor image one restart later unless the hold is in
+force. The single file in `/etc` decides which of the two states the board is
+in, and nothing in between is reachable by configuration.
 
 ---
 

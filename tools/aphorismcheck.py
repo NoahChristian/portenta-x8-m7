@@ -41,6 +41,22 @@ general. It is still worth having, because these particular shapes are the
 ones actually produced. A line wrongly flagged is loud and curable in one
 edit - add the reason, or mark it.
 
+A MISS CLASS THIS WILL NOT CATCH, recorded 2026-11-25 with its specimen. The
+lists above hold comparisons between two named outcomes, so there is always a
+literal claim left once the ranking is deleted. This passed clean:
+
+    So the two states are a switch, not a spectrum.
+
+Both halves are figures of speech, and neither was introduced anywhere, so
+the reader has to guess what range was being denied before the sentence says
+anything - the reader who had to was the owner, who asked what "spectrum"
+meant. Deleting the comparison here leaves nothing, because the sentence was
+only the comparison; the actual content sat in the sentence after it, and the
+cure was to delete this one. No pattern is added for it: a stoplist entry for
+"spectrum" would fire on this one occurrence and on nothing else, and
+figurative use is not detectable by shape. It is listed so the next reader
+knows the checker does not cover it.
+
 DELIBERATE QUOTING IS EXEMPT, or this file could not describe its own rule.
 A line beginning with ">" is a quotation, and a line containing the marker
 "aphorism-ok" is an author saying they meant it. The marker is deliberately
