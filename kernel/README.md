@@ -601,3 +601,101 @@ toss between the intended boot path and a different one.
 Both u-boot fixes are local patches to a fetched layer: **`repo sync` reverts
 them**, both are idempotent, and each keeps a timestamped backup. Verify with
 the survey before spending a build.
+
+## "Every patch applies" was never the same claim as "the recipe builds"
+
+The survey reported 0 failures and the build then stopped on the next task.
+`do_patch` succeeded; `do_configure` failed at once:
+
+```
+board/arduino/portenta-x8/Kconfig:12: can't open file
+    "board/freescale/common/Kconfig"
+```
+
+The earlier two fixes repaired hunks whose **context** had drifted, so the
+patch would not apply. This hunk applies perfectly, because it creates a new
+file and a new file has no context to drift against. What was stale was the
+**content** it writes: a path that no longer exists in the tree receiving it.
+A patch series can be fully applicable and still produce a tree that does not
+configure, so the survey's clean result was true and did not mean what it was
+being read to mean.
+
+The file had been renamed, not deleted — `nxp: Rename
+board/freescale/common/Kconfig to arch/Kconfig.nxp`. The line is **deleted
+rather than repointed** at the new name, because the renamed file is already
+pulled in for every board from `arch/Kconfig` line 488, and no other board in
+the tree sources it. That was settled by generating both arrangements and
+comparing them: the two configurations differ only in where the shared-NXP
+section is emitted, and not one setting differs. A measured result rather
+than an argument.
+
+### Then the failure that does not announce itself
+
+An unknown symbol in a defconfig is **not an error**. Kconfig drops it and
+carries on, so the build succeeds and produces a bootloader configured
+differently from the one the vendor described. There is nothing to grep for.
+
+The only way to see it is to compare what the defconfig **asked for** against
+what reached `.config`:
+
+```
+requested: 189   dropped: 17
+```
+
+Two dead symbol names from before u-boot 2023.01 accounted for 15 of them:
+
+| vendor's defconfig | this u-boot | what it governs |
+|---|---|---|
+| `CONFIG_SYS_TEXT_BASE` | `CONFIG_TEXT_BASE` | the bootloader's link address |
+| `CONFIG_DM_VIDEO` | `CONFIG_VIDEO` | the display gate, and 14 symbols behind it |
+
+The first is the serious one. `CONFIG_SYS_TEXT_BASE` no longer exists, so the
+link address was dropped and the live symbol left **empty**:
+
+```
+CONFIG_TEXT_BASE=
+CONFIG_HAVE_TEXT_BASE=y
+```
+
+Neither value is invented here. `imx8mm_evk_defconfig`, a board in the same
+tree, carries `CONFIG_TEXT_BASE=0x40200000` — byte-identical to what Arduino
+sets under the dead name — and gates the identical display driver set with
+`CONFIG_VIDEO=y`. Same part, same tree, same values, different spelling.
+
+After both renames: **189 requested, 3 dropped**, each explained by its own
+`depends on` rather than waved through:
+
+- `CONFIG_ENV_OFFSET` needs one of the EEPROM, MMC, NAND, SPI-flash or SATA
+  environment backends. This board uses FAT, which is in none of them.
+- `CONFIG_CSF_SIZE` needs `IMX_HAB`, the high-assurance boot support, which
+  this defconfig never enables.
+- `CONFIG_RESET_DISPMIX` names a symbol that **does not exist in this u-boot
+  at all** — no Kconfig entry, no driver source, and no patch adds one. It is
+  carried over from a downstream tree where the display-mix reset block
+  belongs to a different part in the family.
+
+### The risk this leaves, stated rather than buried
+
+Turning the display gate back on enables code this combination has
+**not previously built**, since the symbol has been dead for the whole life
+of this u-boot version here. The drivers do build in this tree — the
+reference board above compiles the same set — but if `do_compile` ever fails
+inside display code, the minimal retreat is to revert **that rename only** and
+keep the link-address fix, which is the one that decides whether the board
+boots.
+
+### What to run, and why it costs seconds
+
+The failing command can be reproduced on a throwaway tree without a build:
+
+```
+python3 survey_uboot_patches.py --keep        # apply the series, keep the tree
+cd <tree> && make portenta-x8_defconfig       # the task that failed
+```
+
+Then compare the defconfig against `.config` symbol by symbol. **Put a symbol
+that cannot exist through the same comparison**, so a low drop count is
+something the check asserts rather than something it fell into: the first
+version of that comparison was a shell loop whose variable never expanded, so
+it tested all 189 symbols against an empty pattern and pronounced every one
+of them present, including the missing link address.

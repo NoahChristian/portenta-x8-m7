@@ -191,7 +191,11 @@ Terms that appear in the bootloader and image work.
 
 | Term | Expansion |
 |---|---|
+| `EEPROM` | electrically erasable programmable read-only memory |
 | `FAT` | file allocation table — the filesystem of the boot partition |
 | `MBR` | master boot record — the partition table SPL scans for a bootable entry |
+| `MMC` | multimedia card — the interface the onboard eMMC and an SD card share |
+| `NAND` | not-and — the gate type the flash cell array is named for, and so a kind of flash memory |
+| `SATA` | serial advanced technology attachment — the disk interface |
 | `SD` | secure digital — the removable card this board can also boot from |
 | `SPL` | secondary program loader — u-boot's first stage, which loads the rest |
