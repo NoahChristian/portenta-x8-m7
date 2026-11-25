@@ -17,6 +17,141 @@ particular.
 
 ---
 
+## 2026-11-25 — our image is flashed, and the host refuses it on LENGTH
+
+Taken against our Cortex-M7 image, 28384 bytes, md5
+`799b239e335f5ffcd64b8b48bc7c58d3`, built from the sources that produced the
+150-exchange run; and against kernel `6.1.24-lmp-xeno4`, whose `x8h7_drv`
+carries the real packet dump at 376 bytes rather than the 24-byte stub.
+
+**This answers the question three attempts from the coprocessor side could
+not, and the answer retracts how the fault was described.** The standing
+description was "the controller still rejects what it reads", with the
+remaining unknown being "what the controller actually samples". It samples
+our header correctly. It refuses the length that header declares.
+
+### The flash, staged, with the silicon read before and after
+
+```
+local image: 28384 bytes  md5 799b239e335f5ffcd64b8b48bc7c58d3
+             sp 240054c0  reset 08001bf9
+
+=== 1. what is resident now
+    sp 24080000  reset 08002ded
+=== 2. push, then compare checksums across the link
+    799b239e335f5ffcd64b8b48bc7c58d3  /home/fio/m7-ours.bin
+    checksums agree
+=== 3. program, verify, reset
+    ** Programming Started **    ** Programming Finished **
+    ** Verify Started **         ** Verified OK **
+    ** Resetting Target **
+=== 4. what is resident now, read from the silicon
+    sp 240054c0  reset 08001bf9
+    MATCHES the local file - our image is resident
+```
+
+**Step 4 is the step that counts.** "Verified OK" is a claim about the write.
+The vector table read back over the debug interface is the claim that the
+part holds this image, and the two differ whenever a verify reads back the
+same wrong thing that was written.
+
+**And the board was carrying the vendor's firmware when this session
+started**, which the earlier entry today was taken against:
+
+```
+0x08040000: 30 2e 30 2e 32 2d 6e 65 78 74 2d 30 39 38 30 34 36 33 ...
+            "0.0.2-next-0980463-20221013"
+```
+
+So `MEASURED_link.md`'s "the coprocessor sends nothing at all" describes the
+VENDOR firmware idling in `wfi`, not ours. Two different silences, one file
+each, and they were a reflash apart.
+
+### What the driver dumped, with our image running
+
+Three reads of the firmware-version attribute, which is the peripheral `0x09`
+request. Transfers moved 14 to 17, so three exchanges happened. Long runs of
+zero bytes are elided and marked; nothing else is altered.
+
+```
+[  533.408019] Send: Header size 4 0004, checksum 5551 OK
+[  533.413647] x8h7_spi_trx: TX: len = 256, data = [ 04 00 51 55 09 10 00 ... ]
+[  533.486464] x8h7_spi_trx: RX: len = 256, data = [ FC 03 A9 56 00 00 ... ]
+[  533.559126] x8h7: header claims 1020 bytes, buffer holds 248, discarded (1 so far)
+[  533.670333] x8h7_h7_pkt_get:ERROR:timeout expired
+```
+
+**`FC 03 A9 56` is our header, byte for byte.** Size `0x03FC` is 1020
+little-endian; checksum `0x56A9` is 1020 exclusive-ored with `0x5555`. It is
+the exact word this project read out of the coprocessor's transmit buffer in
+memory on 2026-11-24 and recorded as `0x24000800: 56a903fc`.
+
+So every statement made from the coprocessor side was true. The bytes were
+right, the arming was on time, the engine never refused, and the header
+reached the host intact. **The checksum was never the problem.** The host
+rejects the frame because 1020 is larger than the 248 bytes its receive
+buffer holds, and it says so in those words.
+
+**The number was already in this repository and was read as the other side of
+the same wall.** `MEASURED_link.md` records "the buffer is `X8H7_PKT_SIZE`,
+which is 248 in this revision and not the 1024 recorded in the plan", and the
+priming entry records our side refusing the controller's legitimate 1188 as
+oversize. Both halves of the mismatch were measured, a day apart, and neither
+was turned around to ask what our own 1020 looked like from the host.
+
+### A second, separate defect: only the first byte survives
+
+The two exchanges after the first received something different:
+
+```
+[  533.828296] x8h7_spi_trx: RX: len = 256, data = [ FC 00 00 00 ... FC 00 ... ]
+[  533.900919] x8h7: header checksum 0000 does not match size 252 (expected 55A9), discarded (12 so far)
+```
+
+Size `0x00FC` is 252 and the checksum is zero, because only the leading `FC`
+arrived and the rest of the header is zeros. The byte recurs at irregular
+intervals through the 256-byte window rather than at a fixed stride.
+
+**That is a transmit-reload fault, and it is not the length problem.** The
+first exchange after a reset delivers all four header bytes; the ones after
+it deliver one. Raising or lowering the declared length will not touch it,
+and the two have to be fixed and measured separately or each will mask the
+other's progress.
+
+### What to change, and the decision it forces
+
+The declared payload has to fit what the host will accept, which is 248
+bytes. That reopens the design question the priming entry left open from the
+other direction: declaring a constant maximum payload every exchange is what
+keeps the payload phase a fixed size and the header parse out of the arming
+window, and 248 is now the ceiling on that constant rather than 1024 or 2048.
+Whether the superframe limit is 248, or 248 per exchange with a frame spanning
+several, is the choice; this entry does not make it.
+
+### Four false negatives in one session, and the recorded cure for one
+
+Finding the board cost more than reading it, every time for the same reason:
+a check that cannot see something reported that the thing was absent.
+
+- **An empty `adb devices` was read as "no board".** `tools/probe.py` has
+  carried the cure in its header since it was written: a board can boot
+  perfectly and present no device over the universal serial bus at all,
+  measured here across every cable, connector and role combination, so that
+  list is not evidence about the board. The route is secure shell.
+- **A disconnected wired adapter on the host was offered as evidence.** The
+  board reaches the network through the switch, not through this host's port.
+- **A ping that failed while port 22 answered.** Reachability was reported
+  from the ping. The protocol with the service on it is the test.
+- **A port scan that withheld the handshake lines got silence from every
+  port.** Where a board sits behind a bridge chip that line is wired to
+  reset; where the port is native to the device it is the host saying it is
+  listening, and two stacks on this bench gate output on it. Withholding it
+  silences exactly the devices that have no bridge to protect.
+
+The board was found by asking the name service for it, which took one query.
+
+---
+
 ## 2026-11-24 — the recovery path, proved by using it
 
 The claim the whole staging plan rests on: a bad Cortex-M7 image can be

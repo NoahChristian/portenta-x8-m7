@@ -129,6 +129,10 @@ NOT_ACRONYMS = {
     # already knows; capitalizing a sentence sweeps in ordinary words that had
     # never appeared that way before.
     'BOARD', 'COMES', 'KNOWN', 'THEY',
+    # Same class, from a measurement entry that capitalized the word the
+    # finding turned on: the host refuses on LENGTH, and the VENDOR firmware
+    # was resident.
+    'LENGTH', 'VENDOR',
 }
 
 
