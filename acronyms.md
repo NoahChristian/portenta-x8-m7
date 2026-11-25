@@ -85,6 +85,11 @@ customization point; the checker is not.
 | `CAN` | controller area network |
 | `CS` | chip select |
 | `DMA` | direct memory access |
+| `PIO` | programmed input/output — the processor moving each byte itself, the alternative to DMA |
+| `SDMA` | smart direct memory access — the i.MX DMA engine, a coprocessor running a per-peripheral script |
+| `ECSPI` | enhanced configurable serial peripheral interface — the i.MX controller driving the inter-chip link |
+| `UDC` | USB device controller — the side that answers a host rather than enumerating one |
+| `OTG` | on-the-go — a USB port able to take either role, selected at run time |
 | `FPU` | floating-point unit |
 | `GPIO` | general-purpose input/output |
 | `IRQ` | interrupt request — the line a device raises to ask for attention |

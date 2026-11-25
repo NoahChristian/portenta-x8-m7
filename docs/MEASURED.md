@@ -17,6 +17,219 @@ particular.
 
 ---
 
+## 2026-11-25 — the link already uses direct memory access, and turning it off changes nothing
+
+Read from the running system, image `lmp-base` 4.0.22 with kernel
+`6.1.24-lmp-xeno4`, our own Cortex-M7 image resident.
+
+**The proposition tested was that the i.MX side moves every byte with the
+processor — programmed input/output (PIO) rather than direct memory access
+(DMA) — and that this is why the throughput figures in this file are low.**
+It does not. DMA is the default, it was already running, and disabling it
+moves the timing by 0.26%.
+
+### Three confirmations, each able to be wrong alone
+
+The first two establish only that DMA is *possible*. The third observes the
+running path, which is why it is the one that settles it.
+
+**1. The controller node asks for channels.** Both properties are present on
+the enhanced configurable serial peripheral interface (ECSPI) node:
+
+```
+# ls /sys/firmware/devicetree/base/soc@0/bus@30800000/spba-bus@30800000/spi@30840000/
+clock-names  clocks  compatible  dma-names  dmas  interrupts  name  num-cs
+phandle  pinctrl-0  pinctrl-names  reg  status  x8h7@0
+
+# tr '\0' ' ' < .../spi@30840000/dma-names
+rx tx
+```
+
+**2. The engine handed them out.** A request can be made and refused — if the
+smart direct memory access (SDMA) module were absent the driver would fall
+back to PIO silently, so the allocation is checked rather than assumed:
+
+```
+# cat /sys/kernel/debug/dmaengine/summary
+dma3 (30bd0000.dma-controller): number of channels: 31
+ dma3chan4    | 30840000.spi:tx
+ dma3chan5    | 30840000.spi:rx
+```
+
+`CONFIG_IMX_SDMA=m`, so this also proves the module is loaded and bound.
+
+**3. The ECSPI interrupt has never fired.** In PIO that interrupt *is* the
+transfer engine — it is what refills the transmit queue and drains the receive
+queue — so a zero there cannot coexist with processor-driven transfers. Line
+24 is this controller; line 232 is the engine holding its channels:
+
+```
+# grep -E "30840000|30bd0000" /proc/interrupts
+   24:          0          0          0          0     GICv3  65 Level         30840000.spi
+  232:       1211          0          0          0     GICv3  34 Level         30bd0000.dma-controller
+```
+
+Zero across the whole uptime of the board, during which the controller
+statistics report thousands of transfers.
+
+### The driver has a runtime switch, so this did not need a flash
+
+`spi-imx` exposes `use_dma` writable at `0644`, and the driver decides per
+transfer, so the switch takes effect on the next write with no rebind, no
+module reload and nothing to reboot:
+
+```
+# ls -l /sys/module/spi_imx/parameters/use_dma
+-rw-r--r-- 1 root root 4096 Nov 25 19:49 /sys/module/spi_imx/parameters/use_dma
+```
+
+400 writes of 200 bytes through the generic byte pipe in each mode, modes
+alternated so a drift in load over the run cannot land entirely on one of them
+and be read as the difference between them:
+
+```
+=== control: the loop's own cost, same bytes to a regular file
+  45370 us total, 113.4 us per write
+
+=== DMA, pass 1   (use_dma reads back as Y)
+  per write        : 218007.8 us
+  ECSPI interrupts : +0
+  DMA engine irqs  : +799
+
+=== programmed I/O, pass 1   (use_dma reads back as N)
+  per write        : 217446.7 us
+  ECSPI interrupts : +400
+  DMA engine irqs  : +0
+
+=== DMA, pass 2   (use_dma reads back as Y)
+  per write        : 217708.4 us
+  ECSPI interrupts : +0
+  DMA engine irqs  : +799
+
+=== programmed I/O, pass 2   (use_dma reads back as N)
+  per write        : 217805.2 us
+  ECSPI interrupts : +400
+  DMA engine irqs  : +0
+```
+
+**The interrupt counts are what make this an A/B rather than two runs of the
+same thing.** 799 engine interrupts for 400 transfers is two per transfer, one
+per channel; 400 ECSPI interrupts is one per transfer. Each mode is confirmed
+to have engaged from a counter that only that mode can move, so the identical
+timings are a result about DMA and not a switch that failed to take.
+
+### Why it changes nothing, which this file already implied
+
+256 bytes at the 16.67 MHz this image achieves is 123 us of clocked time. The
+measured cost of an exchange is far larger than that, so the link does not
+spend its time moving bytes and changing *how* they are moved cannot buy
+anything. The cadence entry already carried the proof in a different form:
+eight channel reads cost eight times one, which puts the cost on the exchange
+rather than on the byte.
+
+**The coordination argument is right about the other end.** A slave-mode DMA
+needs its length before the transfer starts, and a serial-peripheral-interface
+slave cannot know how many bytes the master will clock. The two-transfer
+protocol manufactures that knowledge: the header announces the payload length
+so the second transfer's DMA can be programmed. The fixed packet length
+variant supplies it as a compile-time constant, so a circular DMA is set up
+once and never reconfigured. **The variant this kernel runs is the one that
+suits DMA; the variant the protocol document prefers pays setup on every
+exchange.** The padding the fixed length wastes is what buys zero-setup
+streaming, which is worth knowing before the 248-byte decision is taken.
+
+### This is probably the 32-to-64-byte discontinuity, and the test is now cheap
+
+`spi_imx_can_dma()` refuses DMA for a transfer shorter than the controller's
+queue, and the ECSPI queue is 64 bytes deep. The jump recorded in the sweep —
+105 us at 32 bytes to 282.5 us at 64 — sits exactly on that boundary, so
+32-byte payloads were polled PIO and 64-byte payloads crossed into DMA and
+became slower, paying setup for too few bytes to amortize it.
+
+**Labeled a hypothesis.** Confirming it needs a sweep across that boundary,
+and the fixed-packet-length driver on this image sends one constant 256-byte
+transfer whatever the payload, so it cannot produce one. Once the two-transfer
+driver is in place the test is a single write to `use_dma`: with DMA off the
+64-byte point should lose its penalty.
+
+### A finding this turned up that is NOT explained: a 218 ms write
+
+The per-write cost above is not a DMA number, it is the whole write, and
+218 ms is roughly 360 times the 607.5 us the vendor image took for the same
+256-byte write. It is not the measuring harness: the control loop writes the
+identical bytes through the identical shell to a regular file for 113.4 us.
+
+So it is inside the driver, it is the same in both modes, and the likely
+account is the protocol mismatch making every write wait out a timeout rather
+than a second fault. **That is not recorded as a cause, because it has not
+been measured as one.** It is a gap.
+
+### A false negative in this probe's own gate
+
+The first run of the A/B reported both modes refused. The parameter is a
+boolean that accepts `1` and `0` and reports `Y` and `N`, and the readback was
+compared against the digit that had been written, so a write that had
+succeeded was rejected by the check meant to confirm it. Both spellings are
+normalized before comparing now.
+
+**The same shape as the four collected on 2026-11-25**: the gate was reporting
+on its own comparison rather than on the system. Worth noting that this one
+failed safe — it refused to print numbers rather than printing mislabeled
+ones, which is the behavior the earlier four did not have.
+
+---
+
+## 2026-11-25 — which USB controller carries the debug bridge
+
+Same image. The i.MX 8M Mini has two independent universal serial bus (USB)
+controllers, and the reference manual, the schematic and the connector
+silkscreen number them differently, so they are named here by register address
+— which is what the kernel prints and what the device-tree node carries.
+
+```
+# dr_mode, from /sys/firmware/devicetree/base/soc@0/bus@32c00000/
+usb@32e40000   status okay   dr_mode otg    disable-over-current
+usb@32e50000   status okay   dr_mode host
+
+# which driver instance landed where
+ci_hdrc.0    driver=ci_hdrc   of_node=/soc@0/bus@32c00000/usb@32e40000   role gadget
+ci_hdrc.1    driver=ci_hdrc   of_node=/soc@0/bus@32c00000/usb@32e50000   role host
+
+# the device-side controller
+/sys/class/udc/ci_hdrc.0   state "not attached"   function ""   current_speed UNKNOWN
+
+# the host side enumerated its root hub and nothing else
+/sys/bus/usb/devices/   1-0:1.0  usb1
+```
+
+**The debug bridge would come out of `ci_hdrc.0`, at `usb@32e40000`** — the
+USB-C connector on the module, the only controller in device role. The route
+is intact and unused: the controller is registered as a device controller,
+`/sys/kernel/config/usb_gadget` is empty, and the daemon is absent:
+
+```
+# command -v adbd
+(nothing)
+# systemctl list-unit-files | grep -iE "adb|android"
+(nothing)
+```
+
+This confirms from the hardware side what was previously established from the
+image contents. Neither USB interrupt line has fired once:
+
+```
+  217:          0          0          0          0     GICv3  72 Level         32e40000.usb
+  218:          0          0          0          0     GICv3  73 Level         32e50000.usb
+```
+
+**Consequence for the throughput question:** the bridge reaches Linux, not the
+Cortex-M7, so its speed cannot move the figure that matters. The inter-chip
+link is the only path to that core. The bridge was also not inside any timed
+loop in this file — those ran on the board, which is why a 275 us round trip
+is observable at all, a bridge command round trip being milliseconds.
+
+---
+
 ## 2026-11-25 — our kernel runs the OTHER protocol variant, and that explains both sides
 
 Read from the running system, image `lmp-base` 4.0.22 with kernel
@@ -1269,6 +1482,14 @@ So **about 1.79 us per byte, or 4.5 Mbit/s effective**, with a fixed cost near
 There is a discontinuity between 32 and 64 bytes that this does not explain:
 105 us jumps to 282 us for twice the bytes. Something changes in the driver's
 handling across that boundary. It is recorded rather than explained.
+
+**Updated 2026-11-25 — there is now a candidate, and it is still a candidate.**
+The controller driver refuses direct memory access for a transfer shorter than
+the controller's 64-byte queue, so 64 bytes is where the sweep crossed from
+polled transfers into that path and paid its setup cost for too few bytes to
+amortize. The boundary matches exactly. Confirming it needs a sweep this
+image's driver cannot produce; see the entry at the top of this file for the
+one-line test that settles it once the two-transfer driver is back.
 
 ### What the effective rate does to the two targets
 
