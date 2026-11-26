@@ -161,6 +161,7 @@ customization point; the checker is not.
 | `FLASH` | not an abbreviation — the linker's name for the flash memory region, and it appears capitalized in captured build output. Listed so that a verbatim capture does not have to be edited to satisfy a checker |
 | `IIO` | industrial input/output — the Linux subsystem |
 | `JTAG` | joint test action group — the debug and boundary-scan interface |
+| `NVRAM` | non-volatile random-access memory — on a radio module, the per-board calibration data the driver loads beside the firmware |
 | `NVS` | non-volatile storage |
 | `OTA` | over the air |
 | `SWD` | serial wire debug |

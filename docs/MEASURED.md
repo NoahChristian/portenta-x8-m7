@@ -81,6 +81,170 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-25 — the wireless interface, brought up and proved to return by itself
+
+**Addresses, the network name and the key are replaced by placeholders here.**
+The bench network is written as "the bench network", hardware addresses as
+`AA:BB:CC:11:22:33`, and addresses in documentation space (`192.0.2.0/24`,
+reserved by Request for Comments 5737 for exactly this) stand in for the real
+subnet. The key exists only in the board's own
+`/etc/NetworkManager/system-connections/`, mode `600`, and in a file outside
+every repository.
+
+### Four questions, because "is the wireless up" has four separate answers
+
+A board can pass the first three and fail the fourth, and from a ping the
+results are identical. Before configuring anything:
+
+| | before | after |
+|---|---|---|
+| radio present on its bus | yes — Broadcom `BCM43430/1`, secure digital input/output (SDIO) bus, a Murata Type-1DX combination module | unchanged |
+| driver bound, radio firmware running | yes — `brcmfmac` + `cfg80211`, `phy0` registered, radio firmware `7.45.98.125` dated 2022-08-16 reported by the chip itself | unchanged |
+| interface exists, administratively up | yes — `wlan0`, flags `<NO-CARRIER,BROADCAST,MULTICAST,UP>` | unchanged |
+| associated, carrying an address | **no** — `state DOWN mode DORMANT`, `Not connected.`, no address | **yes** |
+
+So nothing was broken. It was **unconfigured**: all three profile stores were
+empty — `/etc/wpa_supplicant/`, `/var/lib/connman/`,
+`/etc/NetworkManager/system-connections/` — while `wpa_supplicant` and
+`NetworkManager` were both already active and waiting. `wlan0` was *managed*
+rather than unmanaged, nothing was blocked in `rfkill`, and the target network
+was visible on two access points.
+
+### What was done, and why the route metric is explicit
+
+One NetworkManager profile, `autoconnect yes`, and
+`ipv4.route-metric 600 / ipv6.route-metric 600`.
+
+NetworkManager's defaults already rank wired ahead of wireless, so the metric
+only makes that deterministic rather than inherited. It matters because secure
+shell reaches this board over Ethernet: if wireless ever took the default
+route and the wireless path were faulty, the session would end mid-command and
+the board would need a bench visit to recover.
+
+```
+# associated, after a cold boot and with nobody asking
+GENERAL.STATE:100 (connected)
+GENERAL.CONNECTION:x8-wifi
+Connected to AA:BB:CC:11:22:33 (on wlan0)
+        SSID: <the bench network>
+        freq: 2442
+        signal: -60 dBm
+        rx bitrate: 65.0 MBit/s
+        tx bitrate: 21.6 MBit/s
+
+# Ethernet still owns the default route; wireless is the backup
+default via 192.0.2.1 dev eth0   proto dhcp metric 100
+default via 192.0.2.1 dev wlan0  proto dhcp metric 600
+
+# the wireless path carries traffic, pinned to the interface so the test
+# cannot be answered by Ethernet
+ping -I wlan0 -c 3 192.0.2.1
+3 packets transmitted, 3 received, 0% packet loss
+rtt min/avg/max/mdev = 7.375/18.538/40.758/15.711 ms
+```
+
+### It returns unprompted, which is the only version of "up" that survives
+
+Proved across a reboot rather than from the profile's `autoconnect` field,
+because a stored setting is a claim and the journal is the evidence. Two
+seconds from the device appearing to association:
+
+```
+# uptime:  00:43:01  up   0:00
+00:42:48  manager: (wlan0): new 802.11 Wi-Fi device
+00:42:49  policy: auto-activating connection 'x8-wifi'
+00:42:50  Config: added 'ssid' value '<the bench network>'
+# address re-acquired on the same lease, Ethernet still at metric 100
+```
+
+The Cortex-M7 hold survived this cold boot too —
+`stm32h7: automatic reflash held by local policy`, no programming transcript.
+
+### The board calls itself an NXP evaluation kit, and that is where a firmware error comes from
+
+Every boot prints what looks like a missing file:
+
+```
+brcmfmac: brcmf_fw_alloc_request: using brcm/brcmfmac43430-sdio for chip BCM43430/1
+brcmfmac mmc0:0001:1: Direct firmware load for
+    brcm/brcmfmac43430-sdio.fsl,imx8mm-evk.bin failed with error -2
+brcmfmac mmc0:0001:1: Falling back to sysfs fallback for: ...
+brcmfmac: brcmf_c_preinit_dcmds: Firmware: BCM43430/1 wl0: Aug 16 2022 ...
+```
+
+`brcmfmac` builds an **optional** per-board filename by appending the device
+tree root's first `compatible` string to the base name, tries it, and falls
+back when it is absent. So `-2` is `ENOENT` on a file nothing is expected to
+ship, and the fallback is the normal path rather than a repair.
+
+The part worth reading is the name itself. The root `compatible` is:
+
+```
+# tr '\000' '\n' < /proc/device-tree/compatible
+fsl,imx8mm-evk
+fsl,imx8mm
+# tr -d '\000' < /proc/device-tree/model
+Arduino i.MX8MM Portenta X8 board
+```
+
+**The model string was changed and the root `compatible` was not.** Arduino's
+device tree derives from NXP's i.MX 8M Mini evaluation kit and still claims to
+*be* that kit. Any driver keying off the root `compatible` to pick per-board
+data will therefore look for evaluation-kit data on this board — `brcmfmac` is
+simply the one that logs it.
+
+### CORRECTION: "running on generic parameters" was wrong
+
+Stated in conversation before the files were read, and withdrawn here. The
+*filename* is generic; the *contents* are this module's. The calibration data
+that loaded carries module-specific values, not defaults:
+
+```
+# /lib/firmware/brcm/brcmfmac43430-sdio.txt
+manfid=0x2d0          boardtype=0x0726      sromrev=11
+vendid=0x14e4         boardrev=0x1202       boardflags=0x00404201
+devid=0x43e2                                boardflags3=0x08000000
+# 2.4 GHz, 20 MHz BW mode
+```
+
+So board-matched non-volatile random-access memory (NVRAM) is present and in
+use; what is absent is only the per-board *override*, which nothing needs. The
+radio is correctly provisioned.
+
+All four files under `/lib/firmware/brcm/` carry the image's own build
+timestamp, identical to `/bin/sh` and `/etc/os-release`, so they shipped with
+the image rather than being added here.
+
+### The regulatory database genuinely is broken, and costs nothing on this part
+
+A separate fault, and this one is real:
+
+```
+cfg80211: Loaded X.509 cert 'sforshee: 00b28ddf47aef9cea7'
+cfg80211: loaded regulatory.db is malformed or signature is missing/invalid
+```
+
+Both files are present — `regulatory.db` and its detached signature
+`regulatory.db.p7s` — so this is a mismatch or a parse failure, not an absent
+file. The consequence is a fallback to the world domain:
+
+```
+# iw reg get
+country 00: DFS-UNSET
+    (2402 - 2472 @ 40), (6, 20), (N/A)
+    (2457 - 2482 @ 20), (6, 20), (N/A), AUTO-BW, PASSIVE-SCAN
+    (5170 - 5250 @ 80), (6, 20), (N/A), AUTO-BW, PASSIVE-SCAN
+```
+
+**It costs nothing here, and the reason is the part rather than the fix.** This
+module is 2.4 GHz only, and the channel in use sits inside `2402 - 2472`,
+which the world domain leaves active. The 5 GHz rows are restricted to passive
+scan and no interface can reach them anyway. A dual-band radio on this image
+would lose active use of 5 GHz entirely, so the defect is recorded rather than
+dismissed.
+
+---
+
 ## 2026-11-25 — the frame layout, read from the driver instead of inferred: 248 is a SUBFRAME limit
 
 Read from the driver source this image is built from, unpacked with
