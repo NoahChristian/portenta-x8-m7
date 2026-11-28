@@ -81,6 +81,146 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-28 — two paths on one subnet, made safe without weakening the fallback
+
+Addresses are placeholders here on the same terms as the entry below:
+documentation space (`192.0.2.0/24`, reserved by Request for Comments 5737)
+stands in for the real subnet, and the network name and key appear nowhere.
+
+### The requirement, which ruled out the first thing proposed
+
+Stated by the owner: **if the Ethernet carrier drops and the board does not
+reboot, the board has to stay reachable.** That is the whole reason wireless
+is configured at all.
+
+It killed the mitigation proposed one message earlier — setting the wireless
+profile to `autoconnect no` so the two interfaces never shared a subnet. Under
+that setting the fallback exists only while someone is already connected to
+turn it on, which is the one condition under which it is not needed. So
+`autoconnect` stays **yes** and the hazard gets fixed instead of avoided.
+
+### The hazard, and the two settings that remove it
+
+Both interfaces hold an address on the same segment:
+
+```
+eth0   192.0.2.87/22   default via 192.0.2.1  metric 100
+wlan0  192.0.2.100/22  default via 192.0.2.1  metric 600
+```
+
+Linux defaults to `arp_ignore=0`, so an interface answers an address
+resolution request for **any** address the host owns, including one configured
+on a different interface. The router can then cache this board's Ethernet
+address against its wireless hardware address or the reverse and send traffic
+to an interface that is not expecting it. The session drops and no log on
+either side names a cause.
+
+Written to `/etc/sysctl.d/10-arp-dualhome.conf` so it survives a reboot, and
+applied immediately rather than only at next boot:
+
+```
+net.ipv4.conf.all.arp_ignore = 1      # answer only for addresses on the
+                                      # interface the request arrived on
+net.ipv4.conf.all.arp_announce = 2    # source an announcement from the
+                                      # sending interface's own addresses
+```
+
+The kernel takes `max(all, <interface>)` for both, so the per-interface values
+still reading `0` does not mean the setting is inactive. **Neither setting
+removes a route or an address**, which is what makes it compatible with the
+requirement above — and is why the next section exists, because a claim that
+availability is unchanged has to be demonstrated rather than reasoned.
+
+### Proved by taking Ethernet away, not by reading the autoconnect field
+
+A transient unit removed Ethernet for 150 seconds and put it back:
+
+```
+systemd-run --unit=ethfailover --collect \
+  /bin/sh -c "nmcli device disconnect eth0; sleep 150; nmcli device connect eth0"
+```
+
+Two choices in that command were forced by earlier failures on this bench:
+
+- **`systemd-run` rather than a backgrounded child.** The command that removes
+  Ethernet also kills the secure-shell session carrying it, and a child of
+  that session does not reliably outlive the closing channel — a backgrounded
+  `reboot` already failed that way here. The restore has to be owned by init.
+- **`nmcli device disconnect` rather than `ip link set eth0 down`.**
+  NetworkManager manages this device and brings an administratively downed
+  interface back within seconds, which would end the window before anything
+  could be observed. A disconnect is what it understands as the path being
+  gone, and it withdraws the address and the route the way a pulled cable does.
+
+The disconnect is runtime state and does not survive a reboot, so a power
+cycle returns Ethernet even if the unit never completes. That is the floor
+under the test.
+
+Read **over wireless** while Ethernet was absent:
+
+| what had to be true | observed |
+|---|---|
+| no reboot, so this is failover and not a restart | `up 1 day 15:30` — the same boot before, during and after |
+| Ethernet genuinely gone, not merely idle | `eth0:disconnected`, no address on the interface |
+| the session arrived over wireless | `wlan0` still held its address and carried the connection |
+| wireless took the default route unprompted | `default via 192.0.2.1 dev wlan0 proto dhcp metric 600`, alone |
+| outbound traffic worked over it | 2 of 2 replies, 4.0 ms |
+| Ethernet returned by itself | `Deactivated successfully` at the scheduled second; address and metric-100 route back |
+
+Ethernet's route left with the interface and wireless carried on with nothing
+reconfigured. **The requirement is met, and the metric is what orders them:**
+the lower-metric route wins while it exists, so preference needs no policy and
+failover needs no script.
+
+### RETRACTED: an outage earlier the same session was blamed on this hazard
+
+The board became unreachable on both addresses for a period before any of the
+above was configured. That was attributed, in conversation, to address
+resolution confusion as **the likely cause**. It was not the cause: the board
+had restarted, which `uptime` settled at `0:01` the moment it answered again.
+The owner's reading — that it had been physically bumped — was correct.
+
+Two readings fit the evidence available at the time and the simpler one was
+not the one named. The field that discriminates is `uptime`, and it was
+unreadable precisely while the board was down, so the defensible position was
+"this cannot be told apart from here" rather than a leading suspect. The
+hazard above is real and worth fixing on its own merits; it did not cause
+that outage.
+
+### A worse failure in the same episode: absence concluded from weak checks
+
+The board was declared absent on the strength of a ping, this host's address
+resolution table and a port sweep of the whole subnet. One secure-shell
+attempt to the service itself had already failed, and that was the only piece
+of real evidence; the other three added nothing and the confidence came from
+their number. This file already carries the entry that forbids exactly that —
+"**four false negatives in one session**", whose rule is that a check which
+cannot see something is not evidence the thing is gone, and that the protocol
+with the service on it is the test.
+
+The cure that was then applied, and which belongs here as the standing
+procedure: **ask the board over a second transport rather than inferring from
+a silent one.** `python tools/probe.py` with no `--host` tests the debug
+bridge; the carrier's Ethernet switch, where all positions off is what enables
+Ethernet on this board, is the documented cause of a board that boots and has
+no network. Neither was consulted before the conclusion was announced.
+
+### Two image properties found while diagnosing, both costly later if unknown
+
+**The journal does not survive a reboot.** `journalctl --list-boots` reports a
+single boot and `-b -1` is empty, so after any crash or power loss **there is
+no post-mortem available at all**. For a board intended to run unattended this
+is worth closing with persistent journaling before it costs a diagnosis.
+
+**The clock starts at a fixed past date every boot and is corrected
+afterwards.** So `wtmp` holds one "still running" record, `last` cannot
+distinguish boots, and any timestamp written early in boot — the coprocessor
+hold message among them — is hours away from the real time. No early-boot
+timestamp can be trusted, and neither `last` nor the journal can count
+restarts.
+
+---
+
 ## 2026-11-25 — the wireless interface, brought up and proved to return by itself
 
 **Addresses, the network name and the key are replaced by placeholders here.**
