@@ -82,6 +82,8 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | Vendor state restorable | done — vendor firmware and the automatic reflash both restored and exercised from a cold boot, then the reflash held again, which is the resting state |
 | Second path to the board | done — wireless configured on the i.MX and proved to associate unprompted from a cold boot |
 | Network failover proved | done — Ethernet carrier removed with no reboot; wireless held the session and took the default route by itself, and Ethernet restored itself |
+| Board reachable by name | done — one multicast responder instead of two conflicting ones; resolution went from 8 of 10 at 10.8 s to 10 of 10 at 39 ms |
+| Status page on the i.MX | done — read-only, served over raw sockets because the image's standard library is trimmed, reporting in the `whoami` grammar with the vendored reference parser checking its own output |
 | Inter-core channel | done — upstream pattern, crossing checked by `tools/ipccheck.py` |
 | Superframe protocol | done — clean-room, bounds-checked, proved |
 | Framing library | done — C and host mirror, both proved, gate wired |
@@ -188,6 +190,9 @@ about how much it has been trusted.
 | `tools/test_x8link.py` | proves the client against the firmware's own output |
 | `tools/linkbench.py` | the link cadence measurement, with die temperature |
 | `tools/acrocheck.py` | the abbreviations gate |
+| `tools/statusd.py` | runs on the board: a read-only status page, and the same facts as a `whoami` report |
+| `tools/x8status.service` | the unit that runs it, unprivileged |
+| `tools/x8status.avahi.service` | advertises the page over multicast DNS, so it is found by name |
 
 ## License
 

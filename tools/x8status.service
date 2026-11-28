@@ -1,0 +1,57 @@
+[Unit]
+# A read-only status page served by the i.MX, reporting in the whoami format.
+# Installed to /etc/systemd/system/ and reading its program from
+# /usr/local/lib/x8status/ so no file in the vendor image is modified.
+Description=Portenta X8 read-only status page, in the whoami format
+Documentation=file:/usr/local/lib/x8status/statusd.py
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/lib/x8status/statusd.py --port 8080 --bind 0.0.0.0
+
+# UNPRIVILEGED ON PURPOSE. Everything the page reads is world readable and
+# every program it runs answers to an ordinary user, measured on this image
+# before the service was written. A status page that needed root would be a
+# root process listening on the network for the sake of convenience.
+#
+# `nobody`, AND DynamicUser WAS TRIED AND MEASURED TO BREAK A REQUIRED FIELD.
+# systemd warns "Special user nobody configured, this is not safe!" and it is
+# right that nobody is shared. But `systemctl list-units` needs the system
+# bus, and a DynamicUser account has no passwd entry for a bus policy to
+# match, so the call returns "Transport endpoint is not connected" - measured
+# on this image: root and nobody each list 22 units, a transient account
+# lists none. The page's whole purpose includes saying what is running, and
+# the first version of that field reported "0 running" for a board with 22
+# running services.
+#
+# So the trade is explicit: a shared unprivileged account, on a bench board,
+# for a service that only reads. The better answer is a dedicated system
+# account declared in sysusers.d, which removes both the sharing and the bus
+# problem; it is not done here because it adds a boot-time dependency that
+# would make this service fail to start if it did not run.
+User=nobody
+
+Restart=on-failure
+RestartSec=5
+
+# The filesystem is read-only to this service except the kernel's own
+# interfaces, which is all it reads. A page that cannot write cannot be made
+# to persist anything an unauthenticated caller sent it.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+
+# AF_NETLINK is required and is easy to omit: `ip` and `iw` ask the kernel
+# over netlink, so without it the network sections of the page would report
+# that they could not read anything while the service itself looked healthy.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

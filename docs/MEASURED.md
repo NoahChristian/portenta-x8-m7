@@ -81,6 +81,151 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-28 — a status page on the i.MX, in the whoami format, and what the image does not have
+
+Addresses are placeholders on the same terms as the entries below. Hardware
+addresses shown by the service at run time are read from the kernel and
+appear in no file here.
+
+### What it serves
+
+`tools/statusd.py`, installed by `tools/x8status.service` as
+`/usr/local/lib/x8status/statusd.py`. Two paths and nothing else:
+
+| path | content |
+|---|---|
+| `/` | the page: board identity, interfaces, routes, services, toolchain, coprocessor, temperature |
+| `/whoami` | the same facts as a conformant whoami report, `text/plain` |
+
+**The grammar is not reimplemented.** `shared/whoami.py` is the vendored
+reference emitter and parser, byte-identical to `whoami-spec/ref/python/`
+(checked by hash), and the service calls `emit()` and `special()` rather than
+formatting lines itself. `--selftest` emits the report and reads it back with
+the same parser a consumer would use, then checks every label fits the
+10-character field and every counted block's count matches the lines after it.
+
+The service-list and toolchain answers are variable-length and the schema does
+not define them, so they ride in counted blocks — `x8.services` and
+`x8.toolchain` — which a reader skips by count whether or not it knows the tag.
+`note.operator` carries three caveats, including that the appid is not yet
+registered.
+
+### The image has no compiler, no package manager and a trimmed standard library
+
+This is the part worth keeping, because it bounds what can ever run here.
+
+```
+python3    /usr/bin/python3    Python 3.10.15
+absent: python2, pip3, perl, gcc, g++, cc, clang, make, cmake, ld,
+        node, ruby, lua, java, go, rustc
+pkgmgr     none            opkg, rpm, dpkg, apk all absent
+python3.pip module  no     python3.venv module  no
+```
+
+Present and useful: `bash` 5.1.16, `git` 2.35.7, `openssl` 3.0.15, `docker`
+25.0.2-ce, `openocd` 0.11.0, `systemd` 250.
+
+**Nothing can be compiled on the board and nothing can be installed on it.**
+Not a toolchain is missing — every one is. So anything added to this board
+arrives as an interpreted script against the standard library that is there,
+inside a container, or built elsewhere and copied in.
+
+And the standard library is **split**, so "python3 is installed" does not mean
+a module is importable:
+
+```
+absent: html, socketserver, dataclasses, sqlite3
+http.server  ABSENT - it imports html at module level, so it raises too
+```
+
+That cost a redesign rather than a workaround: the service uses raw sockets
+and its own five-replacement escape, about forty lines, because there is no
+way to add the missing modules. The benefit is that it has no standard-library
+surface left to be missing.
+
+`ss` is also absent, and `netstat` is present.
+
+### Three defects in the first deployments, each of which reported something false
+
+Recorded because all three had the same shape — a field that could not be read
+became a confident claim — and because two were caught only by reading the
+page against a privileged check.
+
+- **Every network field read "not installed" while the page looked healthy.**
+  `ip` and `iw` live in `/usr/sbin`, which is not on the unprivileged
+  account's `PATH`. Hardware addresses were still correct, because those come
+  from sysfs, so the page was plausible and wrong. Cured by resolving against
+  a fixed directory list rather than an inherited `PATH`.
+- **`ACTIVE, so this service reflashes the coprocessor on every boot`, while
+  the hold was in force.** The check asked systemd for the effective
+  `ExecStart` and treated the absence of the words "held by local policy" as
+  proof of the opposite. The answer is now three-valued, each value needs its
+  own evidence, and when systemd cannot answer the drop-in files are read
+  instead and the weaker source is named in the output.
+- **"0 running, 0 failed" for a board with 21 running services.** `systemctl
+  list-units` failed with "Transport endpoint is not connected", the lenient
+  command wrapper returned that error text as output, and nothing in it parsed
+  as a unit. Command failure is now checked by exit status where output on
+  standard error is not expected, and a count is never synthesized from a
+  failed call.
+
+**The cause of the third was the hardening, and the measurement settled it.**
+`DynamicUser=yes` gives a transient account with no `passwd` entry, so the
+D-Bus policy has nothing to match and unit enumeration is refused. Root and
+`nobody` each list 22 units; a transient account lists none. The unit
+therefore runs as `nobody` and the journal carries systemd's "Special user
+nobody configured, this is not safe!" — accepted deliberately, for a
+read-only service on a bench board, with a dedicated `sysusers.d` account
+named as the better answer not taken.
+
+### Multicast DNS: the board had two responders and they disagreed
+
+`portenta-x8.local` resolved from the host **8 times in 10, every lookup
+taking about 10.75 seconds**, with the answer alternating between address
+families. The cause was on the board:
+
+```
+avahi-daemon: Server startup complete. Host name is portenta-x8.local
+avahi-daemon: Host name conflict, retrying with portenta-x8-2
+avahi-daemon: Server startup complete. Host name is portenta-x8-2.local
+```
+
+`systemd-resolved` was active with multicast resolution enabled and claimed
+the name first; avahi started seven seconds later, lost the conflict and
+renamed itself. Both then answered queries for this board under different
+names.
+
+Cured by giving multicast resolution one owner —
+`/etc/systemd/resolved.conf.d/10-mdns-to-avahi.conf` setting
+`MulticastDNS=no`, leaving link-local name resolution alone because it uses a
+different port and does not conflict. Avahi keeps multicast resolution because
+it also publishes service records, so the page is discoverable rather than
+merely reachable; `systemd-resolved` answers name queries only.
+
+Measured again afterward, same script, same host:
+
+| | before | after |
+|---|---|---|
+| resolved | 8 of 10 | **10 of 10** |
+| mean lookup | 10757 ms | **39 ms** |
+
+**So the name is now a dependable handle and an address is not.** Both
+interfaces hold leases, and a script pinned to one of them is correct until
+the lease moves — a failure that already looked like the board being absent
+once in this project.
+
+The page advertises itself over multicast DNS as `_http._tcp` on port 8080
+(`tools/x8status.avahi.service`), carrying the path to the machine-readable
+report in a text record. Fetched from the host by name:
+`http://portenta-x8.local:8080/` answers 200.
+
+### An incidental finding the page surfaced on its first correct run
+
+`ModemManager` is in a **failed** state. Expected on a board with no modem,
+and invisible until something enumerated units and said so.
+
+---
+
 ## 2026-11-28 — two paths on one subnet, made safe without weakening the fallback
 
 Addresses are placeholders here on the same terms as the entry below:

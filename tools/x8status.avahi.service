@@ -1,0 +1,35 @@
+<?xml version="1.0" standalone='no'?><!--*-nxml-*-->
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+
+<!--
+  Advertise the status page over multicast DNS, so the board is found by name
+  rather than by an address a lease can change.
+
+  Installed to /etc/avahi/services/x8status.service. avahi-daemon reads that
+  directory and needs no restart; it picks the file up and withdraws the
+  record if the file is removed.
+
+  WHY THIS MATTERS MORE THAN CONVENIENCE HERE. This board has two interfaces
+  on one subnet and both take their addresses from a lease. Any script that
+  hard-codes one of them is correct until the lease moves, and the failure
+  looks like the board being absent - which has already cost a diagnosis on
+  this bench. The name is the stable handle; the address is not.
+
+  The port below must match ExecStart in x8status.service. They are two files
+  and nothing checks them against each other, so changing one means changing
+  both - a mismatch advertises a port nothing is listening on, and a browser
+  that followed the advertisement would report the board as broken rather
+  than report a stale record.
+-->
+
+<service-group>
+  <name replace-wildcards="yes">Portenta X8 status on %h</name>
+  <service>
+    <type>_http._tcp</type>
+    <port>8080</port>
+    <txt-record>path=/</txt-record>
+    <txt-record>whoami=/whoami</txt-record>
+    <txt-record>schema=1.0005</txt-record>
+    <txt-record>appid=portenta-x8-linux</txt-record>
+  </service>
+</service-group>
