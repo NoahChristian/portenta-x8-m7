@@ -81,6 +81,181 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-28 — what is listening on this board, and the second web server nobody installed
+
+Addresses are placeholders on the same terms as the entries below: Internet
+Protocol version 4 (IPv4) in documentation space (`192.0.2.0/24`, reserved by
+Request for Comments 5737) and version 6 (IPv6) in `2001:db8::/32`, reserved
+by Request for Comments 3849. The real prefixes are on the bench and in no
+file here.
+
+Taken against image `Linux-microPlatform Base (no ostree) 4.0.22`, kernel
+`6.1.24-lmp-xeno4`, with `x8status.service` active and `NRestarts=0`.
+
+### The question, and why the obvious answer was incomplete
+
+Asked whether there was now a web server on the board. The expected answer was
+the one we installed. The board has **two**, and the second has been running
+since boot.
+
+`ss` is absent from this image, so the kernel's own table is the source. Every
+listening socket, with the bind address decoded rather than guessed:
+
+```
+port   bind address      scope
+5355   0.0.0.0           every interface      (multicast name resolution)
+5355   [::]              every interface
+22     [::]              every interface      (secure shell)
+8080   0.0.0.0           every interface      (ours: tools/statusd.py)
+41299  127.0.0.1         loopback only        (containerd)
+```
+
+### There is no HTTP server program on this image at all
+
+```
+httpd        ABSENT
+nginx        ABSENT
+apache2      ABSENT
+lighttpd     ABSENT
+thttpd       ABSENT
+darkhttpd    ABSENT
+socat        ABSENT
+ncat         ABSENT
+busybox      /usr/bin/busybox
+python3      /usr/bin/python3
+```
+
+`busybox` is present and its httpd is not running. The whole web stack on this
+board is Python 3.10 and the raw-socket loop in `tools/statusd.py`, which is
+the consequence of the trimmed standard library recorded in the entry below —
+`http.server` cannot be imported here because `html` is missing.
+
+```
+x8status.service   active, enabled, NRestarts=0
+  MainPID          5389
+  cmdline          /usr/bin/python3 /usr/local/lib/x8status/statusd.py --port 8080 --bind 0.0.0.0
+  exe              /usr/bin/python3.10
+  Uid/Gid          65534 / 65534
+```
+
+### The second server: containerd, port 41299, loopback only
+
+Identified by mapping the socket inode in `/proc/net/tcp` to the process
+holding that file descriptor, rather than by assuming which daemon it was:
+
+```
+inode=5999
+pid=411 exe=/usr/bin/containerd
+```
+
+It speaks HTTP. Asked for `/` over the loopback address:
+
+```
+HTTP/1.0 404 Not Found
+Content-Type: text/plain; charset=utf-8
+```
+
+Bound to `127.0.0.1` and to nothing else, so it is not reachable from the
+network — confirmed by connecting to it from a host on the same subnet and
+being unable to reach it at all.
+
+**This matters for the update decision in `docs/OTA.md`.** That document
+recommends containers as the near-term path, and Docker and containerd are
+already running on this board with containerd already answering HTTP locally.
+The container runtime is not something that would have to be added.
+
+### A defect in my own checking: `strtonum` again, and it reported nothing
+
+The first attempt at a per-port owner listing used `awk`'s `strtonum` to
+convert the hexadecimal port. That is a GNU awk extension and this image's awk
+does not have it, so the command **exited 0 and printed nothing**, which reads
+as "no listeners at all". The ports came out of the inode mapping instead, and
+the decoding was moved off the board.
+
+This is the same shape as the `ss -ltn 2>/dev/null` check earlier in this
+file that reported port 8080 free on a board where `ss` does not exist. A
+tool absent from a trimmed image produces an empty success, and an empty
+success reads as a clean result.
+
+### Connection errors were not usable as evidence, and the bind address was
+
+Probing from a host, ports 80, 443, 8000 and 41299 all reported
+`WinError 10049 - the requested address is not valid in its context`. That is
+not a refusal. `getaddrinfo` returns both address families for this board, and
+the error reported is the one from the last candidate tried, which hid
+whatever the first attempt returned.
+
+So the absence of a server on those ports rests on the kernel's listen table
+and the decoded bind addresses. A connection error that does not distinguish
+*reached and refused* from *never reached* settles nothing, which is the same
+lesson as the four false negatives recorded further down this file.
+
+The distinction, once the probe reported each case separately:
+
+| result | what it proves |
+|---|---|
+| a reset (`10061`) | the host was reached and nothing was listening on that port |
+| a timeout | nothing either way |
+| a banner or a response line | the port is open and what is behind it |
+
+### The two daemons bind differently, and one of them answers on a global address
+
+Both interfaces hold a globally-scoped IPv6 address, assigned dynamically with
+a `/128` prefix length and a default route learned from a router
+advertisement:
+
+```
+3: eth0    inet6 2001:db8:0:1::1009/128 scope global dynamic noprefixroute
+             valid_lft 74832sec preferred_lft 74832sec
+4: wlan0   inet6 2001:db8:0:1::100b/128 scope global dynamic noprefixroute
+             valid_lft 63836sec preferred_lft 63836sec
+
+default via fe80::<router> dev eth0  proto ra metric 100
+default via fe80::<router> dev wlan0 proto ra metric 600
+```
+
+The same route-metric ordering as IPv4, so the failover reasoning in the entry
+below holds for both families.
+
+Each port tried over each family, explicitly rather than through name
+resolution:
+
+```
+port 22    IPv6  109 ms   OPEN: SSH-2.0-OpenSSH_8.9
+port 22    IPv4  111 ms   OPEN: SSH-2.0-OpenSSH_8.9
+port 8080  IPv6  2078 ms  refused with a reset: reached, nothing listening
+port 8080  IPv4  1471 ms  OPEN: HTTP/1.1 200 OK
+```
+
+**The secure shell daemon binds `[::]` and the status page binds `0.0.0.0`.**
+So the status page is reachable only over IPv4, and the secure shell answers
+on an address that is not private. The asymmetry is not a decision anyone
+took: `sshd` ships that way in the image and `statusd.py` was given
+`--bind 0.0.0.0` by us.
+
+**What was measured, and what was not.** Port 22 was reached over the global
+address from a host on the same link, which proves the daemon answers there.
+Whether that address is reachable from outside this network was **not** tested
+and cannot be tested from inside it — it depends on the border router's
+inbound policy, which this board cannot observe. The consequence is recorded
+rather than resolved: this board still authenticates with the vendor's default
+account, so if inbound connections to it are not filtered upstream, the
+default credential is the only thing in the way.
+
+### Response times, which are a property of how the page is built
+
+```
+/           3555 ms
+/whoami      758 ms
+```
+
+Every load runs `ip`, `iw`, `nmcli` and `systemctl` fresh, and `/` runs more
+of them than `/whoami` does. Nothing caches. A person loading the page by hand
+will not notice; anything polling it will spend a second of processor time per
+request on a board that is also meant to be aggregating samples.
+
+---
+
 ## 2026-11-28 — a status page on the i.MX, in the whoami format, and what the image does not have
 
 Addresses are placeholders on the same terms as the entries below. Hardware
