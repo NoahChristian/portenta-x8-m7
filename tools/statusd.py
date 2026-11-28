@@ -438,7 +438,16 @@ def toolchains():
             missing.append(name)
             continue
         text, err = run(argv)
-        ver = first_version_line(text) if text else "present, version unreadable: %s" % err
+        ver = first_version_line(text) if text else None
+        # SOME BUILDS HAVE NO VERSION FLAG AT ALL. This image's awk answers
+        # both --version and -W version with a complaint about the option, and
+        # printing that complaint in the version column reads as though the
+        # probe is broken rather than as though the tool has nothing to say.
+        if ver and re.search(r"unrecognized option|option .* is ignored|"
+                             r"invalid option|unknown option", ver, re.I):
+            ver = "present; this build reports no version"
+        if not ver:
+            ver = "present; version unreadable: %s" % err
         found.append((name, path, ver))
 
     extra = []
