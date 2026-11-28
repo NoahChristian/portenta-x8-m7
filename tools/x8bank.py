@@ -179,6 +179,86 @@ def cmd_layout(args):
     return 0
 
 
+UENV_SOURCE = os.path.join(HERE, "uEnv.x8bank.txt")
+
+
+def uenv_installable(text):
+    """Strip what the loader may not tolerate, and keep every assignment.
+
+    THE INSTALLED FILE CARRIES NO COMMENTS AND NO BLANK LINES, and that is a
+    deliberate removal of a dependency rather than tidiness. /boot.scr runs
+    `env import -t` on this file, and whether that command skips a line
+    beginning with `#` was NOT verified here - the stock uEnv.txt contains no
+    comment and no blank line, so nothing on this board demonstrates either
+    way. A wrong guess is a loader that imports a malformed environment at
+    every boot, and the board that results cannot be recovered without the
+    universal serial bus path that has never enumerated this unit.
+
+    So the commented file is the reviewed source and this produces what is
+    installed. Continuation lines are preserved: a value ending in a
+    backslash continues on the next line, and the stock file relies on that,
+    so a continuation must never be mistaken for a line of its own.
+    """
+    out = []
+    continuing = False
+    for raw in text.splitlines():
+        if continuing:
+            out.append(raw)
+            continuing = raw.rstrip().endswith("\\")
+            continue
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        out.append(raw)
+        continuing = raw.rstrip().endswith("\\")
+    return "\n".join(out) + "\n"
+
+
+def uenv_assignments(text):
+    """Every `name=` at the start of a line that is not a continuation."""
+    names = []
+    continuing = False
+    for raw in text.splitlines():
+        if not continuing:
+            stripped = raw.strip()
+            if stripped and not stripped.startswith("#"):
+                m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=", raw)
+                if m:
+                    names.append(m.group(1))
+        continuing = raw.rstrip().endswith("\\")
+    return names
+
+
+def cmd_uenv(args):
+    if not os.path.isfile(UENV_SOURCE):
+        print("REFUSED: %s is missing" % UENV_SOURCE, file=sys.stderr)
+        return 1
+    with open(UENV_SOURCE, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    installable = uenv_installable(text)
+    src_names = uenv_assignments(text)
+    out_names = uenv_assignments(installable)
+    if src_names != out_names:
+        print("REFUSED: stripping changed which variables are defined.",
+              file=sys.stderr)
+        print("  source:    %s" % ", ".join(src_names), file=sys.stderr)
+        print("  stripped:  %s" % ", ".join(out_names), file=sys.stderr)
+        return 1
+    if args.out:
+        with open(args.out, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(installable)
+        print("wrote %s" % args.out)
+    else:
+        sys.stdout.write(installable)
+    print("", file=sys.stderr)
+    print("# %d variable(s), %d bytes installable (source is %d bytes)"
+          % (len(out_names), len(installable.encode("utf-8")),
+             len(text.encode("utf-8"))), file=sys.stderr)
+    print("# the environment area is %d bytes and holds every variable the "
+          "loader has, not just these" % ENV_FILE_SIZE, file=sys.stderr)
+    return 0
+
+
 def cmd_carve(args):
     """Print the install procedure. Nothing here is executed, by design."""
     rows, problems = layout()
@@ -225,9 +305,15 @@ def cmd_carve(args):
     print("  #    `write`, which copies a whole filesystem image.")
     print("  mkfs.ext4 -L x8data %sp%d" % (DEVICE, DATA_PART))
     print("")
-    print("  # 6. install the boot configuration that understands banks")
-    print("  mount %s /mnt && cp tools/uEnv.x8bank.txt /mnt/uEnv.txt"
+    print("  # 6. install the boot configuration that understands banks.")
+    print("  #    GENERATE IT - do not copy tools/uEnv.x8bank.txt, which is")
+    print("  #    the commented source. Whether the loader's `env import`")
+    print("  #    tolerates a comment line is not established on this board,")
+    print("  #    and the installed file therefore carries none.")
+    print("  python tools/x8bank.py uenv --out uEnv.txt")
+    print("  mount %s /mnt && cp /mnt/uEnv.txt /mnt/uEnv.txt.stock && \\"
           % BOOT_PART)
+    print("        cp uEnv.txt /mnt/uEnv.txt")
     print("")
     print("KEEP THE OLD uEnv.txt. It is the file that boots this board")
     print("today, and restoring it is the whole of the way back.")
@@ -823,6 +909,47 @@ def cmd_selftest(args):
                 fails.append("the guard runs after the kernel arguments are "
                              "built, so a fallback would not reach them")
 
+    # The installable boot configuration must keep every assignment and lose
+    # every comment. A stripper that dropped a variable would produce a file
+    # that imports cleanly and boots the wrong bank.
+    checks += 1
+    if not os.path.isfile(UENV_SOURCE):
+        fails.append("tools/uEnv.x8bank.txt is missing")
+    else:
+        with open(UENV_SOURCE, "r", encoding="utf-8") as fh:
+            src = fh.read()
+        gen = uenv_installable(src)
+        if uenv_assignments(src) != uenv_assignments(gen):
+            fails.append("stripping comments changed the set of variables")
+        for num, line in enumerate(gen.splitlines(), 1):
+            if line.strip().startswith("#"):
+                fails.append("the installable file still has a comment at "
+                             "line %d" % num)
+                break
+            if not line.strip():
+                fails.append("the installable file still has a blank line at "
+                             "line %d" % num)
+                break
+        # A continuation must survive, or a multi-line command becomes a
+        # truncated one that still imports.
+        checks += 1
+        if "\\" not in gen:
+            fails.append("no continuation survived stripping, and the stock "
+                         "boot configuration relies on them")
+        # And the stripper must be shown to actually remove something, or a
+        # no-op would pass every check above.
+        checks += 1
+        if len(gen) >= len(src):
+            fails.append("stripping removed nothing, so it was not exercised")
+        probe = "x=1\n# a comment\n\ny=2\n"
+        if uenv_installable(probe) != "x=1\ny=2\n":
+            fails.append("the stripper did not remove a planted comment and "
+                         "blank line: %r" % uenv_installable(probe))
+        probe2 = "a=one \\\n# not a comment, a continuation line\nb=two\n"
+        if "# not a comment" not in uenv_installable(probe2):
+            fails.append("a continuation line beginning with # was dropped "
+                         "as a comment")
+
     print("")
     print("# %d check(s), %d failure(s); 2 exist only to show the layout "
           "guards fire" % (checks, len(fails)))
@@ -847,6 +974,8 @@ def main():
     p.add_argument("--sfdisk", action="store_true",
                    help="also print the table as sfdisk input")
     sub.add_parser("carve")
+    u = sub.add_parser("uenv")
+    u.add_argument("--out", help="write the installable file here")
     for name in ("status", "activate", "confirm", "revert"):
         s = sub.add_parser(name)
         s.add_argument("--host", required=True)
@@ -862,7 +991,8 @@ def main():
         if args.cmd is None:
             args.sfdisk = False
         return cmd_layout(args)
-    return {"carve": cmd_carve, "status": cmd_status, "write": cmd_write,
+    return {"carve": cmd_carve, "uenv": cmd_uenv,
+            "status": cmd_status, "write": cmd_write,
             "activate": cmd_activate, "confirm": cmd_confirm,
             "revert": cmd_revert, "selftest": cmd_selftest}[args.cmd](args)
 

@@ -199,7 +199,7 @@ about how much it has been trusted.
 | `tools/ecdsa_p256.py` | verifies a P-256 signature with the standard library alone, because the board has no crypto package |
 | `tools/m7load.py` | the Cortex-M7 loader: stage, flash, health gate, confirm, revert, and a rehearsal of every refusal |
 | `tools/x8bank.py` | the two-bank Linux update: layout, bank write with read-back, trial boot, confirm, revert |
-| `tools/uEnv.x8bank.txt` | the loader configuration that selects a bank and counts boots; defaults to today's boot |
+| `tools/uEnv.x8bank.txt` | the loader configuration that selects a bank and counts boots; defaults to today's boot. Installed via `x8bank.py uenv`, which strips what the loader may not tolerate |
 | `tools/statusd.py` | runs on the board: a read-only status page, and the same facts as a `whoami` report |
 | `tools/x8status.service` | the unit that runs it, unprivileged |
 | `tools/x8status.avahi.service` | advertises the page over multicast DNS, so it is found by name |

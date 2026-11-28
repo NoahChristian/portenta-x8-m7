@@ -81,6 +81,79 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-28 — the stored recovery image carries no coprocessor reflash hold
+
+A prediction in `docs/OTA.md` turned into an observation. It had been read off
+the vendor's boot script and recorded as not verified against the archive.
+
+**How it was tested without an ext4 reader.** The hold's drop-in carries a
+sentence this project wrote. Searching the decompressed image for that
+sentence answers the presence question outright, and presence is the whole
+question — no filesystem parsing is needed to decide it. Three further
+strings were searched as controls, because a miss has to be distinguishable
+from a scan that was reading the wrong bytes.
+
+The chunked read overlaps by the longest needle, so a match straddling a
+chunk boundary cannot be missed. Without that overlap the one string that
+matters could have come back absent for an arithmetic reason.
+
+```
+scanning 1007/lmp-factory-image-portenta-x8.wic.gz
+decompressed 2376944640 bytes (2.38 GB) in 10 s
+
+  absent  automatic reflash held by local policy     OUR HOLD's own message
+  absent  hold-m7.conf                               the drop-in's filename
+  FOUND   Program stm32h7 on Portenta-X8 boards      the VENDOR unit (control)
+  FOUND   program-h7.sh                              the vendor script (control)
+  FOUND   STM32H747AII6_CM7.bin                      the vendor image (control)
+```
+
+All three controls matched and both hold strings are absent, so the scan was
+reading the vendor root filesystem and the hold is not in it.
+
+**The consequence, now established rather than reasoned:** a recovery using
+the stored image runs the vendor's flashing unit on its first boot, with no
+hold present, and that unit always takes its update branch on this board
+because the version it compares against is read over a link this kernel
+cannot speak. The coprocessor image has to be written again after any
+recovery, as a step in the procedure.
+
+---
+
+## 2026-11-28 — the coprocessor's flash erase sector, from another board carrying the same part
+
+Recorded here rather than in `docs/HARDWARE_FROM_MANUAL.md` because it was
+measured rather than read from a datasheet — and qualified, because it was
+measured on a **different board on this bench** that carries the same
+STM32H747 silicon, not on this unit.
+
+```
+slot0 : erased 0x20000  at +0x160000   128 KB, internal flash
+slot1 : erased 0x1000   at +0x17f000     4 KB, external QSPI
+```
+
+**128 KB internal erase sectors.** That number forces every partition
+boundary in any two-slot arrangement for this coprocessor, and it had been
+asserted from recollection in conversation before this. It is now evidence,
+with the limit stated: same part, different board, not yet seen on this one.
+
+The same source gives the layout that board uses, which is the shape the X8
+cannot copy directly:
+
+```
+boot_partition   0x08000000   256 kB   bootloader, 37,420 bytes measured
+slot0            0x08040000  1792 kB   the running application
+slot1            QSPI 0x100000         the staged update, in EXTERNAL flash
+```
+
+Two slots did not fit that part's 2 MB of internal flash, so the second one
+lives in external quad serial peripheral interface flash. On the Portenta X8
+the Cortex-M7 has only bank 1's 1 MB to work with, because bank 2 at
+`0x08100000` belongs to the Cortex-M4 — so a two-slot arrangement here is a
+different layout rather than a copied one, and it is deferred.
+
+---
+
 ## 2026-11-28 — the i.MX boot chain, and the four things a two-bank update needed from it
 
 Taken against image `Linux-microPlatform Base (no ostree) 4.0.22`, u-boot

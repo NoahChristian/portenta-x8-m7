@@ -561,9 +561,17 @@ of what has to be put back.** Three things follow, and none of them is code:
   alternative to fighting that service: an image of ours carrying one there
   would be installed **by** it
 
-This is predicted from the script and not yet verified against the archive.
-The check is the one `docs/bringup_sop.md` already specifies, run against the
-stored image instead of against a build of ours.
+**CONFIRMED against the archive, 2026-11-28.** This was written as a
+prediction read off the vendor's boot script. The stored image was then
+decompressed and searched, and the capture is in `docs/MEASURED.md`: neither
+the hold's own message nor its filename is anywhere in the 2.38 GB image,
+while the vendor's flashing unit, its script and its coprocessor binary are
+all present. Three controls had to match for the scan to count, and all three
+did.
+
+So this is an observation now. A recovery with the stored image reflashes the
+coprocessor on its first boot, and the coprocessor image has to be written
+again afterwards as a step in the procedure.
 
 ### `apply` refuses, and that is the finished behavior for now
 
@@ -723,6 +731,27 @@ The update unit is a **whole filesystem image written with `dd`**, not an
 archive unpacked into place, because `mkfs.ext4` is absent from the board and
 the board therefore cannot create a filesystem. Compression is gzip, because
 `xz` is absent too.
+
+**The installed boot configuration is generated, not copied.**
+`tools/uEnv.x8bank.txt` is the reviewed source and carries comments;
+`python tools/x8bank.py uenv` emits what is actually installed, with every
+comment and blank line removed and every continuation kept. 17 variables,
+3755 bytes out of a 7977-byte source.
+
+The reason is a dependency removed rather than researched: `/boot.scr` runs
+`env import -t` on that file, and **whether that command skips a line
+beginning with `#` is not established on this board** — the stock `uEnv.txt`
+contains no comment and no blank line, so nothing here demonstrates either
+way. Guessing wrong gives a loader that imports a malformed environment at
+every boot, on a board whose recovery needs the universal serial bus path
+that has never enumerated it. The selftest proves the stripper keeps every
+assignment, removes a planted comment, and does not mistake a continuation
+line that begins with `#` for a comment.
+
+The install procedure had the matching defect and it is fixed: `carve` used
+to print `cp tools/uEnv.x8bank.txt /mnt/uEnv.txt`, which would have installed
+the commented source. It now generates the file and keeps the stock one
+beside it as `uEnv.txt.stock`.
 
 **What is not done: the layout is not installed.** A mounted ext4 filesystem
 cannot be shrunk, and the one that has to shrink is the one any command would
