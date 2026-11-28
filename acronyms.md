@@ -115,6 +115,7 @@ customization point; the checker is not.
 | `SPI` | serial peripheral interface |
 | `SRAM` | static random-access memory |
 | `TCM` | tightly coupled memory |
+| `TLS` | transport layer security — it provides confidentiality, which is a different property from the signature that decides whether an image may run |
 | `ULPI` | UTMI+ low pin interface — the universal serial bus transceiver interface |
 | `UART` | universal asynchronous receiver/transmitter |
 

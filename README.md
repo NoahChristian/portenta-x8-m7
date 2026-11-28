@@ -165,6 +165,7 @@ recorded here so that it stays a decision rather than becoming a discovery.
 | `docs/MEASURED.md` | observed here, with the command that produced it |
 | `docs/HARDWARE_FROM_MANUAL.md` | read from a datasheet, never seen on hardware |
 | `docs/PROTOCOL.md` | frame format, verb table, acquisition seam |
+| `docs/OTA.md` | updating both halves of the board, what the image can and cannot do, and the decision the Linux side needs |
 | `notes.md` | the running log — wrong turns, and the order facts arrived in |
 | `acronyms.md` | the glossary, and the list `tools/acrocheck.py` reads |
 
