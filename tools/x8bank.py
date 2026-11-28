@@ -1,0 +1,871 @@
+#!/usr/bin/env python3
+"""Two-bank root filesystem updates for the i.MX side of the Portenta X8.
+
+    python tools/x8bank.py layout                   the partition plan; no board
+    python tools/x8bank.py carve                    the scripted install; no board
+    python tools/x8bank.py status --host H          what the loader is set to
+    python tools/x8bank.py write --host H --image F fill the inactive bank
+    python tools/x8bank.py activate --host H        boot the inactive bank next
+    python tools/x8bank.py confirm --host H         the health gate; keep it
+    python tools/x8bank.py revert --host H          go back to the good bank
+    python tools/x8bank.py selftest                 the arithmetic and the rules
+
+WHY THIS EXISTS. The Linux side of this board has one root filesystem, no
+second slot, and no rollback. A reflash is also the only documented way to
+change the kernel. So every kernel change is an event that can leave the board
+unbootable, and recovering an unbootable board here needs the universal serial
+bus (USB) path that has never once enumerated this unit on this bench.
+
+A two-bank arrangement removes that. An update is written to the bank that is
+not running, the loader is pointed at it for a limited number of boots, and
+the bank that was running is kept until the new one proves itself.
+
+WHAT WAS MEASURED TO MAKE THIS POSSIBLE, all 2026-11-28 and all in
+docs/MEASURED.md:
+
+  * the loader reads /boot.scr from the FAT partition and that script does
+    `env import -t` on /uEnv.txt, so the boot logic is a text file on a
+    filesystem Linux can mount - no bootloader rebuild is needed
+  * the environment is `uboot.env`, a 16 KB file on that same FAT partition,
+    and `fw_printenv -c` reads it with a one-line configuration file, so
+    Linux can write what the loader reads
+  * this u-boot has no CONFIG_BOOTCOUNT_LIMIT, so the boot counting is done
+    in the boot script, which has `setexpr` and `saveenv`
+  * the root filesystem uses 573 MB and the vendor's factory image ships a
+    2.28 GB root partition, so two 4 GiB banks and a shared data partition
+    fit the 14.58 GiB device
+
+WHAT THIS TOOL WILL NOT DO. It will not carve the partitions. The root
+filesystem cannot be shrunk while it is mounted, so the layout has to be
+installed with the eMMC offline - `carve` prints that procedure and refuses to
+run any of it. Until the layout exists, `write`, `activate`, `confirm` and
+`revert` all refuse by name rather than operating on the single-bank board.
+"""
+
+import argparse
+import hashlib
+import io
+import os
+import posixpath
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+REPO = os.path.dirname(HERE)
+USER = "fio"
+
+DEVICE = "/dev/mmcblk2"
+BOOT_PART = "/dev/mmcblk2p1"
+MOUNT = "/run/x8bank-boot"
+ENV_CONFIG = "/run/x8bank-fw_env.config"
+ENV_FILE_SIZE = 0x4000
+
+SECTOR = 512
+# Measured on this unit: 30,576,640 sectors of 512 bytes.
+DEVICE_SECTORS = 30576640
+# The FAT partition is left exactly where it is. Moving it would mean
+# rewriting the bootloader's own load path, and the bootloader is the one
+# component this board cannot recover from losing.
+P1_START = 16384
+P1_SECTORS = 170392
+# The first bank starts where the current root starts, so bank 2 keeps its
+# identity across the install and `root=/dev/mmcblk2p2` keeps meaning what it
+# means today.
+BANK_START = 196608
+# 4 GiB. The vendor factory image's root partition is 2.28 GB, so a vendor
+# image fits with room; the running system uses 573 MB.
+#
+# THE FIRST VERSION OF THIS LINE SAID 8 GiB, because it was written as
+# 8 * 1024 * 1024 * 1024 while the comment above it said 4 GiB. Two banks of
+# 8 GiB do not fit a 14.58 GiB device, and the data partition came out at a
+# negative size. The selftest refused the layout; without that check the
+# number would have reached `sfdisk` by way of a printed plan.
+BANK_SECTORS = 4 * 1024 * 1024 * 1024 // SECTOR
+ALIGN = 2048                      # 1 MiB, in sectors
+
+BANKS = (2, 3)
+DATA_PART = 4
+
+
+# ----------------------------------------------------------------- layout
+def layout():
+    """The partition table, computed rather than written down.
+
+    Returns a list of dicts and a list of problems. A problem here is a
+    refusal to print a plan: a table that overruns the device or overlaps
+    would be copied into a partitioning command by hand later.
+    """
+    rows = []
+    problems = []
+    rows.append({"n": 1, "name": "boot", "start": P1_START,
+                 "sectors": P1_SECTORS, "type": "c", "boot": True,
+                 "note": "FAT: bootloader, environment, fallback kernel"})
+    start = BANK_START
+    for i, part in enumerate(BANKS):
+        rows.append({"n": part, "name": "bank %d" % part, "start": start,
+                     "sectors": BANK_SECTORS, "type": "83", "boot": False,
+                     "note": "root filesystem, slot %s" % "AB"[i]})
+        start += BANK_SECTORS
+    data_sectors = DEVICE_SECTORS - start
+    rows.append({"n": DATA_PART, "name": "data", "start": start,
+                 "sectors": data_sectors, "type": "83", "boot": False,
+                 "note": "survives a bank write; where state belongs"})
+
+    if data_sectors <= 0:
+        problems.append("the two banks leave no room for a data partition")
+    prev_end = 0
+    for r in rows:
+        if r["start"] % ALIGN:
+            problems.append("partition %d starts at sector %d, which is not "
+                            "a multiple of %d" % (r["n"], r["start"], ALIGN))
+        if r["start"] < prev_end:
+            problems.append("partition %d starts at %d, inside the previous "
+                            "one which ends at %d"
+                            % (r["n"], r["start"], prev_end))
+        prev_end = r["start"] + r["sectors"]
+    if prev_end > DEVICE_SECTORS:
+        problems.append("the table ends at sector %d and the device has %d"
+                        % (prev_end, DEVICE_SECTORS))
+    if len(rows) > 4:
+        problems.append("%d partitions, and a master boot record holds four "
+                        "primaries" % len(rows))
+    return rows, problems
+
+
+def mb(sectors):
+    return sectors * SECTOR / 1e6
+
+
+def cmd_layout(args):
+    rows, problems = layout()
+    print("the device, measured on this unit: %d sectors of %d bytes "
+          "(%.2f GB)" % (DEVICE_SECTORS, SECTOR, DEVICE_SECTORS * SECTOR / 1e9))
+    print("")
+    print("%-3s %-8s %10s %12s %12s  %s"
+          % ("n", "name", "type", "start", "sectors", "size"))
+    for r in rows:
+        print("%-3d %-8s %10s %12d %12d  %8.1f MB  %s"
+              % (r["n"], r["name"], r["type"], r["start"], r["sectors"],
+                 mb(r["sectors"]), r["note"]))
+    print("")
+    tail = DEVICE_SECTORS - (rows[-1]["start"] + rows[-1]["sectors"])
+    print("unallocated after the last partition: %d sectors" % tail)
+    print("")
+    print("the numbers this was sized against:")
+    print("  the running root filesystem uses                 573 MB")
+    print("  the vendor factory image's root partition is    2285 MB")
+    print("  one bank here is                                %4.0f MB"
+          % mb(BANK_SECTORS))
+    if problems:
+        print("")
+        for p in problems:
+            print("REFUSED: %s" % p)
+        return 1
+    if args.sfdisk:
+        print("")
+        print("# the same table as input for sfdisk, which is what `carve`")
+        print("# feeds it. Units are sectors.")
+        print("label: dos")
+        print("device: %s" % DEVICE)
+        print("unit: sectors")
+        print("")
+        for r in rows:
+            print("%sp%d : start=%12d, size=%12d, type=%s%s"
+                  % (DEVICE, r["n"], r["start"], r["sectors"], r["type"],
+                     ", bootable" if r["boot"] else ""))
+    return 0
+
+
+def cmd_carve(args):
+    """Print the install procedure. Nothing here is executed, by design."""
+    rows, problems = layout()
+    if problems:
+        for p in problems:
+            print("REFUSED: %s" % p, file=sys.stderr)
+        return 1
+    print("INSTALLING THE LAYOUT. This cannot be done from the running")
+    print("system and this command does not attempt it.")
+    print("")
+    print("WHY NOT: a mounted ext4 filesystem cannot be shrunk, and the")
+    print("filesystem that has to shrink is the one the commands would be")
+    print("running from. `resize2fs` refuses, and a partition table edited")
+    print("under a mounted filesystem whose size no longer matches it")
+    print("destroys the filesystem at the next write.")
+    print("")
+    print("THE ROUTE THAT DOES NOT NEED THE UNPROVEN USB PATH: boot this")
+    print("board from an SD card, which its boot-mode switches select, and")
+    print("operate on the eMMC while nothing is mounted from it. The USB")
+    print("recovery path has never enumerated this unit on this bench, so")
+    print("it is not the route to plan around.")
+    print("")
+    print("With the board running from the SD card, %s unmounted:" % DEVICE)
+    print("")
+    print("  # 1. keep what is on the board. Capture the bundle FIRST,")
+    print("  #    because step 4 destroys the current root filesystem.")
+    print("  python tools/x8state.py capture --host H --out <somewhere>")
+    print("")
+    print("  # 2. check, then shrink, the existing root filesystem")
+    print("  e2fsck -f %sp2" % DEVICE)
+    print("  resize2fs %sp2 %dM" % (DEVICE, int(mb(BANK_SECTORS)) - 64))
+    print("")
+    print("  # 3. write the new table. sfdisk reads this on standard input;")
+    print("  #    `layout --sfdisk` prints exactly these lines.")
+    print("  python tools/x8bank.py layout --sfdisk > table")
+    print("  sfdisk %s < table" % DEVICE)
+    print("")
+    print("  # 4. grow the filesystem back into its new, smaller partition")
+    print("  resize2fs %sp2" % DEVICE)
+    print("")
+    print("  # 5. bank 3 and the data partition have no filesystem yet.")
+    print("  #    mkfs.ext4 IS ABSENT FROM THE BOARD IMAGE, measured, so")
+    print("  #    this runs on the SD card system or the bank is filled by")
+    print("  #    `write`, which copies a whole filesystem image.")
+    print("  mkfs.ext4 -L x8data %sp%d" % (DEVICE, DATA_PART))
+    print("")
+    print("  # 6. install the boot configuration that understands banks")
+    print("  mount %s /mnt && cp tools/uEnv.x8bank.txt /mnt/uEnv.txt"
+          % BOOT_PART)
+    print("")
+    print("KEEP THE OLD uEnv.txt. It is the file that boots this board")
+    print("today, and restoring it is the whole of the way back.")
+    return 0
+
+
+# ------------------------------------------------------------- the board
+def connect(host, password):
+    import paramiko
+    import sshtrust
+    client = paramiko.SSHClient()
+    sshtrust.configure(client, paramiko)
+    try:
+        client.connect(host, username=USER, password=password, timeout=30,
+                       allow_agent=False, look_for_keys=False)
+    except paramiko.BadHostKeyException as exc:
+        print("REFUSED: %s" % exc, file=sys.stderr)
+        print(sshtrust.changed_key_help(host), file=sys.stderr)
+        raise SystemExit(2)
+    return client
+
+
+class Board(object):
+    """One connection, and the boot partition mounted only while in use.
+
+    The FAT partition is left unmounted between operations. A boot partition
+    mounted read-write is one power cut away from a filesystem the loader
+    cannot read, and the loader cannot read it is the one failure this board
+    has no local recovery from.
+    """
+
+    def __init__(self, host, password):
+        self.password = password
+        self.client = connect(host, password)
+        self.mounted = None
+
+    def sudo(self, cmd, timeout=180):
+        quoted = "'" + cmd.replace("'", "'\\''") + "'"
+        stdin, stdout, _ = self.client.exec_command(
+            "sudo -S sh -c %s 2>&1" % quoted, timeout=timeout)
+        stdin.write(self.password + "\n")
+        stdin.flush()
+        out = stdout.read().decode("utf-8", "replace")
+        return out, stdout.channel.recv_exit_status()
+
+    def mount_boot(self, writable):
+        mode = "rw" if writable else "ro"
+        if self.mounted == mode:
+            return True, ""
+        if self.mounted:
+            self.umount_boot()
+        out, rc = self.sudo("mkdir -p %s && mount -o %s %s %s"
+                            % (MOUNT, mode, BOOT_PART, MOUNT))
+        if rc != 0:
+            return False, out.strip()
+        out, rc = self.sudo("printf '%%s 0x0000 0x%x\\n' %s/uboot.env > %s"
+                            % (ENV_FILE_SIZE, MOUNT, ENV_CONFIG))
+        if rc != 0:
+            return False, out.strip()
+        self.mounted = mode
+        return True, ""
+
+    def umount_boot(self):
+        if not self.mounted:
+            return
+        self.sudo("umount %s 2>/dev/null; rmdir %s 2>/dev/null; rm -f %s"
+                  % (MOUNT, MOUNT, ENV_CONFIG))
+        self.mounted = None
+
+    def getenv(self, names):
+        """Read loader variables. Missing comes back as None.
+
+        AN EMPTY VALUE IS REPORTED AS MISSING, because on this board the two
+        cannot be told apart. Measured: this fw_printenv prints `name=` and
+        exits 0 for a variable that is not in the environment at all, so a
+        caller distinguishing them would be acting on a difference the tool
+        cannot see. The loader agrees - `test "${rootpart}" = ""` is true in
+        both cases, which is what the boot script's guard relies on.
+        """
+        ok, err = self.mount_boot(False)
+        if not ok:
+            return None, err
+        out, _ = self.sudo("for v in %s; do fw_printenv -c %s $v 2>/dev/null "
+                           "|| echo \"$v=\"; done"
+                           % (" ".join(names), ENV_CONFIG))
+        env = {}
+        for line in out.splitlines():
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k in names:
+                env[k] = v.strip() or None
+        return env, None
+
+    def setenv(self, pairs):
+        """Write loader variables. A value of None deletes the variable."""
+        ok, err = self.mount_boot(True)
+        if not ok:
+            return False, err
+        args = []
+        for k, v in pairs:
+            if v is None:
+                args.append(k)
+            else:
+                args.append("%s %s" % (k, v))
+        # One fw_setenv per variable: the tool rewrites the whole block each
+        # time, and a single failure part way through a list would otherwise
+        # leave a half-applied selection with nothing saying which half.
+        applied = []
+        for a in args:
+            out, rc = self.sudo("fw_setenv -c %s %s" % (ENV_CONFIG, a))
+            if rc != 0:
+                return False, ("%s failed: %s; applied first: %s"
+                               % (a, out.strip()[:120], ", ".join(applied)))
+            applied.append(a.split()[0])
+        return True, ""
+
+    def partitions(self):
+        out, rc = self.sudo("sfdisk -d %s" % DEVICE)
+        if rc != 0:
+            return None, out.strip()
+        parts = {}
+        for line in out.splitlines():
+            m = re.match(r"^%sp(\d+)\s*:\s*start=\s*(\d+),\s*size=\s*(\d+)"
+                         % re.escape(DEVICE), line)
+            if m:
+                parts[int(m.group(1))] = {"start": int(m.group(2)),
+                                          "sectors": int(m.group(3))}
+        return parts, None
+
+    def running_root(self):
+        out, _ = self.sudo("cat /proc/cmdline")
+        m = re.search(r"root=/dev/mmcblk\d+p(\d+)", out)
+        return int(m.group(1)) if m else None
+
+    def close(self):
+        self.umount_boot()
+        self.client.close()
+
+
+STATE_VARS = ("rootpart", "bank_known_good", "bank_pending", "bootcount",
+              "bootlimit", "k_path", "dtb_path", "k_path_good",
+              "dtb_path_good")
+
+
+def require_two_banks(board):
+    """Refuse every board operation until the layout is actually installed.
+
+    A single-bank board is the state this tool exists to change, and running
+    a bank operation against one would either write over the running root
+    filesystem or point the loader at a partition that does not exist.
+    """
+    parts, err = board.partitions()
+    if err:
+        return None, "could not read the partition table: %s" % err
+    missing = [p for p in BANKS if p not in parts]
+    if missing:
+        return None, ("this board has no bank %s. Its table is %s, which is "
+                      "the single-bank layout. Run `carve` for the install "
+                      "procedure; nothing here operates on a single-bank "
+                      "board."
+                      % (" or ".join(str(m) for m in missing),
+                         ", ".join("p%d" % n for n in sorted(parts))))
+    for p in BANKS:
+        if parts[p]["sectors"] < BANK_SECTORS:
+            return None, ("bank %d is %d sectors and the layout calls for "
+                          "%d. A bank too small for an image is a write that "
+                          "fails part way through."
+                          % (p, parts[p]["sectors"], BANK_SECTORS))
+    return parts, None
+
+
+def cmd_status(args):
+    board = Board(args.host, need_password())
+    try:
+        parts, err = board.partitions()
+        print("partition table")
+        if err:
+            print("  unreadable: %s" % err)
+        else:
+            for n in sorted(parts):
+                print("  p%-2d start %12d  %12d sectors  %8.1f MB"
+                      % (n, parts[n]["start"], parts[n]["sectors"],
+                         mb(parts[n]["sectors"])))
+            two = all(p in parts for p in BANKS)
+            print("  -> %s" % ("two banks present" if two
+                               else "SINGLE BANK: the layout is not installed"))
+        running = board.running_root()
+        print("")
+        print("running root filesystem: %s"
+              % ("p%d" % running if running else "could not read /proc/cmdline"))
+
+        env, err = board.getenv(STATE_VARS)
+        print("")
+        print("loader environment")
+        if err:
+            print("  unreadable: %s" % err)
+            return 1
+        for k in STATE_VARS:
+            v = env.get(k)
+            print("  %-16s %s" % (k, "<unset>" if v is None else v))
+
+        print("")
+        rp = env.get("rootpart")
+        pending = env.get("bank_pending")
+        good = env.get("bank_known_good")
+        if rp is None:
+            print("The loader has no bank selection stored, so it boots the")
+            print("way this board boots today: bank 2, kernel from the FAT")
+            print("partition. That is the intended behavior with no state.")
+        else:
+            print("selected bank p%s, fallback p%s" % (rp, good or "2"))
+        if pending:
+            print("A BANK IS ON TRIAL: p%s, with bootcount %s of bootlimit "
+                  "%s." % (pending, env.get("bootcount") or "0",
+                           env.get("bootlimit") or "unset"))
+            if running is not None and str(running) != str(pending):
+                print("The running root is p%d, which is NOT the bank on "
+                      "trial. The trial boot has not happened yet, or it "
+                      "failed and the loader fell back." % running)
+            else:
+                print("The running root IS the bank on trial, so `confirm` "
+                      "would accept it.")
+        elif rp is not None:
+            print("No bank is on trial.")
+        return 0
+    finally:
+        board.close()
+
+
+def cmd_write(args):
+    """Copy a root filesystem image into the bank that is not running."""
+    if not os.path.isfile(args.image):
+        print("REFUSED: %s is not a file" % args.image, file=sys.stderr)
+        return 1
+    size = os.path.getsize(args.image)
+    if size > BANK_SECTORS * SECTOR:
+        print("REFUSED: the image is %.1f MB and a bank holds %.1f MB"
+              % (size / 1e6, mb(BANK_SECTORS)), file=sys.stderr)
+        return 1
+
+    board = Board(args.host, need_password())
+    try:
+        parts, err = require_two_banks(board)
+        if err:
+            print("REFUSED: %s" % err, file=sys.stderr)
+            return 1
+        running = board.running_root()
+        if running is None:
+            print("REFUSED: the running root partition could not be read, "
+                  "so the inactive bank cannot be identified. Writing the "
+                  "wrong one destroys the filesystem this is running from.",
+                  file=sys.stderr)
+            return 1
+        if running not in BANKS:
+            print("REFUSED: the running root is p%d, which is not one of the "
+                  "banks %s." % (running, BANKS), file=sys.stderr)
+            return 1
+        target = BANKS[0] if running == BANKS[1] else BANKS[1]
+        print("running from p%d, so the target is p%d" % (running, target))
+        if args.dry_run:
+            print("DRY RUN: would write %.1f MB to %sp%d"
+                  % (size / 1e6, DEVICE, target))
+            return 0
+
+        print("writing %.1f MB ..." % (size / 1e6))
+        sftp = board.client.open_sftp()
+        stage = "/tmp/x8bank-image"
+        with open(args.image, "rb") as fh:
+            sftp.putfo(fh, stage, confirm=True)
+        sftp.close()
+        out, rc = board.sudo("dd if=%s of=%sp%d bs=4M conv=fsync status=none "
+                             "&& sync" % (stage, DEVICE, target), timeout=1800)
+        if rc != 0:
+            board.sudo("rm -f %s" % stage)
+            print("FAILED: %s" % out.strip()[:300], file=sys.stderr)
+            return 1
+
+        # Read the bank back and hash exactly as many bytes as were written.
+        # dd reporting success is a statement about dd; the digest is a
+        # statement about what is on the device.
+        local = hashlib.sha256()
+        with open(args.image, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                local.update(chunk)
+        out, rc = board.sudo("dd if=%sp%d bs=512 count=%d status=none | "
+                             "sha256sum" % (DEVICE, target,
+                                            (size + SECTOR - 1) // SECTOR),
+                             timeout=1800)
+        board.sudo("rm -f %s" % stage)
+        remote = out.split()[0] if out.split() else ""
+        # The image is padded up to a sector boundary on the device, so the
+        # comparison is made over the padded length on both sides.
+        pad = (-size) % SECTOR
+        if pad:
+            local.update(b"\x00" * pad)
+        if remote != local.hexdigest():
+            print("FAILED: the bank does not match the image.",
+                  file=sys.stderr)
+            print("  image  %s" % local.hexdigest(), file=sys.stderr)
+            print("  bank   %s" % remote, file=sys.stderr)
+            print("The bank now holds something that is neither the old "
+                  "contents nor the new image, so it must not be activated.",
+                  file=sys.stderr)
+            return 1
+        print("p%d written and verified, sha256 %s" % (target,
+                                                       local.hexdigest()))
+        print("")
+        print("Nothing boots differently yet. `activate` is a separate verb,")
+        print("so a written bank can be inspected before it is selected.")
+        return 0
+    finally:
+        board.close()
+
+
+def kernel_paths(board, part):
+    """Find the kernel and base device tree inside a bank, by real name.
+
+    The root filesystem ships /boot/Image as a SYMLINK to a versioned file.
+    Whether this u-boot's ext4 reader follows a symbolic link was not
+    measured, so the real name is resolved here and written into the loader
+    environment. An unresolved symlink would be a boot that stops with the
+    kernel not loaded.
+    """
+    mnt = "/run/x8bank-bank%d" % part
+    out, rc = board.sudo(
+        "mkdir -p %s && mount -o ro %sp%d %s && "
+        "k=$(readlink -f %s/boot/Image 2>/dev/null) && "
+        "printf 'kernel=%%s\\n' \"${k#%s}\" && "
+        "for d in %s/boot/devicetree/arduino_portenta-x8.dtb; do "
+        "  [ -f \"$d\" ] && printf 'dtb=%%s\\n' \"${d#%s}\"; done; "
+        "umount %s; rmdir %s"
+        % (mnt, DEVICE, part, mnt, mnt, mnt, mnt, mnt, mnt, mnt))
+    if rc != 0:
+        return None, None, out.strip()[:200]
+    k = dtb = None
+    for line in out.splitlines():
+        if line.startswith("kernel="):
+            k = line.split("=", 1)[1].strip()
+        elif line.startswith("dtb="):
+            dtb = line.split("=", 1)[1].strip()
+    if not k:
+        return None, None, "no kernel found at /boot/Image in p%d" % part
+    if not dtb:
+        return None, None, ("no base device tree at "
+                            "/boot/devicetree/arduino_portenta-x8.dtb in p%d"
+                            % part)
+    return k, dtb, None
+
+
+def cmd_activate(args):
+    board = Board(args.host, need_password())
+    try:
+        parts, err = require_two_banks(board)
+        if err:
+            print("REFUSED: %s" % err, file=sys.stderr)
+            return 1
+        running = board.running_root()
+        if running not in BANKS:
+            print("REFUSED: the running root is %s, not one of the banks."
+                  % running, file=sys.stderr)
+            return 1
+        target = BANKS[0] if running == BANKS[1] else BANKS[1]
+
+        env, err = board.getenv(STATE_VARS)
+        if err:
+            print("REFUSED: %s" % err, file=sys.stderr)
+            return 1
+        if env.get("bank_pending"):
+            print("REFUSED: p%s is already on trial. Confirm it or revert "
+                  "it first; two pending banks at once means nothing knows "
+                  "which one to fall back to." % env["bank_pending"],
+                  file=sys.stderr)
+            return 1
+
+        k_new, dtb_new, err = kernel_paths(board, target)
+        if err:
+            print("REFUSED: %s" % err, file=sys.stderr)
+            print("A bank with no kernel of its own would boot the running "
+                  "bank's kernel against its filesystem, which comes up with "
+                  "mismatched modules and no error.", file=sys.stderr)
+            return 1
+        k_good, dtb_good, err = kernel_paths(board, running)
+        if err:
+            print("REFUSED: the RUNNING bank p%d has no resolvable kernel "
+                  "(%s), so there would be nothing to fall back to."
+                  % (running, err), file=sys.stderr)
+            return 1
+
+        print("trial bank    p%d   kernel %s" % (target, k_new))
+        print("fallback bank p%d   kernel %s" % (running, k_good))
+        if args.dry_run:
+            print("DRY RUN: nothing written")
+            return 0
+
+        ok, err = board.setenv([
+            ("bank_known_good", str(running)),
+            ("k_path_good", k_good),
+            ("dtb_path_good", dtb_good),
+            ("rootpart", str(target)),
+            ("k_path", k_new),
+            ("dtb_path", dtb_new),
+            ("bank_pending", str(target)),
+            ("bootcount", "0"),
+        ])
+        if not ok:
+            print("FAILED: %s" % err, file=sys.stderr)
+            return 1
+        print("")
+        print("p%d is selected for the next boot, on trial." % target)
+        print("The loader allows %s unconfirmed boots and then returns to "
+              "p%d by itself." % (env.get("bootlimit") or "3", running))
+        print("After rebooting, run `confirm` from the board that comes up.")
+        return 0
+    finally:
+        board.close()
+
+
+def cmd_confirm(args):
+    """The health gate. The running root must BE the bank on trial."""
+    board = Board(args.host, need_password())
+    try:
+        env, err = board.getenv(STATE_VARS)
+        if err:
+            print("REFUSED: %s" % err, file=sys.stderr)
+            return 1
+        pending = env.get("bank_pending")
+        if not pending:
+            print("Nothing is on trial; there is nothing to confirm.")
+            return 0
+        running = board.running_root()
+        if running is None:
+            print("REFUSED: the running root partition could not be read, "
+                  "so there is no evidence the trial bank is what booted.",
+                  file=sys.stderr)
+            return 1
+        if str(running) != str(pending):
+            print("REFUSED, and nothing was changed. p%s is on trial and the "
+                  "running root is p%d." % (pending, running), file=sys.stderr)
+            print("Confirming here would mark a bank good that has never "
+                  "been booted.", file=sys.stderr)
+            return 1
+        if args.dry_run:
+            print("DRY RUN: would mark p%s good" % pending)
+            return 0
+        ok, err = board.setenv([
+            ("bank_known_good", str(pending)),
+            ("k_path_good", env.get("k_path") or ""),
+            ("dtb_path_good", env.get("dtb_path") or ""),
+            ("bank_pending", None),
+            ("bootcount", "0"),
+        ])
+        if not ok:
+            print("FAILED: %s" % err, file=sys.stderr)
+            return 1
+        print("p%s confirmed and is now the fallback. The other bank still "
+              "holds the previous system." % pending)
+        return 0
+    finally:
+        board.close()
+
+
+def cmd_revert(args):
+    board = Board(args.host, need_password())
+    try:
+        env, err = board.getenv(STATE_VARS)
+        if err:
+            print("REFUSED: %s" % err, file=sys.stderr)
+            return 1
+        good = env.get("bank_known_good") or "2"
+        if args.dry_run:
+            print("DRY RUN: would select p%s and clear the trial" % good)
+            return 0
+        ok, err = board.setenv([
+            ("rootpart", good),
+            ("k_path", env.get("k_path_good") or ""),
+            ("dtb_path", env.get("dtb_path_good") or ""),
+            ("bank_pending", None),
+            ("bootcount", "0"),
+        ])
+        if not ok:
+            print("FAILED: %s" % err, file=sys.stderr)
+            return 1
+        print("p%s selected for the next boot. This changed the loader "
+              "only; the running system is untouched until it restarts."
+              % good)
+        return 0
+    finally:
+        board.close()
+
+
+# --------------------------------------------------------------- selftest
+def cmd_selftest(args):
+    fails = []
+    checks = 0
+
+    rows, problems = layout()
+    checks += 1
+    if problems:
+        fails.append("the layout does not validate: %s" % "; ".join(problems))
+
+    # The arithmetic has to close exactly against the measured device size,
+    # or the last partition is short and the shortfall is only found when
+    # something fills it.
+    checks += 1
+    end = rows[-1]["start"] + rows[-1]["sectors"]
+    if end != DEVICE_SECTORS:
+        fails.append("the table ends at %d and the device is %d sectors"
+                     % (end, DEVICE_SECTORS))
+
+    checks += 1
+    if rows[0]["start"] != P1_START or rows[0]["sectors"] != P1_SECTORS:
+        fails.append("the boot partition moved, which changes the path the "
+                     "bootloader is found on")
+
+    checks += 1
+    if rows[1]["start"] != BANK_START:
+        fails.append("bank 2 does not start where the current root starts, "
+                     "so p2 would stop meaning what it means today")
+
+    # A bank must hold the vendor image, or a recovery cannot be installed
+    # into one. 2,284.7 MB measured from the factory image's own table.
+    checks += 1
+    vendor_root_mb = 2284.7
+    if mb(BANK_SECTORS) < vendor_root_mb:
+        fails.append("a bank is %.0f MB and the vendor root filesystem is "
+                     "%.0f MB" % (mb(BANK_SECTORS), vendor_root_mb))
+
+    checks += 1
+    if len(set(r["n"] for r in rows)) != len(rows):
+        fails.append("two partitions share a number")
+
+    # The deliberate-failure half. A checker that only ever passes is
+    # evidence about nothing, so the guards are driven with bad input.
+    checks += 1
+    saved = globals()["BANK_SECTORS"]
+    try:
+        globals()["BANK_SECTORS"] = DEVICE_SECTORS      # absurdly large
+        _, probs = layout()
+        if not probs:
+            fails.append("the layout accepted banks larger than the device")
+    finally:
+        globals()["BANK_SECTORS"] = saved
+
+    checks += 1
+    saved_start = globals()["BANK_START"]
+    try:
+        globals()["BANK_START"] = BANK_START + 1        # unaligned
+        _, probs = layout()
+        if not any("multiple of" in p for p in probs):
+            fails.append("the layout accepted an unaligned bank start")
+    finally:
+        globals()["BANK_START"] = saved_start
+
+    # The boot configuration must not assign any state variable, because
+    # `env import` overwrites and the stored selection would be lost at every
+    # boot while every tool kept reporting the switch had been made.
+    checks += 1
+    uenv = os.path.join(HERE, "uEnv.x8bank.txt")
+    state_assigned = []
+    if not os.path.isfile(uenv):
+        fails.append("tools/uEnv.x8bank.txt is missing")
+    else:
+        forbidden = ("rootpart", "bank_known_good", "bank_pending",
+                     "bootcount", "k_path", "dtb_path", "k_path_good",
+                     "dtb_path_good")
+        with open(uenv, "r", encoding="utf-8") as fh:
+            for num, line in enumerate(fh, 1):
+                if line.lstrip().startswith("#"):
+                    continue
+                m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=", line)
+                if m and m.group(1) in forbidden:
+                    state_assigned.append("%s at line %d" % (m.group(1), num))
+        if state_assigned:
+            fails.append("the boot configuration assigns state: %s"
+                         % "; ".join(state_assigned))
+
+        checks += 1
+        with open(uenv, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        # The two added steps have to run before anything that reads the
+        # selection, or a fallback is decided after the kernel was chosen.
+        m = re.search(r"^bootcmd=(.*)$", text, re.M)
+        if not m:
+            fails.append("the boot configuration defines no bootcmd")
+        else:
+            seq = m.group(1)
+            for first in ("bootcmd_bankguard", "bootcmd_bankcount"):
+                if first not in seq:
+                    fails.append("bootcmd does not run %s" % first)
+            if ("bootcmd_bankguard" in seq and "bootcmd_args" in seq
+                    and seq.index("bootcmd_bankguard") > seq.index("bootcmd_args")):
+                fails.append("the guard runs after the kernel arguments are "
+                             "built, so a fallback would not reach them")
+
+    print("")
+    print("# %d check(s), %d failure(s); 2 exist only to show the layout "
+          "guards fire" % (checks, len(fails)))
+    for f in fails:
+        print("  FAIL " + f)
+    print("# RESULT %s" % ("pass" if not fails else "FAIL"))
+    return 1 if fails else 0
+
+
+def need_password():
+    password = os.environ.get("X8_PASSWORD")
+    if not password:
+        print("REFUSED: set X8_PASSWORD", file=sys.stderr)
+        raise SystemExit(1)
+    return password
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("layout")
+    p.add_argument("--sfdisk", action="store_true",
+                   help="also print the table as sfdisk input")
+    sub.add_parser("carve")
+    for name in ("status", "activate", "confirm", "revert"):
+        s = sub.add_parser(name)
+        s.add_argument("--host", required=True)
+        if name != "status":
+            s.add_argument("--dry-run", action="store_true")
+    w = sub.add_parser("write")
+    w.add_argument("--host", required=True)
+    w.add_argument("--image", required=True)
+    w.add_argument("--dry-run", action="store_true")
+    sub.add_parser("selftest")
+    args = ap.parse_args()
+    if args.cmd in (None, "layout"):
+        if args.cmd is None:
+            args.sfdisk = False
+        return cmd_layout(args)
+    return {"carve": cmd_carve, "status": cmd_status, "write": cmd_write,
+            "activate": cmd_activate, "confirm": cmd_confirm,
+            "revert": cmd_revert, "selftest": cmd_selftest}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

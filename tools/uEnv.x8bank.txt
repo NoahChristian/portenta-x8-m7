@@ -1,0 +1,152 @@
+# Boot configuration for a two-bank root filesystem on the Portenta X8.
+#
+# This file replaces the stock /uEnv.txt on the FAT boot partition
+# (/dev/mmcblk2p1). The loader's built-in bootcmd is `fatload mmc
+# ${mmcdev}:1 ${loadaddr} /boot.scr; source ${loadaddr}`, and /boot.scr does
+# `env import -t` on this file before running bootcmd - so everything here
+# becomes loader environment at every boot, and the stock boot.scr does not
+# have to change.
+#
+# `env import` OVERWRITES. This is the single fact the whole file is shaped
+# around. Measured 2026-11-28: the stored environment's `bootcmd` is the one
+# defined at the bottom of this file, while the loader's own built-in default
+# is the two-command `fatload /boot.scr; source` - so the import replaces
+# existing variables and a later `saveenv` persists the replacements.
+#
+# THEREFORE NO STATE VARIABLE MAY BE GIVEN A VALUE HERE. A line reading
+# `rootpart=2` in this file would overwrite the stored selection on every
+# boot, and the board would return to bank 2 at each restart while every tool
+# reported the switch had been made. Commands and policy constants are
+# defined here; the variables that carry state are only ever read here, and
+# are defaulted by bootcmd_bankguard if they are missing.
+#
+#   STATE, written only by tools/x8bank.py into the stored environment:
+#     rootpart          which partition holds the root filesystem, 2 or 3
+#     bank_known_good   the partition to fall back to
+#     bank_pending      set while a bank is on trial, cleared on confirm
+#     bootcount         boots attempted since the last confirmation
+#     k_path/dtb_path   kernel and device tree inside the selected bank
+#     k_path_good/dtb_path_good   the same, for the fallback bank
+#
+#   POLICY, set here:
+#     bootlimit         how many unconfirmed boots are allowed
+#
+# WITH NO STATE STORED AT ALL, THIS FILE BOOTS THE BOARD THE WAY IT BOOTS
+# TODAY: bank 2, kernel and device tree from the FAT partition. So an
+# environment that is erased or fails its checksum gives the stock boot
+# rather than an unbootable board - which matters because recovering an
+# unbootable board here needs the universal serial bus path that has never
+# enumerated this unit.
+#
+# THIS u-boot CANNOT COUNT BOOTS ITSELF. Measured 2026-11-28: no bootcount
+# variables in its default environment and no bootcount code strings in the
+# binary, so CONFIG_BOOTCOUNT_LIMIT is not set and altbootcmd is never run.
+# `setexpr` and `saveenv` are both present, so the counting is done below.
+# Doing it in the boot script rather than in the loader means the count rises
+# before the kernel is handed control, so a board that boots the kernel and
+# then hangs is counted and falls back. A counter incremented from Linux
+# would never reach that case: the increment is code that has to run on the
+# system being tested, and that system never finished starting.
+
+devtype=mmc
+ovlload=ext4load
+ovltype=mmc
+ovlpath=/boot/devicetree
+fdtovaddr=0x43600000
+
+# ----------------------------------------------------------------- policy
+bootlimit=3
+
+# ------------------------------------------------------- the two additions
+# Default anything missing, and refuse a half-configured selection. Booting
+# bank 3's root filesystem with bank 2's kernel gives a system whose modules
+# do not match its kernel: the board comes up, and the peripherals those
+# modules drive are simply absent, with nothing reporting a failure.
+bootcmd_bankguard=if test "${rootpart}" = ""; then setenv rootpart 2; fi; \
+                  if test "${bank_known_good}" = ""; then setenv bank_known_good 2; fi; \
+                  if test "${k_path}" = ""; then \
+                    if test "${rootpart}" != "2"; then \
+                      echo x8bank: bank ${rootpart} has no kernel path, using 2 \
+                      setenv rootpart 2 \
+                    fi \
+                  fi
+
+# Count this boot and fall back once the limit is passed. The count is
+# cleared from Linux by `x8bank confirm`, which checks that the running root
+# really is the bank on trial before clearing anything.
+bootcmd_bankcount=if env exist bootcount; then true; else setenv bootcount 0; fi; \
+                  setexpr bootcount ${bootcount} + 1; \
+                  if test ${bootcount} -gt ${bootlimit}; then \
+                    echo x8bank: bank ${rootpart} did not confirm in ${bootcount} boots \
+                    setenv rootpart ${bank_known_good} \
+                    setenv k_path ${k_path_good} \
+                    setenv dtb_path ${dtb_path_good} \
+                    setenv bank_pending \
+                    setenv bootcount 1 \
+                    echo x8bank: fell back to bank ${rootpart} \
+                  fi; \
+                  saveenv
+
+# -------------------------------------------- stock carrier detection
+set_envsave=if test "${is_on_carrier}" = "yes"; then \
+              if env exist old_carrier_name; then \
+                if test "${carrier_name}" = "${old_carrier_name}"; then \
+                  setenv envsave 0 \
+                else \
+                  setenv envsave 1 \
+                fi \
+              else \
+                setenv old_carrier_name $carrier_name \
+                setenv envsave 1 \
+              fi \
+            else \
+              setenv envsave 0 \
+            fi
+bootcmd_ovl_auto_detect=if env exist carrier_custom; then true; \
+                        else \
+                          if test "${is_on_carrier}" = "yes"; then \
+                            if test "${carrier_name}" = "breakout"; then \
+                              setenv overlays $som_ovl $breakout_ovl \
+                            fi \
+                            if test "${carrier_name}" = "max"; then \
+                              setenv overlays $som_ovl $max_ovl \
+                            fi \
+                            if test "${carrier_name}" = "rasptenta"; then \
+                              setenv overlays $som_ovl $rasp_base_ovl \
+                            fi \
+                            run set_envsave \
+                          else \
+                            setenv overlays $som_ovl \
+                          fi \
+                        fi
+bootcmd_saveenv=if test "${envsave}" = "1"; then saveenv; fi
+
+# ------------------------------------------------------ loading, per bank
+# The device tree, its overlays and the kernel all come from the SAME
+# filesystem. Overlays are compiled against a base device tree and a kernel's
+# modules are built against that kernel, so mixing one bank's root filesystem
+# with another bank's kernel or overlays produces missing peripherals rather
+# than an error anyone sees. With k_path and dtb_path unset, both come from
+# the FAT partition exactly as the stock file loads them.
+bootcmd_dtb=if test "${dtb_path}" = ""; then \
+              fatload ${devtype} ${devnum}:1 ${fdt_addr} ${fdt_file}; \
+            else \
+              ext4load ${devtype} ${devnum}:${rootpart} ${fdt_addr} ${dtb_path}; \
+            fi
+bootcmd_load_k=if test "${k_path}" = ""; then \
+                 fatload ${devtype} ${devnum}:1 ${loadaddr} ${image}; \
+               else \
+                 ext4load ${devtype} ${devnum}:${rootpart} ${loadaddr} ${k_path}; \
+               fi
+bootcmd_ovl=fdt addr ${fdt_addr}; fdt resize 0x${filesize}; \
+            for ov in ${overlays}; do; \
+              echo overlaying ${ov}... \
+              ${ovlload} ${ovltype} ${devnum}:${rootpart} ${fdtovaddr} ${ovlpath}/${ov}.dtbo && \
+              fdt apply ${fdtovaddr} \
+            done
+bootcmd_args=setenv bootargs console=${console} root=/dev/mmcblk${devnum}p${rootpart} rootwait rw
+bootcmd_run=booti ${loadaddr} - ${fdt_addr}
+
+# The two additions run FIRST, so a fallback decided there applies to every
+# load below it.
+bootcmd=run bootcmd_bankguard; run bootcmd_bankcount; run bootcmd_ovl_auto_detect; run bootcmd_dtb; run bootcmd_ovl; run bootcmd_args; run bootcmd_load_k; run bootcmd_saveenv; run bootcmd_run

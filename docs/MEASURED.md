@@ -81,6 +81,270 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-28 — the i.MX boot chain, and the four things a two-bank update needed from it
+
+Taken against image `Linux-microPlatform Base (no ostree) 4.0.22`, u-boot
+`2022.04+fio+g605d0aa5c01` built `Oct 05 2023`. Every command here is a read.
+Nothing was written to the environment, to a partition, or to the boot
+partition, and the boot partition was mounted read-only throughout.
+
+A two-bank root filesystem needs four things, and each was a question about
+this board rather than about the idea: somewhere to put the second
+filesystem, a way to tell the loader which one to use, a way for the loader
+to give up on one, and a boot path that can be aimed at either. All four
+came back answerable.
+
+### The partition table, and how much of it is in use
+
+```
+$ fdisk -l /dev/mmcblk2
+Disk /dev/mmcblk2: 14.58 GiB, 15655239680 bytes, 30576640 sectors
+Disklabel type: dos
+
+Device         Boot  Start      End  Sectors  Size Id Type
+/dev/mmcblk2p1 *     16384   186775   170392 83.2M  c W95 FAT32 (LBA)
+/dev/mmcblk2p2      196608 30576639 30380032 14.5G 83 Linux
+
+$ df -h /
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/root        15G  573M   13G   5% /
+```
+
+**573 MB in use out of 15 GB.** The single root partition is not large
+because anything needs it; it is large because the image expands it to fill
+the device.
+
+### The boot chain, read end to end
+
+```
+$ strings /dev/mmcblk2boot0 | grep -m1 '^bootcmd='
+bootcmd=fatload mmc ${mmcdev}:1 ${loadaddr} /boot.scr; source ${loadaddr}
+```
+
+So the loader's built-in command loads **`/boot.scr` from the FAT
+partition** and sources it. That partition is not mounted by the running
+system; mounted read-only it holds:
+
+```
+Image             22864384     the kernel the loader actually boots
+boot.scr              1198     u-boot script, legacy image header
+imx-boot            213543     the first-stage loader
+portenta-x8.dtb      61113
+u-boot.itb         1604874
+uEnv.txt              2251
+uboot.env            16384     THE ENVIRONMENT, as a file
+```
+
+`boot.scr` decompiles to a script whose first two lines are the whole
+mechanism:
+
+```
+fatload mmc ${mmcdev}:1 ${loadaddr} /uEnv.txt
+env import -t ${loadaddr} ${filesize}
+...
+run bootcmd
+```
+
+**The boot logic is a text file on a filesystem Linux can mount.** `uEnv.txt`
+defines `bootcmd` and everything it calls, including the line that decides
+the root filesystem:
+
+```
+bootcmd_args=setenv bootargs console=${console} root=/dev/mmcblk${devnum}p2 rootwait rw
+bootcmd_dtb=fatload ${devtype} ${devnum}:1 ${fdt_addr} ${fdt_file}
+bootcmd_load_k=fatload ${devtype} ${devnum}:1 ${loadaddr} ${image}
+bootcmd=run bootcmd_ovl_auto_detect; run bootcmd_dtb; run bootcmd_ovl; run bootcmd_args; run bootcmd_load_k; run bootcmd_saveenv; run bootcmd_run
+```
+
+The `p2` there is literal, which is why the running kernel reports
+`root=/dev/mmcblk2p2` and why a bank selection has nowhere to live until that
+line is parameterized.
+
+**The overlays already load from the root filesystem over ext4:**
+
+```
+ovlload=ext4load     ovltype=mmc     ovldev=2     ovlpart=2
+ovlpath=/boot/devicetree
+```
+
+40 overlay files are there. So reading a kernel or a device tree from a
+bank's own ext4 filesystem is not a new capability for this loader — it is
+already in the boot path.
+
+### `env import` overwrites, and the whole design turns on it
+
+The stored environment's `bootcmd` is **the one from `uEnv.txt`**, not the
+loader's built-in default:
+
+```
+built into u-boot : bootcmd=fatload mmc ${mmcdev}:1 ${loadaddr} /boot.scr; source ${loadaddr}
+stored in uboot.env: bootcmd=run bootcmd_ovl_auto_detect; run bootcmd_dtb; ...
+```
+
+Those differ, so `env import -t` replaced an existing variable and a later
+`saveenv` persisted the replacement.
+
+**The consequence is a trap that was avoided by measuring rather than by
+care.** A two-bank `uEnv.txt` that wrote `rootpart=2` as a default would
+overwrite the stored selection at every boot. The board would return to bank
+2 on each restart while every tool reported the switch had been made — a
+failure that looks like the update not sticking and reads, from the tools, as
+success. So no state variable may be assigned in that file; the boot script
+defaults missing ones instead. `tools/x8bank.py selftest` refuses the file if
+any state name is assigned in it.
+
+### The environment is a file, and Linux can read it
+
+```
+$ fw_printenv --help
+fw_printenv (compiled Nov 25 2026)
+ -c, --config <filename>          : configuration file (old fw_env.config)
+
+$ printf '%s 0x0000 0x4000\n' /mnt/uboot.env > /tmp/fw_env.config
+$ fw_printenv -c /tmp/fw_env.config | sort | head
+arch=arm
+baudrate=115200
+board=portenta-x8
+...
+--- exit 0 ---
+
+$ fw_printenv -c /tmp/fw_env.config old_carrier_name
+old_carrier_name=breakout
+```
+
+**This is the keystone.** `/etc/fw_env.config` does not exist on the image, so
+`fw_printenv` fails out of the box with `Configuration file wrong or
+corrupted` — which reads as "the environment is unreachable" and is only a
+statement about a missing one-line file. With the file pointing at
+`uboot.env` as a plain file at offset 0, length `0x4000`, the checksum
+verifies and real values come back. `fw_setenv` is installed beside it.
+
+So **Linux can write what the loader reads, with no bootloader rebuild.**
+Without this, a two-bank scheme on this board would have needed a u-boot
+change, which needs a reflash, which is the event the scheme exists to make
+safe.
+
+One behavior worth recording because code was written against the wrong
+assumption first: **this `fw_printenv` prints `name=` and exits 0 for a
+variable that is not in the environment**, so a reader cannot tell "absent"
+from "set to empty". The tool now treats both as absent, which matches what
+the loader's own `test "${rootpart}" = ""` does.
+
+### This u-boot cannot count boots
+
+```
+$ strings /dev/mmcblk2boot0 | grep -E '^(bootcount|bootlimit|altbootcmd|upgrade_available)'
+(no match)
+$ strings /dev/mmcblk2boot0 | grep -iE 'bootcount|Bootlimit'
+(no match)
+$ strings /dev/mmcblk2boot0 | grep -xE 'setexpr|saveenv|gpio'
+gpio
+saveenv
+setexpr
+```
+
+No `CONFIG_BOOTCOUNT_LIMIT`, so the loader will not count boots and will
+never run `altbootcmd`. `setexpr` and `saveenv` are both present, so the
+counting goes in the boot script instead.
+
+**Counting in the script is better placed than it first looks.** The count
+rises before the kernel is handed control, so a board that boots the kernel
+and then hangs is still counted — which is the failure the counter exists
+for. A counter incremented by Linux would never see it.
+
+The cost: `saveenv` writes the 16 KB environment on every boot. A power cut
+inside that write fails the checksum, and a failed checksum means the loader
+falls back to its built-in default, whose `bootcmd` sources `boot.scr`, which
+imports `uEnv.txt`, which has no stored selection and therefore boots bank 2
+with the FAT kernel. **The degraded path is the stock boot**, which is why
+that is the shape the defaults were given.
+
+### The factory image's own layout, which sized the banks
+
+Read from the stored archive's `.wic` without unpacking it — the master boot
+record is the first 512 bytes of the compressed image:
+
+```
+disk identifier 0x076c4a2a
+
+n   boot   type                  start      sectors         size
+1   yes    FAT32 (LBA)            8192       170392      87.2 MB
+2          Linux                180224      4462246    2284.7 MB
+
+the image describes 2376944640 bytes (2.38 GB) of device
+```
+
+So a vendor root filesystem is **2.28 GB**, and a bank has to be at least
+that or a recovery image cannot be installed into one. The chosen bank size
+is 4 GiB, and `x8bank.py selftest` fails if a bank is ever sized below the
+measured vendor partition.
+
+### Tools present and absent on the board, which changed the update format
+
+```
+dd /usr/bin/dd            e2fsck /usr/sbin/e2fsck     resize2fs /usr/sbin/resize2fs
+sfdisk /usr/sbin/sfdisk   sgdisk /usr/sbin/sgdisk     partx /usr/sbin/partx
+blkid /usr/sbin/blkid     tar /usr/bin/tar            gzip /usr/bin/gzip
+flock /usr/bin/flock
+
+mkfs.ext4 ABSENT   tune2fs ABSENT   parted ABSENT   partprobe ABSENT
+rsync ABSENT       xz ABSENT        bmaptool ABSENT
+```
+
+**`mkfs.ext4` is absent, so the board cannot create a filesystem.** That
+decides the update unit: a bank is filled with a whole filesystem image
+written by `dd`, not populated from an archive. And `xz` is absent while
+`gzip` is present, so a compressed update has to be gzip.
+
+### The layout this produced
+
+```
+n   name           type        start      sectors  size
+1   boot              c        16384       170392      87.2 MB
+2   bank 2           83       196608      8388608    4295.0 MB
+3   bank 3           83      8585216      8388608    4295.0 MB
+4   data             83     16973824     13602816    6964.6 MB
+
+unallocated after the last partition: 0 sectors
+```
+
+Four primaries exactly, which is what a master boot record holds, so no
+extended partition is needed. Every start is 1 MiB aligned. The FAT
+partition does not move, because moving it changes the path the first-stage
+loader is found on. Bank 2 starts where the current root starts, so
+`root=/dev/mmcblk2p2` keeps meaning today what it means now.
+
+**The selftest caught a wrong constant before the plan was printed.** The
+bank size was written as `8 * 1024 * 1024 * 1024` under a comment saying
+4 GiB. Two 8 GiB banks do not fit a 14.58 GiB device and the data partition
+came out at **-1625.3 MB**; the layout check refused it by name. Without that
+check the number would have reached `sfdisk` by way of a printed procedure.
+
+### What still blocks installing it, and the route that avoids the unproven path
+
+The root filesystem cannot be shrunk while it is mounted, and it is the
+filesystem the commands would run from. So the layout has to be installed
+with the eMMC not mounted.
+
+**The route that does not need the universal serial bus: boot the board from
+an SD card**, which its boot-mode switches select, and operate on the eMMC
+from there. The USB recovery path has never enumerated this unit on this
+bench, so it is not the route to plan around. `python tools/x8bank.py carve`
+prints the procedure and runs none of it.
+
+Until the layout exists, every board verb refuses. Proved against the real
+single-bank board rather than argued:
+
+```
+$ python tools/x8bank.py write --host <board> --image <file> --dry-run
+REFUSED: this board has no bank 3. Its table is p1, p2, which is the
+single-bank layout. Run `carve` for the install procedure; nothing here
+operates on a single-bank board.
+rc=1
+```
+
+---
+
 ## 2026-11-28 — the coprocessor flashing path, read from the vendor's own scripts rather than recalled
 
 Taken against image `Linux-microPlatform Base (no ostree) 4.0.22`, kernel

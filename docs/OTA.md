@@ -674,6 +674,71 @@ still intact and does nothing about the disk being lost. An off-machine copy is
 a separate decision; the bundle is deliberately safe to copy, because the key
 is not in it.
 
+### The i.MX side, as a two-bank update
+
+Built 2026-11-28, after reading the boot chain end to end; the captures are
+in `docs/MEASURED.md`. This is Option B's property — an update that can be
+undone — reached without rebuilding the image as an ostree deployment, and it
+reuses the loader this board already runs.
+
+`tools/x8bank.py` and `tools/uEnv.x8bank.txt`. The four mechanisms named
+earlier in this document, and where each one now lives:
+
+| mechanism | how it is provided |
+|---|---|
+| a second slot | partition 3, a second root filesystem of the same size as the first |
+| a check that can refuse | the bank is read back and hashed after it is written, and `activate` refuses a bank with no kernel of its own |
+| a confirmation step | `confirm` requires the running root to **be** the bank on trial before it marks anything good |
+| an automatic revert | the boot script counts boots and returns to the known-good bank past `bootlimit`, with no tool and no operator |
+
+**The loader needs no rebuild.** Its boot command sources `/boot.scr` from the
+FAT partition, that script imports `/uEnv.txt` as environment, and the
+environment itself is a 16 KB file on the same partition that `fw_printenv -c`
+and `fw_setenv -c` can read and write. So the whole scheme is two text files
+and a tool.
+
+**With no state stored, the board boots the way it boots today.** Bank 2,
+kernel from the FAT partition. That is the deliberate shape of the defaults,
+because a lost or checksum-failed environment has to degrade to a bootable
+board: recovering an unbootable one here needs the universal serial bus path
+that has never enumerated this unit.
+
+Four properties worth stating because each one was a decision:
+
+- **The kernel, the base device tree and the overlays all come from the bank
+  being booted.** Overlays are compiled against a base device tree and a
+  kernel's modules are built against that kernel, so mixing banks produces a
+  board that comes up with peripherals silently absent. The boot script
+  refuses a bank selection that has no kernel path and falls back to bank 2.
+- **The boot partition is mounted only while in use, and read-only unless a
+  write is being made.** A boot partition left writable is one power cut away
+  from a loader that cannot read it, and that is the one failure this board
+  has no local recovery from.
+- **`write` and `activate` are separate verbs**, so a written bank can be
+  inspected before anything boots differently.
+- **`write` refuses to touch the running bank**, which it identifies from
+  `/proc/cmdline` rather than from an argument.
+
+The update unit is a **whole filesystem image written with `dd`**, not an
+archive unpacked into place, because `mkfs.ext4` is absent from the board and
+the board therefore cannot create a filesystem. Compression is gzip, because
+`xz` is absent too.
+
+**What is not done: the layout is not installed.** A mounted ext4 filesystem
+cannot be shrunk, and the one that has to shrink is the one any command would
+be running from. The route that avoids the unproven reflash path is to boot
+the board from an SD card and operate on the eMMC from there;
+`python tools/x8bank.py carve` prints that procedure and executes none of it.
+Until the layout exists, `write`, `activate`, `confirm` and `revert` all
+refuse by name — proved against the single-bank board rather than asserted.
+
+**And this is where the coprocessor rejoins the story.** A bank write does not
+touch the STM32's flash, so a two-bank Linux update leaves the coprocessor
+image alone — which is the opposite of the factory-image recovery described
+above, where the first boot reflashes it. Keeping the coprocessor's firmware
+across an update is a reason to prefer a bank write over a reflash even once
+the reflash path works.
+
 ### The partition still has to be carved, and it cannot be done now
 
 Pattern 1 has two halves and only one is in place. The bundle makes a reflash
