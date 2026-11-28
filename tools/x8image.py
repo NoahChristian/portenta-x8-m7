@@ -51,6 +51,7 @@ recovered only by physical access.
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -156,6 +157,11 @@ def sha256_file(path, progress=False):
     h = hashlib.sha256()
     total = os.path.getsize(path)
     done = 0
+    # A carriage return rewrites a line on a terminal and does nothing in a
+    # captured stream, so leaving this on produced roughly seven hundred
+    # progress lines in the output of one verify. Redirected output is the
+    # case that gets read later.
+    progress = progress and sys.stderr.isatty()
     with open(path, "rb") as fh:
         while True:
             b = fh.read(CHUNK)
@@ -172,15 +178,29 @@ def sha256_file(path, progress=False):
 
 
 def discover_version(path):
-    """Read a version out of the archive without extracting it.
+    """Read the version out of the archive without extracting it.
 
-    The archive holds the image and the manufacturing tool files; the image
-    name has carried a version in the past and the naming changed at least
-    once upstream. So this reports what it finds and does not insist: an
-    unrecognized layout gives a null version and the entry is still usable,
-    identified by date and entity tag instead. Guessing a version here would
-    put a wrong number on a stored image, and the stored image is the thing a
-    later reflash trusts.
+    THE VERSION IS THE ARCHIVE'S TOP-LEVEL DIRECTORY. Measured on the real
+    artifact, 2026-11-28:
+
+        1007/
+        1007/u-boot-portenta-x8.itb
+        1007/lmp-factory-image-portenta-x8.wic.gz
+        1007/mfgtool-files-portenta-x8.tar.gz
+        1007/sit-portenta-x8.bin
+        1007/imx-boot-portenta-x8
+
+    THE FIRST VERSION OF THIS FUNCTION SEARCHED THE FILENAMES FOR DIGITS AND
+    RECORDED THE VERSION AS "8", taken from `portenta-x8.wic` - the board's
+    own name. It ran on the real download and produced a plausible number
+    that was wrong, after this function's own comment had warned against
+    guessing one. A wrong version label gets believed: the store is what a
+    later reflash picks from, and nobody re-reads a 750 MB archive to check a
+    label against its contents.
+
+    So: the top-level directory, required to be all digits, and nothing else.
+    An unrecognized layout gives a null version and the entry stays usable,
+    identified by its date and entity tag.
     """
     try:
         with tarfile.open(path, "r:gz") as tf:
@@ -191,13 +211,25 @@ def discover_version(path):
                     break
     except (tarfile.TarError, OSError) as exc:
         return None, [], "could not read the archive: %s" % exc
-    ver = None
+
+    tops = set()
     for n in names:
-        m = re.search(r"(\d+(?:\.\d+)*)[^/]*\.wic", n)
-        if m:
-            ver = m.group(1)
-            break
-    return ver, names, None
+        top = n.replace("\\", "/").lstrip("./").split("/")[0]
+        if top:
+            tops.add(top)
+    numeric = sorted(t for t in tops if re.fullmatch(r"\d+", t))
+    if len(numeric) == 1:
+        return numeric[0], names, None
+    if len(numeric) > 1:
+        # Several numeric roots means this is not the layout measured above,
+        # and picking one would be a guess.
+        return None, names, ("the archive has more than one numeric top-level "
+                             "directory (%s), so no single version can be "
+                             "read from it" % ", ".join(numeric))
+    return None, names, ("no numeric top-level directory in the archive, "
+                         "which is where this artifact carries its version; "
+                         "this entry is identified by date and entity tag "
+                         "instead")
 
 
 # ---------------------------------------------------------------- the verbs
@@ -300,7 +332,7 @@ def cmd_download(args):
                     break
                 out.write(b)
                 done += len(b)
-                if info["size"]:
+                if info["size"] and sys.stderr.isatty():
                     pct = 100.0 * done / info["size"]
                     rate = (done - have) / max(time.time() - t0, 0.001)
                     sys.stderr.write("\r  %5.1f%%  %s of %s  %s/s   "
@@ -414,6 +446,48 @@ def cmd_verify(args):
         print("    stored entity tag   %s" % man["etag"][:24])
         print("    upstream entity tag %s" % info["etag"][:24])
         print("    This entry is still intact; upstream has moved on.")
+    return 0
+
+
+def cmd_reindex(args):
+    """Re-read the version from a stored artifact and correct its manifest.
+
+    Exists because the first version of `discover_version` recorded a wrong
+    version for a correctly downloaded 750 MB archive. Re-downloading to fix
+    a label would be absurd, and leaving the wrong label in place is what the
+    store must not do.
+    """
+    e, err = resolve_entry(args.store, args.entry)
+    if err:
+        print("REFUSED: %s" % err, file=sys.stderr)
+        return 1
+    man = e["manifest"]
+    if not man:
+        print("REFUSED: %s has no manifest" % e["id"], file=sys.stderr)
+        return 1
+    art = os.path.join(e["dir"], man.get("artifact", ARTIFACT))
+    if not os.path.isfile(art):
+        print("REFUSED: the artifact is missing: %s" % art, file=sys.stderr)
+        return 1
+    print("re-reading %s" % art)
+    ver, names, verr = discover_version(art)
+    was = man.get("version")
+    man["version"] = ver
+    man["version_note"] = verr or "the archive's top-level directory"
+    man["contents"] = names[:40]
+    man["reindexed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    if was != ver:
+        man["version_was"] = was
+        man["version_corrected"] = ("recorded as %r by an earlier version of "
+                                    "this tool, which searched the file "
+                                    "names for digits and matched the board "
+                                    "name" % was)
+    with open(os.path.join(e["dir"], MANIFEST), "w", encoding="utf-8") as fh:
+        json.dump(man, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    print("  version  %s%s" % (ver or "unidentified",
+                               "   (was %r)" % was if was != ver else ""))
+    print("  note     %s" % man["version_note"])
     return 0
 
 
@@ -531,6 +605,35 @@ def cmd_selftest(args):
         if sha256_file(os.path.join(d, ARTIFACT)) == digest:
             fails.append("a flipped byte did not change the hash")
 
+        # THE REGRESSION THAT SHIPPED. A real archive whose only digits in a
+        # file name are the board's own ("x8") and whose version is the
+        # top-level directory. The first implementation returned "8" here.
+        arc = os.path.join(tmp, "layout.tar.gz")
+        with tarfile.open(arc, "w:gz") as tf:
+            for name in ("1007/u-boot-portenta-x8.itb",
+                         "1007/lmp-factory-image-portenta-x8.wic.gz",
+                         "1007/imx-boot-portenta-x8"):
+                info = tarfile.TarInfo(name)
+                info.size = 3
+                tf.addfile(info, io.BytesIO(b"abc"))
+        ver, _names, verr = discover_version(arc)
+        if ver != "1007":
+            fails.append("version from the measured layout was %r, not '1007'"
+                         " (error: %s)" % (ver, verr))
+
+        # No numeric root: a null version and a stated reason, never a guess
+        # scraped out of a file name.
+        arc2 = os.path.join(tmp, "nolayout.tar.gz")
+        with tarfile.open(arc2, "w:gz") as tf:
+            info = tarfile.TarInfo("portenta-x8-v9.wic.gz")
+            info.size = 3
+            tf.addfile(info, io.BytesIO(b"abc"))
+        ver2, _n2, verr2 = discover_version(arc2)
+        if ver2 is not None:
+            fails.append("a version %r was invented from a file name" % ver2)
+        if not verr2:
+            fails.append("an unidentified version gave no reason")
+
         # apply must refuse on a size mismatch even when uuu is present.
         with open(os.path.join(d, ARTIFACT), "ab") as fh:
             fh.write(b"z")
@@ -542,7 +645,7 @@ def cmd_selftest(args):
         shutil.rmtree(tmp, ignore_errors=True)
 
     print("")
-    print("# %d case group(s), %d failure(s)" % (8, len(fails)))
+    print("# %d case group(s), %d failure(s)" % (10, len(fails)))
     for f in fails:
         print("  FAIL " + f)
     print("# RESULT %s" % ("pass" if not fails else "FAIL"))
@@ -560,6 +663,8 @@ def main():
     d.add_argument("--dry-run", action="store_true")
     v = sub.add_parser("verify")
     v.add_argument("entry", nargs="?", default="latest")
+    ri = sub.add_parser("reindex")
+    ri.add_argument("entry", nargs="?", default="latest")
     a = sub.add_parser("apply")
     a.add_argument("entry", nargs="?", default="latest")
     sub.add_parser("selftest")
@@ -568,7 +673,8 @@ def main():
     if args.cmd in (None, "list"):
         return cmd_list(args)
     return {"download": cmd_download, "verify": cmd_verify,
-            "apply": cmd_apply, "selftest": cmd_selftest}[args.cmd](args)
+            "reindex": cmd_reindex, "apply": cmd_apply,
+            "selftest": cmd_selftest}[args.cmd](args)
 
 
 if __name__ == "__main__":

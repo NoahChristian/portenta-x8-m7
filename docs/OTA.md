@@ -457,6 +457,47 @@ restarting. A short file is **refused rather than recorded**, because
 recording one would leave a truncated archive looking like a stored image that
 a later reflash could use.
 
+### The image is downloaded, and the store now has something to fall back to
+
+```
+local store
+  2026-06-03-e41db4ca   749.8 MB   version 1007
+  sha256 d11b6230e86c0539c5160199b9721476f1591e70f2c88b37fb888c8c3729e6f0
+
+upstream, right now
+  ALREADY STORED as 2026-06-03-e41db4ca
+```
+
+Verified after the fact against the hash recorded at download: size and digest
+both match. **Before this, a reflash would have had to take whatever upstream
+happened to be serving that day**; there is now a specific image that can be
+asked for by name.
+
+The archive's layout, which is where the version comes from:
+
+```
+1007/
+1007/u-boot-portenta-x8.itb
+1007/lmp-factory-image-portenta-x8.wic.gz
+1007/mfgtool-files-portenta-x8.tar.gz
+1007/sit-portenta-x8.bin
+1007/imx-boot-portenta-x8
+```
+
+**A defect worth recording, because it shipped and then ran.** The first
+version of the version-reading code searched the file names for digits and
+recorded the version as **`8`** — taken from `portenta-x8.wic`, the board's
+own name. The function's own comment had warned that guessing a version would
+put a wrong number on a stored image, and the code guessed anyway. A wrong
+version label is believed, because the store is what a later reflash picks
+from and nobody re-reads a 750 MB archive to check a label.
+
+Cured by reading the archive's top-level directory and requiring it to be all
+digits, with a null version and a stated reason when the layout is anything
+else. A `reindex` verb corrects a stored manifest without a second transfer,
+and the selftest now carries the measured layout as a case — proved to fail
+against the old rule rather than assumed to.
+
 ### `apply` refuses, and that is the finished behavior for now
 
 The flashing step is deliberately not implemented past its checks. **Universal
