@@ -835,9 +835,22 @@ class Board(object):
         self.client.close()
 
 
-STATE_VARS = ("rootpart", "bank_known_good", "bank_pending", "bootcount",
-              "bootlimit", "k_path", "dtb_path", "k_path_good",
-              "dtb_path_good")
+STATE_VARS = ("rootpart", "rootdev", "bank_known_good", "rootdev_good",
+              "bank_pending", "bootcount", "bootlimit", "k_path", "dtb_path",
+              "k_path_good", "dtb_path_good")
+
+# What the new boot configuration reads, does not define, and cannot boot
+# without. An undefined name expands to the empty string with no message, and
+# `root=/dev/mmcblk${rootdev}p2` with rootdev empty is a kernel that loads and
+# then waits on rootwait forever.
+#
+# Two other inherited names are deliberately NOT listed, because an empty
+# value for either is harmless and refusing on one would be a gate firing on
+# a working board. `filesize` is set by the loader itself at each fatload, so
+# it has no value to check before one happens. `envsave` empty makes
+# bootcmd_saveenv skip its save, and the boot counter does its own save.
+INHERITED_VARS = ("console", "devnum", "fdt_addr", "fdt_file", "image",
+                  "loadaddr")
 
 
 def require_two_banks(board):
@@ -920,6 +933,140 @@ def cmd_status(args):
                       "would accept it.")
         elif rp is not None:
             print("No bank is on trial.")
+        return 0
+    finally:
+        board.close()
+
+
+def cmd_install_uenv(args):
+    """Put the generated boot configuration on the boot partition.
+
+    THE STOCK FILE IS KEPT BESIDE IT, and the whole partition was imaged
+    before the carve, so there are two ways back. The stock copy on the
+    partition is the one that can be restored from the board itself; the image
+    is the one that survives the partition.
+
+    WHAT IS VERIFIED BEFORE WRITING. Every variable the new configuration
+    reads and does not define has to already have a value in the stored
+    environment. The loader expands an undefined name to the empty string and
+    says nothing, so `root=/dev/mmcblk${rootdev}p2` with rootdev empty gives a
+    kernel that loads and then waits on rootwait forever - on a board with no
+    console and no universal serial bus path that has ever enumerated.
+
+    WHAT IS VERIFIED AFTER WRITING: the installed bytes are hashed on the
+    board and compared with the hash of what was generated here, which catches
+    a short write to the FAT partition. Without that hash a short write
+    surfaces at the next boot, as a loader importing a truncated environment
+    on a board with no console to report it.
+    """
+    if not os.path.isfile(UENV_SOURCE):
+        print("REFUSED: %s is missing" % UENV_SOURCE, file=sys.stderr)
+        return 1
+    with open(UENV_SOURCE, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    installable, problems = uenv_installable(text)
+    if problems:
+        for p in problems:
+            print("REFUSED: %s" % p, file=sys.stderr)
+        return 1
+    if args.ethaddr:
+        if not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}",
+                            args.ethaddr):
+            print("REFUSED: %r is not a hardware address" % args.ethaddr,
+                  file=sys.stderr)
+            return 1
+        installable += ("ethaddr=%s\n" % args.ethaddr.lower())
+    blob = installable.encode("utf-8")
+    want = hashlib.sha256(blob).hexdigest()
+    names = uenv_assignments(installable)
+    print("generated %d bytes, %d variables, sha256 %s"
+          % (len(blob), len(names), want[:16]))
+
+    board = Board(args.host, need_password())
+    try:
+        env, err = board.getenv(INHERITED_VARS)
+        if err:
+            print("REFUSED: could not read the loader environment: %s" % err,
+                  file=sys.stderr)
+            return 1
+        print("")
+        print("what the new configuration reads and does not define:")
+        missing = []
+        for k in INHERITED_VARS:
+            v = env.get(k)
+            print("  %-10s %s" % (k, "MISSING" if v is None else v))
+            if v is None:
+                missing.append(k)
+        if missing:
+            print("")
+            print("REFUSED: the stored environment has no value for %s, and "
+                  "the new configuration does not define one"
+                  % ", ".join(missing), file=sys.stderr)
+            return 1
+
+        if args.dry_run:
+            print("")
+            print("--dry-run: nothing written")
+            return 0
+
+        ok, err = board.mount_boot(True)
+        if not ok:
+            print("REFUSED: could not mount the boot partition: %s" % err,
+                  file=sys.stderr)
+            return 1
+        out, rc = board.sudo("test -f %s/uEnv.txt" % MOUNT)
+        if rc != 0:
+            print("REFUSED: %s/uEnv.txt does not exist, so this is not the "
+                  "boot partition this was written for" % MOUNT,
+                  file=sys.stderr)
+            return 1
+        out, _ = board.sudo("test -f %s/uEnv.txt.stock && echo kept || "
+                            "(cp %s/uEnv.txt %s/uEnv.txt.stock && "
+                            "echo saved)" % (MOUNT, MOUNT, MOUNT))
+        print("")
+        print("the stock file on the partition: %s" % out.strip())
+
+        staged = "/tmp/x8bank-uEnv.txt"
+        sftp = board.client.open_sftp()
+        with sftp.file(staged, "wb") as fh:
+            fh.write(blob)
+        sftp.close()
+        out, rc = board.sudo("sha256sum %s | cut -d' ' -f1" % staged)
+        if out.strip() != want:
+            print("REFUSED: the staged copy hashes %s, not %s"
+                  % (out.strip()[:16], want[:16]), file=sys.stderr)
+            return 1
+        print("staged on the board and hashed: matches")
+
+        out, rc = board.sudo("cp %s %s/uEnv.txt && sync" % (staged, MOUNT))
+        if rc != 0:
+            print("REFUSED: the copy failed: %s" % out.strip(),
+                  file=sys.stderr)
+            return 1
+        out, _ = board.sudo("sha256sum %s/uEnv.txt | cut -d' ' -f1" % MOUNT)
+        got = out.strip()
+        print("installed and hashed:           %s"
+              % ("matches" if got == want else "MISMATCH %s" % got[:16]))
+        if got != want:
+            board.sudo("cp %s/uEnv.txt.stock %s/uEnv.txt && sync"
+                       % (MOUNT, MOUNT))
+            print("REFUSED: the installed file does not match; the stock "
+                  "file has been put back", file=sys.stderr)
+            return 1
+        out, _ = board.sudo("ls -la %s" % MOUNT)
+        print("")
+        print(out.rstrip())
+        board.sudo("rm -f %s" % staged)
+        board.umount_boot()
+        print("")
+        print("INSTALLED. Nothing boots differently yet: with no bank")
+        print("selection stored, the new configuration loads the kernel and")
+        print("device tree from this same FAT partition, through commands")
+        print("byte-identical to the stock ones.")
+        print("")
+        print("The way back, from the board: mount the partition and copy")
+        print("uEnv.txt.stock over uEnv.txt. The way back if the partition")
+        print("itself is lost: the pre-carve image of it.")
         return 0
     finally:
         board.close()
@@ -1524,6 +1671,11 @@ def main():
     w.add_argument("--host", required=True)
     w.add_argument("--image", required=True)
     w.add_argument("--dry-run", action="store_true")
+    iu = sub.add_parser("install-uenv")
+    iu.add_argument("--host", required=True)
+    iu.add_argument("--dry-run", action="store_true")
+    iu.add_argument("--ethaddr",
+                    help="pin this hardware address in the installed file")
     sub.add_parser("selftest")
     args = ap.parse_args()
     if args.cmd in (None, "layout"):
@@ -1532,6 +1684,7 @@ def main():
         return cmd_layout(args)
     return {"carve": cmd_carve, "uenv": cmd_uenv, "extract": cmd_extract,
             "mbr": cmd_mbr, "status": cmd_status, "write": cmd_write,
+            "install-uenv": cmd_install_uenv,
             "activate": cmd_activate, "confirm": cmd_confirm,
             "revert": cmd_revert, "selftest": cmd_selftest}[args.cmd](args)
 
