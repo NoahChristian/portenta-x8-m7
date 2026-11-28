@@ -697,7 +697,7 @@ earlier in this document, and where each one now lives:
 | a second slot | partition 3, a second root filesystem of the same size as the first |
 | a check that can refuse | the bank is read back and hashed after it is written, and `activate` refuses a bank with no kernel of its own |
 | a confirmation step | `confirm` requires the running root to **be** the bank on trial before it marks anything good |
-| an automatic revert | the boot script counts boots and returns to the known-good bank past `bootlimit`, with no tool and no operator |
+| an automatic revert | the boot script counts boots and returns to the known-good bank past `bootlimit`, with no tool and no operator — **written, installed, and NOT yet observed working; see below** |
 
 **The loader needs no rebuild.** Its boot command sources `/boot.scr` from the
 FAT partition, that script imports `/uEnv.txt` as environment, and the
@@ -798,6 +798,27 @@ evidence rather than an assumption:
 Only after that is the root filesystem pointed anywhere new, because only
 then is the thing that brings it back something that has been observed
 working rather than something that has been written down.
+
+**The rehearsal was run and it did not fire.** 2026-11-28: `bootcount` was
+set to 41 and `bank_pending` to 1, past a `bootlimit` of 3, and after the
+reboot both were exactly as they had been set. The counting path left no
+trace at all. What the same session did establish is that the loader *reads*
+this environment — a token appended to the stored `console` value reached
+`/proc/cmdline` — so putting state in with `fw_setenv` works and only the
+loader's own write is in question. The captures are in `docs/MEASURED.md`.
+
+Two causes remain and one boot separates them: the boot script's `saveenv`
+does not write, or `/uEnv.txt` is not being imported and the stock stored
+chain is what runs. The loader binary settles neither, though it shows the
+FAT environment saver is compiled in, with its own failure message, so saving
+is present and able to fail.
+
+**Until that boot is taken, the bank selection has a working store and the
+automatic revert does not.** Selection can be written from Linux and is read
+by the loader; the revert depends on the loader persisting a counter, which
+has not been seen to happen. So nothing may yet move the root filesystem to a
+bank on the strength of an automatic return, and the order of work is to
+settle the save before the carve rather than after it.
 
 The install procedure had the matching defect and it is fixed: `carve` used
 to print `cp tools/uEnv.x8bank.txt /mnt/uEnv.txt`, which would have installed

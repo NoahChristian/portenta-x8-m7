@@ -81,7 +81,146 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-28 — the new boot configuration is installed and the board boots; the loader reads its stored environment and has not been seen to write it
+
+Image 1007. Four reboots, every one of which came back.
+
+**Installed, and verified by hash on the board rather than by the copy
+returning success:**
+
+```
+generated 2156 bytes, 24 variables, sha256 cef414352b7d839f
+what the new configuration reads and does not define:
+  console    ttymxc2,115200 earlycon=ec_imx6q,0x30880000,115200
+  devnum     2
+  fdt_addr   0x43000000
+  fdt_file   portenta-x8.dtb
+  image      Image
+  loadaddr   0x40400000
+the stock file on the partition: saved
+staged on the board and hashed: matches
+installed and hashed:           matches
+```
+
+The stock file is kept beside it as `uEnv.txt.stock`, 2251 bytes, and the
+whole partition was imaged before the carve, so there are two ways back.
+
+### The loader reads the stored environment
+
+This was assumed for a day and is now measured. The probe uses the kernel
+command line as the observation channel, because `bootcmd_args` builds
+bootargs from `${console}` and the loader is the only thing that reads the
+stored value. A token was appended to the stored `console` with `fw_setenv`,
+the board rebooted, and `/proc/cmdline` read back:
+
+```
+before:  console=ttymxc2,115200 earlycon=ec_imx6q,0x30880000,115200 root=/dev/mmcblk2p2 rootwait rw
+after:   console=ttymxc2,115200 earlycon=ec_imx6q,0x30880000,115200 x8probe.read=1 root=/dev/mmcblk2p2 rootwait rw
+```
+
+The token reached the kernel. **So `uboot.env` on the eMMC boot partition is
+the environment the loader loads, and `fw_setenv` from Linux is a working way
+to put state into it.** The original value was written back.
+
+It needed a probe at all because an unrecognized kernel parameter is the only
+effect that is both visible from Linux and harmless: there is no console on
+this unit.
+
+### Arming the boot counter changed nothing, and two causes explain that
+
+`bootcount` was set to 41 and `bank_pending` to 1, with `rootpart` left alone
+so every load stayed the one the board performs today. Past `bootlimit` of 3
+the boot script should have counted, reverted and saved. After the reboot:
+
+```
+variable         before                       after
+   bootcmd        run bootcmd_ovl_auto_detec... run bootcmd_ovl_auto_detec...
+   rootpart       <unset>                      <unset>
+   bank_pending   <unset>                      1
+   bootcount      <unset>                      41
+   bg_rootpart    <unset>                      <unset>
+   envsave        1                            1
+```
+
+Nothing moved, and the stored `bootcmd` is still the stock chain rather than
+the one that was installed. **Two explanations remain and this does not
+separate them:**
+
+- the boot script's `saveenv` does not write, so the count rose in memory and
+  was lost; or
+- `/uEnv.txt` is not being imported at all, so the stock stored chain ran and
+  there was nothing of ours to save.
+
+A single boot separates them — an unconditional `saveenv` plus a probe
+variable carried into bootargs through a `!=` test — and that boot has not
+been taken yet.
+
+### What the loader binary carries, read locally from the backup
+
+Bounded to the loader's own extent in the partition. The first attempt
+searched the whole partition and reported sixty crypto driver names, because
+a 22 MB kernel sits in the same image and matches almost any short needle:
+
+```
+the loader occupies offset 23172584, searching 1604874 bytes
+  version string: U-Boot 2022.04+fio+g605d0aa5c01
+```
+
+```
+minimal test like      (present - cmd/test.c is compiled in)
+setexpr                (present)
+saveenv                (present)
+exists name            (present - `env exist` is a real subcommand here)
+```
+
+```
+Saving Environment to %s...
+Unable to write "%s" from %s%d:%d...
+** Unable to write file %s **
+## Error: illegal character '='in variable name "%s"
+import [-d] [-t [-r] | -b | -c] addr [size] [var ...] - import environment
+Warning - %s, using default environment
+## Resetting to default environment
+```
+
+Two things follow. **The save path for a FAT environment is compiled in** —
+that `Unable to write "%s" from %s%d:%d` is the environment saver's own
+failure message, so saving is present and can fail. And **`test` supports
+`!=`**: its operator table is one static array holding `=` and `!=` in the
+same function, so a binary with the command has both. That was listed
+yesterday as an unproven construct; it is now as settled as a binary can make
+it without executing, which matters because with `k_path` set the kernel is
+loaded only through a `!=` branch and a `!=` that silently tests false loads
+no kernel at all.
+
+### Retraction: the truncation is evidence about the file's producer, and that is probably not `env import -t`
+
+The entry below attributes the one-line-per-variable behavior to `env import
+-t` at boot. **That attribution is more than was measured, and the evidence
+here undercuts it.** The stored `uboot.env` was dated 1980 until a host-side
+`fw_setenv` touched it, and after a reboot with the new file installed its
+content was still the stock chain. So the stored environment is most likely
+an artifact of the image build — a flat variable list assembled by the build
+tooling from the vendor's `uEnv.txt` plus the board defaults, which is also
+why it carries `overlays`, `carrier_name` and `envsave` that `uEnv.txt` never
+defines. The truncation is then that tool's behavior, not the loader's.
+
+**What survives the retraction, and it is the part that mattered:** whatever
+produced the stored environment dropped every continuation, so a file written
+with continuations is one whose tail is discarded by at least one tool in the
+path, silently. A flat `name=value` list per line is correct under every
+candidate producer, and that is what the rewrite and the four refusals in
+`tools/x8bank.py selftest` now enforce. The conclusion stands; the mechanism
+named for it does not, and the claim that the previous file would have hung
+the board is now conditional on which tool truncates.
+
+---
+
 ## 2026-11-28 — the loader keeps one line per variable, and the stock file's continuations are dead text
+
+**Partly retracted the same day — see the entry above.** The reading of the
+truncation as `env import -t`'s behavior is more than the evidence supports;
+the conclusion drawn from it, one physical line per variable, is not.
 
 Image 1007, the installed no-ostree build. This was found while preparing to
 install the two-bank boot configuration and it stopped that install.
