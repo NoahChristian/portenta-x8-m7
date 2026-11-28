@@ -684,7 +684,7 @@ def cmd_carve(args):
     print("  #    refuse until the filesystem has been checked - get e2fsck")
     print("  #    onto the card system before starting.")
     print("  e2fsck -f %sp2" % DEVICE)
-    print("  resize2fs %sp2 %dM" % (DEVICE, int(mb(BANK_SECTORS)) - 64))
+    print("  resize2fs %sp2 %dM" % (DEVICE, SHRINK_MIB))
     print("")
     print("  # 6. write the table with dd, NOT sfdisk, whose presence on the")
     print("  #    card image is not established.")
@@ -896,6 +896,23 @@ INHERITED_VARS = ("console", "fdt_addr", "fdt_file", "image", "loadaddr")
 # multi-line values, already in the environment, and the two-bank scheme needs
 # no change to any of them - the overlay loop is pointed at the selected bank
 # by setting ovldev and ovlpart, which it already reads.
+# HOW FAR THE ROOT FILESYSTEM IS SHRUNK BEFORE THE TABLE IS WRITTEN, in the
+# units `resize2fs` takes. Its `M` suffix is MEBIBYTES, and the layout above
+# is printed in decimal megabytes - a bank is 4295 MB and 4096 MiB, the same
+# 8388608 sectors said two ways.
+#
+# THE FIRST VERSION OF THIS WAS THE DECIMAL NUMBER MINUS A MARGIN, 4230, which
+# resize2fs reads as 4230 MiB = 4435476480 bytes against a partition of
+# 4294967296. That leaves the filesystem 140 MiB LARGER than the partition it
+# is about to be given, and a filesystem whose last blocks lie outside its
+# partition is corrupted by the next write to whatever follows it - here, the
+# start of bank 3. It would have mounted and passed a check immediately after
+# the carve.
+#
+# The margin is taken off and the filesystem is grown back into the partition
+# afterwards, so the exact figure only has to be smaller.
+SHRINK_MIB = BANK_SECTORS * SECTOR // (1024 * 1024) - 96
+
 MANAGED_VARS = ("bootlimit", "bg_rootpart", "bg_rootdev", "bg_known_good",
                 "bg_dev_good", "bg_force_bank2", "bg_kpath", "bg_overlays",
                 "bootcmd_bankguard", "bc_revert", "bc_count",
@@ -1759,6 +1776,22 @@ def cmd_selftest(args):
             fails.append("the kernel's root argument is still built from "
                          "devnum, so it would name the eMMC while the kernel "
                          "was loaded from somewhere else")
+
+    # THE SHRINK TARGET MUST BE SMALLER THAN A BANK, in the units resize2fs
+    # reads. The first version of it was the decimal megabyte figure minus a
+    # margin, which resize2fs takes as mebibytes - 140 MiB larger than the
+    # partition, and a filesystem extending past its partition is corrupted
+    # by the next write to what follows it.
+    checks += 1
+    if SHRINK_MIB * 1024 * 1024 >= BANK_SECTORS * SECTOR:
+        fails.append("the shrink target is %d MiB = %d bytes and a bank is "
+                     "%d bytes, so the filesystem would not fit the partition"
+                     % (SHRINK_MIB, SHRINK_MIB * 1024 * 1024,
+                        BANK_SECTORS * SECTOR))
+    checks += 1
+    if SHRINK_MIB * 1024 * 1024 < 1024 * 1024 * 1024:
+        fails.append("the shrink target is %d MiB, which is too small to "
+                     "hold a root filesystem" % SHRINK_MIB)
 
     # The partition table bytes. This is the one output that cannot be taken
     # back: a wrong entry written over a live table loses the filesystem it
