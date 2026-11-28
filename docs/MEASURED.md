@@ -81,6 +81,93 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-28 — bank 3 activated and booted, with the kernel loaded out of a bank by `ext4load`
+
+Image 1007. First attempt, first boot.
+
+### What was new about this boot
+
+Every boot before it loaded the kernel and the base device tree with
+`fatload` from the boot partition. With `k_path` and `dtb_path` set, the chain
+takes its other branch and uses **`ext4load` against the bank's own
+filesystem** — a command whose presence was checked in the loader binary
+first, because it had never been executed here:
+
+```
+ext4load     present, 1 occurrence(s)
+ext4ls       present, 1 occurrence(s)
+load binary  present: load binary file from a Ext4 filesystem <interface> [<dev[:part]> [addr ...
+```
+
+`bootlimit` was set to 1 for the attempt, for the reason the card boot
+established: the revert counts boot ATTEMPTS, and a board stopped in the
+loader does not attempt anything again by itself, so `bootlimit` decides how
+many power cycles a recovery costs.
+
+### What `activate` wrote, and what came back
+
+```
+trial bank    p3   kernel /boot/Image-6.1.24-lmp-xeno4
+fallback bank p2   kernel /boot/Image-6.1.24-lmp-xeno4
+
+  the selection as stored
+    rootpart         3          bank_pending     3
+    rootdev          2          bootcount        0
+    bank_known_good  2          k_path           /boot/Image-6.1.24-lmp-xeno4
+    rootdev_good     2          dtb_path         /boot/devicetree/arduino_portenta-x8.dtb
+                                k_path_good      /boot/Image-6.1.24-lmp-xeno4
+                                dtb_path_good    /boot/devicetree/arduino_portenta-x8.dtb
+```
+
+```
+running root:        /dev/mmcblk2p3
+kernel command line: console=ttymxc2,115200 earlycon=ec_imx6q,0x30880000,115200 root=/dev/mmcblk2p3 rootwait rw
+    bootcount        1
+```
+
+So the bank switch works end to end: the selection is read from the stored
+environment, the kernel and device tree come out of the selected bank's own
+ext4 filesystem, the root argument names that bank, and the trial counter
+advanced to 1 and persisted.
+
+### The fallback is still intact, which is the half that matters
+
+A bank on trial is only as good as the bank it can return to, so bank 2 was
+checked from inside bank 3 — unmounted, and read without being written:
+
+```
+bank 2 is not mounted
+  Pass 5: Checking group summary information
+  root: 10035/499712 files (0.2% non-contiguous), 182950/1048576 blocks
+```
+
+Identical counts to the clone taken from it, and `e2fsck -n` clean.
+
+```
+/dev/root       3.9G  573M  3.2G  16% /
+ID=lmp-base
+NAME="Linux-microPlatform Base (no ostree)"
+```
+
+### Left on trial on purpose
+
+`bootlimit` was put back to 3 and the trial was **not** confirmed, because
+that is what activation means:
+
+```
+selected bank p3, fallback p2
+A BANK IS ON TRIAL: p3, with bootcount 1 of bootlimit 3.
+The running root IS the bank on trial, so `confirm` would accept it.
+```
+
+Three more boots without a confirmation and the loader returns to bank 2 by
+itself — the behavior already observed firing in the four-boot rehearsal. The
+two banks are byte-identical copies, so nothing distinguishes them except the
+device path: `/proc/cmdline` and `findmnt` are the only evidence of which one
+is running, and they agree.
+
+---
+
 ## 2026-11-28 — bank 3 filled from bank 2, and three defects that made `activate` unable to succeed
 
 Image 1007.
