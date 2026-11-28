@@ -110,6 +110,10 @@ NOT_ACRONYMS = {
     'VERSION', 'WORKING', 'WORST', 'WOULD', 'WRONG', 'ZERO',
     # words the sequencer and the record use in caps as plain words
     'ARM', 'DONE', 'IDLE', 'OFF',
+    # emphasis in the loader-environment entries: which copy of the
+    # environment runs, what it holds, and whether a command took effect -
+    # "the STORED chain is what runs", "/uEnv.txt is INERT", "saveenv WRITES".
+    'STORED', 'CHAIN', 'INERT', 'WORKS', 'SCRIPT', 'WRITES', 'FULLY',
     # 'NEW FILE' is git's own phrase for a created path, written in caps for
     # emphasis.  'NEW' was already listed; 'FILE' was not, so the pair fired.
     'FILE', 'FILES', 'HUNK', 'HUNKS',

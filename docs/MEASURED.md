@@ -81,7 +81,163 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-28 — RETRACTION: there was no truncation. The capture had been sorted, and /uEnv.txt is inert on this board
+
+Image 1007. This entry retracts the two entries below it and replaces what
+they concluded. It is the important one.
+
+### The truncation was an artifact of my own capture
+
+The two entries below rest on a comparison of the stock `uEnv.txt` against
+the loader's stored environment, variable by variable, which appeared to show
+every multi-line value stored as its first physical line alone. **That
+comparison was invalid.** The capture it used was passed through `sort`.
+
+Values in this environment contain embedded newlines, so sorting moved every
+continuation line away from the variable it belongs to — leading whitespace
+sorts ahead of letters, so all of them went to the top of the file:
+
+```
+=== first 14 lines of the capture ===
+                              setenv overlays $som_ovl $breakout_ovl $
+                              setenv overlays $som_ovl $max_ovl $
+                              setenv overlays $som_ovl $rasp_base_ovl $
+                            fi $
+                            fi $
+                            fi $
+                            if test "${carrier_name}" = "breakout"; then $
+...
+=== how many lines start with whitespace ===
+57
+=== is it sorted? ===
+YES, the file is in sorted order
+```
+
+Re-captured with no filter, one multi-line value verbatim:
+
+```
+captured 8551 bytes, 160 lines
+  lines that begin a variable:      103
+  lines that continue one:          57
+
+|set_envsave=if test "${is_on_carrier}" = "yes"
+|              if env exist old_carrier_name; then
+|                if test "${carrier_name}" = "${old_carrier_name}"; then
+|                  setenv envsave 0
+|                else
+|                  setenv envsave 1
+|                fi
+|              else
+|                setenv old_carrier_name $carrier_name
+|                setenv envsave 1
+|              fi
+|            else
+|              setenv envsave 0
+|            fi
+14 physical lines in that one value
+```
+
+**`env import -t` honors the vendor's continuations exactly as intended**, the
+backslash becoming a newline. Four claims in the entries below are therefore
+wrong, and each had consequences:
+
+- *"The loader keeps one line per variable."* No. It keeps the whole value.
+- *"The previous boot configuration would have hung the board unrecoverably."*
+  No. It would have worked. The rewrite it justified was not needed.
+- *"The vendor's carrier detection never runs on this board."* No. It runs,
+  which is where the stored `overlays` and `envsave` come from.
+- *"The overlay loop never applies an overlay."* No. It is intact and runs —
+  and acting on that claim removed the overlay loop from this project's own
+  boot chain, which would have silently stopped applying overlays the first
+  time that chain became active.
+
+The 57 continuation lines were in the capture the whole time, at the top of
+the file, where nothing would make me look. **This is the same failure this
+file already records twice in other costumes: a check or a capture that
+reports truthfully about itself and not about the board.** The specific lesson
+to carry: a capture of values that may contain newlines must never be sorted,
+filtered or line-counted, and a comparison between a sorted file and an
+unsorted one is a comparison of two orderings.
+
+### What the same probe did establish, by direct measurement
+
+One boot, three questions, with the kernel command line as the channel
+because there is no console on this unit. The probe replaced two values in
+the **stored** environment — `bootcmd_ovl_auto_detect`, which is first in the
+stored chain, and `bootcmd_args` — and cleared `extra_args` beforehand:
+
+```
+read back before the reboot:
+  bootcmd_ovl_auto_detect  setenv extra_args x8probe.stored=1; if test "${probe_ne}" != ""; then setenv extra_args x8probe.stored=1 x8probe.ne=1; fi
+  bootcmd_args             setenv bootargs console=${console} root=/dev/mmcblk${devnum}p2 rootwait rw ${extra_args}
+  probe_ne                 1
+  extra_args               <unset>
+
+the kernel command line now:
+  console=ttymxc2,115200 earlycon=ec_imx6q,0x30880000,115200 root=/dev/mmcblk2p2 rootwait rw x8probe.stored=1 x8probe.ne=1
+
+stored extra_args after the boot: x8probe.stored=1 x8probe.ne=1
+```
+
+Both stored values were written back afterward, verified by read-back.
+
+**1. THE STORED CHAIN IS WHAT RUNS, AND /uEnv.txt IS INERT ON THIS BOARD.**
+Both tokens reached the kernel. The loader's built-in default `bootcmd` is
+`fatload mmc ${mmcdev}:1 ${loadaddr} /boot.scr; source ${loadaddr}`, and
+`boot.scr` is what imports `/uEnv.txt` — but a **stored** `bootcmd` replaces
+the built-in default, and the stored `bootcmd` here is the chain itself. So
+`boot.scr` is never sourced and `/uEnv.txt` is never read.
+
+This is a latch, and it explains the whole afternoon. On the first boot after
+an image is written the environment is absent, so the built-in default
+applies: `boot.scr` runs, imports `uEnv.txt`, and the imported chain ends with
+`bootcmd_saveenv`, which with `envsave=1` saves the imported environment —
+`bootcmd` included. From the next boot onward the stored chain runs directly
+and `uEnv.txt` is never consulted again. **The vendor's `uEnv.txt` is a
+first-boot seed, not a per-boot configuration.** Editing it on a board whose
+environment is already saved changes nothing, ever, with no error anywhere.
+
+That is why installing a new `uEnv.txt` and rebooting four times produced no
+observable change: the file was correct, verified by hash on the partition,
+and irrelevant.
+
+**2. `test ... != ...` WORKS.** `x8probe.ne=1` is in the command line, and it
+is set only inside a `!=` branch. This matters because with `k_path` set the
+kernel is loaded only through a `!=` branch.
+
+**3. `saveenv` FROM THE BOOT SCRIPT WRITES.** `extra_args` was cleared before
+the reboot, is set only by a command that runs during boot, and was stored
+afterward. So the boot counter and the automatic revert are implementable: the
+earlier entry's doubt about this is resolved, and it was resolved in the
+affirmative.
+
+The earlier arming of the counter did nothing for the plain reason that
+nothing in the stored chain read `bank_pending` — the variables that read it
+were in the file the loader never opens.
+
+### What this changes about the design
+
+The two-bank scheme moves into the **stored environment**, written with
+`fw_setenv` and read by the loader at every boot, both of which are now
+measured. `/uEnv.txt` keeps the same chain so that an erased or
+checksum-failed environment re-seeds to the same behavior, which is the only
+thing that path is for.
+
+And the change set against the stored environment should be minimal rather
+than wholesale: the stock `bootcmd_ovl`, `bootcmd_ovl_auto_detect`,
+`set_envsave`, `bootcmd_saveenv` and `bootcmd_run` are working multi-line
+values that need no edit. Per-bank overlays come from setting `ovldev` and
+`ovlpart` alongside `rootdev` and `rootpart`, so the stock overlay loop is
+pointed at the selected bank without being touched.
+
+---
+
 ## 2026-11-28 — the new boot configuration is installed and the board boots; the loader reads its stored environment and has not been seen to write it
+
+**Superseded by the retraction above.** The install and the read probe in this
+entry stand. Its doubt about `saveenv` is resolved — it writes — and its
+reading of the counter's silence is wrong: nothing in the chain that actually
+ran read those variables.
 
 Image 1007. Four reboots, every one of which came back.
 
@@ -218,9 +374,14 @@ the board is now conditional on which tool truncates.
 
 ## 2026-11-28 — the loader keeps one line per variable, and the stock file's continuations are dead text
 
-**Partly retracted the same day — see the entry above.** The reading of the
-truncation as `env import -t`'s behavior is more than the evidence supports;
-the conclusion drawn from it, one physical line per variable, is not.
+**FULLY RETRACTED the same day — see the retraction entry above.** There was
+no truncation. The capture this entry compares against had been sorted, and
+sorting a file whose values contain newlines separates every continuation
+line from its variable. The loader stores multi-line values whole.
+
+Kept because the reasoning is worth reading against its own refutation: it
+was internally consistent, it had a verbatim capture behind every claim, and
+it was wrong about all of them.
 
 Image 1007, the installed no-ostree build. This was found while preparing to
 install the two-bank boot configuration and it stopped that install.

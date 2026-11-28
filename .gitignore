@@ -104,3 +104,8 @@ backup/*
 !backup/README.md
 !backup/STM32H747AII6_CM7-lmp-4.0.3-674-88.bin
 !backup/mmcblk2p1-boot-4.0.3-674-88.img.gz
+
+# Captures of one board's loader environment, written by
+# `x8bank install-env` before it changes anything. A committed one would
+# carry that board's hardware address into the tree.
+env-before-*.txt

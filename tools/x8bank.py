@@ -51,6 +51,7 @@ import posixpath
 import re
 import struct
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -479,52 +480,77 @@ def uenv_installable(text):
     every boot, and the board that results cannot be recovered without the
     universal serial bus path that has never enumerated this unit.
 
-    A LINE ENDING IN A BACKSLASH IS REFUSED, and this function used to
-    preserve one. Measured 2026-11-28 by reading the stock uEnv.txt out of the
-    pre-carve backup and comparing it with the stored environment: every
-    single-line stock value is stored complete, and every multi-line one is
-    stored as its first physical line alone. `env import -t` ends a variable
-    at the newline. So a continuation does not extend a value, it discards the
-    rest of it - and the discarded part still parses, still imports and still
-    boots, which is why this has to be refused by a check rather than noticed
-    by a reader. The specific loss this refusal exists to prevent is a
-    bootcmd_bankguard cut to its first line, which sets the bank and leaves
-    the device unset, giving `root=/dev/mmcblkp2` and a kernel that waits on
-    rootwait forever.
+    A CONTINUED VALUE IS KEPT. An earlier version of this function refused
+    one, on a reading of the stored environment that is retracted in
+    docs/MEASURED.md: the capture it compared against had been sorted, which
+    separated all 57 continuation lines from the variables they belong to. The
+    loader stores a continued value whole - `set_envsave` is 14 physical lines
+    in the environment, complete - so the vendor's style is correct and this
+    file carries three of the vendor's own values verbatim.
 
-    A LINE THAT IS NOT AN ASSIGNMENT IS REFUSED for the same reason: the
-    loader skips it, so a stray line of prose is deleted rather than reported.
+    A LINE THAT IS NEITHER A CONTINUATION NOR AN ASSIGNMENT IS REFUSED,
+    because the loader skips it: a stray line of prose is deleted rather than
+    reported.
     """
     out = []
     problems = []
+    continuing = False
     for num, raw in enumerate(text.splitlines(), 1):
+        if continuing:
+            out.append(raw)
+            continuing = raw.rstrip().endswith("\\")
+            continue
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if raw.rstrip().endswith("\\"):
-            problems.append(
-                "line %d ends in a backslash; the loader would keep this "
-                "line and discard the rest of the value" % num)
-            continue
         if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", raw):
             problems.append(
-                "line %d is not an assignment; the loader would skip it "
-                "without reporting anything" % num)
+                "line %d is neither an assignment nor a continuation of one; "
+                "the loader would skip it without reporting anything" % num)
             continue
         out.append(raw)
+        continuing = raw.rstrip().endswith("\\")
     return ("\n".join(out) + "\n" if out else ""), problems
 
 
 def uenv_assignments(text):
-    """Every `name=` at the start of a line, comments excepted."""
+    """Every `name=` at the start of a line that is not a continuation."""
     names = []
+    continuing = False
     for raw in text.splitlines():
-        stripped = raw.strip()
-        if stripped and not stripped.startswith("#"):
-            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=", raw)
-            if m:
-                names.append(m.group(1))
+        if not continuing:
+            stripped = raw.strip()
+            if stripped and not stripped.startswith("#"):
+                m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=", raw)
+                if m:
+                    names.append(m.group(1))
+        continuing = raw.rstrip().endswith("\\")
     return names
+
+
+def uenv_values(text):
+    """Every variable in the source, mapped to its list of physical lines.
+
+    Used to hold the managed set to one line each. The unmanaged ones are the
+    vendor's own multi-line values and are carried as they are.
+    """
+    values = {}
+    name = None
+    for raw in text.splitlines():
+        if name is None:
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=", raw)
+            if not m:
+                continue
+            name = m.group(1)
+            values[name] = [raw]
+        else:
+            values[name].append(raw)
+        if not raw.rstrip().endswith("\\"):
+            name = None
+    return values
 
 
 def cmd_uenv(args):
@@ -849,8 +875,33 @@ STATE_VARS = ("rootpart", "rootdev", "bank_known_good", "rootdev_good",
 # a working board. `filesize` is set by the loader itself at each fatload, so
 # it has no value to check before one happens. `envsave` empty makes
 # bootcmd_saveenv skip its save, and the boot counter does its own save.
-INHERITED_VARS = ("console", "devnum", "fdt_addr", "fdt_file", "image",
-                  "loadaddr")
+# `devnum` is NOT listed, although bg_rootdev reads it. It is the first of
+# three fallbacks there and the chain copes with it being unset, so refusing
+# an install over it would be a check firing on a board that works.
+INHERITED_VARS = ("console", "fdt_addr", "fdt_file", "image", "loadaddr")
+
+# The variables `install-env` writes into the stored environment, which is
+# where the chain actually runs: measured 2026-11-28, a stored bootcmd
+# replaces the loader's built-in default, so /boot.scr is never sourced and
+# /uEnv.txt is never imported on a board whose environment has been saved.
+#
+# EVERY ONE OF THESE MUST BE A SINGLE PHYSICAL LINE in the source, because
+# each is written with one `fw_setenv` call as a single shell argument,
+# carried through a shell, sudo and another shell. A value containing newlines
+# has to survive all three to arrive intact, and one that arrives altered is
+# installed without complaint.
+#
+# WHAT IS DELIBERATELY ABSENT: bootcmd_ovl, bootcmd_ovl_auto_detect,
+# set_envsave, bootcmd_saveenv and bootcmd_run. Those are the vendor's working
+# multi-line values, already in the environment, and the two-bank scheme needs
+# no change to any of them - the overlay loop is pointed at the selected bank
+# by setting ovldev and ovlpart, which it already reads.
+MANAGED_VARS = ("bootlimit", "bg_rootpart", "bg_rootdev", "bg_known_good",
+                "bg_dev_good", "bg_force_bank2", "bg_kpath", "bg_overlays",
+                "bootcmd_bankguard", "bc_revert", "bc_count",
+                "bootcmd_bankcount", "dtb_fat", "dtb_bank", "bootcmd_dtb",
+                "k_fat", "k_bank", "bootcmd_load_k", "bootcmd_args",
+                "bootcmd")
 
 
 def require_two_banks(board):
@@ -1067,6 +1118,147 @@ def cmd_install_uenv(args):
         print("The way back, from the board: mount the partition and copy")
         print("uEnv.txt.stock over uEnv.txt. The way back if the partition")
         print("itself is lost: the pre-carve image of it.")
+        return 0
+    finally:
+        board.close()
+
+
+def cmd_install_env(args):
+    """Write the two-bank chain into the STORED loader environment.
+
+    WHY HERE AND NOT INTO /uEnv.txt. Measured 2026-11-28: a stored `bootcmd`
+    replaces the loader's built-in default, and the built-in default is the
+    only thing that sources /boot.scr, which is the only thing that imports
+    /uEnv.txt. So on a board whose environment has been saved once - which is
+    every board past its first boot - /uEnv.txt is never read. Installing a
+    new copy of it and rebooting four times changed nothing at all, with no
+    error anywhere. The stored environment is where the chain runs.
+
+    `bootcmd` IS WRITTEN LAST, and that ordering is the safety property. Every
+    other variable is inert until `bootcmd` names it, so a failure part way
+    through leaves the previous chain running and the board booting exactly as
+    it did. A `bootcmd` written first would hand the loader a chain whose
+    pieces were not all there yet.
+
+    EACH VALUE IS READ BACK AND COMPARED. It travels as a single shell
+    argument through a shell, sudo and another shell, and a value that arrives
+    altered would otherwise be installed without complaint.
+
+    The previous value of every variable touched is written to a local file
+    first, so there is a way back that does not depend on this tool.
+    """
+    if not os.path.isfile(UENV_SOURCE):
+        print("REFUSED: %s is missing" % UENV_SOURCE, file=sys.stderr)
+        return 1
+    with open(UENV_SOURCE, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    values = uenv_values(text)
+
+    plan = []
+    for name in MANAGED_VARS:
+        if name not in values:
+            print("REFUSED: %s defines no %s" % (UENV_SOURCE, name),
+                  file=sys.stderr)
+            return 1
+        lines = values[name]
+        if len(lines) != 1:
+            print("REFUSED: %s spans %d lines and is written as one shell "
+                  "argument" % (name, len(lines)), file=sys.stderr)
+            return 1
+        value = lines[0].split("=", 1)[1]
+        if "'" in value:
+            print("REFUSED: %s contains a single quote, which would not "
+                  "survive the quoting on the way to the board" % name,
+                  file=sys.stderr)
+            return 1
+        plan.append((name, value))
+    # bootcmd last, whatever order the source happens to list it in.
+    plan.sort(key=lambda nv: nv[0] == "bootcmd")
+
+    print("%d variable(s) to write, bootcmd last" % len(plan))
+    board = Board(args.host, need_password())
+    try:
+        env, err = board.getenv(INHERITED_VARS)
+        if err:
+            print("REFUSED: could not read the environment: %s" % err,
+                  file=sys.stderr)
+            return 1
+        missing = [k for k in INHERITED_VARS if env.get(k) is None]
+        if missing:
+            print("REFUSED: the environment has no value for %s, and the "
+                  "chain does not define one" % ", ".join(missing),
+                  file=sys.stderr)
+            return 1
+
+        before, err = board.getenv([n for n, _ in plan])
+        if err:
+            print("REFUSED: could not read the current values: %s" % err,
+                  file=sys.stderr)
+            return 1
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        # In the working directory rather than the repository, and ignored by
+        # name there as well, because it is a capture of one board's
+        # environment and a committed one would carry that board's hardware
+        # address into the tree.
+        backup = os.path.abspath(args.backup or
+                                 os.path.join(os.getcwd(),
+                                              "env-before-%s.txt" % stamp))
+        with open(backup, "w", encoding="utf-8", newline="\n") as fh:
+            for name, _ in plan:
+                v = before.get(name)
+                fh.write("%s=%s\n" % (name, "" if v is None else v))
+        print("previous values written to %s" % backup)
+        print("")
+
+        if args.dry_run:
+            for name, value in plan:
+                was = before.get(name)
+                print("  %-20s %s" % (name, "new" if was is None else "replaces a value"))
+                print("      %s" % value)
+            print("")
+            print("--dry-run: nothing written")
+            return 0
+
+        ok, err = board.mount_boot(True)
+        if not ok:
+            print("REFUSED: could not mount the boot partition: %s" % err,
+                  file=sys.stderr)
+            return 1
+        written = 0
+        for name, value in plan:
+            out, rc = board.sudo("fw_setenv -c %s %s '%s'"
+                                 % (ENV_CONFIG, name, value))
+            if rc != 0:
+                print("  %-20s FAILED: %s" % (name, out.strip()))
+                print("")
+                print("REFUSED part way through. bootcmd is written last, so "
+                      "the chain that was running before is still the chain "
+                      "that runs.", file=sys.stderr)
+                return 1
+            back, _ = board.sudo("fw_printenv -c %s %s 2>/dev/null || true"
+                                 % (ENV_CONFIG, name))
+            got = back.strip().split("=", 1)[1] if "=" in back else ""
+            if got != value:
+                print("  %-20s MISMATCH" % name)
+                print("      wrote: %s" % value)
+                print("      read:  %s" % got)
+                print("")
+                print("REFUSED: the value did not arrive intact.",
+                      file=sys.stderr)
+                return 1
+            written += 1
+            print("  %-20s ok" % name)
+        board.umount_boot()
+        print("")
+        print("WROTE %d variable(s), each read back and compared." % written)
+        print("")
+        print("The chain is now live and takes effect at the next restart.")
+        print("With no bank selection stored, bootcmd_bankguard defaults to")
+        print("bank 2 on this device and the loads come from the FAT")
+        print("partition, which is how the board boots today.")
+        print("")
+        print("The way back: fw_setenv each name in")
+        print("  %s" % backup)
         return 0
     finally:
         board.close()
@@ -1461,18 +1653,41 @@ def cmd_selftest(args):
                 fails.append("the installable file still has a blank line at "
                              "line %d" % num)
                 break
-        # EVERY VALUE IS ONE PHYSICAL LINE, in the source as well as in the
-        # installable file. The loader ends a variable at the newline, so a
-        # continuation here is not a long value, it is a value whose tail was
-        # thrown away without a message.
+        # EVERY MANAGED VALUE IS ONE PHYSICAL LINE, because each is written
+        # into the stored environment as a single shell argument. The
+        # unmanaged ones are the vendor's own values and are multi-line on
+        # purpose.
         checks += 1
-        carried = [num for num, line in enumerate(src.splitlines(), 1)
-                   if not line.lstrip().startswith("#")
-                   and line.rstrip().endswith("\\")]
-        if carried:
-            fails.append("the boot configuration continues a value across "
-                         "lines %s, and the loader would keep only the first"
-                         % ", ".join(str(n) for n in carried))
+        values = uenv_values(src)
+        for name in MANAGED_VARS:
+            if name not in values:
+                fails.append("the boot configuration does not define %s, "
+                             "which install-env would write" % name)
+            elif len(values[name]) != 1:
+                fails.append("%s spans %d lines; install-env writes it as "
+                             "one shell argument"
+                             % (name, len(values[name])))
+        # And the unmanaged vendor values have to still be here, or the seed
+        # path would re-seed a board into a chain missing its overlay step.
+        checks += 1
+        for name in ("bootcmd_ovl", "bootcmd_ovl_auto_detect", "set_envsave",
+                     "bootcmd_saveenv", "bootcmd_run"):
+            if name not in values:
+                fails.append("the boot configuration no longer carries the "
+                             "stock %s, so a re-seeded board would lose it"
+                             % name)
+        # The overlay loop reads these two names, and the guard has to set
+        # them, or overlays come from whichever bank booted last.
+        checks += 1
+        guard = " ".join(values.get("bootcmd_bankguard", []))
+        if "bg_overlays" not in guard:
+            fails.append("the guard does not run bg_overlays, so the overlay "
+                         "loop would read whichever bank it last pointed at")
+        ovl = " ".join(values.get("bg_overlays", []))
+        for name in ("ovldev", "ovlpart"):
+            if name not in ovl:
+                fails.append("bg_overlays does not set %s, which the stock "
+                             "overlay loop reads" % name)
         # And the stripper must be shown to actually remove something, or a
         # no-op would pass every check above.
         checks += 1
@@ -1483,31 +1698,27 @@ def cmd_selftest(args):
             fails.append("the stripper did not remove a planted comment and "
                          "blank line: %r %r" % (probe, probe_bad))
 
-        # The two refusals, each shown to fire. A continuation that was
-        # tolerated is the defect this check was written after.
+        # A continuation is kept, and a line that is neither a continuation
+        # nor an assignment is refused. Both shown to fire.
         checks += 1
-        _, cont_bad = uenv_installable("a=one \\\n   and the rest\nb=two\n")
-        if not any("backslash" in p for p in cont_bad):
-            fails.append("a continued value was accepted: %r" % cont_bad)
+        cont_out, cont_bad = uenv_installable(
+            "a=one \\\n   and the rest\nb=two\n")
+        if cont_bad or "and the rest" not in cont_out:
+            fails.append("a continued value did not survive: %r %r"
+                         % (cont_out, cont_bad))
         checks += 1
         _, prose_bad = uenv_installable("a=one\nthis line is prose\n")
-        if not any("not an assignment" in p for p in prose_bad):
+        if not any("neither an assignment" in p for p in prose_bad):
             fails.append("a line that is not an assignment was accepted: %r"
                          % prose_bad)
 
-        # NO CONSTRUCT MAY BE USED THAT THIS BOARD HAS NEVER EXECUTED. Every
-        # stock value containing `else` or a `for` loop is one of the values
-        # the loader truncates, so none of them has ever run here, and a
-        # nested `if` on one line is likewise unproven. Expressing the nesting
-        # with `run` costs a variable and uses only the single-level form the
-        # stock bootcmd_saveenv and usb_boot prove.
+        # NESTING IS EXPRESSED WITH `run` IN THE MANAGED VALUES, which keeps
+        # each of them to the single-level form that reads clearly on one
+        # line. The vendor's own values nest freely and are not checked.
         checks += 1
-        for num, line in enumerate(gen.splitlines(), 1):
-            body = line.split("=", 1)[1] if "=" in line else ""
-            if re.search(r"(^|[; ])else([; ]|$)", body):
-                fails.append("line %d uses else, which no stock value on "
-                             "this board has ever executed" % num)
-                break
+        for name in MANAGED_VARS:
+            body = " ".join(values.get(name, []))
+            body = body.split("=", 1)[1] if "=" in body else ""
             # Depth, not a text pattern: two conditionals one after another
             # are the proven form, two inside one another are not, and both
             # spell "if" twice on the same line.
@@ -1520,12 +1731,12 @@ def cmd_selftest(args):
                 elif word == "fi":
                     depth -= 1
             if deepest > 1:
-                fails.append("line %d nests a conditional %d deep, which no "
-                             "stock value on this board proves"
-                             % (num, deepest))
+                fails.append("%s nests a conditional %d deep; the managed "
+                             "values express nesting with run" % (name,
+                                                                 deepest))
                 break
             if depth != 0:
-                fails.append("line %d has %d unbalanced if/fi" % (num, depth))
+                fails.append("%s has %d unbalanced if/fi" % (name, depth))
                 break
 
         # NO HARDWARE ADDRESS MAY BE IN THE TRACKED SOURCE. It is pinned by
@@ -1676,6 +1887,12 @@ def main():
     iu.add_argument("--dry-run", action="store_true")
     iu.add_argument("--ethaddr",
                     help="pin this hardware address in the installed file")
+    ie = sub.add_parser("install-env")
+    ie.add_argument("--host", required=True)
+    ie.add_argument("--dry-run", action="store_true")
+    ie.add_argument("--backup",
+                    help="where to write the previous values (default: a "
+                         "dated file in the working directory)")
     sub.add_parser("selftest")
     args = ap.parse_args()
     if args.cmd in (None, "layout"):
@@ -1685,6 +1902,7 @@ def main():
     return {"carve": cmd_carve, "uenv": cmd_uenv, "extract": cmd_extract,
             "mbr": cmd_mbr, "status": cmd_status, "write": cmd_write,
             "install-uenv": cmd_install_uenv,
+            "install-env": cmd_install_env,
             "activate": cmd_activate, "confirm": cmd_confirm,
             "revert": cmd_revert, "selftest": cmd_selftest}[args.cmd](args)
 
