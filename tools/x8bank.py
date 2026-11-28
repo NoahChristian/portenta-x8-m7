@@ -61,6 +61,11 @@ REPO = os.path.dirname(HERE)
 USER = "fio"
 
 DEVICE = "/dev/mmcblk2"
+# The multimedia card device number the banks live on, taken from the device
+# path rather than written twice. Both the loader and Linux call the eMMC 2 -
+# measured, and the loader's own boot commands say so: `bootcmd_mmc1=devnum=1`
+# and `bootcmd_mmc2=devnum=2`, with devnum 2 on a board rooted on mmcblk2p2.
+EMMC_DEVNUM = int(re.search(r"(\d+)$", DEVICE).group(1))
 BOOT_PART = "/dev/mmcblk2p1"
 MOUNT = "/run/x8bank-boot"
 ENV_CONFIG = "/run/x8bank-fw_env.config"
@@ -727,6 +732,26 @@ def cmd_carve(args):
     return 0
 
 
+def parse_root(cmdline):
+    """The (device, partition) a kernel command line names as its root.
+
+    A pure function so the one thing that has already been got wrong here can
+    be tested without a board. An earlier version captured only the partition
+    number, and both the card's second partition and the eMMC's report 2, so a
+    caller asking which bank was running got 2 while the board ran from the
+    card - and would then have overwritten the eMMC's bank 3 as though it were
+    the idle half of a pair it was not booted from.
+
+    Anything that is not an mmcblk root - a root by identifier, by label, or
+    on another kind of device - returns (None, None) rather than a guess,
+    because every caller uses this to decide which device to write.
+    """
+    m = re.search(r"(?:^|\s)root=/dev/mmcblk(\d+)p(\d+)(?:\s|$)", cmdline)
+    if not m:
+        return None, None
+    return int(m.group(1)), int(m.group(2))
+
+
 # ------------------------------------------------------------- the board
 def connect(host, password):
     import paramiko
@@ -851,10 +876,21 @@ class Board(object):
                                           "sectors": int(m.group(3))}
         return parts, None
 
-    def running_root(self):
+    def running_root_full(self):
+        """The device AND partition the kernel was given as its root.
+
+        BOTH NUMBERS, because the partition alone cannot tell a bank from a
+        card. A root on the card's second partition and a root on the eMMC's
+        second partition both report 2, and an earlier version of this
+        returned only that - so a tool deciding which bank to overwrite from
+        it would have written the eMMC while the board ran from the card,
+        believing the eMMC's partition 2 was the one in use.
+        """
         out, _ = self.sudo("cat /proc/cmdline")
-        m = re.search(r"root=/dev/mmcblk\d+p(\d+)", out)
-        return int(m.group(1)) if m else None
+        return parse_root(out)
+
+    def running_root(self):
+        return self.running_root_full()[1]
 
     def close(self):
         self.umount_boot()
@@ -1366,7 +1402,179 @@ def cmd_write(args):
         board.close()
 
 
-def kernel_paths(board, part):
+def cmd_clone_bank(args):
+    """Copy the running bank onto the other one, entirely on the board.
+
+    WHY THIS EXISTS ALONGSIDE `write`. A bank has to hold a filesystem this
+    loader configuration can actually boot, and the only such filesystem
+    available here is the running one: the vendor factory image is an ostree
+    deployment with no /boot/Image and no /usr at its top level, so a bank
+    filled from it would be selected, fail, and fall back. Cloning the running
+    bank gives a second bootable bank now, which is what makes `activate`,
+    `confirm` and `revert` testable at all.
+
+    THE SOURCE IS MOUNTED AND LIVE, SO THIS IS NOT A BYTE-FOR-BYTE COPY and
+    must not be verified as one. `write` hashes the whole bank against the
+    image it was given, which is sound for a file that cannot change. Here the
+    source is the running root: blocks written early can be superseded while
+    later ones are still being read, so a digest of the two devices would
+    differ for a copy that is perfectly good. Hashing them and reporting a
+    mismatch would be a measurement of the method, not of the result.
+
+    WHAT IS CHECKED INSTEAD, and each answers a different way for it to fail:
+
+      e2fsck on the target        the copy is a consistent filesystem, the
+                                  journal replayed and the metadata sound
+      the kernel path resolves    the loader can find a kernel in it, which
+                                  is the gate `activate` applies anyway
+      a file census and digests   the contents arrived, compared against the
+                                  same files on the running source
+
+    THE COPY CARRIES THE SOURCE'S FILESYSTEM IDENTIFIER, and nothing on this
+    board can change it: tune2fs is absent from the installed image. Two
+    filesystems then share a universally unique identifier, which is tolerable
+    only because this loader configuration selects a root by device path and
+    never by identifier. Anything added later that resolves a root by
+    identifier would find two and pick one.
+    """
+    board = Board(args.host, need_password())
+    try:
+        parts, err = require_two_banks(board)
+        if err:
+            print("REFUSED: %s" % err, file=sys.stderr)
+            return 1
+        running = board.running_root()
+        if running is None:
+            print("REFUSED: the running root partition could not be read, "
+                  "so the inactive bank cannot be identified. Writing the "
+                  "wrong one destroys the filesystem this is running from.",
+                  file=sys.stderr)
+            return 1
+        if running not in BANKS:
+            print("REFUSED: the running root is p%d, which is not one of the "
+                  "banks %s." % (running, BANKS), file=sys.stderr)
+            return 1
+        target = BANKS[0] if running == BANKS[1] else BANKS[1]
+        src = "%sp%d" % (DEVICE, running)
+        dst = "%sp%d" % (DEVICE, target)
+        if parts[running]["sectors"] != parts[target]["sectors"]:
+            print("REFUSED: p%d is %d sectors and p%d is %d, so a whole "
+                  "partition copy would overrun or come up short"
+                  % (running, parts[running]["sectors"], target,
+                     parts[target]["sectors"]), file=sys.stderr)
+            return 1
+        out, _ = board.sudo("findmnt -rno TARGET %s || true" % dst)
+        if out.strip():
+            print("REFUSED: %s is mounted at %s" % (dst, out.strip()),
+                  file=sys.stderr)
+            return 1
+
+        nbytes = parts[target]["sectors"] * SECTOR
+        print("running from p%d, so the target is p%d" % (running, target))
+        print("copying %s -> %s, %.1f MB" % (src, dst, nbytes / 1e6))
+        print("")
+        print("The source is the running root filesystem, so this is a")
+        print("crash-consistent copy rather than a clean one. That is what")
+        print("the check afterwards is for.")
+        if args.dry_run:
+            print("")
+            print("DRY RUN: nothing written")
+            return 0
+
+        print("")
+        out, rc = board.sudo("dd if=%s of=%s bs=4M conv=fsync status=none && "
+                             "sync" % (src, dst), timeout=3600)
+        if rc != 0:
+            print("FAILED: dd exit %d: %s" % (rc, out.strip()[:300]),
+                  file=sys.stderr)
+            print("p%d now holds a partial copy and must not be activated."
+                  % target, file=sys.stderr)
+            return 1
+        print("copied")
+
+        print("")
+        print("checking the copy")
+        out, rc = board.sudo("e2fsck -f -p %s" % dst, timeout=1800)
+        print("  %s" % (out.strip().replace("\n", "\n  ") or "(no output)"))
+        print("  e2fsck exit %d" % rc)
+        if rc >= 4:
+            print("REFUSED: e2fsck exit %d means errors it did not fix, so "
+                  "p%d must not be activated." % (rc, target),
+                  file=sys.stderr)
+            return 1
+        out, rc = board.sudo("e2fsck -f -n %s 2>&1 | tail -2" % dst,
+                             timeout=1800)
+        print("  a second pass, read-only:")
+        print("  %s" % out.strip().replace("\n", "\n  "))
+
+        k, dtb, err = kernel_paths(board, target)
+        print("")
+        if err:
+            print("REFUSED: %s" % err, file=sys.stderr)
+            print("The copy is consistent but the loader could not find a "
+                  "kernel in it, which is the same check `activate` applies.",
+                  file=sys.stderr)
+            return 1
+        print("the loader's kernel path inside p%d: %s" % (target, k))
+        print("its base device tree:                %s" % dtb)
+
+        # A census and three digests, against the same files on the source.
+        # The source is live, so a difference in a file that is written at
+        # runtime would be expected; these three are not.
+        mnt = "/run/x8bank-clone"
+        out, rc = board.sudo(
+            "mkdir -p %s && mount -o ro %s %s && { "
+            "echo \"files=$(find %s -xdev -type f 2>/dev/null | wc -l)\"; "
+            "echo \"srcfiles=$(find / -xdev -type f 2>/dev/null | wc -l)\"; "
+            "for f in /etc/os-release %s /usr/lib/systemd/systemd; do "
+            "a=$(sha256sum \"$f\" 2>/dev/null | cut -c1-16); "
+            "b=$(sha256sum \"%s$f\" 2>/dev/null | cut -c1-16); "
+            "printf 'cmp %%s %%s %%s\\n' \"$f\" \"$a\" \"$b\"; done; "
+            "df --block-size=1M %s | tail -1; "
+            "umount %s; }; rmdir %s"
+            % (mnt, dst, mnt, mnt, k, mnt, mnt, mnt, mnt), timeout=1800)
+        if rc != 0:
+            print("REFUSED: could not read the copy back: %s"
+                  % out.strip()[:200], file=sys.stderr)
+            return 1
+        print("")
+        bad = []
+        for line in out.splitlines():
+            if line.startswith("files="):
+                print("  files in the copy:    %s" % line.split("=", 1)[1])
+            elif line.startswith("srcfiles="):
+                print("  files in the source:  %s" % line.split("=", 1)[1])
+            elif line.startswith("cmp "):
+                _, name, a, b = (line.split() + ["", ""])[:4]
+                same = a and a == b
+                print("  %-44s %s" % (name, "matches" if same
+                                      else "DIFFERS src=%s copy=%s" % (a, b)))
+                if not same:
+                    bad.append(name)
+            else:
+                print("  %s" % line)
+        if bad:
+            print("")
+            print("REFUSED: %s did not arrive intact." % ", ".join(bad),
+                  file=sys.stderr)
+            return 1
+
+        print("")
+        print("p%d holds a bootable copy of p%d." % (target, running))
+        print("")
+        print("Nothing boots differently yet. `activate` is a separate verb,")
+        print("so the bank can be inspected before it is selected.")
+        print("")
+        print("It carries the source's filesystem identifier, which nothing")
+        print("on this board can change: tune2fs is absent. Two filesystems")
+        print("now share one, which this loader configuration tolerates")
+        print("because it selects a root by device path.")
+        return 0
+    finally:
+        board.close()
+
+
+def kernel_paths(board, part, running=None):
     """Find the kernel and base device tree inside a bank, by real name.
 
     The root filesystem ships /boot/Image as a SYMLINK to a versioned file.
@@ -1375,15 +1583,46 @@ def kernel_paths(board, part):
     environment. An unresolved symlink would be a boot that stops with the
     kernel not loaded.
     """
-    mnt = "/run/x8bank-bank%d" % part
-    out, rc = board.sudo(
-        "mkdir -p %s && mount -o ro %sp%d %s && "
-        "k=$(readlink -f %s/boot/Image 2>/dev/null) && "
-        "printf 'kernel=%%s\\n' \"${k#%s}\" && "
-        "for d in %s/boot/devicetree/arduino_portenta-x8.dtb; do "
-        "  [ -f \"$d\" ] && printf 'dtb=%%s\\n' \"${d#%s}\"; done; "
-        "umount %s; rmdir %s"
-        % (mnt, DEVICE, part, mnt, mnt, mnt, mnt, mnt, mnt, mnt))
+    if running is None:
+        running = board.running_root()
+    if part == running:
+        # THE RUNNING BANK CANNOT BE MOUNTED A SECOND TIME. Measured
+        # 2026-11-28: this mount refuses it outright - `mount: /run/diag2:
+        # /dev/mmcblk2p2 already mounted on /.`, exit 32 - so the previous
+        # version of this function could never resolve the running bank, and
+        # `activate` could never succeed, because it looks up the running
+        # bank to record a fallback. It is already readable at /, which is
+        # the same filesystem.
+        out, rc = board.sudo(
+            "k=$(readlink -f /boot/Image 2>/dev/null); "
+            "if [ -n \"$k\" ]; then printf 'kernel=%s\\n' \"$k\"; fi; "
+            "d=/boot/devicetree/arduino_portenta-x8.dtb; "
+            "if [ -f \"$d\" ]; then printf 'dtb=%s\\n' \"$d\"; fi; exit 0")
+    else:
+        mnt = "/run/x8bank-bank%d" % part
+        # EVERY FAILURE REPORTS ITSELF. The previous version chained the
+        # whole lookup with `&&` and ended with `rmdir`, so the status handed
+        # back was rmdir's - always 0 - and a mount that failed arrived at
+        # the caller as "no kernel found in this bank". That is a wrong
+        # diagnosis for a different cause, and it is what hid the defect
+        # above.
+        out, rc = board.sudo(
+            "mkdir -p %(m)s || exit 1; "
+            "if ! mount -o ro %(d)sp%(p)d %(m)s 2>/tmp/x8mnt.err; then "
+            "echo \"ERR mount: $(tr -d '\\n' < /tmp/x8mnt.err)\"; "
+            "rmdir %(m)s 2>/dev/null; rm -f /tmp/x8mnt.err; exit 2; fi; "
+            "rm -f /tmp/x8mnt.err; "
+            "k=$(readlink -f %(m)s/boot/Image 2>/dev/null); "
+            "if [ -n \"$k\" ]; then printf 'kernel=%%s\\n' \"${k#%(m)s}\"; fi; "
+            "d=%(m)s/boot/devicetree/arduino_portenta-x8.dtb; "
+            "if [ -f \"$d\" ]; then printf 'dtb=%%s\\n' \"${d#%(m)s}\"; fi; "
+            "umount %(m)s; rmdir %(m)s; exit 0"
+            % {"m": mnt, "d": DEVICE, "p": part})
+    if rc == 1:
+        return None, None, ("could not make a mount point for p%d" % part)
+    if rc == 2:
+        return None, None, ("p%d could not be mounted: %s"
+                            % (part, out.strip()[:160]))
     if rc != 0:
         return None, None, out.strip()[:200]
     k = dtb = None
@@ -1408,10 +1647,22 @@ def cmd_activate(args):
         if err:
             print("REFUSED: %s" % err, file=sys.stderr)
             return 1
-        running = board.running_root()
+        rdev, running = board.running_root_full()
         if running not in BANKS:
             print("REFUSED: the running root is %s, not one of the banks."
                   % running, file=sys.stderr)
+            return 1
+        # THE DEVICE IS CHECKED, NOT ONLY THE PARTITION. Both banks are on
+        # the eMMC. Booted from the card the running root is its partition 2,
+        # which is also a bank number, so the partition alone would make a
+        # card boot look like a boot from bank 2 - and activate would record
+        # the card as the fallback and select a bank on a device that has no
+        # partition 3.
+        if rdev != EMMC_DEVNUM:
+            print("REFUSED: the running root is on multimedia card device "
+                  "%s, and the banks are on device %d. Activating from "
+                  "here would record a fallback that is not a bank."
+                  % (rdev, EMMC_DEVNUM), file=sys.stderr)
             return 1
         target = BANKS[0] if running == BANKS[1] else BANKS[1]
 
@@ -1426,14 +1677,14 @@ def cmd_activate(args):
                   file=sys.stderr)
             return 1
 
-        k_new, dtb_new, err = kernel_paths(board, target)
+        k_new, dtb_new, err = kernel_paths(board, target, running)
         if err:
             print("REFUSED: %s" % err, file=sys.stderr)
             print("A bank with no kernel of its own would boot the running "
                   "bank's kernel against its filesystem, which comes up with "
                   "mismatched modules and no error.", file=sys.stderr)
             return 1
-        k_good, dtb_good, err = kernel_paths(board, running)
+        k_good, dtb_good, err = kernel_paths(board, running, running)
         if err:
             print("REFUSED: the RUNNING bank p%d has no resolvable kernel "
                   "(%s), so there would be nothing to fall back to."
@@ -1446,11 +1697,17 @@ def cmd_activate(args):
             print("DRY RUN: nothing written")
             return 0
 
+        # The device is written alongside the partition, for both the trial
+        # and the fallback. Leaving it to the guard's default would make the
+        # selection depend on whatever the loader last had, and the carve
+        # leaves rootdev meaning something.
         ok, err = board.setenv([
             ("bank_known_good", str(running)),
+            ("rootdev_good", str(EMMC_DEVNUM)),
             ("k_path_good", k_good),
             ("dtb_path_good", dtb_good),
             ("rootpart", str(target)),
+            ("rootdev", str(EMMC_DEVNUM)),
             ("k_path", k_new),
             ("dtb_path", dtb_new),
             ("bank_pending", str(target)),
@@ -1777,6 +2034,42 @@ def cmd_selftest(args):
                          "devnum, so it would name the eMMC while the kernel "
                          "was loaded from somewhere else")
 
+    # THE ROOT MUST BE READ AS A DEVICE AND A PARTITION, not a partition
+    # alone. The card's partition 2 and the eMMC's partition 2 are both "2",
+    # and a tool that overwrites "the other bank" on that basis writes the
+    # eMMC while running from the card.
+    checks += 1
+    cases = [
+        ("console=ttymxc2,115200 root=/dev/mmcblk2p2 rootwait rw", (2, 2)),
+        ("root=/dev/mmcblk1p2 rootwait rw", (1, 2)),
+        ("root=/dev/mmcblk2p3 rw", (2, 3)),
+        ("a=1 root=/dev/mmcblk2p2", (2, 2)),
+        # Each of these must refuse rather than guess, because the caller
+        # decides which device to write from the answer.
+        # A placeholder rather than this board's real filesystem identifier.
+        # The first version of this case pasted the real one in, and the
+        # commit gate refused it: its last twelve hex digits are the shape of
+        # a bare hardware address. The gate was right for a better reason
+        # than the one it gave - a filesystem identifier names this unit as
+        # surely as an address does, and the case needs only a root that is
+        # not an mmcblk device.
+        ("root=UUID=placeholder-not-a-block-device rw", (None, None)),
+        ("root=/dev/sda2 rw", (None, None)),
+        ("root=LABEL=root rw", (None, None)),
+        ("console=ttymxc2,115200 rootwait rw", (None, None)),
+        ("root=/dev/mmcblk2 rw", (None, None)),
+    ]
+    for cmdline, want in cases:
+        got = parse_root(cmdline)
+        if got != want:
+            fails.append("parse_root(%r) gave %r, not %r"
+                         % (cmdline, got, want))
+    checks += 1
+    if parse_root("root=/dev/mmcblk1p2 rw") == parse_root(
+            "root=/dev/mmcblk2p2 rw"):
+        fails.append("a root on the card and a root on the eMMC parse the "
+                     "same, which is the defect this checks for")
+
     # THE SHRINK TARGET MUST BE SMALLER THAN A BANK, in the units resize2fs
     # reads. The first version of it was the decimal megabyte figure minus a
     # margin, which resize2fs takes as mebibytes - 140 MiB larger than the
@@ -1920,6 +2213,9 @@ def main():
     iu.add_argument("--dry-run", action="store_true")
     iu.add_argument("--ethaddr",
                     help="pin this hardware address in the installed file")
+    cb = sub.add_parser("clone-bank")
+    cb.add_argument("--host", required=True)
+    cb.add_argument("--dry-run", action="store_true")
     ie = sub.add_parser("install-env")
     ie.add_argument("--host", required=True)
     ie.add_argument("--dry-run", action="store_true")
@@ -1936,6 +2232,7 @@ def main():
             "mbr": cmd_mbr, "status": cmd_status, "write": cmd_write,
             "install-uenv": cmd_install_uenv,
             "install-env": cmd_install_env,
+            "clone-bank": cmd_clone_bank,
             "activate": cmd_activate, "confirm": cmd_confirm,
             "revert": cmd_revert, "selftest": cmd_selftest}[args.cmd](args)
 
