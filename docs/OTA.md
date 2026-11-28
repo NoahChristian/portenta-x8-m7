@@ -713,11 +713,20 @@ that has never enumerated this unit.
 
 Four properties worth stating because each one was a decision:
 
-- **The kernel, the base device tree and the overlays all come from the bank
-  being booted.** Overlays are compiled against a base device tree and a
-  kernel's modules are built against that kernel, so mixing banks produces a
-  board that comes up with peripherals silently absent. The boot script
-  refuses a bank selection that has no kernel path and falls back to bank 2.
+- **The kernel and the base device tree both come from the bank being
+  booted.** A kernel's modules are built against that kernel, so pairing one
+  bank's root filesystem with another bank's kernel produces a board that
+  comes up with peripherals silently absent. The boot script refuses a bank
+  selection that has no kernel path and falls back to bank 2.
+- **Overlays are not carried per bank, because this board applies none.**
+  Corrected 2026-11-28: the stock overlay loop is one of the values the
+  loader truncates at its first line, so it has never applied an overlay
+  here — see `docs/MEASURED.md`. An earlier version of this list said
+  overlays come from the bank, which described the vendor's intent rather
+  than this board. Restoring the loop would enable a device-tree
+  modification that has never run on this unit, and doing it in the change
+  that moves the root filesystem would make two untested things depend on
+  each other.
 - **The boot partition is mounted only while in use, and read-only unless a
   write is being made.** A boot partition left writable is one power cut away
   from a loader that cannot read it, and that is the one failure this board
@@ -735,8 +744,8 @@ the board therefore cannot create a filesystem. Compression is gzip, because
 **The installed boot configuration is generated, not copied.**
 `tools/uEnv.x8bank.txt` is the reviewed source and carries comments;
 `python tools/x8bank.py uenv` emits what is actually installed, with every
-comment and blank line removed and every continuation kept. 17 variables,
-3755 bytes out of a 7977-byte source.
+comment and blank line removed. 23 variables, 2130 bytes out of a 9500-byte
+source.
 
 The reason is a dependency removed rather than researched: `/boot.scr` runs
 `env import -t` on that file, and **whether that command skips a line
@@ -745,8 +754,50 @@ contains no comment and no blank line, so nothing here demonstrates either
 way. Guessing wrong gives a loader that imports a malformed environment at
 every boot, on a board whose recovery needs the universal serial bus path
 that has never enumerated it. The selftest proves the stripper keeps every
-assignment, removes a planted comment, and does not mistake a continuation
-line that begins with `#` for a comment.
+assignment and removes a planted comment.
+
+**And the generator now refuses the construct it used to preserve.** The
+loader keeps one physical line per variable: a value continued with a
+trailing backslash is stored as its first line alone, and the rest is
+discarded without a message. That is measured, variable by variable, in
+`docs/MEASURED.md`. It was found while preparing to install this file, and
+the version about to be installed would have produced `root=/dev/mmcblkp2`
+and a board waiting on `rootwait` forever, with its own fallback removed by
+the same cut. The source is now one line per variable, nesting is expressed
+with `run`, `else` is not used because no `else` on this board has ever
+executed, and four selftest checks refuse each of those forms by line number.
+
+**The boot counter only counts while a bank is on trial.** With nothing
+pending there is no selection to revert and no fallback to revert to, so
+counting every ordinary boot would write the environment to the boot
+partition at every start and announce a fallback every fourth one. It would
+also destroy the signal the count carries: a count of 3 could mean three
+failed trial boots or three ordinary ones, with nothing to tell them apart.
+
+### The counter can be proved without a console, and that is the next step
+
+The boot counting is the mechanism every later step relies on, and it uses
+two commands — `setexpr` and `saveenv` — that are present in the loader
+binary but have never been seen to execute here. A mechanism relied on for
+recovery and never seen to fire has not been tested.
+
+It can be exercised without risking a boot, because the trial flag and the
+bank selection are separate variables. Setting `bank_pending` while leaving
+`rootpart` and `rootdev` at their current values makes every boot an ordinary
+boot of the running system *and* takes the counting path. The count is then
+read back from Linux with `fw_printenv`, which is how the result becomes
+evidence rather than an assumption:
+
+| boot | expected `bootcount` | what it proves if seen |
+|---|---|---|
+| 1 | 1 | `setexpr` and `saveenv` both ran in the boot script |
+| 2 | 2 | the stored count is read back and incremented, not reset |
+| 3 | 3 | `test … -gt` does not fire early |
+| 4 | 1, `bank_pending` cleared | the fallback fires, and `bc_revert` ran |
+
+Only after that is the root filesystem pointed anywhere new, because only
+then is the thing that brings it back something that has been observed
+working rather than something that has been written down.
 
 The install procedure had the matching defect and it is fixed: `carve` used
 to print `cp tools/uEnv.x8bank.txt /mnt/uEnv.txt`, which would have installed

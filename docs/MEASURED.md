@@ -81,6 +81,166 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-28 — the loader keeps one line per variable, and the stock file's continuations are dead text
+
+Image 1007, the installed no-ostree build. This was found while preparing to
+install the two-bank boot configuration and it stopped that install.
+
+The stock `/uEnv.txt` writes long values across several lines, each but the
+last ending in a backslash. An earlier version of `tools/uEnv.x8bank.txt`
+copied that style on the reasoning that the stock file relies on it. The
+loader does not honor it.
+
+The stock file was recovered from the pre-carve backup of the boot partition —
+not read off the board, because the point was to compare the source against
+the stored result and the backup is the source as it was when that result was
+produced:
+
+```
+partition image: 87240704 bytes
+  directory entry 'UENV    TXT' at [174400]
+  directory entry 'BOOT    SCR' at [174176]
+uEnv.txt text: offset 24940544, 2251 bytes
+```
+
+Its own text, as shipped:
+
+```
+set_envsave=if test "${is_on_carrier}" = "yes"; then \
+              if env exist old_carrier_name; then \
+                if test "${carrier_name}" = "${old_carrier_name}"; then \
+                  setenv envsave 0 \
+...
+bootcmd_ovl=fdt addr ${fdt_addr}; fdt resize 0x${filesize}; \
+            for ov in ${overlays}; do; \
+              echo overlaying ${ov}... \
+              ${ovlload} ${ovltype} ${ovldev}:${ovlpart} ${fdtovaddr} ${ovlpath}/${ov}.dtbo && \
+              fdt apply ${fdtovaddr} \
+            done
+bootcmd_dtb=fatload ${devtype} ${devnum}:1 ${fdt_addr} ${fdt_file}
+bootcmd_args=setenv bootargs console=${console} root=/dev/mmcblk${devnum}p2 rootwait rw
+```
+
+And the same variables as the loader stored them, every value read with
+`fw_printenv` into the pre-carve capture:
+
+```
+set_envsave                set_envsave=if test "${is_on_carrier}" = "yes"; then
+bootcmd_ovl_auto_detect    bootcmd_ovl_auto_detect=if env exist carrier_custom; then true;
+bootcmd_ovl                bootcmd_ovl=fdt addr ${fdt_addr}; fdt resize 0x${filesize};
+bootcmd_dtb                bootcmd_dtb=fatload ${devtype} ${devnum}:1 ${fdt_addr} ${fdt_file}
+bootcmd_args               bootcmd_args=setenv bootargs console=${console} root=/dev/mmcblk${devnum}p2 rootwait rw
+bootcmd_load_k             bootcmd_load_k=fatload ${devtype} ${devnum}:1 ${loadaddr} ${image}
+bootcmd_saveenv            bootcmd_saveenv=if test "${envsave}" = "1"; then saveenv; fi
+bootcmd_run                bootcmd_run=booti ${loadaddr} - ${fdt_addr}
+bootcmd                    bootcmd=run bootcmd_ovl_auto_detect; run bootcmd_dtb; run bootcmd_ovl; ...
+```
+
+**Every single-line value is stored complete and byte-identical. Every
+multi-line value is stored as its first physical line alone**, the backslash
+consumed and the trailing space left where it was. `env import -t` ends a
+variable at the newline; the following lines carry no `=` and are skipped
+without a message. The import did not abort, because `bootcmd` is the last
+line of the stock file and it arrived intact.
+
+Three consequences, and the first is the one that mattered:
+
+- **The version of `tools/uEnv.x8bank.txt` that was about to be installed
+  would have hung the board unrecoverably.** `bootcmd_bankguard` cut to its
+  first line sets `rootpart` and leaves `rootdev` unset, so `bootcmd_args`
+  builds `root=/dev/mmcblkp2`: the kernel loads, finds no such device and
+  waits on `rootwait` forever. The same cut removes `bootcmd_bankcount`'s
+  counting and its fallback — the two things that exist to recover exactly
+  that case. There is no console on this unit and the universal serial bus
+  path has never enumerated it.
+
+- **The vendor's carrier detection never runs on this board.**
+  `bootcmd_ovl_auto_detect` reduces to `if env exist carrier_custom; then
+  true;`, a complete command that does nothing, and `set_envsave` reduces to
+  an `if` with no body that nothing calls. The stored `overlays`,
+  `carrier_name=breakout`, `is_on_carrier=yes` and `envsave=1` therefore come
+  from the loader's built-in environment and its own carrier read, not from
+  this file. `som_ovl` is stored as a single space, which is further evidence
+  that `setenv overlays $som_ovl $breakout_ovl` never executed: the stored
+  list begins with `ov_som_lbee5kl1dx ov_som_x8h7 …`, which an empty
+  `som_ovl` could not have produced.
+
+- **The overlay loop never applies an overlay.** `bootcmd_ovl` reduces to
+  `fdt addr ${fdt_addr}; fdt resize 0x${filesize};` and the `for` loop is
+  gone. Whether this board ought to be applying overlays is a real open
+  question recorded here and not acted on: the base `portenta-x8.dtb` is a
+  whole-board device tree and the board runs, so the overlays may be optional
+  extras rather than required. Restoring the loop would enable, for the first
+  time, a device-tree modification that has never run on this unit — it is not
+  something to do in the same change that moves the root filesystem.
+
+**What this is an instance of.** The premise was written down in the
+function's own docstring — "the stock file relies on that, so a continuation
+must never be mistaken for a line of its own" — and `uenv_installable` was
+built to preserve the construct faithfully. Reading the vendor's file told me
+what the vendor intended; only the stored result told me what the loader did.
+A configuration format is not documented by the file written in it.
+
+The rewrite keeps one physical line per variable and expresses nesting with
+`run` rather than a nested `if`, because a single-level `if test …; then …; fi`
+on one line is a form the stock file proves here (`bootcmd_saveenv`,
+`usb_boot`) and a nested one is not. `else` is not used at all: every stock
+value containing one is among the truncated values, so no `else` on this board
+has ever executed. Two branches are written as two single-branch tests.
+
+Four checks in `tools/x8bank.py selftest` now refuse the construct instead of
+preserving it — a value continued across lines, a line that is not an
+assignment, an `else`, and a conditional nested by depth rather than by text
+pattern. Proved by planting a continuation in the real file:
+
+```
+--- uenv ---
+REFUSED: line 129 ends in a backslash; the loader would keep this line and discard the rest of the value
+REFUSED: line 130 ends in a backslash; the loader would keep this line and discard the rest of the value
+REFUSED: line 131 is not an assignment; the loader would skip it without reporting anything
+exit 1
+--- selftest ---
+# 24 check(s), 3 failure(s); 2 exist only to show the layout guards fire
+  FAIL the boot configuration would not install: line 129 ends in a backslash; ...
+  FAIL stripping comments changed the set of variables
+  FAIL the boot configuration continues a value across lines 129, 130, and the loader would keep only the first
+# RESULT FAIL
+```
+
+The first version of the nesting check fired on `bc_count`, which places two
+conditionals one after another rather than one inside the other. It counted
+`; then` occurrences. It now tracks depth, so the proven form passes and the
+unproven form does not.
+
+Then every name the new file reads was cross-checked against the three places
+a value may come from, because a reference to an undefined name expands to the
+empty string silently and that is the same failure as the truncation:
+
+```
+the installable file, 2130 bytes, 23 variables
+...
+  console            stored env
+  devnum             stored env
+  envsave            stored env
+  fdt_addr           stored env
+  fdt_file           stored env
+  filesize           stored env
+  image              stored env
+  loadaddr           stored env
+  rootdev            state, written by x8bank
+  rootpart           state, written by x8bank
+...
+stock variables this file no longer defines:
+  bootcmd_ovl_auto_detect    not run by the new bootcmd
+  set_envsave                not run by the new bootcmd
+  ovlload / ovlpart / ovlpath / ovltype / fdtovaddr   not run by the new bootcmd
+every `run` target in the new file resolves:
+  all resolve
+RESULT pass
+```
+
+---
+
 ## 2026-11-28 — the bank artifact, and a tool scan that was a fact about its own needles
 
 ### The artifact a bank gets filled with

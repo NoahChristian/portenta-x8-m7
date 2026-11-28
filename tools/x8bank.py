@@ -465,7 +465,10 @@ UENV_SOURCE = os.path.join(HERE, "uEnv.x8bank.txt")
 
 
 def uenv_installable(text):
-    """Strip what the loader may not tolerate, and keep every assignment.
+    """Strip comments, and refuse anything the loader would silently cut.
+
+    Returns (installable text, list of problems). A non-empty list means
+    nothing may be installed.
 
     THE INSTALLED FILE CARRIES NO COMMENTS AND NO BLANK LINES, and that is a
     deliberate removal of a dependency rather than tidiness. /boot.scr runs
@@ -476,38 +479,51 @@ def uenv_installable(text):
     every boot, and the board that results cannot be recovered without the
     universal serial bus path that has never enumerated this unit.
 
-    So the commented file is the reviewed source and this produces what is
-    installed. Continuation lines are preserved: a value ending in a
-    backslash continues on the next line, and the stock file relies on that,
-    so a continuation must never be mistaken for a line of its own.
+    A LINE ENDING IN A BACKSLASH IS REFUSED, and this function used to
+    preserve one. Measured 2026-11-28 by reading the stock uEnv.txt out of the
+    pre-carve backup and comparing it with the stored environment: every
+    single-line stock value is stored complete, and every multi-line one is
+    stored as its first physical line alone. `env import -t` ends a variable
+    at the newline. So a continuation does not extend a value, it discards the
+    rest of it - and the discarded part still parses, still imports and still
+    boots, which is why this has to be refused by a check rather than noticed
+    by a reader. The specific loss this refusal exists to prevent is a
+    bootcmd_bankguard cut to its first line, which sets the bank and leaves
+    the device unset, giving `root=/dev/mmcblkp2` and a kernel that waits on
+    rootwait forever.
+
+    A LINE THAT IS NOT AN ASSIGNMENT IS REFUSED for the same reason: the
+    loader skips it, so a stray line of prose is deleted rather than reported.
     """
     out = []
-    continuing = False
-    for raw in text.splitlines():
-        if continuing:
-            out.append(raw)
-            continuing = raw.rstrip().endswith("\\")
-            continue
+    problems = []
+    for num, raw in enumerate(text.splitlines(), 1):
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
+        if raw.rstrip().endswith("\\"):
+            problems.append(
+                "line %d ends in a backslash; the loader would keep this "
+                "line and discard the rest of the value" % num)
+            continue
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", raw):
+            problems.append(
+                "line %d is not an assignment; the loader would skip it "
+                "without reporting anything" % num)
+            continue
         out.append(raw)
-        continuing = raw.rstrip().endswith("\\")
-    return "\n".join(out) + "\n"
+    return ("\n".join(out) + "\n" if out else ""), problems
 
 
 def uenv_assignments(text):
-    """Every `name=` at the start of a line that is not a continuation."""
+    """Every `name=` at the start of a line, comments excepted."""
     names = []
-    continuing = False
     for raw in text.splitlines():
-        if not continuing:
-            stripped = raw.strip()
-            if stripped and not stripped.startswith("#"):
-                m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=", raw)
-                if m:
-                    names.append(m.group(1))
-        continuing = raw.rstrip().endswith("\\")
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("#"):
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=", raw)
+            if m:
+                names.append(m.group(1))
     return names
 
 
@@ -517,7 +533,11 @@ def cmd_uenv(args):
         return 1
     with open(UENV_SOURCE, "r", encoding="utf-8") as fh:
         text = fh.read()
-    installable = uenv_installable(text)
+    installable, problems = uenv_installable(text)
+    if problems:
+        for p in problems:
+            print("REFUSED: %s" % p, file=sys.stderr)
+        return 1
 
     # PINNING THE ETHERNET ADDRESS, AND WHY IT IS AN ARGUMENT RATHER THAN A
     # LINE IN THE SOURCE. Measured 2026-11-28: this board's Ethernet address
@@ -1279,7 +1299,10 @@ def cmd_selftest(args):
     else:
         with open(UENV_SOURCE, "r", encoding="utf-8") as fh:
             src = fh.read()
-        gen = uenv_installable(src)
+        gen, gen_problems = uenv_installable(src)
+        if gen_problems:
+            fails.append("the boot configuration would not install: %s"
+                         % "; ".join(gen_problems))
         if uenv_assignments(src) != uenv_assignments(gen):
             fails.append("stripping comments changed the set of variables")
         for num, line in enumerate(gen.splitlines(), 1):
@@ -1291,25 +1314,72 @@ def cmd_selftest(args):
                 fails.append("the installable file still has a blank line at "
                              "line %d" % num)
                 break
-        # A continuation must survive, or a multi-line command becomes a
-        # truncated one that still imports.
+        # EVERY VALUE IS ONE PHYSICAL LINE, in the source as well as in the
+        # installable file. The loader ends a variable at the newline, so a
+        # continuation here is not a long value, it is a value whose tail was
+        # thrown away without a message.
         checks += 1
-        if "\\" not in gen:
-            fails.append("no continuation survived stripping, and the stock "
-                         "boot configuration relies on them")
+        carried = [num for num, line in enumerate(src.splitlines(), 1)
+                   if not line.lstrip().startswith("#")
+                   and line.rstrip().endswith("\\")]
+        if carried:
+            fails.append("the boot configuration continues a value across "
+                         "lines %s, and the loader would keep only the first"
+                         % ", ".join(str(n) for n in carried))
         # And the stripper must be shown to actually remove something, or a
         # no-op would pass every check above.
         checks += 1
         if len(gen) >= len(src):
             fails.append("stripping removed nothing, so it was not exercised")
-        probe = "x=1\n# a comment\n\ny=2\n"
-        if uenv_installable(probe) != "x=1\ny=2\n":
+        probe, probe_bad = uenv_installable("x=1\n# a comment\n\ny=2\n")
+        if probe != "x=1\ny=2\n" or probe_bad:
             fails.append("the stripper did not remove a planted comment and "
-                         "blank line: %r" % uenv_installable(probe))
-        probe2 = "a=one \\\n# not a comment, a continuation line\nb=two\n"
-        if "# not a comment" not in uenv_installable(probe2):
-            fails.append("a continuation line beginning with # was dropped "
-                         "as a comment")
+                         "blank line: %r %r" % (probe, probe_bad))
+
+        # The two refusals, each shown to fire. A continuation that was
+        # tolerated is the defect this check was written after.
+        checks += 1
+        _, cont_bad = uenv_installable("a=one \\\n   and the rest\nb=two\n")
+        if not any("backslash" in p for p in cont_bad):
+            fails.append("a continued value was accepted: %r" % cont_bad)
+        checks += 1
+        _, prose_bad = uenv_installable("a=one\nthis line is prose\n")
+        if not any("not an assignment" in p for p in prose_bad):
+            fails.append("a line that is not an assignment was accepted: %r"
+                         % prose_bad)
+
+        # NO CONSTRUCT MAY BE USED THAT THIS BOARD HAS NEVER EXECUTED. Every
+        # stock value containing `else` or a `for` loop is one of the values
+        # the loader truncates, so none of them has ever run here, and a
+        # nested `if` on one line is likewise unproven. Expressing the nesting
+        # with `run` costs a variable and uses only the single-level form the
+        # stock bootcmd_saveenv and usb_boot prove.
+        checks += 1
+        for num, line in enumerate(gen.splitlines(), 1):
+            body = line.split("=", 1)[1] if "=" in line else ""
+            if re.search(r"(^|[; ])else([; ]|$)", body):
+                fails.append("line %d uses else, which no stock value on "
+                             "this board has ever executed" % num)
+                break
+            # Depth, not a text pattern: two conditionals one after another
+            # are the proven form, two inside one another are not, and both
+            # spell "if" twice on the same line.
+            depth = 0
+            deepest = 0
+            for word in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", body):
+                if word == "if":
+                    depth += 1
+                    deepest = max(deepest, depth)
+                elif word == "fi":
+                    depth -= 1
+            if deepest > 1:
+                fails.append("line %d nests a conditional %d deep, which no "
+                             "stock value on this board proves"
+                             % (num, deepest))
+                break
+            if depth != 0:
+                fails.append("line %d has %d unbalanced if/fi" % (num, depth))
+                break
 
         # NO HARDWARE ADDRESS MAY BE IN THE TRACKED SOURCE. It is pinned by
         # an argument at install time; a committed one is the class of value
