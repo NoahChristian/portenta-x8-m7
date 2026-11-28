@@ -81,6 +81,138 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-28 — bank 3 filled from bank 2, and three defects that made `activate` unable to succeed
+
+Image 1007.
+
+### Why bank 3 holds a copy rather than the factory image
+
+The bank artifact extracted earlier came from the vendor factory image, which
+is an ostree deployment: no `/usr`, `/bin` or `/sbin` at its top level and no
+`/boot/Image`. A bank filled from it would be selected, fail to load a kernel,
+and fall back. The running root is the only filesystem on this bench that this
+loader configuration is known to boot, so `clone-bank` copies it.
+
+### The copy is from a live source, so it is not verified as a byte-for-byte one
+
+`write` hashes the whole bank against the image it was given, which is sound
+for a file that cannot change underneath it. The source here is the mounted,
+running root: blocks read early can be superseded while later ones are still
+being read, so a digest of the two devices would differ for a copy that is
+perfectly good. Reporting that as a mismatch would be a measurement of the
+method rather than of the result.
+
+Three different checks instead, each answering a different way to fail:
+
+```
+checking the copy
+  root: recovering journal
+  root: 10035/499712 files (0.2% non-contiguous), 182950/1048576 blocks
+  e2fsck exit 0
+  a second pass, read-only:
+  root: 10035/499712 files (0.2% non-contiguous), 182950/1048576 blocks
+
+the loader's kernel path inside p3: /boot/Image-6.1.24-lmp-xeno4
+its base device tree:                /boot/devicetree/arduino_portenta-x8.dtb
+
+  files in the copy:    8429
+  files in the source:  8429
+  /etc/os-release                              matches
+  /boot/Image-6.1.24-lmp-xeno4                 matches
+  /usr/lib/systemd/systemd                     matches
+  /dev/mmcblk2p3      3954   573      3200  16% /run/x8bank-clone
+```
+
+`recovering journal` is the expected cost of copying a mounted filesystem, and
+is why the check runs at all. The kernel path check is the same one `activate`
+applies, so a bank that passes here is one `activate` will accept.
+
+**The copy carries the source's filesystem identifier and nothing on this
+board can change it** — `tune2fs` is absent. Two filesystems now share one,
+which this loader configuration tolerates only because it selects a root by
+device path and never by identifier. Anything added later that resolves a root
+by identifier would find two and pick one.
+
+### `activate` had never worked, and the reason was hidden by its own error
+
+The first `activate --dry-run` after the carve refused, and refused about the
+bank that was certainly fine:
+
+```
+REFUSED: the RUNNING bank p2 has no resolvable kernel (no kernel found at
+/boot/Image in p2), so there would be nothing to fall back to.
+```
+
+`/boot/Image` is plainly there. The lookup mounts a bank read-only to inspect
+it, and the running bank cannot be mounted a second time:
+
+```
+-- /boot/Image on the running root, which IS p2 --
+lrwxrwxrwx 1 root root 22 Mar  9  2018 /boot/Image -> Image-6.1.24-lmp-xeno4
+/boot/Image-6.1.24-lmp-xeno4
+
+-- link 1: can p2 be mounted a second time, read-only? --
+mount: /run/diag2: /dev/mmcblk2p2 already mounted on /.
+mount exit 32
+  readlink: readlink exit 1
+
+-- the same on p3, which is NOT mounted --
+mount exit 0
+/run/diag3/boot/Image-6.1.24-lmp-xeno4
+readlink exit 0
+```
+
+**Three defects, and the second is what kept the first invisible:**
+
+- **The running bank was inspected by mounting it.** `activate` looks the
+  running bank up to record a fallback, so it could never succeed on any
+  board. A verb that had been written, reviewed and never run.
+- **The lookup's shell chained everything with `&&` and ended in `rmdir`**, so
+  the exit status handed back was always `rmdir`'s - zero - and a mount that
+  failed arrived at the caller as "no kernel found in this bank". A wrong
+  diagnosis for a different cause, pointing at the filesystem's contents when
+  the filesystem had never been read.
+- **The root was read as a partition number with its device discarded.**
+  `root=/dev/mmcblk1p2` and `root=/dev/mmcblk2p2` both returned 2, so a board
+  running from the card looked like a board running from bank 2 - and the
+  tools that decide which bank to overwrite from that answer would have
+  written the eMMC's bank 3 as the idle half of a pair the board was not
+  booted from.
+
+Fixed: the running bank is read through `/`, every failure reports itself by
+its own exit status, and the root is parsed as a device and a partition. The
+parsing moved into a pure function so it is testable without a board, with
+nine cases - four of them roots that must be refused rather than guessed - and
+the gate was proved against the original behavior:
+
+```
+planted: the partition-only parse; exit 1
+  FAIL parse_root('root=/dev/mmcblk1p2 rootwait rw') gave (None, 2), not (1, 2)
+  FAIL a root on the card and a root on the eMMC parse the same, which is the defect this checks for
+```
+
+`activate` now resolves both halves:
+
+```
+trial bank    p3   kernel /boot/Image-6.1.24-lmp-xeno4
+fallback bank p2   kernel /boot/Image-6.1.24-lmp-xeno4
+```
+
+It also writes `rootdev` and `rootdev_good` explicitly now, rather than
+leaving the device to the guard's default, and refuses outright when the
+running root is not on the eMMC.
+
+### The commit gate refused a filesystem identifier, for the wrong stated reason
+
+One of the new test cases used this board's real filesystem identifier as an
+example of a root the parser must refuse. The pre-commit gate blocked it,
+naming its last twelve hex digits as a bare hardware address. It is not one -
+but the gate was right for a better reason than the one it gave: a filesystem
+identifier names this unit as surely as an address does. The case needed only
+a root that is not an mmcblk device, and now uses a placeholder.
+
+---
+
 ## 2026-11-28 — the carve is done: the board booted from the card, the eMMC was repartitioned, and it booted back
 
 Image 1007. The layout is installed on this unit.
