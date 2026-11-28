@@ -3,6 +3,7 @@
 
     python tools/x8state.py list                        what is managed, and why
     python tools/x8state.py capture --host H --out DIR  pull it into a bundle
+    python tools/x8state.py verify DIR                  the copy is intact; no board
     python tools/x8state.py plan DIR                    what restore would do; no board
     python tools/x8state.py restore --host H DIR        write it back
     python tools/x8state.py selftest                    bundle logic, no board
@@ -332,6 +333,104 @@ def load_bundle(d):
         return None, "could not read the bundle: %s" % exc
 
 
+def cmd_verify(args):
+    """Check a stored bundle against its own manifest. Nothing is contacted.
+
+    THIS CHECKS THE COPY, NOT THE BOARD. A pass means the bundle still holds
+    the bytes it recorded holding; it says nothing about whether the board has
+    been reconfigured since. Re-capture for that.
+
+    A bundle is written once and read during a recovery, which is the worst
+    moment to discover a truncated file or a manifest that no longer matches.
+    """
+    b, err = load_bundle(args.dir)
+    if err:
+        print("REFUSED: %s" % err, file=sys.stderr)
+        return 1
+    patterns = [it["secret"] for it in ITEMS if it.get("secret")]
+    problems = []
+    claimed = set()
+    checked = 0
+
+    print("bundle captured %s" % b.get("captured_at"))
+    print("  from: %s" % (b.get("board") or {}).get("hostname", "unrecorded"))
+    print("")
+    for rec in b.get("items", []):
+        key = rec.get("key", "?")
+        if not rec.get("present"):
+            print("  SKIP   %-9s recorded absent on the board" % key)
+            continue
+        name = rec.get("file")
+        if not name:
+            problems.append("%s is recorded present and names no file" % key)
+            print("  FAIL   %-9s present in the manifest, no file named" % key)
+            continue
+        claimed.add(name.replace("\\", "/"))
+        path = os.path.join(args.dir, name)
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read()
+        except OSError as exc:
+            problems.append("%s: %s" % (key, exc))
+            print("  FAIL   %-9s unreadable: %s" % (key, exc))
+            continue
+        digest = sha256_bytes(data)
+        if rec.get("bytes") is not None and len(data) != rec["bytes"]:
+            problems.append("%s is %d bytes, the manifest records %d"
+                            % (key, len(data), rec["bytes"]))
+            print("  FAIL   %-9s %d bytes, manifest says %d"
+                  % (key, len(data), rec["bytes"]))
+            continue
+        if rec.get("sha256") and digest != rec["sha256"]:
+            problems.append("%s does not match its recorded hash" % key)
+            print("  FAIL   %-9s hash mismatch" % key)
+            print("         recorded %s" % rec["sha256"])
+            print("         on disk  %s" % digest)
+            continue
+        # A key put back by hand turns the bundle into a credential, and it
+        # would then be copied wherever the bundle is copied. Every stored
+        # file is checked against every key pattern, not only its own.
+        leaked = [n for n, line in enumerate(
+            data.decode("utf-8", "replace").splitlines(), 1)
+            if any(re.search(p, line) for p in patterns)]
+        if leaked:
+            problems.append("%s carries a key line at line %d"
+                            % (key, leaked[0]))
+            print("  FAIL   %-9s A KEY IS IN THIS BUNDLE, line %d"
+                  % (key, leaked[0]))
+            continue
+        checked += 1
+        src = rec.get("restore_from_repo")
+        print("  ok     %-9s %6d bytes  %s" % (key, len(data), digest[:16]))
+        if src:
+            local = os.path.join(REPO, src)
+            if os.path.isfile(local):
+                with open(local, "rb") as fh:
+                    repo_digest = sha256_bytes(fh.read())
+                same = ("is identical to" if repo_digest == digest
+                        else "DIFFERS from")
+                print("         restore writes the repository's %s, which %s "
+                      "the captured copy" % (src, same))
+            else:
+                problems.append("%s restores from %s, which is missing"
+                                % (key, src))
+                print("         FAIL restore reads %s, which is not in the "
+                      "repository" % src)
+
+    files_dir = os.path.join(args.dir, "files")
+    if os.path.isdir(files_dir):
+        for name in sorted(os.listdir(files_dir)):
+            if ("files/%s" % name) not in claimed:
+                problems.append("files/%s is in the bundle and in no manifest "
+                                "entry" % name)
+                print("  FAIL   unclaimed file: files/%s" % name)
+
+    print("")
+    print("# %d file(s) matched, %d problem(s)" % (checked, len(problems)))
+    print("# RESULT %s" % ("pass" if not problems else "FAIL"))
+    return 1 if problems else 0
+
+
 def cmd_plan(args):
     b, err = load_bundle(args.dir)
     if err:
@@ -524,6 +623,70 @@ def cmd_selftest(args):
         if restore_commands(b):
             fails.append("an absent item still produced follow-up commands")
 
+        # verify, in both directions. A checker that only ever passes is
+        # evidence about nothing, so each of the four failures it exists to
+        # catch is planted here and the pass case is run last.
+        vdir = os.path.join(tmp, "vbundle")
+        vfiles = os.path.join(vdir, "files")
+        os.makedirs(vfiles, exist_ok=True)
+        body = b"net.ipv4.conf.all.arp_ignore = 1\n"
+
+        def write_vbundle(payload, manifest_bytes=None, extra=None):
+            with open(os.path.join(vfiles, "etc__sysctl.d__x.conf"), "wb") as f:
+                f.write(payload)
+            rec = {"key": "arp", "path": "/etc/sysctl.d/x.conf", "mode": 0o644,
+                   "present": True, "file": "files/etc__sysctl.d__x.conf",
+                   "bytes": len(body) if manifest_bytes is None
+                   else manifest_bytes,
+                   "sha256": sha256_bytes(body), "why": "x" * 40}
+            doc = {"captured_at": "x", "board": {"hostname": "h"},
+                   "items": [rec], "absences": []}
+            with open(os.path.join(vdir, "state.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(doc, f)
+            stray = os.path.join(vfiles, "unclaimed")
+            if extra:
+                with open(stray, "wb") as f:
+                    f.write(b"x")
+            elif os.path.exists(stray):
+                os.remove(stray)
+
+        # One flipped byte. This is the failure a durable copy actually has.
+        write_vbundle(b"net.ipv4.conf.all.arp_ignore = 0\n")
+        if cmd_verify(argparse.Namespace(dir=vdir)) == 0:
+            fails.append("verify passed on a file that does not match its hash")
+
+        # A short file whose manifest length was edited to agree with it. The
+        # hash is what catches this; a length check alone would pass it.
+        write_vbundle(b"net.ipv4", manifest_bytes=8)
+        if cmd_verify(argparse.Namespace(dir=vdir)) == 0:
+            fails.append("verify passed on a truncated file")
+
+        # A key written back into the bundle by hand. The bundle is then a
+        # credential, and it is copied wherever the bundle is copied.
+        planted = body + b"psk=notarealkey\n"
+        write_vbundle(planted)
+        with open(os.path.join(vdir, "state.json"), "r+",
+                  encoding="utf-8") as f:
+            doc = json.load(f)
+            doc["items"][0]["sha256"] = sha256_bytes(planted)
+            doc["items"][0]["bytes"] = len(planted)
+            f.seek(0)
+            f.truncate()
+            json.dump(doc, f)
+        if cmd_verify(argparse.Namespace(dir=vdir)) == 0:
+            fails.append("VERIFY PASSED ON A BUNDLE CARRYING A KEY")
+
+        # A file in the bundle that no manifest entry claims. Restore ignores
+        # it, so it is content nobody reads and nobody can account for.
+        write_vbundle(body, extra=True)
+        if cmd_verify(argparse.Namespace(dir=vdir)) == 0:
+            fails.append("verify passed with an unclaimed file in the bundle")
+
+        write_vbundle(body)
+        if cmd_verify(argparse.Namespace(dir=vdir)) != 0:
+            fails.append("verify failed on an intact bundle")
+
         # Every managed item must state a consequence, or a later reader
         # cannot judge whether dropping it is safe.
         for it in ITEMS + ABSENCES:
@@ -557,6 +720,8 @@ def main():
     c = sub.add_parser("capture")
     c.add_argument("--host", required=True)
     c.add_argument("--out", required=True)
+    v = sub.add_parser("verify")
+    v.add_argument("dir")
     p = sub.add_parser("plan")
     p.add_argument("dir")
     r = sub.add_parser("restore")
@@ -566,7 +731,8 @@ def main():
     args = ap.parse_args()
     if args.cmd in (None, "list"):
         return cmd_list(args)
-    return {"capture": cmd_capture, "plan": cmd_plan, "restore": cmd_restore,
+    return {"capture": cmd_capture, "verify": cmd_verify, "plan": cmd_plan,
+            "restore": cmd_restore,
             "selftest": cmd_selftest}[args.cmd](args)
 
 

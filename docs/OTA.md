@@ -545,6 +545,68 @@ against *this* board, where most items already matched. That tests the
 transport and the file writing. It does not test the case it exists for — a
 fresh image — and it cannot until there is one.
 
+### The bundle now lives where a reboot does not clear it
+
+The first bundle was captured into a session scratch directory. That directory
+is cleared by a reboot or by routine cleanup, and the reflash the bundle exists
+to survive is an event that tends to involve a reboot.
+
+It is now captured into a dated directory under `board-state\portenta-x8\`,
+outside every repository on this bench. Outside because the in-repository
+refusal above applies to any location; dated because a capture taken after the
+next configuration change belongs beside this one rather than on top of it.
+
+It was captured fresh from the board rather than copied out of the scratch
+directory, so the durable copy came off the board through the path a later one
+will use. Read back from disk afterward:
+
+```
+bundle captured 2026-11-27T19:08:41
+  from: portenta-x8
+
+  ok     arp          613 bytes  8b0f80617e0f4f4a
+  ok     mdns         544 bytes  147daa9307dc1f77
+  ok     wifi         359 bytes  d0243477b442f9af
+  ok     avahi       1481 bytes  a43f4c9e310556e8
+  ok     unit        2501 bytes  6a86cb0e8da30058
+  ok     statusd    48509 bytes  52580eb2934f4ace
+         restore writes the repository's tools/statusd.py, which is identical to the captured copy
+  ok     whoami     11678 bytes  9f6cb329eb069b50
+         restore writes the repository's shared/whoami.py, which is identical to the captured copy
+
+# 7 file(s) matched, 0 problem(s)
+# RESULT pass
+```
+
+**`verify` is new, and it is what the word durable is doing here.** A bundle is
+written once and read during a recovery, so a file that lost bytes in a copy or
+a manifest that stopped matching its files would be found at the moment the
+board is already unconfigured. The verb re-reads every file in the bundle and
+checks it against the byte count and the secure hash algorithm (SHA-256) digest
+recorded at capture. It contacts nothing, and it is a statement about the copy
+rather than about the board — the board can be reconfigured after a capture and
+the bundle will still verify.
+
+Four failures, each planted in the selftest and watched to fire by name:
+
+- a file whose contents no longer match the digest recorded for it
+- a truncated file whose manifest length was edited to agree with it, which the
+  length check accepts and the digest catches
+- a key written back into the bundle by hand. Every stored file is checked
+  against every managed item's key pattern rather than only its own, because a
+  key in the bundle travels to every place the bundle is copied to
+- a file under `files/` that no manifest entry claims. Restore never writes it,
+  so it is content in a recovery artifact that nobody will account for
+
+It also reports whether the two items restore takes from the repository still
+match what the board is running. Both are byte-identical today, so the code on
+the board has not drifted from the tree.
+
+**One copy on one disk is what this is.** `verify` answers whether that copy is
+still intact and does nothing about the disk being lost. An off-machine copy is
+a separate decision; the bundle is deliberately safe to copy, because the key
+is not in it.
+
 ### The partition still has to be carved, and it cannot be done now
 
 Pattern 1 has two halves and only one is in place. The bundle makes a reflash
