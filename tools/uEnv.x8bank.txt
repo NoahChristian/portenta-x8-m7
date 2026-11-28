@@ -22,11 +22,29 @@
 #
 #   STATE, written only by tools/x8bank.py into the stored environment:
 #     rootpart          which partition holds the root filesystem, 2 or 3
+#     rootdev           which multimedia card device it is on; the eMMC is 2
 #     bank_known_good   the partition to fall back to
+#     rootdev_good      the device to fall back to
 #     bank_pending      set while a bank is on trial, cleared on confirm
 #     bootcount         boots attempted since the last confirmation
 #     k_path/dtb_path   kernel and device tree inside the selected bank
 #     k_path_good/dtb_path_good   the same, for the fallback bank
+#
+# ROOTDEV EXISTS FOR THE ONE-TIME CARVE, not for the update cycle. The root
+# filesystem cannot be shrunk while it is mounted, so the layout is installed
+# with the root running from somewhere else - a card in the carrier's slot -
+# and this variable is what points the loader at it. A bank update never
+# changes it. The card is not part of this board: see docs/OTA.md, where the
+# dependency is confined to that one retrofit.
+#
+# THE TWO DEVICE NUMBERINGS ARE ASSUMED TO AGREE, and that assumption is
+# load-bearing here. The loader counts multimedia card devices its own way
+# and Linux counts them again; `root=` below is built from rootdev as though
+# `mmc 2` and `mmcblk2` are the same device. They are for the eMMC, which the
+# stored environment proves: mmcdev is 2 and the root is mmcblk2p2. For any
+# other device it is a guess, and a wrong guess fails at the kernel load,
+# where bootcmd_bankcount reverts rather than leaving a board that will not
+# start.
 #
 #   POLICY, set here:
 #     bootlimit         how many unconfirmed boots are allowed
@@ -63,11 +81,14 @@ bootlimit=3
 # do not match its kernel: the board comes up, and the peripherals those
 # modules drive are simply absent, with nothing reporting a failure.
 bootcmd_bankguard=if test "${rootpart}" = ""; then setenv rootpart 2; fi; \
+                  if test "${rootdev}" = ""; then setenv rootdev ${devnum}; fi; \
                   if test "${bank_known_good}" = ""; then setenv bank_known_good 2; fi; \
+                  if test "${rootdev_good}" = ""; then setenv rootdev_good ${devnum}; fi; \
                   if test "${k_path}" = ""; then \
                     if test "${rootpart}" != "2"; then \
                       echo x8bank: bank ${rootpart} has no kernel path, using 2 \
                       setenv rootpart 2 \
+                      setenv rootdev ${devnum} \
                     fi \
                   fi
 
@@ -79,11 +100,12 @@ bootcmd_bankcount=if env exist bootcount; then true; else setenv bootcount 0; fi
                   if test ${bootcount} -gt ${bootlimit}; then \
                     echo x8bank: bank ${rootpart} did not confirm in ${bootcount} boots \
                     setenv rootpart ${bank_known_good} \
+                    setenv rootdev ${rootdev_good} \
                     setenv k_path ${k_path_good} \
                     setenv dtb_path ${dtb_path_good} \
                     setenv bank_pending \
                     setenv bootcount 1 \
-                    echo x8bank: fell back to bank ${rootpart} \
+                    echo x8bank: fell back to device ${rootdev} bank ${rootpart} \
                   fi; \
                   saveenv
 
@@ -131,20 +153,20 @@ bootcmd_saveenv=if test "${envsave}" = "1"; then saveenv; fi
 bootcmd_dtb=if test "${dtb_path}" = ""; then \
               fatload ${devtype} ${devnum}:1 ${fdt_addr} ${fdt_file}; \
             else \
-              ext4load ${devtype} ${devnum}:${rootpart} ${fdt_addr} ${dtb_path}; \
+              ext4load ${devtype} ${rootdev}:${rootpart} ${fdt_addr} ${dtb_path}; \
             fi
 bootcmd_load_k=if test "${k_path}" = ""; then \
                  fatload ${devtype} ${devnum}:1 ${loadaddr} ${image}; \
                else \
-                 ext4load ${devtype} ${devnum}:${rootpart} ${loadaddr} ${k_path}; \
+                 ext4load ${devtype} ${rootdev}:${rootpart} ${loadaddr} ${k_path}; \
                fi
 bootcmd_ovl=fdt addr ${fdt_addr}; fdt resize 0x${filesize}; \
             for ov in ${overlays}; do; \
               echo overlaying ${ov}... \
-              ${ovlload} ${ovltype} ${devnum}:${rootpart} ${fdtovaddr} ${ovlpath}/${ov}.dtbo && \
+              ${ovlload} ${ovltype} ${rootdev}:${rootpart} ${fdtovaddr} ${ovlpath}/${ov}.dtbo && \
               fdt apply ${fdtovaddr} \
             done
-bootcmd_args=setenv bootargs console=${console} root=/dev/mmcblk${devnum}p${rootpart} rootwait rw
+bootcmd_args=setenv bootargs console=${console} root=/dev/mmcblk${rootdev}p${rootpart} rootwait rw
 bootcmd_run=booti ${loadaddr} - ${fdt_addr}
 
 # The two additions run FIRST, so a fallback decided there applies to every

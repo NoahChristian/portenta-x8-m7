@@ -518,8 +518,37 @@ def cmd_uenv(args):
     with open(UENV_SOURCE, "r", encoding="utf-8") as fh:
         text = fh.read()
     installable = uenv_installable(text)
+
+    # PINNING THE ETHERNET ADDRESS, AND WHY IT IS AN ARGUMENT RATHER THAN A
+    # LINE IN THE SOURCE. Measured 2026-11-28: this board's Ethernet address
+    # is a value the loader generated once - its locally-administered bit is
+    # set - and stored in the environment. The chip's address fuses read all
+    # zero. So the address exists in exactly one place, on the eMMC's boot
+    # partition, and losing that partition gives the board a new address, a
+    # new lease, and breaks any reservation keyed to the old one.
+    #
+    # Assigning it here makes it survive an environment that is erased or
+    # fails its checksum, because this file is imported at every boot.
+    #
+    # It is passed in rather than committed because a hardware address in a
+    # tracked file is exactly what this repository is swept for, and the
+    # selftest fails if one ever appears in the source.
+    if args.ethaddr:
+        if not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}",
+                            args.ethaddr):
+            print("REFUSED: %r is not a hardware address" % args.ethaddr,
+                  file=sys.stderr)
+            return 1
+        installable += ("ethaddr=%s\n" % args.ethaddr.lower())
+
     src_names = uenv_assignments(text)
     out_names = uenv_assignments(installable)
+    if args.ethaddr:
+        if out_names[-1] != "ethaddr":
+            print("REFUSED: the pinned address did not become the last "
+                  "assignment", file=sys.stderr)
+            return 1
+        out_names = out_names[:-1]
     if src_names != out_names:
         print("REFUSED: stripping changed which variables are defined.",
               file=sys.stderr)
@@ -1282,6 +1311,27 @@ def cmd_selftest(args):
             fails.append("a continuation line beginning with # was dropped "
                          "as a comment")
 
+        # NO HARDWARE ADDRESS MAY BE IN THE TRACKED SOURCE. It is pinned by
+        # an argument at install time; a committed one is the class of value
+        # this repository is swept for before anything is published.
+        checks += 1
+        mac = re.search(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b", src)
+        if mac:
+            fails.append("the boot configuration carries a hardware address, "
+                         "%s" % mac.group(0))
+
+        # The root device has to be parameterized, or the carve cannot point
+        # the loader at anything but the eMMC.
+        checks += 1
+        for needed in ("${rootdev}", "rootdev_good"):
+            if needed not in src:
+                fails.append("the boot configuration never mentions %s, so "
+                             "the root cannot be moved off the eMMC" % needed)
+        if "mmcblk${devnum}p${rootpart}" in src:
+            fails.append("the kernel's root argument is still built from "
+                         "devnum, so it would name the eMMC while the kernel "
+                         "was loaded from somewhere else")
+
     # The partition table bytes. This is the one output that cannot be taken
     # back: a wrong entry written over a live table loses the filesystem it
     # describes, so the bytes are built, parsed back, and compared against
@@ -1381,6 +1431,9 @@ def main():
     sub.add_parser("carve")
     u = sub.add_parser("uenv")
     u.add_argument("--out", help="write the installable file here")
+    u.add_argument("--ethaddr",
+                   help="pin this hardware address, so an erased environment "
+                        "does not give the board a new one")
     m = sub.add_parser("mbr")
     m.add_argument("--sector0", required=True,
                    help="the device's current first 512 bytes")
