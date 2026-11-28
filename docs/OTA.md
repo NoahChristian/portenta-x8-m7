@@ -753,6 +753,43 @@ to print `cp tools/uEnv.x8bank.txt /mnt/uEnv.txt`, which would have installed
 the commented source. It now generates the file and keeps the stock one
 beside it as `uEnv.txt.stock`.
 
+### The carve is a retrofit, and a second board should never need one
+
+Settled 2026-11-27. **No procedure here may depend on an SD card.** The
+module carries its eMMC soldered on; the card slot belongs to the carrier, so
+a different carrier, a second board, or this board in a cabinet may have no
+card at all. A procedure written around one cannot be followed at the moment
+it is wanted.
+
+So the dependency is confined, and it is worth naming exactly where it is:
+
+- **The two-bank design does not use a card.** Once the layout exists, every
+  bank write, trial boot, confirmation and revert happens from the running
+  system. The card appears nowhere in that cycle.
+- **A future board gets the layout from its own image.** The four partitions
+  belong in the wic specification at build time, so a freshly flashed board
+  comes up already banked and no carve ever runs. That is the right home for
+  the numbers in `x8bank.py layout`, and moving them there is the work that
+  removes this dependency for good.
+- **The carve exists to retrofit THIS unit**, which already carries
+  configuration, a wireless profile and a coprocessor image worth keeping,
+  and which cannot be reflashed here anyway because the universal serial bus
+  has never enumerated it.
+
+Two SD-free retrofit routes exist and are recorded rather than built, so that
+the card being present today does not quietly become the only known way:
+
+- an initramfs that resizes the filesystem before the root is mounted. The
+  image ships no initrd and the boot command passes `-` in its place, but one
+  can be assembled on a host from the board's own busybox and e2fsprogs
+  binaries.
+- pivoting into a tmpfs copy of a minimal system, unmounting the root, and
+  resizing from there. It needs no bootloader change at all, and it ends the
+  session that starts it, so it has to run detached and report afterwards.
+
+Neither is needed while a card is in the slot. Both are the answer if one
+is not.
+
 **What is not done: the layout is not installed.** A mounted ext4 filesystem
 cannot be shrunk, and the one that has to shrink is the one any command would
 be running from. The route that avoids the unproven reflash path is to boot
