@@ -84,6 +84,7 @@ customization point; the checker is not.
 | `AXI` | advanced extensible interface |
 | `CAN` | controller area network |
 | `CS` | chip select |
+| `ADB` | Android Debug Bridge — the vendor's documented route to the board over universal serial bus; the daemon is absent from the image this board currently runs |
 | `DHCP` | dynamic host configuration protocol — how both of this board's interfaces are given an address, and why neither address is a stable handle |
 | `DMA` | direct memory access |
 | `DNS` | domain name system. Multicast DNS is the variant with no server, where a host answers for its own name on the local link; it is what makes `portenta-x8.local` resolve |

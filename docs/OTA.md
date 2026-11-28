@@ -194,6 +194,81 @@ What the coprocessor path still needs, and none of it is hard:
 
 ---
 
+## What the vendor's own tooling does
+
+Read from Arduino's documentation source, 2026-11-28, rather than from the
+rendered pages — the published page is assembled in the browser and a fetch of
+it returns an empty document.
+
+### For this board there are three documented paths, and they are not peers
+
+| path | what it is | what it costs |
+|---|---|---|
+| the board's own web wizard | a page served from the board, reached by forwarding a port over the Android Debug Bridge (ADB); one button checks and one applies | **"not a complete over-the-air update. It only updates the default image and containers, overwriting any custom container applications."** Their warning, not ours |
+| the board manager | the real update path: a Foundries.io Factory, with deployments rolled out through its "Waves" mechanism | **an Arduino Cloud for Business account with the Portenta X8 Manager** |
+| NXP's Universal Update Utility (`uuu`) | whole-image reflash over universal serial bus with the board in its boot programming mode | everything on the board |
+
+The reflash artifacts are `lmp-factory-image-portenta-x8.wic.gz` and
+`mfgtool-files-portenta-x8.tar.gz`, published as one archive, applied with
+`uuu full_image.uuu`. Entering programming mode is a hardware act: on one
+carrier, hold `BOOT` within two to three seconds of power-on, press reset, and
+release both; there is also a documented sequence that rewrites the bootloader
+sector so the internal bootloader defaults to that mode.
+
+### Two findings that bear directly on the choice below
+
+**Option B is the vendor's supported path, not a novel idea — and it is
+Foundries.io.** The board manager path *is* ostree deployment with an update
+client, operated from a Factory. So the objection raised under Option B about
+needing a deployment source and a key is not speculative: it is documented as
+a commercial account dependency. Self-hosting an alternative source is
+possible and is a separate decision.
+
+**This board has been taken off that path, by us.** The image reports
+`IMAGE_VERSION=local-image` and names itself "(no ostree)", and `fioctl` and
+`aktualizr-lite` are both absent. A locally built image is not a Factory
+deployment, so the vendor update mechanism has nothing to talk to. That was
+the right trade for kernel work and it is worth recording as a trade rather
+than discovering it when an update is wanted.
+
+**And the vendor's own wizard would overwrite Option A's artifacts.** It
+updates "the default image and containers", so containers of ours are not
+protected from the vendor path either. Whichever option is taken, the vendor
+wizard is not a thing to run casually on a configured board.
+
+### Patterns from Arduino's newer boards worth taking
+
+Their current flasher — for other boards, not this one, which uses a different
+silicon vendor's download mode — carries four patterns this project should
+copy regardless of which option below is chosen.
+
+- **A dedicated user-data partition that survives a reflash.** On one of those
+  boards a `userdata` partition is mounted at a fixed path and preserved by
+  default, with an explicit flag to keep it; on another there is no such
+  partition and the documentation says plainly that flashing erases
+  everything. **This is the direct answer to Option B's worst objection**, and
+  this board has no such partition: a single 14.5 GB root, measured above.
+  Carving one and keeping board state in it is cheap and makes a reflash
+  survivable.
+- **Downloading and applying are separate verbs.** An image can be fetched in
+  advance and a local file flashed later. That makes the network failure and
+  the flash failure two different events with two different recoveries.
+- **Versions are enumerable and pinnable.** A command lists what is available
+  and a flag selects a specific version instead of the newest. Updating to
+  "latest" with no way to name a version is how a fleet becomes
+  unreproducible.
+- **The recovery tool is separate from the integrated path and does not need
+  the board to be reachable.** The happy path lives in the application; a
+  standalone command-line tool exists for a board that no longer answers.
+
+One more, stated as a caution rather than a pattern: their flasher documents
+that **flashing cannot be stopped once it starts**, and the remedy for a
+failure is to retry, possibly several times. There is no atomicity being
+offered. Any design of ours should say so with the same directness rather than
+implying a safety it does not have.
+
+---
+
 ## The Linux path: a decision before any code
 
 Two routes. They are **not exclusive**, and the recommendation below is that
@@ -269,7 +344,14 @@ reflash the board once to get there.
   `/usr/local`: the coprocessor reflash hold, the wireless profile, the
   address-resolution settings, the multicast resolution fix, and the status
   service. Each becomes an image recipe or is re-applied by hand after every
-  deployment.
+  deployment. **Mitigated by a user-data partition**, which is what the
+  vendor's newer boards do and what this board does not have — see the
+  patterns section above. Carving one is worth doing before a rebuild rather
+  than after.
+- **The deployment source is a commercial dependency as documented.** The
+  vendor's supported route is a Foundries.io Factory reached with an Arduino
+  Cloud for Business account. Self-hosting an ostree remote avoids the account
+  and adds a server of ours to own.
 - **A reflash is a chance to make the board unbootable**, recoverable only
   over universal serial bus in device firmware upgrade mode. The partition
   layout and `root=` handling both change.
@@ -293,6 +375,8 @@ reflash the board once to get there.
 | rollback of what it covers | by image digest | whole deployment |
 | atomicity of the filesystem underneath | none | yes |
 | needs a platform rebuild | no | yes |
+| is the vendor's supported path | no — the vendor wizard overwrites custom containers | yes, via a Foundries.io Factory |
+| needs a commercial account as documented | no | yes, unless an ostree remote is self-hosted |
 | needs a reflash, with a chance of an unbootable board | no | yes |
 | risk to the state the board carries today | none | **loses it unless reproduced** |
 | already supported by this image | yes, measured | no, absent |
@@ -314,11 +398,33 @@ in that order means the application update path is working and exercised
 before the platform rebuild begins, so a failed rebuild does not also take the
 application's delivery path with it.
 
-**One thing to settle before Option B starts:** every item of board state
-listed under its objections needs to become part of the image, or an
-after-deployment step that runs by itself. The list is short today and will be
-longer later, and it is the part of a platform rebuild that is discovered
-rather than planned.
+**Two things to settle before Option B starts.**
+
+First, a **user-data partition**, carved before the rebuild rather than after.
+Every item of board state listed under Option B's objections either lives
+there and survives a reflash, or becomes an image recipe, or gets re-applied
+by hand every time. The list is short today and will be longer later, and it
+is the part of a platform rebuild that is discovered rather than planned.
+
+Second, **where deployments come from**: the vendor's Factory, with the
+account that implies, or an ostree remote of our own. That choice decides
+whether anti-rollback and signed deployments arrive with the platform or
+become ours to build, so it belongs before the first build rather than after
+it.
+
+### Interim, and it costs nothing
+
+Until either option is in place, there is no update mechanism at all and the
+board's configuration exists only on the board. **Two things are worth having
+immediately:**
+
+- the reflash artifacts and the matching `uuu` procedure confirmed to work on
+  this unit, so the recovery floor is known rather than assumed — the same
+  reasoning that made reading back and reflashing the coprocessor image worth
+  doing before anything depended on it
+- board state captured as a script that reproduces it from a fresh image, which
+  is the thing that makes any reflash, planned or not, cost an hour instead of
+  a day
 
 ---
 
