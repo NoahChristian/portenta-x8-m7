@@ -81,6 +81,152 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-28 — the two-bank chain is live in the stored environment, and the automatic revert has been seen firing
+
+Image 1007. `tools/x8bank.py install-env` wrote 20 variables into the stored
+loader environment, each read back and compared, `bootcmd` last:
+
+```
+20 variable(s) to write, bootcmd last
+  bootlimit            ok
+  bg_rootpart          ok
+  bg_rootdev           ok
+  ...
+  bootcmd_args         ok
+  bootcmd              ok
+WROTE 20 variable(s), each read back and compared.
+```
+
+`bootcmd` goes last because every other variable is inert until `bootcmd`
+names it, so a failure part way through leaves the previous chain running.
+
+### The chain ran, and the first reading of the evidence was wrong
+
+The check was to reboot and look for the six variables `bootcmd_bankguard`
+defaults. Four of them came back still unset:
+
+```
+AFTER the reboot
+  rootpart         <unset>    (unchanged)
+  rootdev          <unset>    (unchanged)
+  bank_known_good  <unset>    (unchanged)
+  rootdev_good     <unset>    (unchanged)
+  ovldev           2          (unchanged)
+  ovlpart          2          (unchanged)
+  kernel command line: console=... root=/dev/mmcblk2p2 rootwait rw
+  running root:        /dev/mmcblk2p2
+```
+
+The script called that a partial run, on the strength of `ovldev` and
+`ovlpart` being set — **and those two were already 2 before the reboot**, as
+the stock values. They are no evidence at all, and counting them nearly
+produced the conclusion that the chain half-executed.
+
+The real evidence is in the same capture. The kernel booted
+`root=/dev/mmcblk2p2`, and the installed `bootcmd_args` builds that string
+from `${rootdev}` and `${rootpart}`:
+
+```
+bootcmd=run bootcmd_bankguard; run bootcmd_bankcount; run bootcmd_ovl_auto_detect; run bootcmd_dtb; run bootcmd_ovl; run bootcmd_args; run bootcmd_load_k; run bootcmd_saveenv; run bootcmd_run
+bootcmd_args=setenv bootargs console=${console} root=/dev/mmcblk${rootdev}p${rootpart} rootwait rw
+```
+
+Both are empty in the stored environment, so a command line naming
+`mmcblk2p2` could only come from a boot in which something set them to 2 —
+and `bootcmd_bankguard` is the only thing that does. **The chain ran.** Had it
+not, `bootcmd_args` would have produced `root=/dev/mmcblkp2` and the board
+would not have come up at all.
+
+### Why the guard's defaults are not persisted, and why that is correct
+
+```
+envsave=1
+carrier_name=breakout
+old_carrier_name=breakout
+is_on_carrier=yes
+```
+
+`bootcmd_saveenv` saves only when `envsave` is 1, and `envsave` is set by the
+vendor's `set_envsave`, which `bootcmd_ovl_auto_detect` runs: with
+`old_carrier_name` equal to `carrier_name` it sets `envsave` to 0. So an
+ordinary boot on an unchanged carrier does not write the environment, which is
+the vendor keeping flash writes off the every-boot path.
+
+The one boot previously seen saving had `bootcmd_ovl_auto_detect` replaced by
+a probe, so `set_envsave` never ran and `envsave` stayed 1. That is the whole
+discrepancy.
+
+**This is why `bc_count` ends with its own `saveenv` rather than leaning on
+`bootcmd_saveenv`.** A counter that depended on the conditional save would
+stop counting on precisely the boards where the carrier has not changed, which
+is every board in normal service. The guard's defaults need no persisting —
+they are recomputed every boot.
+
+### The automatic revert, four boots, observed rather than written down
+
+Armed by setting `bank_pending` with the bank selection left at its defaults,
+so every boot was an ordinary boot of the running system and still took the
+counting path:
+
+```
+  armed      bootcount=-  bank_pending=1  rootpart=2  rootdev=2  bank_known_good=2  rootdev_good=2  k_path=-
+boot 1
+  after      bootcount=1  bank_pending=1  rootpart=2  rootdev=2  bank_known_good=2  rootdev_good=2  k_path=-   root=/dev/mmcblk2p2
+boot 2
+  after      bootcount=2  bank_pending=1  rootpart=2  rootdev=2  bank_known_good=2  rootdev_good=2  k_path=-   root=/dev/mmcblk2p2
+boot 3
+  after      bootcount=3  bank_pending=1  rootpart=2  rootdev=2  bank_known_good=2  rootdev_good=2  k_path=-   root=/dev/mmcblk2p2
+boot 4
+  after      bootcount=1  bank_pending=-  rootpart=2  rootdev=2  bank_known_good=2  rootdev_good=2  k_path=-   root=/dev/mmcblk2p2
+  the trial cleared itself on this boot
+```
+
+`setexpr` increments and persists, `test -gt` does not fire early, and past
+`bootlimit` `bc_revert` clears the trial, puts the selection back to the
+known-good bank and device, clears the kernel path and resets the count — with
+no tool and no operator. The guard's four defaults also appear from boot 1
+onward, because `bc_count`'s save writes whatever the guard decided.
+
+A first attempt at this reached the post-revert state during a gap in
+communications. That end state is one only `bc_revert` writes — `bootcount` of
+1 with `bank_pending` cleared, where the rehearsal's own cleanup sets
+`bootcount` empty — but an end state that matches is not the same as watching
+the transition, so it was re-run from the arming step and the sequence above
+is the observed one.
+
+### A name that will not resolve is not a board that did not boot
+
+The gap had a cause worth recording. The board stopped answering on its name
+AND on the address it had held all session, and the gateway answered
+`Destination host unreachable` for that address — which reads exactly like a
+board that failed to come up. Addresses here are rewritten into documentation
+space and the hardware address is a placeholder, with the shape kept:
+
+```
+Ping request could not find host portenta-x8.local.
+Reply from 192.0.2.55: Destination host unreachable.
+```
+
+It had taken a new lease. Found in the host's own neighbor table by the
+board's hardware address, which is the one identifier a new lease does not
+change:
+
+```
+  192.0.2.87          AA-BB-CC-11-22-33     dynamic
+```
+
+The reconnection logic now reads that table and tries every address the board
+answers at, and reports which one worked. Chasing a boot failure that had not
+happened would have been the expensive version of this.
+
+The rewriting is not cosmetic. The real values are a live bench address and
+the board's own generated hardware address, and this repository is swept for
+both before anything is published — the hardware address especially, because
+it is this board's only stable network identity and it exists in exactly one
+place, the environment on its boot partition.
+
+---
+
 ## 2026-11-28 — RETRACTION: there was no truncation. The capture had been sorted, and /uEnv.txt is inert on this board
 
 Image 1007. This entry retracts the two entries below it and replaces what

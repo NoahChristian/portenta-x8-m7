@@ -697,7 +697,7 @@ earlier in this document, and where each one now lives:
 | a second slot | partition 3, a second root filesystem of the same size as the first |
 | a check that can refuse | the bank is read back and hashed after it is written, and `activate` refuses a bank with no kernel of its own |
 | a confirmation step | `confirm` requires the running root to **be** the bank on trial before it marks anything good |
-| an automatic revert | the boot script counts boots and returns to the known-good bank past `bootlimit`, with no tool and no operator — **written, installed, and NOT yet observed working; see below** |
+| an automatic revert | the boot script counts boots and returns to the known-good bank past `bootlimit`, with no tool and no operator — **installed and observed firing, 2026-11-28: four boots counted 1, 2, 3 and then reverted** |
 
 **The loader needs no rebuild.** Its boot command sources `/boot.scr` from the
 FAT partition, that script imports `/uEnv.txt` as environment, and the
@@ -799,26 +799,35 @@ Only after that is the root filesystem pointed anywhere new, because only
 then is the thing that brings it back something that has been observed
 working rather than something that has been written down.
 
-**The rehearsal was run and it did not fire.** 2026-11-28: `bootcount` was
-set to 41 and `bank_pending` to 1, past a `bootlimit` of 3, and after the
-reboot both were exactly as they had been set. The counting path left no
-trace at all. What the same session did establish is that the loader *reads*
-this environment — a token appended to the stored `console` value reached
-`/proc/cmdline` — so putting state in with `fw_setenv` works and only the
-loader's own write is in question. The captures are in `docs/MEASURED.md`.
+**The rehearsal was run, and the revert fires.** 2026-11-28, after the chain
+was moved into the stored environment where it actually runs. Four boots with
+`bank_pending` set and the bank selection left at its defaults, so every boot
+was an ordinary boot of the running system and still took the counting path:
 
-Two causes remain and one boot separates them: the boot script's `saveenv`
-does not write, or `/uEnv.txt` is not being imported and the stock stored
-chain is what runs. The loader binary settles neither, though it shows the
-FAT environment saver is compiled in, with its own failure message, so saving
-is present and able to fail.
+```
+  armed      bootcount=-  bank_pending=1
+boot 1       bootcount=1  bank_pending=1   root=/dev/mmcblk2p2
+boot 2       bootcount=2  bank_pending=1   root=/dev/mmcblk2p2
+boot 3       bootcount=3  bank_pending=1   root=/dev/mmcblk2p2
+boot 4       bootcount=1  bank_pending=-   root=/dev/mmcblk2p2
+```
 
-**Until that boot is taken, the bank selection has a working store and the
-automatic revert does not.** Selection can be written from Linux and is read
-by the loader; the revert depends on the loader persisting a counter, which
-has not been seen to happen. So nothing may yet move the root filesystem to a
-bank on the strength of an automatic return, and the order of work is to
-settle the save before the carve rather than after it.
+`setexpr` increments and persists, `test -gt` does not fire early, and past
+`bootlimit` the loader clears the trial and puts the selection back to the
+known-good bank with nothing of ours running. The full captures and the two
+false starts that preceded them are in `docs/MEASURED.md`.
+
+**The first attempt measured nothing, for a reason worth keeping.** It armed
+the counter while the chain still lived only in `/uEnv.txt`, and nothing in
+the chain that actually ran read `bank_pending` — the variables that read it
+were in a file the loader never opens. A mechanism can be installed, correct,
+and verified byte for byte on the medium, and still not be in the path.
+
+**`bc_count` calls `saveenv` itself**, rather than leaning on the stock
+`bootcmd_saveenv`. That one is conditional on `envsave`, which the vendor's
+carrier detection sets to 0 whenever the carrier has not changed — so a
+counter built on it would stop counting on every board in normal service,
+which is the fleet this exists to protect.
 
 The install procedure had the matching defect and it is fixed: `carve` used
 to print `cp tools/uEnv.x8bank.txt /mnt/uEnv.txt`, which would have installed
