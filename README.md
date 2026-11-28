@@ -83,6 +83,7 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | Second path to the board | done — wireless configured on the i.MX and proved to associate unprompted from a cold boot |
 | Network failover proved | done — Ethernet carrier removed with no reboot; wireless held the session and took the default route by itself, and Ethernet restored itself |
 | Board reachable by name | done — one multicast responder instead of two conflicting ones; resolution went from 8 of 10 at 10.8 s to 10 of 10 at 39 ms |
+| Coprocessor loader | done — signed images, per-core magic inside the hash, independent read-back, health gate, boot-time revert; every refusal rehearsed. The gate cannot pass until our own firmware answers the link, and it refuses rather than assuming |
 | Two-bank update for the i.MX | **designed and built, not installed** — the loader needs no rebuild, the environment is writable from Linux, and every verb refuses until the partitions exist; carving them needs the eMMC unmounted |
 | Status page on the i.MX | done — read-only, served over raw sockets because the image's standard library is trimmed, reporting in the `whoami` grammar with the vendored reference parser checking its own output |
 | Inter-core channel | done — upstream pattern, crossing checked by `tools/ipccheck.py` |
@@ -194,6 +195,9 @@ about how much it has been trusted.
 | `tools/acrocheck.py` | the abbreviations gate |
 | `tools/x8image.py` | the local image store: fetch, keep, verify and apply as separate verbs, so a specific image can be pinned |
 | `tools/x8state.py` | captures the board's configuration and restores it onto a fresh image; never captures a key, and `verify` re-reads a stored bundle against its own manifest |
+| `tools/imgsign.py` | signs a coprocessor image and checks one; the per-core magic is inside the signed hash |
+| `tools/ecdsa_p256.py` | verifies a P-256 signature with the standard library alone, because the board has no crypto package |
+| `tools/m7load.py` | the Cortex-M7 loader: stage, flash, health gate, confirm, revert, and a rehearsal of every refusal |
 | `tools/x8bank.py` | the two-bank Linux update: layout, bank write with read-back, trial boot, confirm, revert |
 | `tools/uEnv.x8bank.txt` | the loader configuration that selects a bank and counts boots; defaults to today's boot |
 | `tools/statusd.py` | runs on the board: a read-only status page, and the same facts as a `whoami` report |

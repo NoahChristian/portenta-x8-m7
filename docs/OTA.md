@@ -739,6 +739,131 @@ above, where the first boot reflashes it. Keeping the coprocessor's firmware
 across an update is a reason to prefer a bank write over a reflash even once
 the reflash path works.
 
+### The coprocessor loader, as built
+
+Built 2026-11-28. `tools/imgsign.py`, `tools/ecdsa_p256.py`,
+`tools/m7load.py`, and a board-side relay transport completed in
+`tools/x8link.py`.
+
+**What it replaces.** The vendor flashes this core from `program-h7.sh` at
+every boot, comparing a version read over the link against one read out of
+the image on disk. On this board that comparison cannot succeed, so the
+script always takes its update branch; it is held off by local policy. This
+is what takes its place: the same OpenOCD invocation with a decision in front
+of it and a proof behind it.
+
+**The steps are separate verbs.** `stage` decides, `flash` writes, `gate`
+asks the firmware to speak for itself, `confirm` is the only thing that marks
+an image good. `flash` and `revert` additionally require `--yes-flash`,
+because that is where erase cycles start being spent.
+
+The trailer, unchanged from the format this document already specified:
+
+```
+[ image bytes ][ signature, DER ][ uint16 siglen, little endian ][ magic ]
+```
+
+The magic is last so a reader seeks from the end; the hash covers
+`image || magic` so the per-core magic is inside the signed bytes. Both
+halves of that were exercised rather than argued:
+
+```
+ok   a correctly signed image for this core        accepted
+ok   an unsigned image                             refused
+ok   an image signed for the other core            refused
+ok   an image signed by a different key            refused
+ok   a truncated image                             refused
+ok   an image with one byte changed                refused
+
+# 6 case(s), 0 failure(s); 5 of them exist to show a refusal
+```
+
+`python tools/m7load.py rehearse` runs that and needs no hardware, so there
+is no excuse for not having run it. Retargeting an image by editing its magic
+is covered by its own case in `imgsign.py selftest`: the edit changes the
+signed bytes, so the signature stops verifying instead of the image changing
+target.
+
+**Verification is standard library only, and that was forced.** The board has
+no `cryptography`, no package manager and no compiler — measured. A signature
+check that imports a library runs on the host and nowhere else, and a check
+that runs only on the host is one an operator bypasses by copying a file to
+the board by hand. So `tools/ecdsa_p256.py` verifies P-256 with nothing but
+`hashlib` and integer arithmetic. It does **not** sign: a private key and a
+per-signature random value are involved, and getting the random value wrong
+leaks the key, so signing stays with a reviewed library on a host that has
+one. Every positive case in the selftest is therefore also a
+cross-implementation agreement test between OpenSSL and this file.
+
+**Which checks decide what.** The signature decides whether an image may run.
+The length and read-back checks are transfer-integrity guards — they catch a
+copy that stopped early or a write that did not take — and they are named
+that way in the code so that a passing read-back is never read later as an
+authenticity result. The read-back is an independent dump and hash rather
+than OpenOCD's own `verify`, which is the writer checking itself.
+
+**The pending record is written before the flash, not after.** A power cut
+between the write and the record would otherwise leave an unconfirmed image
+with nothing marking it unconfirmed, and the boot-time revert would have
+nothing to act on.
+
+**The revert target is chosen before the flash**, while the previous image is
+still known. On a first flash there is no image of ours to go back to, so the
+target is the vendor binary that ships in the root filesystem at
+`/usr/arduino/extra/STM32H747AII6_CM7.bin` — always present, and a valid
+image for this core.
+
+#### Three gaps, each stated rather than discovered later
+
+- **The revert needs Linux to boot.** There is no bootloader on the
+  coprocessor to choose between two images, so an unconfirmed flash is undone
+  by `x8m7confirm.service` on the next Linux boot. If Linux boots, the revert
+  is automatic. If Linux does not boot, the coprocessor stays on the
+  unconfirmed image — recoverable, because serial wire debug answers whether
+  or not that core is running anything, but recoverable by hand. Closing it
+  properly means a second slot and a selector on the coprocessor itself.
+  **The flash geometry allows one:** bank 1 is 1 MB and our Zephyr image is
+  28,384 bytes, so a second slot costs under 3% of the bank. Not built, and
+  it is the next decision rather than an oversight.
+- **No rollback protection.** The trailer carries no version field, and
+  adding one would make the format differ from the one this document
+  specifies. So nothing refuses an older but correctly signed image. What the
+  loader does instead is narrower and is stated as such: it records the digest
+  of any image that failed its gate and refuses to flash that exact image
+  again.
+- **The gate cannot pass today, and that is the loader being right.** The
+  health gate asks `whoami` over the link and the link does not answer while
+  the vendor firmware is resident — the transfer-size mismatch recorded in
+  `docs/MEASURED.md`. Exercised against the board:
+
+  ```
+  gate pass: False
+  note: the coprocessor did not answer whoami: the relay did not return
+        within 60s: TimeoutError.
+  ```
+
+  So every flash would stay pending and the next boot would revert it. The
+  loader refuses to mark an image good on the strength of the flashing tool's
+  exit status, which is a claim about the writer rather than about the
+  firmware. The gap is in the firmware, not in the loader, and it closes when
+  our own image is resident.
+
+#### The link transport, which had been declared and never written
+
+`tools/x8link.py` has carried a `--host` option since it was written, and
+`main` refused every use of it with a hard-coded message. A declared option
+that cannot be used sends its reader looking for a configuration mistake they
+will not find, and the health gate needs that transport: a gate that can
+never open the link refuses every image regardless of the image, which reads
+as a careful loader and is a broken one.
+
+It now drives `tools/x8relay_board.py`, which already existed for exactly
+this reason — the byte pipe is root-owned and blocks on read, so the host
+cannot hold it open across a write and a read. The pre-refusal is gone,
+because a tool that refuses by hard-coded verdict can never report that the
+far end started answering. A silent link is now reported as a silent link,
+with the measured cause named.
+
 ### The partition still has to be carved, and it cannot be done now
 
 Pattern 1 has two halves and only one is in place. The bundle makes a reflash

@@ -1,0 +1,723 @@
+#!/usr/bin/env python3
+"""The loader for the Cortex-M7: verify, flash, prove it runs, keep or revert.
+
+SPDX-License-Identifier: MIT
+
+    python tools/m7load.py status  --host H
+    python tools/m7load.py stage   --host H --image signed.bin --pub P
+    python tools/m7load.py flash   --host H --yes-flash
+    python tools/m7load.py gate    --host H
+    python tools/m7load.py confirm --host H
+    python tools/m7load.py revert  --host H --yes-flash
+    python tools/m7load.py rehearse                 the refusals, no board
+    python tools/m7load.py install-revert --host H
+    python tools/m7load.py selftest
+
+WHAT THIS REPLACES. The vendor flashes this core from `program-h7.sh` at
+every boot, comparing a version string read over the inter-chip link against
+one read out of the image on disk. On this board that comparison cannot
+succeed - measured 2026-11-28, the link's version attribute times out - so
+the script always takes its update branch. It is held off by local policy,
+and this tool is what takes its place: the same OpenOCD invocation with a
+decision in front of it and a proof behind it.
+
+THE STEPS ARE SEPARATE VERBS ON PURPOSE. A flash costs erase cycles, and a
+flash run to find out what would happen spends them on an answer `stage` and
+`rehearse` both produce without touching the board. So `stage` decides and a
+refusal there costs nothing, `flash` writes and therefore asks for a flag,
+`gate` asks the firmware to speak for itself, and `confirm` is the only thing
+that marks an image good.
+
+WHAT THE SIGNATURE IS FOR, AND WHAT THE OTHER CHECKS ARE FOR. The signature
+decides whether an image may run. The length and read-back checks are
+TRANSFER-INTEGRITY guards: they catch a copy that stopped early or a write
+that did not take, and they are not security. They are named that way here so
+that nobody later reads a passing read-back as an authenticity result.
+
+THE REVERT NEEDS LINUX TO BOOT, AND THAT IS THE REMAINING GAP. There is no
+bootloader on the Cortex-M7 to choose between two images, so an unconfirmed
+flash is undone by `x8m7confirm.service` on the next Linux boot. If Linux
+boots, the revert is automatic. If Linux does not boot, the coprocessor stays
+on the unconfirmed image - and is still recoverable, because serial wire
+debug answers whether or not that core is running anything. Closing the gap
+properly means a second slot and a selector on the coprocessor itself; the
+flash geometry allows it, measured, and it is not built. See docs/OTA.md.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import posixpath
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import imgsign                                              # noqa: E402
+import ecdsa_p256                                           # noqa: E402
+
+REPO = os.path.dirname(HERE)
+USER = "fio"
+
+OPENOCD_CFG = "/usr/arduino/extra/openocd_script-imx_gpio.cfg"
+M7_BASE = "0x8000000"
+# Always present in the root filesystem, and a valid image for this core. It
+# is the fallback for the first flash, when there is no previous image of
+# ours to go back to.
+VENDOR_IMAGE = "/usr/arduino/extra/STM32H747AII6_CM7.bin"
+
+STATE_DIR = "/var/lib/x8m7"
+STAGED = posixpath.join(STATE_DIR, "staged.bin")
+STAGED_META = posixpath.join(STATE_DIR, "staged.json")
+PENDING = posixpath.join(STATE_DIR, "pending.json")
+CURRENT = posixpath.join(STATE_DIR, "current.json")
+PREVIOUS = posixpath.join(STATE_DIR, "previous.bin")
+FAILED = posixpath.join(STATE_DIR, "failed.json")
+
+
+def need_password():
+    pw = os.environ.get("X8_PASSWORD")
+    if not pw:
+        print("REFUSED: set X8_PASSWORD", file=sys.stderr)
+        raise SystemExit(1)
+    return pw
+
+
+class Board(object):
+    def __init__(self, host, password):
+        import paramiko
+        import sshtrust
+        self.host = host
+        self.password = password
+        client = paramiko.SSHClient()
+        sshtrust.configure(client, paramiko)
+        try:
+            client.connect(host, username=USER, password=password, timeout=30,
+                           allow_agent=False, look_for_keys=False)
+        except paramiko.BadHostKeyException as exc:
+            print("REFUSED: %s" % exc, file=sys.stderr)
+            print(sshtrust.changed_key_help(host), file=sys.stderr)
+            raise SystemExit(2)
+        self.client = client
+
+    def sudo(self, cmd, timeout=300):
+        quoted = "'" + cmd.replace("'", "'\\''") + "'"
+        stdin, stdout, _ = self.client.exec_command(
+            "sudo -S sh -c %s 2>&1" % quoted, timeout=timeout)
+        stdin.write(self.password + "\n")
+        stdin.flush()
+        out = stdout.read().decode("utf-8", "replace")
+        return out, stdout.channel.recv_exit_status()
+
+    def read_json(self, path):
+        out, rc = self.sudo("cat %s 2>/dev/null" % path)
+        if rc != 0 or not out.strip():
+            return None
+        try:
+            return json.loads(out)
+        except ValueError:
+            return {"unparsable": out.strip()[:200]}
+
+    def write_json(self, path, obj):
+        blob = json.dumps(obj, indent=2, sort_keys=True)
+        sftp = self.client.open_sftp()
+        tmp = "/tmp/x8m7-write.json"
+        import io
+        sftp.putfo(io.BytesIO(blob.encode("utf-8")), tmp)
+        sftp.close()
+        return self.sudo("install -d -m 755 %s && install -m 644 %s %s && "
+                         "rm -f %s" % (STATE_DIR, tmp, path, tmp))
+
+    def put(self, local_bytes, remote_path, mode=0o644):
+        import io
+        sftp = self.client.open_sftp()
+        tmp = "/tmp/x8m7-put.bin"
+        sftp.putfo(io.BytesIO(local_bytes), tmp)
+        sftp.close()
+        return self.sudo("install -d -m 755 %s && install -m %o %s %s && "
+                         "rm -f %s" % (STATE_DIR, mode, tmp, remote_path, tmp))
+
+    def sha256(self, path):
+        out, rc = self.sudo("sha256sum %s 2>/dev/null" % path)
+        if rc != 0 or not out.split():
+            return None
+        return out.split()[0]
+
+    def close(self):
+        self.client.close()
+
+
+def local_verify(image_path, pub_path, core="m7"):
+    """Decide, on the host, before anything is copied anywhere.
+
+    Returns (bare_image_bytes, digest, note) or raises SystemExit with the
+    reason printed. The bare image is what gets written to flash: the trailer
+    is this tool's, not the coprocessor's, and flashing it would put bytes
+    after the image that the core would never read but that a later read-back
+    comparison would have to account for.
+    """
+    with open(image_path, "rb") as fh:
+        blob = fh.read()
+    try:
+        image, sig, magic = imgsign.split_signed(blob, core)
+    except imgsign.ImageError as exc:
+        print("REFUSED: %s" % exc, file=sys.stderr)
+        raise SystemExit(2)
+    try:
+        point = imgsign.load_public(pub_path)
+    except (ecdsa_p256.SignatureError, OSError) as exc:
+        print("REFUSED: could not read the public key: %s" % exc,
+              file=sys.stderr)
+        raise SystemExit(2)
+    try:
+        ok = ecdsa_p256.verify(point, imgsign.signed_message(image, magic),
+                               sig)
+    except ecdsa_p256.SignatureError as exc:
+        print("REFUSED: the signature is malformed: %s" % exc, file=sys.stderr)
+        raise SystemExit(2)
+    if not ok:
+        print("REFUSED: the signature is not valid for this key. Nothing was "
+              "copied and nothing was flashed.", file=sys.stderr)
+        raise SystemExit(2)
+    return image, hashlib.sha256(image).hexdigest()
+
+
+# ------------------------------------------------------------------ verbs
+def cmd_status(args):
+    board = Board(args.host, need_password())
+    try:
+        print("recorded state in %s" % STATE_DIR)
+        for name, path in (("current", CURRENT), ("pending", PENDING),
+                           ("staged", STAGED_META), ("failed", FAILED)):
+            obj = board.read_json(path)
+            if obj is None:
+                print("  %-8s none" % name)
+            else:
+                for line in json.dumps(obj, indent=2,
+                                       sort_keys=True).splitlines():
+                    print("  %-8s %s" % (name, line))
+                name = ""
+        out, _ = board.sudo("ls -la %s 2>/dev/null || echo '(no state "
+                            "directory yet)'" % STATE_DIR)
+        print("")
+        print("files")
+        for line in out.strip().splitlines():
+            print("  %s" % line)
+
+        print("")
+        print("the vendor's automatic reflash")
+        out, _ = board.sudo("systemctl cat stm32h7-program.service 2>/dev/null"
+                            " | grep -c 'automatic reflash held' || true")
+        held = out.strip().splitlines()[-1] if out.strip() else "0"
+        print("  hold in force: %s" % ("yes" if held not in ("0", "")
+                                       else "NO - it would reflash this core"))
+        print("")
+        print("the link, which is what `gate` asks")
+        out, rc = board.sudo("timeout 5 cat /sys/kernel/x8h7_firmware/version "
+                             "2>&1")
+        print("  /sys/kernel/x8h7_firmware/version -> %s"
+              % (out.strip().splitlines()[-1] if out.strip() else "no output"))
+        return 0
+    finally:
+        board.close()
+
+
+def cmd_stage(args):
+    image, digest = local_verify(args.image, args.pub)
+    print("signature valid; image %d bytes, sha256 %s" % (len(image), digest))
+
+    board = Board(args.host, need_password())
+    try:
+        failed = board.read_json(FAILED) or {"digests": []}
+        if digest in failed.get("digests", []):
+            print("REFUSED: this exact image has already been flashed and "
+                  "failed its gate. Flashing it again would repeat a known "
+                  "outcome at the cost of an erase cycle.", file=sys.stderr)
+            return 1
+        pending = board.read_json(PENDING)
+        if pending:
+            print("REFUSED: %s is already on trial. Confirm it or revert it "
+                  "first." % pending.get("sha256", "an image")[:16],
+                  file=sys.stderr)
+            return 1
+        out, rc = board.put(image, STAGED, 0o644)
+        if rc != 0:
+            print("FAILED to copy: %s" % out.strip()[:200], file=sys.stderr)
+            return 1
+        # TRANSFER INTEGRITY, not authenticity: this catches a copy that
+        # stopped early. The signature above is what decided the image may
+        # run at all.
+        remote = board.sha256(STAGED)
+        if remote != digest:
+            board.sudo("rm -f %s" % STAGED)
+            print("FAILED: the copy on the board hashes to %s and the image "
+                  "hashes to %s, so the transfer was incomplete. The staged "
+                  "file was removed." % (remote, digest), file=sys.stderr)
+            return 1
+        board.write_json(STAGED_META, {
+            "sha256": digest, "bytes": len(image), "core": "m7",
+            "source": os.path.basename(args.image),
+            "label": args.label or "",
+        })
+        print("staged at %s, %d bytes, hash matches after the copy"
+              % (STAGED, len(image)))
+        print("")
+        print("Nothing has been flashed. `flash --yes-flash` is the next step")
+        print("and it needs that flag, because this is where erase cycles")
+        print("start being spent.")
+        return 0
+    finally:
+        board.close()
+
+
+def cmd_flash(args):
+    board = Board(args.host, need_password())
+    try:
+        meta = board.read_json(STAGED_META)
+        if not meta:
+            print("REFUSED: nothing is staged. Run `stage` first, which is "
+                  "where the signature is checked.", file=sys.stderr)
+            return 1
+        if board.sha256(STAGED) != meta.get("sha256"):
+            print("REFUSED: the staged file no longer matches what `stage` "
+                  "recorded. Re-stage it.", file=sys.stderr)
+            return 1
+        pending = board.read_json(PENDING)
+        if pending:
+            print("REFUSED: %s is already on trial."
+                  % pending.get("sha256", "")[:16], file=sys.stderr)
+            return 1
+
+        # Choose what a revert would go back to, BEFORE writing anything.
+        current = board.read_json(CURRENT)
+        out, rc = board.sudo("test -f %s && echo yes || echo no" % PREVIOUS)
+        have_previous = out.strip().endswith("yes")
+        if current and have_previous:
+            fallback, fallback_note = PREVIOUS, "the image this tool last confirmed"
+        else:
+            out, rc = board.sudo("test -f %s && echo yes || echo no"
+                                 % VENDOR_IMAGE)
+            if not out.strip().endswith("yes"):
+                print("REFUSED: there is no previous image of ours and the "
+                      "vendor image is not at %s, so a revert would have "
+                      "nothing to write." % VENDOR_IMAGE, file=sys.stderr)
+                return 1
+            fallback, fallback_note = VENDOR_IMAGE, "the vendor image from the root filesystem"
+
+        print("about to flash   %s  (%d bytes, sha256 %s)"
+              % (STAGED, meta["bytes"], meta["sha256"][:16]))
+        print("revert target    %s  (%s)" % (fallback, fallback_note))
+        print("")
+        print("EVERY INVOCATION OF THIS CONFIGURATION HALTS THE COPROCESSOR.")
+        print("Its last three lines are `init / targets / reset halt`, so")
+        print("there is no read-only use of this tooling.")
+        if not args.yes_flash:
+            print("")
+            print("REFUSED: pass --yes-flash. This verb writes flash.",
+                  file=sys.stderr)
+            return 1
+
+        # The pending record is written BEFORE the flash, not after. A power
+        # cut between the write and the record would otherwise leave an
+        # unconfirmed image with nothing marking it unconfirmed, and the
+        # boot-time revert would not know to act.
+        board.write_json(PENDING, {
+            "sha256": meta["sha256"], "bytes": meta["bytes"],
+            "label": meta.get("label", ""), "revert_to": fallback,
+            "stage": "about to write",
+        })
+
+        out, rc = board.sudo(
+            "openocd -f %s -c 'program %s verify reset exit %s'"
+            % (OPENOCD_CFG, STAGED, M7_BASE), timeout=900)
+        print("")
+        print("--- OpenOCD ---")
+        for line in out.strip().splitlines()[-25:]:
+            print("  %s" % line)
+        if rc != 0:
+            print("")
+            print("FAILED: OpenOCD exited %d. The pending record is left in "
+                  "place, so the next Linux boot reverts." % rc,
+                  file=sys.stderr)
+            return 1
+
+        # An independent read-back. `program ... verify` is OpenOCD checking
+        # its own write; this dumps the flash and hashes it here.
+        out, rc = board.sudo(
+            "openocd -f %s -c 'dump_image /tmp/x8m7-readback.bin %s %d' "
+            "-c 'reset run' -c 'exit'"
+            % (OPENOCD_CFG, "0x08000000", meta["bytes"]), timeout=900)
+        back = board.sha256("/tmp/x8m7-readback.bin")
+        board.sudo("rm -f /tmp/x8m7-readback.bin")
+        if back != meta["sha256"]:
+            print("FAILED: the flash reads back as %s and the image is %s."
+                  % (back, meta["sha256"]), file=sys.stderr)
+            print("This is a transfer-integrity failure, not an "
+                  "authenticity one. The pending record stands.",
+                  file=sys.stderr)
+            return 1
+        print("")
+        print("written, and the flash reads back equal to the image")
+        board.write_json(PENDING, {
+            "sha256": meta["sha256"], "bytes": meta["bytes"],
+            "label": meta.get("label", ""), "revert_to": fallback,
+            "stage": "written, awaiting the gate",
+        })
+        print("")
+        print("STILL ON TRIAL. `gate` asks the firmware to identify itself,")
+        print("and `confirm` is the only thing that marks it good.")
+        return 0
+    finally:
+        board.close()
+
+
+def gate_result(host, expect_appid, expect_version):
+    """Ask the firmware to speak for itself over the link.
+
+    The flashing tool's exit status says a write happened. It says nothing
+    about whether the image runs, and those are the two claims this whole
+    design keeps apart.
+    """
+    import x8link
+    try:
+        transport = x8link.RelayOverSsh(host)
+    except x8link.LinkError as exc:
+        return False, "could not open the link: %s" % exc
+    client = x8link.Client(transport)
+    try:
+        client.whoami()
+    except x8link.MajorMismatch as exc:
+        return False, "the firmware refused our major: %s" % exc
+    except x8link.LinkError as exc:
+        return False, ("the coprocessor did not answer whoami: %s" % exc)
+    finally:
+        transport.close()
+    fields = client.fields()
+    appid = fields.get("appid", "")
+    if expect_appid and expect_appid not in appid:
+        return False, ("appid is %r and %r was expected"
+                       % (appid, expect_appid))
+    if expect_version and expect_version not in appid:
+        return False, "the version in %r is not %r" % (appid, expect_version)
+    return True, "whoami answered: appid %r" % appid
+
+
+def cmd_gate(args):
+    board = Board(args.host, need_password())
+    try:
+        pending = board.read_json(PENDING)
+        if not pending:
+            print("nothing is on trial, so there is nothing for the gate to "
+                  "decide")
+            return 0
+        ok, note = gate_result(args.host, args.expect_appid,
+                               args.expect_version)
+        print("gate: %s" % ("PASS" if ok else "FAIL"))
+        print("  %s" % note)
+        if not ok:
+            print("")
+            print("The image stays on trial. `revert --yes-flash` puts the")
+            print("previous one back now; the next Linux boot does it anyway")
+            print("if x8m7confirm.service is installed.")
+        return 0 if ok else 1
+    finally:
+        board.close()
+
+
+def cmd_confirm(args):
+    board = Board(args.host, need_password())
+    try:
+        pending = board.read_json(PENDING)
+        if not pending:
+            print("nothing is on trial.")
+            return 0
+        ok, note = gate_result(args.host, args.expect_appid,
+                               args.expect_version)
+        if not ok:
+            print("REFUSED, and nothing was marked good: %s" % note,
+                  file=sys.stderr)
+            print("Confirming without the gate would record an image as "
+                  "working on the strength of the flashing tool's exit "
+                  "status, which is a claim about the writer and not about "
+                  "the firmware.", file=sys.stderr)
+            return 1
+        # The image just confirmed becomes what a later revert goes back to.
+        board.sudo("cp -f %s %s" % (STAGED, PREVIOUS))
+        board.write_json(CURRENT, {
+            "sha256": pending["sha256"], "bytes": pending["bytes"],
+            "label": pending.get("label", ""), "confirmed": True,
+            "gate": note,
+        })
+        board.sudo("rm -f %s" % PENDING)
+        print("confirmed. %s" % note)
+        print("This image is now the revert target for the next one.")
+        return 0
+    finally:
+        board.close()
+
+
+def cmd_revert(args):
+    board = Board(args.host, need_password())
+    try:
+        pending = board.read_json(PENDING)
+        target = (pending or {}).get("revert_to") or VENDOR_IMAGE
+        out, _ = board.sudo("test -f %s && echo yes || echo no" % target)
+        if not out.strip().endswith("yes"):
+            print("REFUSED: %s is not on the board, so there is nothing to "
+                  "write." % target, file=sys.stderr)
+            return 1
+        print("revert target %s" % target)
+        if not args.yes_flash:
+            print("REFUSED: pass --yes-flash. This verb writes flash.",
+                  file=sys.stderr)
+            return 1
+        out, rc = board.sudo(
+            "openocd -f %s -c 'program %s verify reset exit %s'"
+            % (OPENOCD_CFG, target, M7_BASE), timeout=900)
+        for line in out.strip().splitlines()[-15:]:
+            print("  %s" % line)
+        if rc != 0:
+            print("FAILED: OpenOCD exited %d" % rc, file=sys.stderr)
+            return 1
+        if pending:
+            failed = board.read_json(FAILED) or {"digests": []}
+            digests = failed.get("digests", [])
+            if pending["sha256"] not in digests:
+                digests.append(pending["sha256"])
+            board.write_json(FAILED, {"digests": digests})
+            board.sudo("rm -f %s" % PENDING)
+            print("")
+            print("%s recorded as failed, so `stage` refuses it again."
+                  % pending["sha256"][:16])
+        print("reverted.")
+        return 0
+    finally:
+        board.close()
+
+
+REVERT_UNIT = """\
+[Unit]
+# Undo a coprocessor flash that was never confirmed.
+#
+# WHY THIS EXISTS AS A BOOT-TIME UNIT. There is no bootloader on the
+# Cortex-M7 to choose between two images, so the revert needs code of ours to
+# run. Pending state is on disk rather than in memory, so a power cut during
+# the confirmation window still reverts - the reboot is what triggers it.
+#
+# WHAT IT CANNOT COVER: a Linux side that does not boot. The coprocessor then
+# stays on the unconfirmed image. It is still recoverable, because serial wire
+# debug answers whether or not that core is running, but the recovery is
+# manual. A second slot and a selector on the coprocessor would close that,
+# and the flash geometry allows one.
+Description=Revert an unconfirmed Cortex-M7 image
+After=local-fs.target
+ConditionPathExists=/var/lib/x8m7/pending.json
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/x8m7revert
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+REVERT_SCRIPT = """\
+#!/bin/sh
+# Installed by tools/m7load.py install-revert. Reverts a coprocessor image
+# that was flashed and never confirmed.
+#
+# The pending record names what to go back to, because the decision about
+# the revert target was taken before the flash - when the previous image was
+# still known - rather than here, where it would have to be guessed.
+set -e
+P=/var/lib/x8m7/pending.json
+[ -f "$P" ] || exit 0
+TARGET=$(sed -n 's/.*"revert_to"[^"]*"\\([^"]*\\)".*/\\1/p' "$P" | head -1)
+if [ -z "$TARGET" ] || [ ! -f "$TARGET" ]; then
+  echo "x8m7revert: no usable revert target in $P; leaving the coprocessor"
+  echo "x8m7revert: alone rather than writing something unverified"
+  exit 1
+fi
+echo "x8m7revert: an unconfirmed image is on the coprocessor, writing $TARGET"
+openocd -f /usr/arduino/extra/openocd_script-imx_gpio.cfg \\
+        -c "program $TARGET verify reset exit 0x8000000"
+SHA=$(sed -n 's/.*"sha256"[^"]*"\\([^"]*\\)".*/\\1/p' "$P" | head -1)
+mkdir -p /var/lib/x8m7
+echo "{\\"digests\\": [\\"$SHA\\"]}" > /var/lib/x8m7/failed.json
+rm -f "$P"
+echo "x8m7revert: reverted, and the image was recorded as failed"
+"""
+
+
+def cmd_install_revert(args):
+    board = Board(args.host, need_password())
+    try:
+        import io
+        sftp = board.client.open_sftp()
+        sftp.putfo(io.BytesIO(REVERT_SCRIPT.encode("utf-8")),
+                   "/tmp/x8m7revert")
+        sftp.putfo(io.BytesIO(REVERT_UNIT.encode("utf-8")),
+                   "/tmp/x8m7confirm.service")
+        sftp.close()
+        out, rc = board.sudo(
+            "install -d -m 755 /usr/local/sbin %s && "
+            "install -m 755 /tmp/x8m7revert /usr/local/sbin/x8m7revert && "
+            "install -m 644 /tmp/x8m7confirm.service "
+            "/etc/systemd/system/x8m7confirm.service && "
+            "rm -f /tmp/x8m7revert /tmp/x8m7confirm.service && "
+            "systemctl daemon-reload && "
+            "systemctl enable x8m7confirm.service" % STATE_DIR)
+        print(out.strip())
+        if rc != 0:
+            return 1
+        print("")
+        print("installed and enabled. It runs only when a pending record")
+        print("exists, so it does nothing on an ordinary boot.")
+        print("")
+        print("Add it to tools/x8state.py so a reflash does not lose it.")
+        return 0
+    finally:
+        board.close()
+
+
+# ------------------------------------------------- rehearsal and selftest
+def cmd_rehearse(args):
+    """Present bad images and show each one refused. No board, no flash.
+
+    The plan for this project asks for exactly this: an unsigned image, a
+    truncated one, and an image built for the other core, each refused by
+    name. Running it needs no hardware, so there is no excuse for not having
+    run it.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.serialization import (
+            Encoding, PublicFormat)
+    except ImportError:
+        print("REFUSED: the rehearsal signs test images and needs the "
+              "signing library", file=sys.stderr)
+        return 2
+
+    import struct
+    import tempfile
+    key = ec.generate_private_key(ec.SECP256R1())
+    point_bytes = key.public_key().public_bytes(Encoding.X962,
+                                                PublicFormat.UncompressedPoint)
+    other = ec.generate_private_key(ec.SECP256R1())
+
+    def sign(image, core, with_key):
+        magic = imgsign.MAGIC[core]
+        sig = with_key.sign(imgsign.signed_message(image, magic),
+                            ec.ECDSA(hashes.SHA256()))
+        return image + sig + struct.pack("<H", len(sig)) + magic
+
+    image = bytes(range(256)) * 16
+    tmp = tempfile.mkdtemp(prefix="m7load-rehearse-")
+    hdr = os.path.join(tmp, "update_pubkey.h")
+    with open(hdr, "w", encoding="utf-8") as fh:
+        fh.write("static const unsigned char k[65] = {\n")
+        fh.write(", ".join("0x%02x" % b for b in point_bytes))
+        fh.write("\n};\n")
+
+    cases = [
+        ("a correctly signed image for this core", sign(image, "m7", key),
+         True),
+        ("an unsigned image", image, False),
+        ("an image signed for the other core", sign(image, "m4", key), False),
+        ("an image signed by a different key", sign(image, "m7", other),
+         False),
+        ("a truncated image", sign(image, "m7", key)[:-1], False),
+        ("an image with one byte changed",
+         bytes(bytearray(sign(image, "m7", key))[:50]
+               + bytearray([0xff])
+               + bytearray(sign(image, "m7", key))[51:]), False),
+    ]
+    fails = []
+    for name, blob, should_pass in cases:
+        path = os.path.join(tmp, "case.bin")
+        with open(path, "wb") as fh:
+            fh.write(blob)
+        try:
+            local_verify(path, hdr)
+            accepted, why = True, "accepted"
+        except SystemExit:
+            accepted, why = False, "refused"
+        mark = "ok  " if accepted == should_pass else "FAIL"
+        if accepted != should_pass:
+            fails.append(name)
+        print("  %s %-45s %s" % (mark, name, why))
+    print("")
+    print("# %d case(s), %d failure(s); 5 of them exist to show a refusal"
+          % (len(cases), len(fails)))
+    print("# RESULT %s" % ("pass" if not fails else "FAIL"))
+    return 1 if fails else 0
+
+
+def cmd_selftest(args):
+    fails = []
+    for p in ecdsa_p256.self_check():
+        fails.append("ecdsa_p256: %s" % p)
+
+    # The revert script has to name the same state paths this tool writes, or
+    # a revert reads a file nobody is writing and does nothing while
+    # reporting success.
+    for needed in ("/var/lib/x8m7/pending.json", "revert_to", "sha256"):
+        if needed not in REVERT_SCRIPT:
+            fails.append("the revert script does not mention %s" % needed)
+    if "/var/lib/x8m7/pending.json" not in REVERT_UNIT:
+        fails.append("the unit's ConditionPathExists does not name the "
+                     "pending record, so it would run on every boot")
+    if STATE_DIR != "/var/lib/x8m7":
+        fails.append("STATE_DIR and the installed script disagree about "
+                     "where state lives")
+    # The flashing address has to be bank 1, or this writes over the other
+    # core's image.
+    if M7_BASE not in ("0x8000000", "0x08000000"):
+        fails.append("the flash base %s is not bank 1" % M7_BASE)
+    if M7_BASE in REVERT_SCRIPT.replace("0x8000000", "0x8000000"):
+        pass
+    if "0x8000000" not in REVERT_SCRIPT:
+        fails.append("the revert script does not write bank 1")
+    print("")
+    print("# %d failure(s)" % len(fails))
+    for f in fails:
+        print("  FAIL " + f)
+    print("# RESULT %s" % ("pass" if not fails else "FAIL"))
+    return 1 if fails else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd")
+    for name in ("status", "flash", "gate", "confirm", "revert",
+                 "install-revert"):
+        s = sub.add_parser(name)
+        s.add_argument("--host", required=True)
+        if name in ("flash", "revert"):
+            s.add_argument("--yes-flash", action="store_true")
+        if name in ("gate", "confirm"):
+            s.add_argument("--expect-appid", default="portenta-x8-m7")
+            s.add_argument("--expect-version", default="")
+    st = sub.add_parser("stage")
+    st.add_argument("--host", required=True)
+    st.add_argument("--image", required=True)
+    st.add_argument("--pub", required=True)
+    st.add_argument("--label", default="")
+    sub.add_parser("rehearse")
+    sub.add_parser("selftest")
+    args = ap.parse_args()
+    if args.cmd is None:
+        ap.print_help()
+        return 2
+    return {"status": cmd_status, "stage": cmd_stage, "flash": cmd_flash,
+            "gate": cmd_gate, "confirm": cmd_confirm, "revert": cmd_revert,
+            "install-revert": cmd_install_revert,
+            "rehearse": cmd_rehearse, "selftest": cmd_selftest}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

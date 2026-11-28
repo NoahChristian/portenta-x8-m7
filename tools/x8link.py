@@ -170,6 +170,124 @@ class AdbDevice:
             "  for this. Not written yet, and not pretended to be.")
 
 
+class RelayOverSsh:
+    """One request/response cycle per exchange, through the board-side relay.
+
+    IMPLEMENTED 2026-11-28, because `--host` had been declared on the command
+    line since this file was written and `main` refused every use of it. A
+    declared option that cannot be used sends its reader looking for a
+    configuration mistake they will not find, and the health gate in
+    tools/m7load.py needs this transport: a gate that can never open the link
+    refuses every image regardless of the image, which reads as a careful
+    loader and is a broken one.
+
+    WHY A RELAY RATHER THAN A DIRECT READ. `/dev/x8h7_ui` is root-owned and a
+    read blocks until a frame arrives, so a host would have to hold the node
+    open across a write and a read. tools/x8relay_board.py exists for exactly
+    that - it writes one frame, waits, and prints what came back - and the
+    refusal in the bridge transport above names a board-side relay as the
+    right shape. This drives that relay.
+
+    THE RELAY IS PUSHED EVERY TIME. It is about three kilobytes, and a stale
+    copy on the board answering with an older protocol would be a result
+    nobody could place.
+    """
+
+    RELAY_REMOTE = "/tmp/x8relay_board.py"
+
+    def __init__(self, host, password=None, timeout=3.0):
+        self.host = host
+        self.password = password or os.environ.get("X8_PASSWORD")
+        self.timeout = timeout
+        self._pending = None
+        self._pushed = False
+        if not self.password:
+            raise LinkError(
+                "no password for the elevation the byte pipe needs.\n"
+                "  Set X8_PASSWORD. The node is root-owned, so an\n"
+                "  unprivileged open fails with a permission error that\n"
+                "  reads like a missing device.")
+        import paramiko
+        import sshtrust
+        client = paramiko.SSHClient()
+        sshtrust.configure(client, paramiko)
+        try:
+            client.connect(host, username="fio", password=self.password,
+                           timeout=30, allow_agent=False, look_for_keys=False)
+        except paramiko.BadHostKeyException as exc:
+            raise LinkError("%s\n%s" % (exc, sshtrust.changed_key_help(host)))
+        self.ssh = client
+
+    def _push_relay(self):
+        if self._pushed:
+            return
+        local = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "x8relay_board.py")
+        sftp = self.ssh.open_sftp()
+        sftp.put(local, self.RELAY_REMOTE)
+        sftp.close()
+        self._pushed = True
+
+    def write(self, data):
+        """Hold the frame. The relay needs the write and the read together."""
+        self._pending = bytes(data)
+
+    def read(self, limit=4096, timeout=1.0):
+        del limit
+        if self._pending is None:
+            return b""
+        frame, self._pending = self._pending, None
+        self._push_relay()
+        # The frame travels as hexadecimal inside the command, which has no
+        # shell metacharacters by construction; the password goes on stdin,
+        # never into argv, for the reasons the bridge transport records.
+        cmd = ("sudo -S python3 %s %s %.1f"
+               % (self.RELAY_REMOTE, frame.hex(), max(timeout, self.timeout)))
+        stdin, stdout, stderr = self.ssh.exec_command(cmd, timeout=60)
+        stdin.write(self.password + "\n")
+        stdin.flush()
+        try:
+            out = stdout.read().decode("utf-8", "replace").strip()
+            rc = stdout.channel.recv_exit_status()
+        except (TimeoutError, OSError) as exc:
+            # THE NODE BLOCKED, and this is named rather than allowed to
+            # surface as a socket error from the transport library. Measured
+            # 2026-11-28: an open or write on this device does not return
+            # while no firmware is answering the bus, so the relay never
+            # reaches its own timeout and the channel expires first. A
+            # paramiko traceback here would send the next reader to look for
+            # a network fault.
+            try:
+                stdout.channel.close()
+            except Exception:                              # noqa: BLE001
+                pass
+            raise LinkError(
+                "the relay did not return within 60s: %s.\n"
+                "  %s on the board blocks while nothing answers the bus, so\n"
+                "  this is the link being silent rather than the host or the\n"
+                "  network failing." % (exc.__class__.__name__, DEVICE))
+        if rc == 3:
+            # Nothing came back. Returning empty lets Client.request time out
+            # and report its own counters, which say more than this layer can.
+            return b""
+        if rc != 0:
+            err = stderr.read().decode("utf-8", "replace").strip()
+            raise LinkError("the relay failed on the board (exit %d).\n  %s"
+                            % (rc, err or out or "no output"))
+        hexed = out.splitlines()[-1] if out else ""
+        try:
+            return bytes.fromhex(hexed)
+        except ValueError:
+            raise LinkError("the relay printed something that is not hex: %r"
+                            % hexed[:120])
+
+    def close(self):
+        try:
+            self.ssh.exec_command("rm -f %s" % self.RELAY_REMOTE, timeout=20)
+        finally:
+            self.ssh.close()
+
+
 # ------------------------------------------------------------------- client
 
 class Client:
@@ -313,13 +431,43 @@ def main(argv=None):
         print("name a transport: --host <address> or --adb", file=sys.stderr)
         return 2
 
-    print("NOT YET POSSIBLE AGAINST HARDWARE.\n"
-          "  Nothing is loaded on the coprocessor that answers these frames,\n"
-          "  so there is no far end to ask. The client and its protocol are\n"
-          "  tested against the firmware's own captured output by\n"
-          "  tools/test_x8link.py; this path waits on Stage 2 firmware.\n"
-          "  Saying so beats timing out and blaming the link.", file=sys.stderr)
-    return 1
+    if args.adb:
+        print("THE BRIDGE PATH CANNOT READ. Its transport refuses rather than\n"
+              "  pretending: the byte pipe blocks on read and the bridge gives\n"
+              "  no persistent session. Use --host, which drives the\n"
+              "  board-side relay.", file=sys.stderr)
+        return 2
+
+    # The attempt is made rather than pre-refused. It used to print "NOT YET
+    # POSSIBLE AGAINST HARDWARE" and stop, which was true while no transport
+    # existed and became a false statement the moment one did - and a tool
+    # that refuses by hard-coded verdict cannot ever report that the far end
+    # started answering.
+    try:
+        transport = RelayOverSsh(args.host)
+    except LinkError as exc:
+        print("could not reach the board: %s" % exc, file=sys.stderr)
+        return 2
+    client = Client(transport)
+    try:
+        report = client.whoami(requested_major=args.major)
+    except MajorMismatch as exc:
+        print("REFUSED: %s" % exc, file=sys.stderr)
+        return 1
+    except LinkError as exc:
+        print("no answer from the coprocessor: %s" % exc, file=sys.stderr)
+        print("\n  THE LIKELY CAUSE, measured and recorded in\n"
+              "  docs/MEASURED.md: the kernel's bridge driver does one fixed\n"
+              "  256-byte transfer and every vendor firmware this image\n"
+              "  ships does two, so no vendor firmware answers this kernel.\n"
+              "  An unanswered link is the expected result until our own\n"
+              "  firmware is resident.", file=sys.stderr)
+        return 1
+    finally:
+        transport.close()
+    for name, value in report.fields:
+        print("%-11s%s" % (name, value))
+    return 0
 
 
 if __name__ == "__main__":

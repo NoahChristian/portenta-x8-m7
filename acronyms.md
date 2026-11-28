@@ -181,6 +181,7 @@ customization point; the checker is not.
 | `LGPL` | GNU Lesser General Public License |
 | `MIT` | Massachusetts Institute of Technology License |
 | `PEM` | privacy-enhanced mail — the base64 key container format |
+| `SEC1` | Standards for Efficient Cryptography 1 — the document that defines the uncompressed public key point encoding this project's signed images verify against |
 | `SHA` | secure hash algorithm |
 
 ## Host side and networking
