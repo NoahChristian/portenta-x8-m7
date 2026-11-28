@@ -20,7 +20,13 @@ Nothing here is implemented yet. It is the basis for deciding.
 **On the board, 2026-11-28**, over secure shell. Commands and full output are
 in `MEASURED.md`; this is the part that constrains an update design.
 
-### The Linux side has no atomic update and no rollback
+### The Linux side shipped with no atomic update and no rollback
+
+*The measurements in this section are the starting condition, not the current
+one. A two-bank layout with an automatic revert was built, installed and
+exercised on 2026-11-28 — see "The i.MX side, as a two-bank update" below.
+This section is kept because it is what the design had to answer, and because
+a second board still arrives in this state.*
 
 ```
 PRETTY_NAME="Linux-microPlatform Base (no ostree) 4.0.22"
@@ -718,15 +724,19 @@ Four properties worth stating because each one was a decision:
   bank's root filesystem with another bank's kernel produces a board that
   comes up with peripherals silently absent. The boot script refuses a bank
   selection that has no kernel path and falls back to bank 2.
-- **Overlays are not carried per bank, because this board applies none.**
-  Corrected 2026-11-28: the stock overlay loop is one of the values the
-  loader truncates at its first line, so it has never applied an overlay
-  here — see `docs/MEASURED.md`. An earlier version of this list said
-  overlays come from the bank, which described the vendor's intent rather
-  than this board. Restoring the loop would enable a device-tree
-  modification that has never run on this unit, and doing it in the change
-  that moves the root filesystem would make two untested things depend on
-  each other.
+- **Overlays come from the bank being booted, and the vendor's loop is used
+  unchanged to do it.** This bullet has been wrong twice in one day and the
+  second version is retracted along with the premise it rested on: it said
+  overlays are not carried per bank "because this board applies none", on the
+  reading that the loader truncated the overlay loop at its first line. There
+  was no truncation — that was an artifact of a sorted capture, retracted in
+  `docs/MEASURED.md`. The loop is intact and runs.
+
+  So nothing in it is edited. It already reads `${ovldev}:${ovlpart}`, and
+  `bootcmd_bankguard` sets those two from `rootdev` and `rootpart` after any
+  fallback it decides. Overlays are compiled against a base device tree, so
+  taking them from one bank while the device tree comes from another gives a
+  board that starts with peripherals missing and nothing reporting it.
 - **The boot partition is mounted only while in use, and read-only unless a
   write is being made.** A boot partition left writable is one power cut away
   from a loader that cannot read it, and that is the one failure this board
@@ -871,13 +881,25 @@ the card being present today does not quietly become the only known way:
 Neither is needed while a card is in the slot. Both are the answer if one
 is not.
 
-**What is not done: the layout is not installed.** A mounted ext4 filesystem
-cannot be shrunk, and the one that has to shrink is the one any command would
-be running from. The route that avoids the unproven reflash path is to boot
-the board from an SD card and operate on the eMMC from there;
-`python tools/x8bank.py carve` prints that procedure and executes none of it.
-Until the layout exists, `write`, `activate`, `confirm` and `revert` all
-refuse by name — proved against the single-bank board rather than asserted.
+**The layout is installed, and the whole cycle has been exercised.** Done
+2026-11-28; the captures are in `docs/MEASURED.md`. A mounted ext4 filesystem
+cannot be shrunk, and the one that had to shrink was the one any command would
+have been running from, so the board was booted from a clone of its own root
+on a card and the eMMC was operated on from there:
+
+| | |
+|---|---|
+| partitions | p2 and p3 at 8388608 sectors each, p4 at 13602816 |
+| the shrink | verified to fit **before** the table was written, which is the one state nothing recovers automatically |
+| the table | 66 bytes written with `dd` and read back byte for byte, partition 1's entry copied rather than regenerated |
+| bank 3 | filled by `clone-bank` from the running bank, `e2fsck` clean, kernel path resolving |
+| the switch | `activate` then a reboot: root on p3, kernel and device tree read out of the bank by `ext4load` |
+| the revert | observed firing, 1 → 2 → 3 → return |
+
+`write`, `activate`, `confirm` and `revert` were each proved to refuse by name
+against the single-bank board before the layout existed. That is worth keeping
+in mind now that they succeed: the refusals were tested on a board that could
+not satisfy them, which is the only time such a test is free.
 
 **And this is where the coprocessor rejoins the story.** A bank write does not
 touch the STM32's flash, so a two-bank Linux update leaves the coprocessor
@@ -1011,20 +1033,39 @@ because a tool that refuses by hard-coded verdict can never report that the
 far end started answering. A silent link is now reported as a silent link,
 with the measured cause named.
 
-### The partition still has to be carved, and it cannot be done now
+### The partition is carved; it has no filesystem, and nothing on the board can give it one
 
-Pattern 1 has two halves and only one is in place. The bundle makes a reflash
-survivable; a user-data partition would make it unnecessary to re-apply
-anything at all.
+Updated 2026-11-28. Partition 4 exists — 13602816 sectors at 16973824 — and
+is empty. The carve was done by booting a clone of the root from a card, so
+the "it cannot be done now" that stood here is resolved.
 
-It cannot be added to this board as it stands: `/dev/mmcblk2p2` is 14.5 GB of
-a 14.6 GB device and holds the mounted root, and **a mounted ext4 filesystem
-cannot be shrunk**. So the partition has to be created while the root is not
-mounted, which on this board means during a reflash.
+**What remains is not the partition but the filesystem on it.** `mkfs.ext4`,
+`mke2fs` and `tune2fs` are absent from the installed image, and the carve
+procedure's assumption that the card would supply them does not hold either:
+the card carries a clone of the installed system, made because the factory
+image turned out to be an ostree deployment this loader configuration cannot
+boot. So whatever is missing from the installed system is missing from the
+card too, and measured:
 
-The concrete requirement, for whenever that reflash happens:
+```
+  mkfs.ext4    ABSENT
+  mke2fs       ABSENT
+  tune2fs      ABSENT
+  dumpe2fs     ABSENT
+```
 
-- shrink the root and add a third partition, mounted at a fixed path
+Three ways to close it, and the first folds into work already wanted:
+
+- **add e2fsprogs' creation tools to the image.** A rebuilt image is already
+  needed for the bridge driver pin, and it can now be delivered into a bank
+  and reverted if it fails, so this costs a line in a recipe rather than a
+  separate exercise.
+- write a filesystem image onto p4 from the host, the way a bank is filled.
+  It needs no tool on the board at all.
+- create it on another machine that has the card in a reader.
+
+The rest of the requirement stands, and is unchanged by the carve:
+
 - move the seven managed files onto it, with the ones under `/etc` becoming
   symbolic links or an after-boot step that copies them into place
 - keep the bundle tooling regardless, because a partition preserves state

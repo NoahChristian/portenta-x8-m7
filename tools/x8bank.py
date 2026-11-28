@@ -5,20 +5,31 @@
     python tools/x8bank.py carve                    the scripted install; no board
     python tools/x8bank.py status --host H          what the loader is set to
     python tools/x8bank.py write --host H --image F fill the inactive bank
+    python tools/x8bank.py clone-bank --host H      fill it from the running one
+    python tools/x8bank.py install-env --host H     put the chain where it runs
+    python tools/x8bank.py install-uenv --host H    and in the seed file
     python tools/x8bank.py activate --host H        boot the inactive bank next
     python tools/x8bank.py confirm --host H         the health gate; keep it
     python tools/x8bank.py revert --host H          go back to the good bank
     python tools/x8bank.py selftest                 the arithmetic and the rules
 
-WHY THIS EXISTS. The Linux side of this board has one root filesystem, no
-second slot, and no rollback. A reflash is also the only documented way to
-change the kernel. So every kernel change is an event that can leave the board
-unbootable, and recovering an unbootable board here needs the universal serial
-bus (USB) path that has never once enumerated this unit on this bench.
+WHY THIS EXISTS. The Linux side of this board SHIPPED with one root
+filesystem, no second slot and no rollback, and a reflash is still the only
+documented way to change the kernel. So every kernel change was an event that
+could leave the board unbootable, and recovering an unbootable board here
+needs the universal serial bus (USB) path that has never once enumerated this
+unit on this bench.
 
 A two-bank arrangement removes that. An update is written to the bank that is
 not running, the loader is pointed at it for a limited number of boots, and
 the bank that was running is kept until the new one proves itself.
+
+WHAT IS IN PLACE ON THIS UNIT, as of 2026-11-28: the layout is carved, the
+chain runs from the loader's stored environment, both banks hold bootable
+filesystems, a bank switch has been performed with the kernel read out of the
+bank, and the automatic revert has been observed firing. The captures are in
+docs/MEASURED.md. What is not in place: a filesystem on the data partition,
+because no tool on this board can create one.
 
 WHAT WAS MEASURED TO MAKE THIS POSSIBLE, all 2026-11-28 and all in
 docs/MEASURED.md:
@@ -628,35 +639,44 @@ def cmd_carve(args):
         for p in problems:
             print("REFUSED: %s" % p, file=sys.stderr)
         return 1
-    print("INSTALLING THE LAYOUT. This cannot be done from the running")
-    print("system and this command does not attempt it.")
+    print("INSTALLING THE LAYOUT. This prints the procedure and executes")
+    print("none of it. It was performed on this unit on 2026-11-28 and the")
+    print("captures are in docs/MEASURED.md; what follows is what worked,")
+    print("corrected where the first draft of it was wrong.")
     print("")
-    print("WHY NOT: a mounted ext4 filesystem cannot be shrunk, and the")
-    print("filesystem that has to shrink is the one the commands would be")
-    print("running from. `resize2fs` refuses, and a partition table edited")
-    print("under a mounted filesystem whose size no longer matches it")
-    print("destroys the filesystem at the next write.")
+    print("WHY IT CANNOT RUN FROM THE SYSTEM BEING CARVED: a mounted ext4")
+    print("filesystem cannot be shrunk, and the filesystem that has to")
+    print("shrink is the one the commands would be running from. `resize2fs`")
+    print("refuses, and a partition table edited under a mounted filesystem")
+    print("whose size no longer matches it destroys that filesystem at the")
+    print("next write.")
     print("")
-    print("THE ROUTE THAT DOES NOT NEED THE UNPROVEN USB PATH: boot this")
-    print("board from an SD card, which its boot-mode switches select, and")
-    print("operate on the eMMC while nothing is mounted from it. The USB")
-    print("recovery path has never enumerated this unit on this bench, so")
-    print("it is not the route to plan around.")
+    print("HOW THE ROOT WAS MOVED OFF THE eMMC, and this corrects an earlier")
+    print("version of this text twice over:")
     print("")
-    print("WHAT GOES ON THE SD CARD: the factory image from the local image")
-    print("store, written to the card as a whole disk image. It carries its")
-    print("own master boot record, a FAT boot partition and a root")
-    print("filesystem, so it boots on its own.")
+    print("  NOT WITH THE BOOT-MODE SWITCHES. They do not select a card.")
+    print("  SW1 BOOT SEL documents all-ON for serial download and all-OFF")
+    print("  for normal boot, and nothing else. This text said twice that")
+    print("  they select SD boot; see docs/bringup_sop.md for what they do.")
     print("")
-    print("  python tools/x8image.py list            # pick the entry")
-    print("  # then write 1007/lmp-factory-image-portenta-x8.wic to the card")
+    print("  WITH THE LOADER ENVIRONMENT. Set rootdev to the card's device")
+    print("  number and reboot - `fw_setenv rootdev 1`, with bank_pending")
+    print("  armed so a failure returns by itself. The loader reads its")
+    print("  stored environment at every boot, which is measured, so this")
+    print("  needs no switch, no cable and no reflash.")
     print("")
-    print("WHICH TOOLS THAT IMAGE HAS. Searched for each program's own")
-    print("operational strings, 2026-11-28. ESTABLISHED PRESENT: mke2fs and")
-    print("mkfs.ext4, resize2fs, openocd, fw_setenv. NOT ESTABLISHED, by a")
-    print("scan that cannot tell an absent binary from a wrong needle:")
-    print("e2fsck, sfdisk, tune2fs, blkid, gzip. So step 1 is an inventory,")
-    print("and the procedure below avoids sfdisk entirely.")
+    print("  NOT THE FACTORY IMAGE ON THE CARD. It is an ostree deployment:")
+    print("  no /usr, /bin or /sbin at its top level and no /boot/Image, so")
+    print("  this loader configuration cannot boot it. A CLONE OF THE")
+    print("  RUNNING ROOT was used instead, copied with tar and verified by")
+    print("  reading every file back.")
+    print("")
+    print("WHICH TOOLS THE CLONE HAS, measured on it rather than inferred.")
+    print("PRESENT: dd, e2fsck, resize2fs, sfdisk, blkid, partx, od, gzip,")
+    print("findmnt, blockdev. ABSENT: mkfs.ext4, mke2fs, tune2fs, dumpe2fs -")
+    print("because a clone of the installed system is missing whatever the")
+    print("installed system is missing. So the data partition gets no")
+    print("filesystem here; see step 8.")
     print("")
     print("With the board running from the SD card, %s unmounted:" % DEVICE)
     print("")
@@ -688,8 +708,25 @@ def cmd_carve(args):
     print("  #    e2fsck turned out to be absent at step 1, resize2fs will")
     print("  #    refuse until the filesystem has been checked - get e2fsck")
     print("  #    onto the card system before starting.")
+    print("  #")
+    print("  #    THE SIZE IS IN MEBIBYTES, which is what resize2fs reads.")
+    print("  #    This step first said %dM, the layout's decimal megabyte"
+          % (int(mb(BANK_SECTORS)) - 64))
+    print("  #    figure less a margin, which is %d bytes against a"
+          % ((int(mb(BANK_SECTORS)) - 64) * 1024 * 1024))
+    print("  #    partition of %d - a filesystem LARGER than the"
+          % (BANK_SECTORS * SECTOR))
+    print("  #    partition it is about to be given, with its last blocks")
+    print("  #    inside bank 3. It would have mounted and passed a check.")
     print("  e2fsck -f %sp2" % DEVICE)
     print("  resize2fs %sp2 %dM" % (DEVICE, SHRINK_MIB))
+    print("")
+    print("  # 5a. VERIFY THE SHRINK BEFORE WRITING ANYTHING. A table")
+    print("  #     written while the filesystem is still too large is the")
+    print("  #     one state nothing here recovers.")
+    print("  e2fsck -n -f %sp2 2>&1 | tail -1   # blocks x 4096 must be" % DEVICE)
+    print("                                     # under %d"
+          % (BANK_SECTORS * SECTOR))
     print("")
     print("  # 6. write the table with dd, NOT sfdisk, whose presence on the")
     print("  #    card image is not established.")
@@ -702,33 +739,43 @@ def cmd_carve(args):
     print("  # 7. grow the filesystem back into its new, smaller partition")
     print("  resize2fs %sp2" % DEVICE)
     print("")
-    print("  # 8. the data partition needs a filesystem. mkfs.ext4 is")
-    print("  #    established present on the card image and ABSENT from the")
-    print("  #    installed one, which is why this step happens here.")
-    print("  mkfs.ext4 -L x8data %sp%d" % (DEVICE, DATA_PART))
+    print("  # 8. THE DATA PARTITION GETS NO FILESYSTEM HERE, and this step")
+    print("  #    used to say the opposite. mkfs.ext4 is absent from the")
+    print("  #    installed image AND from a clone of it, so there is no")
+    print("  #    tool. Close it by one of: adding e2fsprogs' creation")
+    print("  #    tools to a rebuilt image, writing a filesystem image onto")
+    print("  #    p%d from the host the way a bank is filled, or formatting"
+          % DATA_PART)
+    print("  #    the card in a reader on another machine.")
     print("")
-    print("  # 9. bank 3 needs no mkfs: `extract` produced a filesystem")
-    print("  #    image and `write` copies it whole.")
-    print("  python tools/x8bank.py extract --archive <store>/image-latest.tar.gz \\")
-    print("         --out <somewhere>/bank-rootfs.img.gz")
+    print("  # 9. fill bank 3. `extract` pulls a root filesystem out of a")
+    print("  #    factory image, but THAT IMAGE IS AN OSTREE DEPLOYMENT and")
+    print("  #    this loader configuration cannot boot it, so a bank filled")
+    print("  #    from it would be selected, fail and fall back. Clone the")
+    print("  #    running bank instead, which is the only filesystem here")
+    print("  #    that is known to boot.")
+    print("  python tools/x8bank.py clone-bank --host H")
     print("")
-    print("  # 10. install the boot configuration that understands banks.")
-    print("  #     GENERATE IT - do not copy tools/uEnv.x8bank.txt, which is")
-    print("  #     the commented source. Whether the loader's `env import`")
-    print("  #     tolerates a comment line is not established here, and the")
-    print("  #     installed file therefore carries none.")
-    print("  python tools/x8bank.py uenv --out uEnv.txt")
-    print("  mount %s /mnt && cp /mnt/uEnv.txt /mnt/uEnv.txt.stock && \\"
-          % BOOT_PART)
-    print("        cp uEnv.txt /mnt/uEnv.txt")
+    print("  # 10. install the chain. IT GOES IN THE STORED ENVIRONMENT,")
+    print("  #     not in /uEnv.txt: a stored bootcmd replaces the loader's")
+    print("  #     built-in default, and that default is the only thing that")
+    print("  #     sources /boot.scr, which is the only thing that imports")
+    print("  #     /uEnv.txt. So on any board past its first boot that file")
+    print("  #     is never read. Measured - installing it and rebooting")
+    print("  #     four times changed nothing, with no error anywhere.")
+    print("  python tools/x8bank.py install-env --host H")
+    print("  # and keep /uEnv.txt carrying the same chain, for the one path")
+    print("  # that does read it: an erased or checksum-failed environment.")
+    print("  python tools/x8bank.py install-uenv --host H --ethaddr <addr>")
     print("")
     print("  # 11. the coprocessor. A recovery image carries no reflash")
     print("  #     hold - confirmed by searching the stored image - so the")
     print("  #     first boot of a fresh system reflashes that core.")
     print("  #     Rewrite it afterwards with tools/m7load.py.")
     print("")
-    print("KEEP THE OLD uEnv.txt. It is the file that boots this board")
-    print("today, and restoring it is the whole of the way back.")
+    print("KEEP THE OLD uEnv.txt, which install-uenv saves beside the new")
+    print("one, and image the whole boot partition before starting. The")
+    print("environment capture install-env writes is the third way back.")
     return 0
 
 
@@ -999,10 +1046,18 @@ def cmd_status(args):
             two = all(p in parts for p in BANKS)
             print("  -> %s" % ("two banks present" if two
                                else "SINGLE BANK: the layout is not installed"))
-        running = board.running_root()
+        # The device is printed as well as the partition, because a person
+        # reading this to decide what to do next cannot tell a card boot from
+        # a bank boot otherwise: both report partition 2.
+        rdev, running = board.running_root_full()
         print("")
-        print("running root filesystem: %s"
-              % ("p%d" % running if running else "could not read /proc/cmdline"))
+        if running is None:
+            print("running root filesystem: could not read /proc/cmdline")
+        elif rdev == EMMC_DEVNUM:
+            print("running root filesystem: p%d, on the eMMC" % running)
+        else:
+            print("running root filesystem: p%d on multimedia card device "
+                  "%d, which is NOT where the banks are" % (running, rdev))
 
         env, err = board.getenv(STATE_VARS)
         print("")
@@ -1334,16 +1389,14 @@ def cmd_write(args):
         if err:
             print("REFUSED: %s" % err, file=sys.stderr)
             return 1
-        running = board.running_root()
-        if running is None:
-            print("REFUSED: the running root partition could not be read, "
-                  "so the inactive bank cannot be identified. Writing the "
-                  "wrong one destroys the filesystem this is running from.",
-                  file=sys.stderr)
+        running, err = emmc_root(board)
+        if err:
+            print("REFUSED: %s. Writing the wrong bank destroys a filesystem."
+                  % err, file=sys.stderr)
             return 1
-        if running not in BANKS:
-            print("REFUSED: the running root is p%d, which is not one of the "
-                  "banks %s." % (running, BANKS), file=sys.stderr)
+        err = no_trial_pending(board)
+        if err:
+            print("REFUSED: %s" % err, file=sys.stderr)
             return 1
         target = BANKS[0] if running == BANKS[1] else BANKS[1]
         print("running from p%d, so the target is p%d" % (running, target))
@@ -1402,6 +1455,63 @@ def cmd_write(args):
         board.close()
 
 
+def no_trial_pending(board):
+    """Refuse to fill a bank while the other one is on trial.
+
+    Returns None when it is safe, or a message.
+
+    WHILE A TRIAL IS PENDING THE INACTIVE BANK IS THE FALLBACK. That is the
+    whole arrangement: the bank that was running is kept until the new one
+    proves itself. So filling the inactive bank during a trial overwrites the
+    only thing the automatic revert has to return to - and the revert would
+    then point the loader at a bank being written underneath it.
+
+    Found by sweeping the verbs after `clone-bank` was added: with bank 3 on
+    trial, `clone-bank --dry-run` correctly named bank 2 as its target, and
+    bank 2 was at that moment the recorded fallback.
+    """
+    env, err = board.getenv(["bank_pending", "bank_known_good"])
+    if err:
+        return ("the loader environment could not be read, so whether a bank "
+                "is on trial is unknown: %s" % err)
+    pending = env.get("bank_pending")
+    if not pending:
+        return None
+    return ("p%s is on trial, so the bank this would fill is the fallback the "
+            "automatic revert returns to. Confirm the trial or revert it "
+            "first." % pending)
+
+
+def emmc_root(board):
+    """The running root's bank number, refusing anything not on the eMMC.
+
+    Returns (partition, None) or (None, message).
+
+    EVERY VERB THAT DECIDES WHICH BANK TO TOUCH NEEDS THE DEVICE AND NOT ONLY
+    THE PARTITION. Both banks are on the eMMC, and the card's second partition
+    is also numbered 2, so a board booted from a card reports a bank number it
+    is not running from - and a verb picking "the other bank" from that would
+    act on the eMMC while believing it was looking at the running pair.
+
+    The check was added to `activate` first and the other verbs kept the hole
+    for a while afterwards, found by sweeping for the accessor rather than by
+    reading the code again. It lives in one function now so the next verb
+    inherits it.
+    """
+    dev, part = board.running_root_full()
+    if part is None:
+        return None, ("the running root could not be read from /proc/cmdline, "
+                      "so the bank in use cannot be identified")
+    if dev != EMMC_DEVNUM:
+        return None, ("the running root is on multimedia card device %s and "
+                      "the banks are on device %d, so the running bank cannot "
+                      "be told from here" % (dev, EMMC_DEVNUM))
+    if part not in BANKS:
+        return None, ("the running root is p%d, which is not one of the banks "
+                      "%s" % (part, BANKS))
+    return part, None
+
+
 def cmd_clone_bank(args):
     """Copy the running bank onto the other one, entirely on the board.
 
@@ -1443,16 +1553,14 @@ def cmd_clone_bank(args):
         if err:
             print("REFUSED: %s" % err, file=sys.stderr)
             return 1
-        running = board.running_root()
-        if running is None:
-            print("REFUSED: the running root partition could not be read, "
-                  "so the inactive bank cannot be identified. Writing the "
-                  "wrong one destroys the filesystem this is running from.",
-                  file=sys.stderr)
+        running, err = emmc_root(board)
+        if err:
+            print("REFUSED: %s. Writing the wrong bank destroys a filesystem."
+                  % err, file=sys.stderr)
             return 1
-        if running not in BANKS:
-            print("REFUSED: the running root is p%d, which is not one of the "
-                  "banks %s." % (running, BANKS), file=sys.stderr)
+        err = no_trial_pending(board)
+        if err:
+            print("REFUSED: %s" % err, file=sys.stderr)
             return 1
         target = BANKS[0] if running == BANKS[1] else BANKS[1]
         src = "%sp%d" % (DEVICE, running)
@@ -1507,7 +1615,7 @@ def cmd_clone_bank(args):
         print("  a second pass, read-only:")
         print("  %s" % out.strip().replace("\n", "\n  "))
 
-        k, dtb, err = kernel_paths(board, target)
+        k, dtb, err = kernel_paths(board, target, running)
         print("")
         if err:
             print("REFUSED: %s" % err, file=sys.stderr)
@@ -1574,7 +1682,7 @@ def cmd_clone_bank(args):
         board.close()
 
 
-def kernel_paths(board, part, running=None):
+def kernel_paths(board, part, running):
     """Find the kernel and base device tree inside a bank, by real name.
 
     The root filesystem ships /boot/Image as a SYMLINK to a versioned file.
@@ -1583,8 +1691,12 @@ def kernel_paths(board, part, running=None):
     environment. An unresolved symlink would be a boot that stops with the
     kernel not loaded.
     """
-    if running is None:
-        running = board.running_root()
+    # `running` IS REQUIRED RATHER THAN DEFAULTED. It used to default to
+    # board.running_root(), which reports a partition without its device -
+    # so booted from a card, `part == running` would be true for the card's
+    # partition 2 and this would read the CARD's filesystem while reporting
+    # a path inside the eMMC's bank 2. Every caller knows which bank is
+    # running and has to say so.
     if part == running:
         # THE RUNNING BANK CANNOT BE MOUNTED A SECOND TIME. Measured
         # 2026-11-28: this mount refuses it outright - `mount: /run/diag2:
@@ -1647,22 +1759,10 @@ def cmd_activate(args):
         if err:
             print("REFUSED: %s" % err, file=sys.stderr)
             return 1
-        rdev, running = board.running_root_full()
-        if running not in BANKS:
-            print("REFUSED: the running root is %s, not one of the banks."
-                  % running, file=sys.stderr)
-            return 1
-        # THE DEVICE IS CHECKED, NOT ONLY THE PARTITION. Both banks are on
-        # the eMMC. Booted from the card the running root is its partition 2,
-        # which is also a bank number, so the partition alone would make a
-        # card boot look like a boot from bank 2 - and activate would record
-        # the card as the fallback and select a bank on a device that has no
-        # partition 3.
-        if rdev != EMMC_DEVNUM:
-            print("REFUSED: the running root is on multimedia card device "
-                  "%s, and the banks are on device %d. Activating from "
-                  "here would record a fallback that is not a bank."
-                  % (rdev, EMMC_DEVNUM), file=sys.stderr)
+        running, err = emmc_root(board)
+        if err:
+            print("REFUSED: %s. Activating from here would record a fallback "
+                  "that is not a bank." % err, file=sys.stderr)
             return 1
         target = BANKS[0] if running == BANKS[1] else BANKS[1]
 
@@ -1738,11 +1838,13 @@ def cmd_confirm(args):
         if not pending:
             print("Nothing is on trial; there is nothing to confirm.")
             return 0
-        running = board.running_root()
-        if running is None:
-            print("REFUSED: the running root partition could not be read, "
-                  "so there is no evidence the trial bank is what booted.",
-                  file=sys.stderr)
+        # The device matters here as much as the partition: the card's second
+        # partition is numbered 2, so a board booted from the card with bank 2
+        # on trial would otherwise confirm a bank it has never booted.
+        running, err = emmc_root(board)
+        if err:
+            print("REFUSED: %s, so there is no evidence the trial bank is "
+                  "what booted." % err, file=sys.stderr)
             return 1
         if str(running) != str(pending):
             print("REFUSED, and nothing was changed. p%s is on trial and the "
@@ -1862,9 +1964,13 @@ def cmd_selftest(args):
     finally:
         globals()["BANK_START"] = saved_start
 
-    # The boot configuration must not assign any state variable, because
-    # `env import` overwrites and the stored selection would be lost at every
-    # boot while every tool kept reporting the switch had been made.
+    # The boot configuration must not assign any state variable. On the seed
+    # path - an erased or checksum-failed environment, where /boot.scr runs
+    # and imports this file - `env import` overwrites, so a selection written
+    # here would replace the stored one. That path is the only one that reads
+    # the file at all, and it is the path a board takes when its environment
+    # has just been lost, which is exactly when a wrong selection is hardest
+    # to notice: every tool would report the bank it had been told to set.
     checks += 1
     uenv = os.path.join(HERE, "uEnv.x8bank.txt")
     state_assigned = []

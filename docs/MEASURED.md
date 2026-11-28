@@ -1506,6 +1506,16 @@ from there. The USB recovery path has never enumerated this unit on this
 bench, so it is not the route to plan around. `python tools/x8bank.py carve`
 prints the procedure and runs none of it.
 
+> **Two corrections to the paragraph above, added 2026-11-28 rather than
+> edited into it.** The boot-mode switches do **not** select a card: `SW1
+> BOOT SEL` documents all-ON for serial download and all-OFF for normal boot
+> and nothing else, and that error was made twice. The card was booted by
+> setting `rootdev` in the loader's stored environment and rebooting — no
+> switch, no cable, no reflash. And what went on the card was a **clone of
+> the running root**, not the factory image, which is an ostree deployment
+> this loader configuration cannot boot. The route was right; both of its
+> mechanics were wrong.
+
 Until the layout exists, every board verb refuses. Proved against the real
 single-bank board rather than argued:
 
