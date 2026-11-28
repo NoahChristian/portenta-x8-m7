@@ -45,9 +45,11 @@ run any of it. Until the layout exists, `write`, `activate`, `confirm` and
 import argparse
 import hashlib
 import io
+import json
 import os
 import posixpath
 import re
+import struct
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -179,6 +181,286 @@ def cmd_layout(args):
     return 0
 
 
+TABLE_OFF = 0x1be          # where the four 16-byte entries begin
+TABLE_LEN = 66             # the entries plus the 0x55AA signature
+
+
+def chs(lba):
+    """Classic 255-head, 63-sector cylinder/head/sector triple.
+
+    Returned as the out-of-range marker beyond what the fields can express.
+    Nothing in this boot path reads these - u-boot and Linux both use the
+    logical block fields beside them - and they are filled rather than
+    zeroed only so that a tool which does read them sees the same convention
+    every other partitioner writes.
+    """
+    heads, sectors = 255, 63
+    cyl = lba // (heads * sectors)
+    if cyl > 1023:
+        return bytes([0xfe, 0xff, 0xff])
+    rem = lba % (heads * sectors)
+    head = rem // sectors
+    sect = rem % sectors + 1
+    return bytes([head & 0xff,
+                  ((cyl >> 2) & 0xc0) | (sect & 0x3f),
+                  cyl & 0xff])
+
+
+def build_table(sector0, rows):
+    """Produce the 66 table bytes, keeping partition 1's entry byte for byte.
+
+    PARTITION 1 IS COPIED, NOT REGENERATED. It is the bootable FAT partition
+    the first-stage loader is found through, and it is unchanged by this
+    layout. Rewriting its entry from computed values would risk changing a
+    byte - a status flag, a type, a cylinder field - that something in the
+    boot path reads, for no benefit, since the entry already exists and is
+    known to work.
+    """
+    if len(sector0) < 512 or sector0[510:512] != b"\x55\xaa":
+        raise ValueError("the input is not a 512-byte master boot record")
+    out = bytearray(sector0[TABLE_OFF:TABLE_OFF + TABLE_LEN])
+    live_p1 = bytes(out[0:16])
+    for r in rows:
+        n = r["n"]
+        if n == 1:
+            continue
+        if not 2 <= n <= 4:
+            raise ValueError("partition %d has no entry in a master boot "
+                             "record" % n)
+        entry = (bytes([0x00])
+                 + chs(r["start"])
+                 + bytes([int(r["type"], 16)])
+                 + chs(r["start"] + r["sectors"] - 1)
+                 + struct.pack("<II", r["start"], r["sectors"]))
+        if len(entry) != 16:
+            raise ValueError("built a %d-byte entry" % len(entry))
+        out[(n - 1) * 16:(n - 1) * 16 + 16] = entry
+    present = {r["n"] for r in rows}
+    for n in (2, 3, 4):
+        if n not in present:
+            out[(n - 1) * 16:(n - 1) * 16 + 16] = bytes(16)
+    if bytes(out[0:16]) != live_p1:
+        raise ValueError("partition 1's entry changed, and it must not")
+    return bytes(out)
+
+
+def parse_table(table66):
+    """Read back what build_table produced, from the bytes alone."""
+    if len(table66) != TABLE_LEN or table66[-2:] != b"\x55\xaa":
+        raise ValueError("not a %d-byte table with a boot signature"
+                         % TABLE_LEN)
+    found = []
+    for i in range(4):
+        off = i * 16
+        ptype = table66[off + 4]
+        start, count = struct.unpack_from("<II", table66, off + 8)
+        if count:
+            found.append({"n": i + 1, "type": "%x" % ptype,
+                          "start": start, "sectors": count})
+    return found
+
+
+def cmd_mbr(args):
+    """Emit the 66 partition-table bytes, to be written with dd.
+
+    WHY NOT sfdisk. The factory image that an SD card would run was searched
+    for sfdisk's own operational strings and none matched, so its presence is
+    not established - and a carve that depends on a tool which turns out to
+    be missing is a carve abandoned half way, with the root filesystem
+    already shrunk. `dd` is on every image here. Computing the bytes on this
+    host also makes them reviewable before anything writes them.
+    """
+    rows, problems = layout()
+    if problems:
+        for p in problems:
+            print("REFUSED: %s" % p, file=sys.stderr)
+        return 1
+    with open(args.sector0, "rb") as fh:
+        sector0 = fh.read(512)
+    try:
+        table = build_table(sector0, rows)
+    except ValueError as exc:
+        print("REFUSED: %s" % exc, file=sys.stderr)
+        return 1
+
+    live = parse_table(sector0[TABLE_OFF:TABLE_OFF + TABLE_LEN])
+    print("the table now on the device")
+    for p in live:
+        print("  p%-2d type %-3s start %12d  %12d sectors  %8.1f MB"
+              % (p["n"], p["type"], p["start"], p["sectors"],
+                 mb(p["sectors"])))
+    print("")
+    print("the table these bytes would install")
+    for p in parse_table(table):
+        print("  p%-2d type %-3s start %12d  %12d sectors  %8.1f MB"
+              % (p["n"], p["type"], p["start"], p["sectors"],
+                 mb(p["sectors"])))
+
+    # The one check that stops this being written to the wrong device. When
+    # the board is booted from an SD card the eMMC may not be mmcblk2, and
+    # dd does not ask.
+    disk_id = struct.unpack_from("<I", sector0, 0x1b8)[0]
+    print("")
+    print("IDENTIFY THE TARGET BEFORE WRITING. This sector came from a disk")
+    print("whose signature is 0x%08x. Booted from an SD card the eMMC may" % disk_id)
+    print("not be %s, and dd will not ask which device it was handed."
+          % DEVICE)
+    print("Confirm all three before the write:")
+    print("  blockdev --getsize64 <device>   must be %d"
+          % (DEVICE_SECTORS * SECTOR))
+    print("  dd if=<device> bs=1 skip=440 count=4 2>/dev/null | od -An -tx1")
+    print("                                  must be the signature above")
+    print("  the first partition must start at sector %d" % P1_START)
+
+    if args.out:
+        with open(args.out, "wb") as fh:
+            fh.write(table)
+        print("")
+        print("wrote %s (%d bytes)" % (args.out, len(table)))
+        print("")
+        print("to install it, with the device confirmed:")
+        print("  dd if=%s of=<device> bs=1 seek=%d count=%d conv=notrunc"
+              % (os.path.basename(args.out), TABLE_OFF, TABLE_LEN))
+        print("")
+        print("This writes the four entries and the boot signature and")
+        print("leaves the %d bytes of boot code before them untouched."
+              % TABLE_OFF)
+    return 0
+
+
+def cmd_extract(args):
+    """Pull the root filesystem out of a factory image, as a bank artifact.
+
+    WHY THIS IS THE UPDATE UNIT. `mkfs.ext4` is absent from the board,
+    measured, so the board cannot create a filesystem. A bank is therefore
+    filled with a whole filesystem image rather than populated from an
+    archive - and the factory image already contains exactly such a
+    filesystem, in its second partition.
+
+    THE OUTPUT IS GZIP, not xz: `xz` is absent from the board too, and the
+    artifact has to be decompressed there.
+
+    The archive is streamed. Nothing is unpacked to disk first, so this costs
+    one pass and the space of the output.
+    """
+    import gzip as gziplib
+    import tarfile
+
+    out = os.path.abspath(args.out)
+    if os.path.commonpath([out, REPO]) == REPO:
+        print("REFUSED: %s is inside the repository. A root filesystem image "
+              "is a credential-bearing disk image of one board's vendor "
+              "system; .gitignore excludes image forms by name and this "
+              "refusal does not depend on that." % out, file=sys.stderr)
+        return 1
+    if os.path.exists(out) and not args.force:
+        print("REFUSED: %s exists. Pass --force to replace it." % out,
+              file=sys.stderr)
+        return 1
+
+    with tarfile.open(args.archive, "r|gz") as tar:
+        member = None
+        for m in tar:
+            if m.isfile() and m.name.endswith(".wic.gz"):
+                member = m
+                break
+        if member is None:
+            print("REFUSED: no .wic.gz member in %s" % args.archive,
+                  file=sys.stderr)
+            return 1
+        print("source   %s" % member.name)
+        fh = tar.extractfile(member)
+        with gziplib.GzipFile(fileobj=fh) as gz:
+            head = gz.read(512)
+            if len(head) < 512 or head[510:512] != b"\x55\xaa":
+                print("REFUSED: the image does not begin with a master boot "
+                      "record", file=sys.stderr)
+                return 1
+            parts = []
+            for i in range(4):
+                off = 0x1be + 16 * i
+                ptype = head[off + 4]
+                start, count = struct.unpack_from("<II", head, off + 8)
+                if count:
+                    parts.append((i + 1, ptype, start, count))
+            target = None
+            for n, ptype, start, count in parts:
+                if n == args.part:
+                    target = (start, count)
+            if target is None:
+                print("REFUSED: the image has no partition %d. It has %s"
+                      % (args.part, ", ".join("p%d" % p[0] for p in parts)),
+                      file=sys.stderr)
+                return 1
+            start, count = target
+            begin, length = start * SECTOR, count * SECTOR
+            print("partition p%d   start sector %d, %d sectors, %.1f MB"
+                  % (args.part, start, count, length / 1e6))
+            if length > BANK_SECTORS * SECTOR:
+                print("REFUSED: that partition is %.1f MB and a bank holds "
+                      "%.1f MB" % (length / 1e6, mb(BANK_SECTORS)),
+                      file=sys.stderr)
+                return 1
+
+            # Skip to the partition. The stream is sequential, so the only
+            # way forward is to read and discard.
+            skipped = 512
+            while skipped < begin:
+                chunk = gz.read(min(1 << 20, begin - skipped))
+                if not chunk:
+                    print("REFUSED: the image ended before partition %d "
+                          "began" % args.part, file=sys.stderr)
+                    return 1
+                skipped += len(chunk)
+
+            digest = hashlib.sha256()
+            written = 0
+            tmp = out + ".partial"
+            with gziplib.open(tmp, "wb", compresslevel=6) as gzout:
+                while written < length:
+                    chunk = gz.read(min(1 << 22, length - written))
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    gzout.write(chunk)
+                    written += len(chunk)
+                    if (written % (256 << 20)) < (1 << 22):
+                        print("  %6.2f GB of %.2f GB"
+                              % (written / 1e9, length / 1e9), flush=True)
+            # A SHORT READ IS REFUSED, NOT RECORDED. An artifact that is
+            # almost the partition produces a bank that almost mounts, and
+            # the shortfall would be found at the first boot from it.
+            if written != length:
+                os.remove(tmp)
+                print("REFUSED: read %d of %d bytes and kept nothing"
+                      % (written, length), file=sys.stderr)
+                return 1
+            os.replace(tmp, out)
+
+    meta = {
+        "source_archive": os.path.basename(args.archive),
+        "source_member": member.name,
+        "partition": args.part,
+        "uncompressed_bytes": length,
+        "uncompressed_sha256": digest.hexdigest(),
+        "compressed_bytes": os.path.getsize(out),
+    }
+    with open(out + ".json", "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    print("")
+    print("wrote %s" % out)
+    print("  uncompressed   %d bytes (%.1f MB)" % (length, length / 1e6))
+    print("  sha256         %s" % digest.hexdigest())
+    print("  compressed     %d bytes (%.1f MB)"
+          % (meta["compressed_bytes"], meta["compressed_bytes"] / 1e6))
+    print("  sidecar        %s.json" % out)
+    print("")
+    print("The sidecar hash is of the UNCOMPRESSED bytes, which is what")
+    print("`write` compares the bank against after writing it.")
+    return 0
+
+
 UENV_SOURCE = os.path.join(HERE, "uEnv.x8bank.txt")
 
 
@@ -281,39 +563,89 @@ def cmd_carve(args):
     print("recovery path has never enumerated this unit on this bench, so")
     print("it is not the route to plan around.")
     print("")
+    print("WHAT GOES ON THE SD CARD: the factory image from the local image")
+    print("store, written to the card as a whole disk image. It carries its")
+    print("own master boot record, a FAT boot partition and a root")
+    print("filesystem, so it boots on its own.")
+    print("")
+    print("  python tools/x8image.py list            # pick the entry")
+    print("  # then write 1007/lmp-factory-image-portenta-x8.wic to the card")
+    print("")
+    print("WHICH TOOLS THAT IMAGE HAS. Searched for each program's own")
+    print("operational strings, 2026-11-28. ESTABLISHED PRESENT: mke2fs and")
+    print("mkfs.ext4, resize2fs, openocd, fw_setenv. NOT ESTABLISHED, by a")
+    print("scan that cannot tell an absent binary from a wrong needle:")
+    print("e2fsck, sfdisk, tune2fs, blkid, gzip. So step 1 is an inventory,")
+    print("and the procedure below avoids sfdisk entirely.")
+    print("")
     print("With the board running from the SD card, %s unmounted:" % DEVICE)
     print("")
-    print("  # 1. keep what is on the board. Capture the bundle FIRST,")
-    print("  #    because step 4 destroys the current root filesystem.")
+    print("  # 1. INVENTORY FIRST. A carve abandoned half way leaves the")
+    print("  #    root filesystem already shrunk and the table not yet")
+    print("  #    written, which is the one state nothing here recovers.")
+    print("  for t in dd resize2fs e2fsck mkfs.ext4 mount od blockdev; do \\")
+    print("    printf '%-12s ' $t; command -v $t || echo ABSENT; done")
+    print("")
+    print("  # 2. IDENTIFY THE TARGET. Booted from a card, the eMMC may not")
+    print("  #    be %s. All three must agree before anything is written."
+          % DEVICE)
+    print("  blockdev --getsize64 <dev>      # must be %d"
+          % (DEVICE_SECTORS * SECTOR))
+    print("  dd if=<dev> bs=1 skip=440 count=4 2>/dev/null | od -An -tx1")
+    print("                                  # must match the live signature")
+    print("  dd if=<dev> bs=512 count=1 2>/dev/null | od -An -tx1 -v > s0.hex")
+    print("")
+    print("  # 3. keep what is on the board. Capture the bundle BEFORE")
+    print("  #    step 5, which destroys the current root filesystem.")
     print("  python tools/x8state.py capture --host H --out <somewhere>")
     print("")
-    print("  # 2. check, then shrink, the existing root filesystem")
+    print("  # 4. build the 66 table bytes from the device's OWN first")
+    print("  #    sector, so partition 1's entry is copied rather than")
+    print("  #    regenerated and the boot code is left alone.")
+    print("  python tools/x8bank.py mbr --sector0 s0.bin --out table66.bin")
+    print("")
+    print("  # 5. check, then shrink, the existing root filesystem. If")
+    print("  #    e2fsck turned out to be absent at step 1, resize2fs will")
+    print("  #    refuse until the filesystem has been checked - get e2fsck")
+    print("  #    onto the card system before starting.")
     print("  e2fsck -f %sp2" % DEVICE)
     print("  resize2fs %sp2 %dM" % (DEVICE, int(mb(BANK_SECTORS)) - 64))
     print("")
-    print("  # 3. write the new table. sfdisk reads this on standard input;")
-    print("  #    `layout --sfdisk` prints exactly these lines.")
-    print("  python tools/x8bank.py layout --sfdisk > table")
-    print("  sfdisk %s < table" % DEVICE)
+    print("  # 6. write the table with dd, NOT sfdisk, whose presence on the")
+    print("  #    card image is not established.")
+    print("  dd if=table66.bin of=<dev> bs=1 seek=%d count=%d conv=notrunc"
+          % (TABLE_OFF, TABLE_LEN))
+    print("  # read it back and confirm before going on")
+    print("  dd if=<dev> bs=1 skip=%d count=%d 2>/dev/null | od -An -tx1"
+          % (TABLE_OFF, TABLE_LEN))
     print("")
-    print("  # 4. grow the filesystem back into its new, smaller partition")
+    print("  # 7. grow the filesystem back into its new, smaller partition")
     print("  resize2fs %sp2" % DEVICE)
     print("")
-    print("  # 5. bank 3 and the data partition have no filesystem yet.")
-    print("  #    mkfs.ext4 IS ABSENT FROM THE BOARD IMAGE, measured, so")
-    print("  #    this runs on the SD card system or the bank is filled by")
-    print("  #    `write`, which copies a whole filesystem image.")
+    print("  # 8. the data partition needs a filesystem. mkfs.ext4 is")
+    print("  #    established present on the card image and ABSENT from the")
+    print("  #    installed one, which is why this step happens here.")
     print("  mkfs.ext4 -L x8data %sp%d" % (DEVICE, DATA_PART))
     print("")
-    print("  # 6. install the boot configuration that understands banks.")
-    print("  #    GENERATE IT - do not copy tools/uEnv.x8bank.txt, which is")
-    print("  #    the commented source. Whether the loader's `env import`")
-    print("  #    tolerates a comment line is not established on this board,")
-    print("  #    and the installed file therefore carries none.")
+    print("  # 9. bank 3 needs no mkfs: `extract` produced a filesystem")
+    print("  #    image and `write` copies it whole.")
+    print("  python tools/x8bank.py extract --archive <store>/image-latest.tar.gz \\")
+    print("         --out <somewhere>/bank-rootfs.img.gz")
+    print("")
+    print("  # 10. install the boot configuration that understands banks.")
+    print("  #     GENERATE IT - do not copy tools/uEnv.x8bank.txt, which is")
+    print("  #     the commented source. Whether the loader's `env import`")
+    print("  #     tolerates a comment line is not established here, and the")
+    print("  #     installed file therefore carries none.")
     print("  python tools/x8bank.py uenv --out uEnv.txt")
     print("  mount %s /mnt && cp /mnt/uEnv.txt /mnt/uEnv.txt.stock && \\"
           % BOOT_PART)
     print("        cp uEnv.txt /mnt/uEnv.txt")
+    print("")
+    print("  # 11. the coprocessor. A recovery image carries no reflash")
+    print("  #     hold - confirmed by searching the stored image - so the")
+    print("  #     first boot of a fresh system reflashes that core.")
+    print("  #     Rewrite it afterwards with tools/m7load.py.")
     print("")
     print("KEEP THE OLD uEnv.txt. It is the file that boots this board")
     print("today, and restoring it is the whole of the way back.")
@@ -950,6 +1282,79 @@ def cmd_selftest(args):
             fails.append("a continuation line beginning with # was dropped "
                          "as a comment")
 
+    # The partition table bytes. This is the one output that cannot be taken
+    # back: a wrong entry written over a live table loses the filesystem it
+    # describes, so the bytes are built, parsed back, and compared against
+    # the layout they came from.
+    #
+    # The input is this unit's REAL first sector, reconstructed from the
+    # measured table rather than invented, so the test exercises the same
+    # shape the carve will meet.
+    live = bytearray(512)
+    live[0x1b8:0x1bc] = struct.pack("<I", 0xc631249d)
+    live[0x1be:0x1be + 16] = (bytes([0x80]) + chs(P1_START) + bytes([0x0c])
+                              + chs(P1_START + P1_SECTORS - 1)
+                              + struct.pack("<II", P1_START, P1_SECTORS))
+    live[0x1ce:0x1ce + 16] = (bytes([0x00]) + chs(BANK_START) + bytes([0x83])
+                              + chs(30576639)
+                              + struct.pack("<II", BANK_START, 30380032))
+    live[510:512] = b"\x55\xaa"
+    live = bytes(live)
+
+    checks += 1
+    table = build_table(live, rows)
+    if len(table) != TABLE_LEN:
+        fails.append("the table is %d bytes, not %d" % (len(table), TABLE_LEN))
+    if table[-2:] != b"\x55\xaa":
+        fails.append("the table lost its boot signature")
+    if table[0:16] != live[0x1be:0x1be + 16]:
+        fails.append("partition 1's entry was not copied byte for byte")
+
+    checks += 1
+    back = parse_table(table)
+    if len(back) != len(rows):
+        fails.append("the table parses back to %d partitions and the layout "
+                     "has %d" % (len(back), len(rows)))
+    else:
+        for want, got in zip(rows, back):
+            if (want["n"] != got["n"] or want["start"] != got["start"]
+                    or want["sectors"] != got["sectors"]):
+                fails.append("p%d parsed back as start %d size %d, built "
+                             "from start %d size %d"
+                             % (want["n"], got["start"], got["sectors"],
+                                want["start"], want["sectors"]))
+
+    # The boot code before the table must survive untouched, or the device
+    # stops being bootable for a reason nothing in the table explains.
+    checks += 1
+    rebuilt = bytearray(live)
+    rebuilt[TABLE_OFF:TABLE_OFF + TABLE_LEN] = table
+    if bytes(rebuilt[:TABLE_OFF]) != live[:TABLE_OFF]:
+        fails.append("writing the table would change the boot code before it")
+    if struct.unpack_from("<I", bytes(rebuilt), 0x1b8)[0] != 0xc631249d:
+        fails.append("the disk signature was changed")
+
+    # And the refusals.
+    checks += 1
+    try:
+        build_table(b"\x00" * 512, rows)
+        fails.append("a sector with no boot signature was accepted")
+    except ValueError:
+        pass
+    checks += 1
+    try:
+        build_table(live, rows + [{"n": 5, "start": 0, "sectors": 1,
+                                   "type": "83"}])
+        fails.append("a fifth primary partition was accepted")
+    except ValueError:
+        pass
+    checks += 1
+    try:
+        parse_table(table[:-1])
+        fails.append("a truncated table parsed")
+    except ValueError:
+        pass
+
     print("")
     print("# %d check(s), %d failure(s); 2 exist only to show the layout "
           "guards fire" % (checks, len(fails)))
@@ -976,6 +1381,17 @@ def main():
     sub.add_parser("carve")
     u = sub.add_parser("uenv")
     u.add_argument("--out", help="write the installable file here")
+    m = sub.add_parser("mbr")
+    m.add_argument("--sector0", required=True,
+                   help="the device's current first 512 bytes")
+    m.add_argument("--out", help="write the 66 table bytes here")
+    e = sub.add_parser("extract")
+    e.add_argument("--archive", required=True,
+                   help="a factory image archive from the local image store")
+    e.add_argument("--out", required=True, help="the .img.gz to write")
+    e.add_argument("--part", type=int, default=2,
+                   help="which partition of the image (default 2, the root)")
+    e.add_argument("--force", action="store_true")
     for name in ("status", "activate", "confirm", "revert"):
         s = sub.add_parser(name)
         s.add_argument("--host", required=True)
@@ -991,8 +1407,8 @@ def main():
         if args.cmd is None:
             args.sfdisk = False
         return cmd_layout(args)
-    return {"carve": cmd_carve, "uenv": cmd_uenv,
-            "status": cmd_status, "write": cmd_write,
+    return {"carve": cmd_carve, "uenv": cmd_uenv, "extract": cmd_extract,
+            "mbr": cmd_mbr, "status": cmd_status, "write": cmd_write,
             "activate": cmd_activate, "confirm": cmd_confirm,
             "revert": cmd_revert, "selftest": cmd_selftest}[args.cmd](args)
 

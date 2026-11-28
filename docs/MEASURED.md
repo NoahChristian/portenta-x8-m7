@@ -81,6 +81,118 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-28 — the bank artifact, and a tool scan that was a fact about its own needles
+
+### The artifact a bank gets filled with
+
+`mkfs.ext4` is absent from the installed image, so the board cannot create a
+filesystem. A bank is therefore filled with a whole filesystem image — and
+the factory image already contains one, in its second partition.
+
+```
+source   1007/lmp-factory-image-portenta-x8.wic.gz
+partition p2   start sector 180224, 4462246 sectors, 2284.7 MB
+
+uncompressed   2284669952 bytes (2284.7 MB)
+sha256         49b5aea5b29544f832839adfe5bf2353e748238f2cfc103e898889060b49eb69
+compressed     772887475 bytes (772.9 MB)
+```
+
+Gzip rather than xz, because `xz` is absent from the board and the artifact
+has to be decompressed there. The recorded hash is of the **uncompressed**
+bytes, which is what a bank is compared against after being written. A short
+read is refused rather than recorded: an artifact that is almost the
+partition produces a bank that almost mounts.
+
+### A scan that reported six tools absent, and was wrong
+
+The carve has to run from an SD card, so which tools the factory image
+carries decides the procedure. The first scan searched for each program's
+usage banner and reported this:
+
+```
+ABSENT from the factory image: resize2fs, e2fsck, mke2fs, sfdisk, dumpe2fs, tune2fs
+```
+
+**Every one of those six verdicts was an artifact of the needle.** e2fsprogs
+and util-linux build their usage text as `Usage: %s ...` and substitute the
+program name at run time, so the literal `Usage: e2fsck` exists in no
+binary. The names themselves appeared hundreds of times — `e2fsck` 484
+times — which is what made the result worth distrusting.
+
+The one needle that was a real literal, OpenOCD's `Open On-Chip Debugger`,
+did match. So the method worked and the list did not. **This is the
+list-based-check lesson again**: the same shape as a word-list spelling
+checker reporting clean, and as `ss -ltn` reporting a free port on a board
+with no `ss`.
+
+Re-run with strings those programs actually print while working:
+
+```
+mke2fs     PRESENT    "Creating filesystem with "      3    "Allocating group tables"  2
+mkfs.ext4  PRESENT    filename only, so a weak result  3
+resize2fs  PRESENT    "Resizing the filesystem on "    1    "The filesystem is already" 3
+openocd    PRESENT    "Open On-Chip Debugger"          4    (the control)
+fw_setenv  PRESENT    "Configuration file wrong or corrupted"  2
+
+blkid      not found  "low-level probing error"                0
+e2fsck     not found  "Pass 1: Checking inodes, blocks, and sizes"  0
+gzip       not found  "compressed data not read from a terminal"    0
+sfdisk     not found  "sfdisk is a tool for manipulating disk partition tables"  0
+tune2fs    not found  "Setting maximal mount count to "        0
+```
+
+**The limit, stated rather than papered over:** for the five not found, this
+cannot tell an absent binary from another wrong needle. `gzip` is the proof —
+it is installed on the running board at `/usr/bin/gzip` and its needle still
+missed, which most likely means that build is busybox's and prints different
+text. `e2fsck` and `sfdisk` are both present on the *installed* image, and
+the factory image is a different package set, so either answer is plausible
+for them.
+
+So five tools are established present, five are unknown, and the procedure
+was changed to suit that rather than to assume: the first step of the carve
+is an inventory on the card itself.
+
+### Which removed the dependency on sfdisk
+
+A carve abandoned half way leaves the root filesystem already shrunk and the
+table not yet written, which is the one state nothing here recovers. So the
+table is no longer written by `sfdisk`. It is 66 bytes — four 16-byte entries
+and the boot signature — computed on the host and written with `dd`, which is
+on every image here.
+
+`python tools/x8bank.py mbr`, run against this unit's real first sector:
+
+```
+the table now on the device
+  p1  type c   start        16384        170392 sectors      87.2 MB
+  p2  type 83  start       196608      30380032 sectors   15554.6 MB
+
+the table these bytes would install
+  p1  type c   start        16384        170392 sectors      87.2 MB
+  p2  type 83  start       196608       8388608 sectors    4295.0 MB
+  p3  type 83  start      8585216       8388608 sectors    4295.0 MB
+  p4  type 83  start     16973824      13602816 sectors    6964.6 MB
+
+  dd if=table66.bin of=<device> bs=1 seek=446 count=66 conv=notrunc
+```
+
+**Partition 1's entry is copied byte for byte, not regenerated.** It is the
+bootable entry the first-stage loader is found through and it is unchanged by
+this layout; rewriting it from computed values would risk changing a status
+flag or a cylinder field for no benefit. The selftest fails if that entry
+changes, if the 446 bytes of boot code before the table change, or if the
+disk signature changes.
+
+**And the target has to be identified before the write.** Booted from an SD
+card the eMMC may not be `/dev/mmcblk2`, and `dd` does not ask which device
+it was handed. Three things must agree: the device size is 15655239680
+bytes, its disk signature matches the live one, and its first partition
+starts at sector 16384.
+
+---
+
 ## 2026-11-28 — the stored recovery image carries no coprocessor reflash hold
 
 A prediction in `docs/OTA.md` turned into an observation. It had been read off
