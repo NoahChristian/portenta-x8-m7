@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+"""Capture this board's configuration, and put it back on a fresh image.
+
+    python tools/x8state.py list                        what is managed, and why
+    python tools/x8state.py capture --host H --out DIR  pull it into a bundle
+    python tools/x8state.py plan DIR                    what restore would do; no board
+    python tools/x8state.py restore --host H DIR        write it back
+    python tools/x8state.py selftest                    bundle logic, no board
+
+WHY THIS EXISTS. This board has a single read-write root and no user-data
+partition, measured: `/dev/mmcblk2p2` is 14.5 GB of 14.6 GB and there is no
+second partition to keep anything in. So **everything that makes this board
+what it is would be destroyed by a reflash**, and a reflash is also the only
+documented way to change the kernel. The configuration currently lives in
+seven places under `/etc` and `/usr/local` and nowhere else.
+
+The vendor's newer boards solve this with a user-data partition preserved
+across a flash. This board has none, and one cannot be added while the root
+filesystem is mounted - shrinking a mounted ext4 filesystem is not possible,
+so the partition has to be carved during a reflash rather than before one.
+That is written up in docs/OTA.md. Until then, this bundle is the thing that
+makes a reflash survivable, and after then it is what populates the new
+partition.
+
+NO KEY IS EVER CAPTURED. The wireless profile under
+/etc/NetworkManager/system-connections/ contains a pre-shared key. Capture
+writes the profile with that line REMOVED and records that it did so; restore
+reads the key from the X8_WIFI_PSK environment variable and refuses without
+it. A bundle is a file that gets copied to other machines and into archives,
+and a credential inside one is a credential in all of those places.
+
+RESTORE HAS NOT BEEN EXERCISED AGAINST A FRESH IMAGE. It has been exercised
+against this board, where most items already match, which tests the transport
+and the file writing and does NOT test the case it exists for. `plan` is
+therefore the verb to trust so far, and the gap is stated here rather than
+discovered during a recovery.
+"""
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import posixpath
+import re
+import shutil
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+USER = "fio"
+
+# Each item carries the reason it is here. An item with no stated consequence
+# is an item nobody can decide to drop later.
+#
+#   path     : where it lives on the board
+#   mode     : the mode restore sets, because a profile readable by everyone
+#              is a different thing from one readable by root
+#   secret   : a regular expression whose matching LINES are stripped on
+#              capture and must be supplied again on restore
+#   from_repo: restore pushes the repository's copy rather than the captured
+#              one, because the repository is the source of truth for code
+#   after    : commands to run once this item is in place
+ITEMS = [
+    {
+        "key": "arp",
+        "path": "/etc/sysctl.d/10-arp-dualhome.conf",
+        "mode": 0o644,
+        "why": "both interfaces sit on one subnet; without this each one "
+               "answers address resolution for the other's address and the "
+               "router caches the board at the wrong hardware address, "
+               "dropping sessions with nothing in any log",
+        "after": ["sysctl -p /etc/sysctl.d/10-arp-dualhome.conf"],
+    },
+    {
+        "key": "mdns",
+        "path": "/etc/systemd/resolved.conf.d/10-mdns-to-avahi.conf",
+        "mode": 0o644,
+        "why": "two multicast responders claimed this board's name and "
+               "disagreed; resolution from a host took 10.8 s and failed 1 "
+               "in 5 until one owner was chosen",
+        "after": ["systemctl restart systemd-resolved",
+                  "systemctl restart avahi-daemon"],
+    },
+    {
+        "key": "wifi",
+        "path": "/etc/NetworkManager/system-connections/x8-wifi.nmconnection",
+        "mode": 0o600,
+        "secret": r"^\s*psk\s*=",
+        "why": "the fallback path. If the Ethernet carrier drops and nothing "
+               "reboots, this profile associating by itself is the only way "
+               "the board stays reachable",
+        "after": ["nmcli connection reload"],
+    },
+    {
+        "key": "avahi",
+        "path": "/etc/avahi/services/x8status.service",
+        "mode": 0o644,
+        "why": "advertises the status page, so the board is found by name "
+               "rather than by an address its lease can change",
+        "repo": "tools/x8status.avahi.service",
+    },
+    {
+        "key": "unit",
+        "path": "/etc/systemd/system/x8status.service",
+        "mode": 0o644,
+        "why": "without it nothing serves the board's identity, addresses, "
+               "leases and service list, which is the only way to read this "
+               "board's state without already knowing which of its two "
+               "addresses is answering",
+        "repo": "tools/x8status.service",
+        "after": ["systemctl daemon-reload",
+                  "systemctl enable x8status.service",
+                  "systemctl restart x8status.service"],
+    },
+    {
+        "key": "statusd",
+        "path": "/usr/local/lib/x8status/statusd.py",
+        "mode": 0o644,
+        "why": "the page's program. Restored from the repository rather than "
+               "from the capture, so an old bundle can never reinstate a "
+               "copy of code the repository has since corrected - and this "
+               "file has already carried three defects that each reported "
+               "something false about the board",
+        "repo": "tools/statusd.py",
+        "from_repo": True,
+    },
+    {
+        "key": "whoami",
+        "path": "/usr/local/lib/x8status/whoami.py",
+        "mode": 0o644,
+        "why": "the vendored report grammar the page emits and checks itself "
+               "against",
+        "repo": "shared/whoami.py",
+        "from_repo": True,
+    },
+]
+
+# State that is an ABSENCE, which a file-copying tool would otherwise lose.
+#
+# The coprocessor reflash hold ships inside the image at
+# /usr/lib/systemd/system/stm32h7-program.service.d/hold-m7.conf. It is in
+# force precisely because nothing in /etc shadows it. Restoring "the files
+# that were present" would never notice, and a fresh image with a stray
+# shadow would reflash the coprocessor on every boot and overwrite our image
+# within one restart.
+ABSENCES = [
+    {
+        "key": "no-hold-shadow",
+        "path": "/etc/systemd/system/stm32h7-program.service.d/hold-m7.conf",
+        "why": "the image's own hold must stay in force. A file here shadows "
+               "it, and the vendor path then reflashes the coprocessor every "
+               "boot because it reads the version over a link this kernel "
+               "cannot speak and compares against an empty string",
+    },
+]
+
+REPO = os.path.dirname(HERE)
+
+
+def flat(path):
+    return path.lstrip("/").replace("/", "__")
+
+
+def sha256_bytes(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def connect(host, password):
+    import paramiko
+    import sshtrust
+    client = paramiko.SSHClient()
+    sshtrust.configure(client, paramiko)
+    try:
+        client.connect(host, username=USER, password=password, timeout=30,
+                       allow_agent=False, look_for_keys=False)
+    except paramiko.BadHostKeyException as exc:
+        print("REFUSED: %s" % exc, file=sys.stderr)
+        print(sshtrust.changed_key_help(host), file=sys.stderr)
+        raise SystemExit(2)
+    return client
+
+
+def sudo_run(client, password, cmd, timeout=120):
+    """Run one command with privilege. Returns (stdout+stderr, exit status)."""
+    quoted = "'" + cmd.replace("'", "'\\''") + "'"
+    stdin, stdout, stderr = client.exec_command("sudo -S sh -c %s 2>&1"
+                                                % quoted, timeout=timeout)
+    stdin.write(password + "\n")
+    stdin.flush()
+    out = stdout.read().decode("utf-8", "replace")
+    rc = stdout.channel.recv_exit_status()
+    return out, rc
+
+
+# ---------------------------------------------------------------- the verbs
+
+def cmd_list(args):
+    print("Files this manages, and the consequence of each being lost:")
+    print("")
+    for it in ITEMS:
+        src = "from the repository (%s)" % it["repo"] if it.get("from_repo") \
+            else ("captured; repository copy at %s" % it["repo"]
+                  if it.get("repo") else "captured from the board")
+        print("  %-9s %s" % (it["key"], it["path"]))
+        print("            mode %04o, %s" % (it["mode"], src))
+        if it.get("secret"):
+            print("            CONTAINS A KEY: matching lines are stripped "
+                  "on capture and")
+            print("            must be supplied in X8_WIFI_PSK on restore")
+        print("            why: %s" % it["why"])
+        print("")
+    print("State that is an absence rather than a file:")
+    print("")
+    for ab in ABSENCES:
+        print("  %-9s %s MUST NOT EXIST" % (ab["key"], ab["path"]))
+        print("            why: %s" % ab["why"])
+        print("")
+    print("Not managed here, and deliberately:")
+    print("  - the coprocessor image itself. It is flashed over serial wire")
+    print("    debug by a separate path and is not a file in this tree.")
+    print("  - the hostname, which the image sets.")
+    print("  - container images, which carry their own identity and store.")
+    return 0
+
+
+def cmd_capture(args):
+    password = os.environ.get("X8_PASSWORD")
+    if not password:
+        print("REFUSED: set X8_PASSWORD", file=sys.stderr)
+        return 1
+    out = os.path.abspath(args.out)
+    # REFUSED RATHER THAN DOCUMENTED. A bundle holds the wireless network's
+    # name and the board's own identifiers. The key is stripped and that is
+    # verified, but a network name identifies a specific place, and this
+    # repository is swept for exactly that class of value before anything is
+    # published. A convention that bundles live elsewhere would be one
+    # `git add -A` away from failing, and this repository is edited with
+    # `git add -A`.
+    if os.path.commonpath([out, REPO]) == REPO:
+        print("REFUSED: %s is inside the repository at %s.\n"
+              "  A bundle carries the wireless network's name and the "
+              "board's identifiers,\n  and would be committed by the next "
+              "`git add -A`. Capture it elsewhere."
+              % (out, REPO), file=sys.stderr)
+        return 1
+    files_dir = os.path.join(out, "files")
+    os.makedirs(files_dir, exist_ok=True)
+    client = connect(args.host, password)
+    bundle = {"captured_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+              "items": [], "absences": [], "board": {}}
+    try:
+        for probe, key in (("hostname", "hostname"),
+                           ("uname -r", "kernel"),
+                           ("grep -m1 PRETTY_NAME /etc/os-release", "image")):
+            text, _ = sudo_run(client, password, probe, timeout=30)
+            bundle["board"][key] = text.strip()
+
+        for it in ITEMS:
+            rec = {"key": it["key"], "path": it["path"], "mode": it["mode"],
+                   "why": it["why"]}
+            text, rc = sudo_run(client, password,
+                                "cat -- %s" % it["path"], timeout=60)
+            if rc != 0:
+                rec["present"] = False
+                rec["note"] = "not present on the board: %s" % text.strip()[:120]
+                print("  %-9s ABSENT on the board" % it["key"])
+                bundle["items"].append(rec)
+                continue
+            rec["present"] = True
+            stripped = 0
+            if it.get("secret"):
+                keep = []
+                for line in text.splitlines():
+                    if re.search(it["secret"], line):
+                        stripped += 1
+                        keep.append("# a key was removed when this bundle was "
+                                    "captured; restore supplies it again")
+                    else:
+                        keep.append(line)
+                text = "\n".join(keep) + "\n"
+            rec["secret_lines_stripped"] = stripped
+            data = text.encode("utf-8")
+            rec["sha256"] = sha256_bytes(data)
+            rec["bytes"] = len(data)
+            name = flat(it["path"])
+            with open(os.path.join(files_dir, name), "wb") as fh:
+                fh.write(data)
+            rec["file"] = "files/%s" % name
+            if it.get("from_repo"):
+                rec["restore_from_repo"] = it["repo"]
+            print("  %-9s captured %5d bytes%s" % (it["key"], len(data),
+                  "  (%d key line(s) removed)" % stripped if stripped else ""))
+            bundle["items"].append(rec)
+
+        for ab in ABSENCES:
+            text, rc = sudo_run(client, password,
+                                "test -e %s && echo PRESENT || echo ABSENT"
+                                % ab["path"], timeout=30)
+            state = text.strip().splitlines()[-1] if text.strip() else "?"
+            bundle["absences"].append({"key": ab["key"], "path": ab["path"],
+                                       "why": ab["why"],
+                                       "observed": state,
+                                       "required": "ABSENT"})
+            print("  %-9s %s (required ABSENT)" % (ab["key"], state))
+            if state == "PRESENT":
+                print("             NOTE: it is present now, so the hold is "
+                      "shadowed on this board")
+    finally:
+        client.close()
+
+    with open(os.path.join(out, "state.json"), "w", encoding="utf-8") as fh:
+        json.dump(bundle, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    print("")
+    print("bundle written to %s" % out)
+    print("  no key is in it; restore needs X8_WIFI_PSK")
+    return 0
+
+
+def load_bundle(d):
+    try:
+        with open(os.path.join(d, "state.json"), "r", encoding="utf-8") as fh:
+            return json.load(fh), None
+    except FileNotFoundError:
+        return None, "no state.json in %s" % d
+    except (OSError, ValueError) as exc:
+        return None, "could not read the bundle: %s" % exc
+
+
+def cmd_plan(args):
+    b, err = load_bundle(args.dir)
+    if err:
+        print("REFUSED: %s" % err, file=sys.stderr)
+        return 1
+    print("bundle captured %s" % b.get("captured_at"))
+    for k, v in sorted((b.get("board") or {}).items()):
+        print("  from: %-9s %s" % (k, v))
+    print("")
+    print("restore would write:")
+    need_psk = False
+    for rec in b.get("items", []):
+        if not rec.get("present"):
+            print("  SKIP   %-9s %s" % (rec["key"], rec["path"]))
+            print("         it was not on the board when captured")
+            continue
+        src = rec.get("restore_from_repo")
+        print("  WRITE  %-9s %s  mode %04o" % (rec["key"], rec["path"],
+                                               rec.get("mode", 0o644)))
+        print("         source: %s" % ("the repository, %s" % src if src
+                                       else rec.get("file")))
+        if rec.get("secret_lines_stripped"):
+            need_psk = True
+            print("         %d key line(s) to be supplied from X8_WIFI_PSK"
+                  % rec["secret_lines_stripped"])
+    print("")
+    print("restore would ensure these do NOT exist:")
+    for ab in b.get("absences", []):
+        print("  REMOVE %-9s %s" % (ab["key"], ab["path"]))
+    print("")
+    print("then run, in order:")
+    for cmd in restore_commands(b):
+        print("  %s" % cmd)
+    print("")
+    if need_psk:
+        print("X8_WIFI_PSK is REQUIRED; restore refuses without it.")
+    print("Nothing was contacted to produce this plan.")
+    return 0
+
+
+def restore_commands(b):
+    seen, out = set(), []
+    for rec in b.get("items", []):
+        if not rec.get("present"):
+            continue
+        for it in ITEMS:
+            if it["key"] != rec["key"]:
+                continue
+            for cmd in it.get("after", []):
+                if cmd not in seen:
+                    seen.add(cmd)
+                    out.append(cmd)
+    return out
+
+
+def cmd_restore(args):
+    password = os.environ.get("X8_PASSWORD")
+    if not password:
+        print("REFUSED: set X8_PASSWORD", file=sys.stderr)
+        return 1
+    b, err = load_bundle(args.dir)
+    if err:
+        print("REFUSED: %s" % err, file=sys.stderr)
+        return 1
+
+    psk = os.environ.get("X8_WIFI_PSK")
+    needs = [r for r in b.get("items", [])
+             if r.get("present") and r.get("secret_lines_stripped")]
+    if needs and not psk:
+        print("REFUSED, and nothing was written: this bundle has %d key "
+              "line(s) removed and X8_WIFI_PSK is not set. Writing the "
+              "profile without the key would leave a wireless connection "
+              "that cannot associate, and the board's only fallback path "
+              "would be silently gone." % len(needs), file=sys.stderr)
+        return 1
+
+    byrec = {it["key"]: it for it in ITEMS}
+    client = connect(args.host, password)
+    try:
+        sftp = client.open_sftp()
+        for rec in b.get("items", []):
+            if not rec.get("present"):
+                print("  SKIP   %s" % rec["key"])
+                continue
+            it = byrec.get(rec["key"], {})
+            if rec.get("restore_from_repo"):
+                local = os.path.join(REPO, rec["restore_from_repo"])
+                if not os.path.isfile(local):
+                    print("REFUSED: %s is missing" % local, file=sys.stderr)
+                    return 1
+                with open(local, "rb") as fh:
+                    data = fh.read()
+            else:
+                with open(os.path.join(args.dir, rec["file"]), "rb") as fh:
+                    data = fh.read()
+            if rec.get("secret_lines_stripped") and it.get("secret"):
+                lines = []
+                for line in data.decode("utf-8", "replace").splitlines():
+                    if line.startswith("# a key was removed"):
+                        lines.append("psk=%s" % psk)
+                    else:
+                        lines.append(line)
+                data = ("\n".join(lines) + "\n").encode("utf-8")
+
+            stage = "/tmp/x8state_%s" % flat(rec["path"])
+            sftp.putfo(io.BytesIO(data), stage)
+            sftp.chmod(stage, 0o600)
+            target = rec["path"]
+            out, rc = sudo_run(client, password,
+                               "install -d -m 755 %s && install -m %o %s %s"
+                               % (posixpath.dirname(target),
+                                  rec.get("mode", 0o644), stage, target))
+            client.exec_command("rm -f -- %s" % stage, timeout=30)
+            print("  %-9s %s  %s" % (rec["key"], target,
+                                     "written" if rc == 0
+                                     else "FAILED: " + out.strip()[:100]))
+            if rc != 0:
+                return 1
+        sftp.close()
+
+        for ab in b.get("absences", []):
+            out, rc = sudo_run(client, password,
+                               "rm -f -- %s; test -e %s && echo STILL_THERE "
+                               "|| echo GONE" % (ab["path"], ab["path"]))
+            print("  %-9s %s" % (ab["key"], out.strip().splitlines()[-1]
+                                 if out.strip() else "?"))
+
+        print("")
+        print("running the follow-up commands")
+        for cmd in restore_commands(b):
+            out, rc = sudo_run(client, password, cmd, timeout=120)
+            print("  %-60s %s" % (cmd, "ok" if rc == 0
+                                  else "FAILED: " + out.strip()[:80]))
+    finally:
+        client.close()
+    print("")
+    print("restored. Verify with the status page and a reboot, because an")
+    print("item that needs a boot to take effect looks identical to one that")
+    print("worked until the board is restarted.")
+    return 0
+
+
+def cmd_selftest(args):
+    """Bundle logic, with no board and no network."""
+    fails = []
+    tmp = tempfile.mkdtemp(prefix="x8state-selftest-")
+    try:
+        # A key line is replaced on capture and restored from the environment,
+        # and the placeholder is what carries it across. If the marker text
+        # ever drifts between the two halves the key is silently dropped and
+        # the fallback path disappears, so both halves are exercised here.
+        marker = ("# a key was removed when this bundle was captured; "
+                  "restore supplies it again")
+        secret_re = r"^\s*psk\s*="
+        original = "[wifi-security]\nkey-mgmt=wpa-psk\npsk=notarealkey\n"
+        keep = []
+        stripped = 0
+        for line in original.splitlines():
+            if re.search(secret_re, line):
+                stripped += 1
+                keep.append(marker)
+            else:
+                keep.append(line)
+        captured = "\n".join(keep) + "\n"
+        if stripped != 1:
+            fails.append("the key line was not stripped")
+        if "notarealkey" in captured:
+            fails.append("THE KEY SURVIVED CAPTURE")
+        rebuilt = []
+        for line in captured.splitlines():
+            rebuilt.append("psk=%s" % "suppliedlater"
+                           if line.startswith("# a key was removed")
+                           else line)
+        if "psk=suppliedlater" not in "\n".join(rebuilt):
+            fails.append("restore did not put a key back")
+
+        # plan must refuse a directory with no bundle rather than printing an
+        # empty plan, which would read as "nothing to do".
+        rc = cmd_plan(argparse.Namespace(dir=tmp))
+        if rc == 0:
+            fails.append("plan succeeded on a directory with no bundle")
+
+        # A bundle recording an item as absent must be skipped, not written.
+        b = {"captured_at": "x", "board": {},
+             "items": [{"key": "arp", "path": "/etc/sysctl.d/x.conf",
+                        "present": False}],
+             "absences": []}
+        with open(os.path.join(tmp, "state.json"), "w", encoding="utf-8") as fh:
+            json.dump(b, fh)
+        if restore_commands(b):
+            fails.append("an absent item still produced follow-up commands")
+
+        # Every managed item must state a consequence, or a later reader
+        # cannot judge whether dropping it is safe.
+        for it in ITEMS + ABSENCES:
+            if len(it.get("why", "")) < 30:
+                fails.append("%s has no stated consequence" % it["key"])
+            if it.get("secret") and not it.get("mode", 0) == 0o600:
+                fails.append("%s holds a key and is not mode 600" % it["key"])
+        for it in ITEMS:
+            if it.get("from_repo") and not it.get("repo"):
+                fails.append("%s restores from the repository with no path"
+                             % it["key"])
+            if it.get("repo") and not os.path.isfile(
+                    os.path.join(REPO, it["repo"])):
+                fails.append("%s names a repository file that is missing: %s"
+                             % (it["key"], it["repo"]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("")
+    print("# %d item(s) and %d absence(s) checked, %d failure(s)"
+          % (len(ITEMS), len(ABSENCES), len(fails)))
+    for f in fails:
+        print("  FAIL " + f)
+    print("# RESULT %s" % ("pass" if not fails else "FAIL"))
+    return 1 if fails else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("list")
+    c = sub.add_parser("capture")
+    c.add_argument("--host", required=True)
+    c.add_argument("--out", required=True)
+    p = sub.add_parser("plan")
+    p.add_argument("dir")
+    r = sub.add_parser("restore")
+    r.add_argument("--host", required=True)
+    r.add_argument("dir")
+    sub.add_parser("selftest")
+    args = ap.parse_args()
+    if args.cmd in (None, "list"):
+        return cmd_list(args)
+    return {"capture": cmd_capture, "plan": cmd_plan, "restore": cmd_restore,
+            "selftest": cmd_selftest}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

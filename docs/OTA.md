@@ -412,6 +412,118 @@ whether anti-rollback and signed deployments arrive with the platform or
 become ours to build, so it belongs before the first build rather than after
 it.
 
+---
+
+## The four patterns, as implemented
+
+Two host tools, both runnable with no board present for everything except the
+verbs that must touch one.
+
+| pattern | where it lives | state |
+|---|---|---|
+| fetching and applying are separate verbs | `tools/x8image.py download` / `apply` | download, verify and the refusal path all exercised; `apply` refuses and says why |
+| versions enumerable and pinnable | `tools/x8image.py list` | works, and the limit is upstream's, recorded below |
+| recovery does not need the board reachable | `tools/x8image.py`, host-side, no board contact for `list`, `download`, `verify`, `selftest` | exercised |
+| state survives a reflash | `tools/x8state.py capture` / `plan` / `restore` | capture, plan, both refusal paths and a full restore all exercised on hardware; the partition is still to carve |
+
+### What upstream allows, and what the store adds
+
+Measured 2026-11-28 against the vendor's download repository:
+
+```
+image-latest.tar.gz              200   786192438 bytes   Wed, 03 Jun 2026
+image-95.3 / 95 / 888.tar.gz     404   every version form tried
+.sha256 / .md5 / SHA256SUMS / .sig   404, all of them
+ETag, Last-Modified, Accept-Ranges: bytes    all present
+```
+
+**Upstream keeps one artifact and no archive.** So pinning is something the
+local store provides and the vendor does not: once a version is in the store
+it stays, and without a local copy there is no way back to an image that was
+known to work on this board. `list` prints what is stored alongside what
+upstream currently offers and whether they differ by entity tag.
+
+**There is no upstream integrity source at all.** A first download is trusted
+because it arrived over a secured transport from the expected host and nothing
+more. The hash the store records is computed from what was received, so it
+detects later corruption of the stored copy and detects upstream changing the
+artifact underneath us; it cannot detect a substitution that happened before
+the first fetch. That is stated in the tool's own header too, because a
+corrupted image flashed to this board is an unbootable board recovered only by
+physical access.
+
+Range requests are offered, so the roughly 750 MB transfer resumes rather than
+restarting. A short file is **refused rather than recorded**, because
+recording one would leave a truncated archive looking like a stored image that
+a later reflash could use.
+
+### `apply` refuses, and that is the finished behavior for now
+
+The flashing step is deliberately not implemented past its checks. **Universal
+serial bus has never once enumerated this board on this bench**, across every
+cable, connector and role combination tried — recorded in `MEASURED.md` — so
+the transport a reflash depends on has not been seen to work here. Code
+driving it would be an untested recovery path, and a recovery path that has
+never run is not one.
+
+What is ready is the half that has to exist first: a verified, pinned local
+copy of the image. The tool prints the remaining manual steps and exits
+non-zero rather than returning success.
+
+### The state bundle, and what it refuses to do
+
+`tools/x8state.py` manages seven files and one **absence**. The absence is the
+part a file-copying tool would lose: the coprocessor reflash hold is in force
+precisely because nothing in `/etc` shadows the image's own drop-in, so
+restore removes any shadow rather than only writing files. A fresh image
+carrying a stray shadow would reflash the coprocessor every boot and overwrite
+our image within one restart.
+
+Every managed item carries the consequence of losing it, and the tool's own
+selftest **fails** if an item's stated reason is too short to act on. That
+check caught two of the seven when it was written.
+
+Two refusals, both proved by planting the violation:
+
+- **No key is ever captured.** The wireless profile's key line is stripped at
+  capture and replaced by a marker; restore reads the key from the environment
+  and refuses without it, because writing the profile keyless would leave a
+  connection that cannot associate and the board's only fallback path silently
+  gone. Verified by searching the finished bundle for the actual key value
+  rather than for the pattern that should have removed it.
+- **A bundle may not be written inside this repository.** It carries the
+  wireless network's name and the board's identifiers, and this repository is
+  swept for that class of value before anything is published. The check runs
+  before the directory is created.
+
+`plan` contacts nothing and prints exactly what `restore` would write, which
+is the verb to trust while the gap below stands.
+
+**The gap, stated rather than discovered later:** restore has been exercised
+against *this* board, where most items already matched. That tests the
+transport and the file writing. It does not test the case it exists for — a
+fresh image — and it cannot until there is one.
+
+### The partition still has to be carved, and it cannot be done now
+
+Pattern 1 has two halves and only one is in place. The bundle makes a reflash
+survivable; a user-data partition would make it unnecessary to re-apply
+anything at all.
+
+It cannot be added to this board as it stands: `/dev/mmcblk2p2` is 14.5 GB of
+a 14.6 GB device and holds the mounted root, and **a mounted ext4 filesystem
+cannot be shrunk**. So the partition has to be created while the root is not
+mounted, which on this board means during a reflash.
+
+The concrete requirement, for whenever that reflash happens:
+
+- shrink the root and add a third partition, mounted at a fixed path
+- move the seven managed files onto it, with the ones under `/etc` becoming
+  symbolic links or an after-boot step that copies them into place
+- keep the bundle tooling regardless, because a partition preserves state
+  across a reflash of *this* board and does nothing to reproduce it on a
+  second one
+
 ### Interim, and it costs nothing
 
 Until either option is in place, there is no update mechanism at all and the

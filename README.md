@@ -191,6 +191,8 @@ about how much it has been trusted.
 | `tools/test_x8link.py` | proves the client against the firmware's own output |
 | `tools/linkbench.py` | the link cadence measurement, with die temperature |
 | `tools/acrocheck.py` | the abbreviations gate |
+| `tools/x8image.py` | the local image store: fetch, keep, verify and apply as separate verbs, so a specific image can be pinned |
+| `tools/x8state.py` | captures the board's configuration and restores it onto a fresh image; never captures a key |
 | `tools/statusd.py` | runs on the board: a read-only status page, and the same facts as a `whoami` report |
 | `tools/x8status.service` | the unit that runs it, unprivileged |
 | `tools/x8status.avahi.service` | advertises the page over multicast DNS, so it is found by name |
