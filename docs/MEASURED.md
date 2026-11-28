@@ -81,6 +81,170 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-28 — the carve is done: the board booted from the card, the eMMC was repartitioned, and it booted back
+
+Image 1007. The layout is installed on this unit.
+
+### Booting the clone on the card
+
+`bootlimit` was set to 1 for this one step, and the reason is a limit of the
+revert worth stating plainly: **the count advances on boot ATTEMPTS, and a
+board stopped inside the loader does not attempt anything again on its own.**
+So the revert cannot recover a failed card boot without the power being
+cycled, and `bootlimit` decides how many times. At 1, one power cycle returns
+the board; at 3 it would take three.
+
+`k_path` and `dtb_path` were left unset on purpose, so the chain loads the
+kernel and device tree from partition 1 of `${rootdev}` — the card's own boot
+partition, whose two files were already verified byte-identical to the eMMC's.
+Setting `k_path` would have loaded the kernel out of the clone's ext4 instead,
+a second unproven thing in a step that already had one.
+
+```
+  before    rootpart=2  rootdev=2  bank_known_good=2  rootdev_good=2  bank_pending=-  bootcount=-  bootlimit=3
+  armed     rootpart=2  rootdev=1  bank_known_good=2  rootdev_good=2  bank_pending=1  bootcount=-  bootlimit=1
+
+running root:        /dev/mmcblk1p2
+kernel command line: console=... root=/dev/mmcblk1p2 rootwait rw
+  after     rootpart=2  rootdev=1  ...  bank_pending=1  bootcount=1  bootlimit=1
+(nothing from the eMMC is mounted)
+```
+
+First attempt, first boot. The trial was then cleared so the card boot would
+persist through the resize, and `bootlimit` put back to 3.
+
+GPT support was checked in the loader binary first, because the card is GPT
+and the eMMC is MBR, so it was unproven on this loader: `Verify GPT`,
+`*** ERROR: Invalid GPT ***`, `do_gpt` and the whole `gpt` command are in it.
+
+### The procedure's shrink target was wrong, and would have corrupted the filesystem
+
+Found before it was run. `cmd_carve` printed `resize2fs <part> 4230M`,
+computed as the decimal megabyte figure for a bank minus a margin. **resize2fs
+reads `M` as mebibytes.** A bank is 8388608 sectors — 4295 MB and 4096 MiB,
+the same number said two ways — so 4230 MiB is 4435476480 bytes against a
+partition of 4294967296: the filesystem would have been left 140 MiB **larger
+than the partition it was about to be given**, with its last blocks lying
+inside bank 3. It would have mounted and passed a check immediately
+afterwards, and been corrupted by the first write to bank 3.
+
+Now computed in the units the command takes, and gated. The gate was proved
+against the exact value that shipped:
+
+```
+planted SHRINK_MIB = 4230 (the original formula)
+# 28 check(s), 1 failure(s)
+  FAIL the shrink target is 4230 MiB = 4435476480 bytes and a bank is 4294967296 bytes, so the filesystem would not fit the partition
+```
+
+### The carve
+
+Target identified four ways before anything was written, because every
+destructive command names a device and `dd` does not ask:
+
+```
+  running from              /dev/mmcblk1p2
+  /dev/mmcblk2 size         15655239680
+  disk signature            c631249d
+  mounted from the eMMC     nothing
+  partition 1 starts at     16384
+```
+
+```
+== checking the filesystem ==
+root: 10035/1811456 files (0.2% non-contiguous), 265348/3797504 blocks
+  e2fsck exit 0
+
+== shrinking it to 4000 MiB, with a bank at 4294967296 bytes ==
+Resizing the filesystem on /dev/mmcblk2p2 to 1024000 (4k) blocks.
+The filesystem on /dev/mmcblk2p2 is now 1024000 (4k) blocks long.
+
+== verifying the shrink arrived, before anything is written ==
+  the filesystem is now 1024000 blocks of 4096 = 4194304000 bytes
+  a bank is                                  4294967296 bytes
+  it fits, with 100663296 bytes to spare
+
+== writing the 66 table bytes ==
+  66 bytes, sha256 0105cfb4e2bd09e8
+  staged on the board and hashed: matches
+  66 bytes copied, 0.00300699 s, 21.9 kB/s
+  read back byte for byte: matches
+```
+
+The verification between the shrink and the write is the step that matters:
+the one state nothing recovers automatically is a table written while the
+filesystem is still too large, so the write is refused unless the shrink is
+read back and found to fit.
+
+```
+Device         Boot    Start      End  Sectors  Size Id Type
+/dev/mmcblk2p1 *       16384   186775   170392 83.2M  c W95 FAT32 (LBA)
+/dev/mmcblk2p2        196608  8585215  8388608    4G 83 Linux
+/dev/mmcblk2p3       8585216 16973823  8388608    4G 83 Linux
+/dev/mmcblk2p4      16973824 30576639 13602816  6.5G 83 Linux
+
+== growing the filesystem into its new partition ==
+  Resizing the filesystem on /dev/mmcblk2p2 to 1048576 (4k) blocks.
+root: 10035/499712 files (0.2% non-contiguous), 182950/1048576 blocks
+  e2fsck exit 0
+  /dev/mmcblk2p2  3.9G  573M  3.2G  16% /run/fin
+  bin boot dev etc
+```
+
+`blockdev --rereadpt` answered `Device or resource busy` — the card was
+booted from the same controller — but `partx -u` created the new device nodes
+and `sfdisk` read the table back, so the kernel saw it either way.
+
+### And back onto the eMMC
+
+No trial was armed for the return, because `rootdev` 2 with `rootpart` 2 is
+the known-good selection the revert itself falls back to: arming one would
+mean a failure reverting to the configuration it was already using.
+
+```
+running root:        /dev/mmcblk2p2
+kernel command line: console=... root=/dev/mmcblk2p2 rootwait rw
+/dev/root       3.9G  573M  3.2G  16% /
+mmcblk2     14.6G
+|-mmcblk2p1 83.2M vfat
+|-mmcblk2p2    4G ext4   /
+|-mmcblk2p3    4G
+`-mmcblk2p4  6.5G
+```
+
+```
+  p2  start       196608       8388608 sectors    4295.0 MB
+  p3  start      8585216       8388608 sectors    4295.0 MB
+  p4  start     16973824      13602816 sectors    6964.6 MB
+  -> two banks present
+selected bank p2, fallback p2
+```
+
+### What the carve did not finish, and why
+
+**Partition 4 has no filesystem.** The procedure's step 8 assumed `mkfs.ext4`
+was present on the card image and absent from the installed one. The card here
+does not carry the vendor image — it carries a clone of the installed system,
+made because the factory image turned out to be an ostree deployment this
+chain cannot boot — so whatever is missing from the installed system is
+missing from the card too:
+
+```
+  mkfs.ext4    ABSENT
+  mke2fs       ABSENT
+  tune2fs      ABSENT
+  dumpe2fs     ABSENT
+```
+
+So the data partition exists and is empty, and nothing on this board can give
+it a filesystem. It is not on the path for the bank work. The same absence
+means **a bank's filesystem can only ever be written as a whole image**, which
+is what the design already does, and that **a duplicate filesystem identifier
+cannot be changed** once bank 3 holds a copy of bank 2 — tolerable here only
+because the chain selects a root by device path and never by identifier.
+
+---
+
 ## 2026-11-28 — the two-bank chain is live in the stored environment, and the automatic revert has been seen firing
 
 Image 1007. `tools/x8bank.py install-env` wrote 20 variables into the stored

@@ -208,6 +208,7 @@ Terms that appear in the bootloader and image work.
 | `EEPROM` | electrically erasable programmable read-only memory |
 | `FAT` | file allocation table — the filesystem of the boot partition |
 | `FIT` | flattened image tree — u-boot's container holding a kernel, its device trees and the signatures over them |
+| `GPT` | globally unique identifier partition table — the partition table the SD card carries, where the eMMC carries an `MBR`; both are read by this loader |
 | `MBR` | master boot record — the partition table SPL scans for a bootable entry |
 | `MMC` | multimedia card — the interface the onboard eMMC and an SD card share |
 | `NAND` | not-and — the gate type the flash cell array is named for, and so a kind of flash memory |
