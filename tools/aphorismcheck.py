@@ -57,6 +57,28 @@ cure was to delete this one. No pattern is added for it: a stoplist entry for
 figurative use is not detectable by shape. It is listed so the next reader
 knows the checker does not cover it.
 
+THE SAME CLASS, SECOND SPECIMEN, 2026-11-28. Written in conversation rather
+than into a file, so the checker never saw it and could not have:
+
+    So the X8 trades the Giga's exact strength for its exact weakness.
+
+Three defects in one sentence, and the owner named the third. "Trades X for Y"
+does not say which direction. "Exact strength" and "exact weakness" are a
+mirror, and neither had been stated. And "its" has no referent - the two
+candidate antecedents are the two boards being contrasted, which is the one
+place a pronoun cannot be left to the reader.
+
+The cure was the same as the first specimen's: delete the sentence and write
+what it stood in for, which turned out to be four separable mechanisms - a
+second slot, a check that can refuse, a confirmation step, an automatic revert
+- named one at a time in docs/OTA.md. A mirrored phrase had been standing in
+for a list of four.
+
+Recorded here because the class has now happened twice, and a checker that
+reads tracked files cannot see the place it happened either time first. The
+pressure that produces it is the pull toward a sentence that sounds settled
+before the content is settled.
+
 DELIBERATE QUOTING IS EXEMPT, or this file could not describe its own rule.
 A line beginning with ">" is a quotation, and a line containing the marker
 "aphorism-ok" is an author saying they meant it. The marker is deliberately

@@ -81,6 +81,188 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-28 — the coprocessor flashing path, read from the vendor's own scripts rather than recalled
+
+Taken against image `Linux-microPlatform Base (no ostree) 4.0.22`, kernel
+`6.1.24-lmp-xeno4`, with the reflash hold in force. Everything here is a read;
+nothing was flashed.
+
+### The mechanism is already on the board
+
+```
+$ command -v openocd
+/usr/bin/openocd
+$ openocd --version
+Open On-Chip Debugger 0.11.0 (2026-11-25-05:44)
+```
+
+`/usr/arduino/extra/openocd_script-imx_gpio.cfg`, verbatim and complete:
+
+```tcl
+adapter driver imx_gpio
+imx_gpio_peripheral_base 0x30200000
+imx_gpio_speed_coeffs 500000 50
+imx_gpio_swd_nums 15 8
+imx_gpio_srst_num 10
+reset_config srst_only srst_push_pull
+transport select swd
+source [find target/stm32h7x_dual_bank.cfg]
+init
+targets
+reset halt
+```
+
+So serial wire debug clock is GPIO1_IO15, data is GPIO1_IO8, and reset is
+GPIO1_IO10 driven push-pull as the only reset. BOOT0 on GPIO1_IO11 appears
+in `program-h7.sh` as a commented-out export and is never driven.
+
+**Note the last three lines.** Every invocation of this configuration — a
+read-only `flash verify_image` included — ends in `reset halt`. There is no
+way to use this tooling to look at the coprocessor without stopping it.
+
+Three entry points ship with it:
+
+| unit or script | what triggers it | what it runs |
+|---|---|---|
+| `stm32h7-program.service` | boot, `WantedBy=sysinit.target` | `program-h7.sh` — compare versions, then flash bank 1 at `0x8000000` |
+| `monitor-m4-elf-file.path` | a write to `/tmp/arduino/m4-user-sketch.elf` | `openocd -f <cfg> -c "program <elf> verify reset exit"` |
+| `program.sh` | by hand | `flash verify_image`, then program only if the verify fails |
+
+```
+monitor-m4-elf-file.path     enabled   active
+monitor-m4-elf-file.service  static    inactive      (triggered, not enabled)
+stm32h7-program.service      enabled   active        (held, see below)
+```
+
+**The Cortex-M4 upload path therefore needs no tool written at all**: a write
+to one path flashes the core. The unit's `ExecStart` passes an executable and
+linkable format file, which carries its own load addresses, so bank 2 comes
+from the image rather than from an argument.
+
+### `program-h7.sh` is not a version check on this board
+
+```sh
+for i in 1 2 3 4 5 6 7 8 9 10
+do
+    FIRMWARE_H7_ON_MCU=$(cat /sys/kernel/x8h7_firmware/version)
+    res=$?
+    if [ $res == 0 ]; then
+        break
+    else
+        echo "Failed to read h7 firmware version"
+        sleep 0.1
+    fi
+done
+
+sudo -u fio dd if=/usr/arduino/extra/STM32H747AII6_CM7.bin of=/tmp/version bs=1 count=40 skip=$((0x40000))
+FIRMWARE_H7_ON_LINUX=$(strings /tmp/version | head -n1)
+
+if [ "$FIRMWARE_H7_ON_MCU" = "$FIRMWARE_H7_ON_LINUX" ]; then
+  echo "Firmware on H7 matches firmware stored on X8. No Update."
+else
+  ...
+  openocd -f ... -c "program ... verify reset exit 0x8000000"
+fi
+```
+
+That read fails on this board, measured again for this entry:
+
+```
+$ timeout 10 cat /sys/kernel/x8h7_firmware/version
+cat: /sys/kernel/x8h7_firmware/version: Connection timed out
+exit=1
+```
+
+It is the transfer-size mismatch diagnosed further down this file: the kernel
+module does one fixed 256-byte exchange and every vendor firmware in this
+image does two, so the version attribute never answers.
+
+**The loop breaks only on success.** After ten failures `FIRMWARE_H7_ON_MCU`
+is the empty string, which never equals a version read out of the binary, so
+the comparison always takes the update branch. On this board that service
+flashes the vendor image on **every** boot it is allowed to run.
+
+The only thing stopping it is our own drop-in, and that drop-in is baked into
+the image rather than written into `/etc`:
+
+```
+$ ls /etc/systemd/system/stm32h7-program.service.d/
+ls: cannot access ...: No such file or directory
+
+$ systemctl cat stm32h7-program.service | tail -8
+# /usr/lib/systemd/system/stm32h7-program.service.d/hold-m7.conf
+[Service]
+ExecStart=
+ExecStart=/bin/echo stm32h7: automatic reflash held by local policy
+```
+
+That location is deliberate and is checked in the image before a flash, per
+`docs/bringup_sop.md`. The consequence below follows from it rather than
+contradicting it.
+
+### What the pinned recovery image means for the coprocessor, and it is not good
+
+The stored image `1007` is the **vendor's** factory image. Our hold exists in
+our own build and would not be in it.
+
+The sequence a recovery would actually produce:
+
+1. reflash the eMMC with `1007`. **The STM32's flash is not touched by this** —
+   it is a separate device on a separate bus, and it keeps whatever was last
+   written to it, which is our image.
+2. first boot. `stm32h7-program.service` runs at `sysinit.target`, before
+   anything of ours could run, with no hold present.
+3. the version read fails ten times, the comparison mismatches, and the
+   vendor binary is written over our coprocessor image.
+
+So the recovery image erases the one thing a reflash would otherwise have
+left intact. `x8state restore` cannot prevent it, because the overwrite
+happens on a boot that precedes any restore.
+
+**This is derived from reading the script, and is NOT verified against the
+archive.** Confirming it means extracting the 750 MB image and looking for
+`usr/lib/systemd/system/stm32h7-program.service.d/`, which is the check
+`docs/bringup_sop.md` already specifies for our own builds. Until that is run,
+treat it as the predicted behavior and not as an observation.
+
+### The vendor's version convention is a string at a fixed offset
+
+```sh
+dd if=STM32H747AII6_CM7.bin of=/tmp/version bs=1 count=40 skip=$((0x40000))
+strings /tmp/version | head -n1
+```
+
+A text version lives at offset `0x40000` — 256 KB — in the coprocessor image,
+and the first string in the 40 bytes there is the whole of it. The bundled
+binary:
+
+```
+272208 bytes  /usr/lib/firmware/arduino/stm32h7-fw/STM32H747AII6_CM7.bin
+md5 d6993523e8ed875ca8e763d3b963c111
+```
+
+This is a hook rather than a curiosity. An image of ours carrying a version
+string at that offset would be flashed **by** the vendor's service rather than
+over by it, which is a different relationship with the vendor path than
+holding the service off forever.
+
+### A second slot is geometrically available, which it would not have been
+
+| | size |
+|---|---|
+| bank 1 at `0x08000000`, the Cortex-M7's | 1 MB |
+| vendor coprocessor image | 272,208 bytes |
+| an older vendor image kept in `backup/` | 461,220 bytes |
+| our Zephyr Cortex-M7 image | 28,384 bytes |
+
+Our image uses under 3% of its bank. Bank sizes are from
+`docs/HARDWARE_FROM_MANUAL.md`; the file sizes are measured here. So the
+two-slot arrangement discussed in `docs/OTA.md` is not blocked by flash
+capacity — what it needs is something on the coprocessor to choose between the
+slots, which is a decision about the Zephyr image rather than about space.
+
+---
+
 ## 2026-11-28 — what is listening on this board, and the second web server nobody installed
 
 Addresses are placeholders on the same terms as the entries below: Internet

@@ -181,6 +181,43 @@ so a coprocessor image that does not boot is recovered locally and
 automatically, with no cable and no jumper. Exercised already: a stock image
 was read back, reflashed and confirmed, with Linux never restarting.
 
+### The four mechanisms, named one at a time
+
+A two-slot update is not one feature. It is four, and they are separable:
+
+1. **a second slot** — somewhere to put the new image that is not where the
+   running image lives
+2. **a check that can refuse** — something inspects the image and declines to
+   install it, before it is ever reachable by the processor
+3. **a confirmation step** — the new image has to assert that it works, and
+   silence means it did not
+4. **an automatic revert** — the previous image comes back with no operator
+   and no tool involved
+
+**The serial wire debug path on this board provides none of the four.**
+OpenOCD erases bank 1 and writes the file it was handed. There is no second
+copy, nothing inspects the file, nothing asks afterward whether the result
+runs, and nothing puts the old image back. A wrong file flashes exactly as
+readily as a right one, and the flashing tool reports success either way.
+
+**What this path provides instead is independence from the image it writes.**
+Serial wire debug is a port on the silicon, answered by the debug hardware
+rather than by the running program, so it works whether or not the
+coprocessor is executing anything. That is why there is no bench visit here:
+the Linux side can always rewrite the flash.
+
+Those are different properties and neither substitutes for the other.
+Independence from the written image makes a bad flash **repairable**; the four
+mechanisms above are what make one **unlikely, detected, and undone**. This
+board starts with the first and has to be given the rest, and it has to be
+given them in software on the Linux side, because there is no bootloader in
+the path to supply them.
+
+Measured 2026-11-28: a second slot is not blocked by capacity. Bank 1 is 1 MB
+and our Zephyr coprocessor image is 28,384 bytes, so a second slot costs under
+3% of the bank. What it needs is code on the coprocessor to choose between the
+slots at startup.
+
 What the coprocessor path still needs, and none of it is hard:
 
 - the per-core magic inside the signed hash, per the correction above
@@ -497,6 +534,36 @@ digits, with a null version and a stated reason when the layout is anything
 else. A `reindex` verb corrects a stored manifest without a second transfer,
 and the selftest now carries the measured layout as a case — proved to fail
 against the old rule rather than assumed to.
+
+### The pinned image would erase the coprocessor, and that changes what recovery means
+
+Found 2026-11-28 by reading the vendor's boot-time flashing script; the
+capture is in `docs/MEASURED.md`.
+
+The stored image is the vendor's factory image, so it does not carry the
+reflash hold that our own build carries. A recovery using it runs
+`stm32h7-program.service` on the first boot, at `sysinit.target`, before
+anything of ours exists to stop it — and on this board that service always
+takes its update branch, because the version it compares against is read over
+a link this kernel cannot speak and comes back empty.
+
+The coprocessor's flash is not touched by writing the eMMC. It would survive
+the reflash and then be overwritten by the first boot after it.
+
+**So a reflash is not only a Linux-side event, and the bundle is not the whole
+of what has to be put back.** Three things follow, and none of them is code:
+
+- the coprocessor image has to be re-flashed after any recovery, as a step in
+  the procedure rather than as something noticed afterward
+- the hold has to be reinstated before the second boot, or every boot keeps
+  reflashing
+- the vendor's version convention — a string at offset `0x40000` — is the
+  alternative to fighting that service: an image of ours carrying one there
+  would be installed **by** it
+
+This is predicted from the script and not yet verified against the archive.
+The check is the one `docs/bringup_sop.md` already specifies, run against the
+stored image instead of against a build of ours.
 
 ### `apply` refuses, and that is the finished behavior for now
 
