@@ -1855,8 +1855,16 @@ def cmd_confirm(args):
         if args.dry_run:
             print("DRY RUN: would mark p%s good" % pending)
             return 0
+        # THE FALLBACK RECORD IS FOUR VARIABLES AND ALL FOUR ARE WRITTEN.
+        # rootdev_good was previously left alone here, on the reasoning that
+        # both banks are on the eMMC so it could not be wrong. It can: a card
+        # excursion sets rootdev to the card, and a stale rootdev_good would
+        # leave a fallback naming the card with a bank's partition number -
+        # a device that has no such partition. The check above has already
+        # established the running root is on the eMMC, so this is the value.
         ok, err = board.setenv([
             ("bank_known_good", str(pending)),
+            ("rootdev_good", str(EMMC_DEVNUM)),
             ("k_path_good", env.get("k_path") or ""),
             ("dtb_path_good", env.get("dtb_path") or ""),
             ("bank_pending", None),

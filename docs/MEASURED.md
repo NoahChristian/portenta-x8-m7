@@ -149,7 +149,45 @@ ID=lmp-base
 NAME="Linux-microPlatform Base (no ostree)"
 ```
 
-### Left on trial on purpose
+### Confirmed, which closes the cycle
+
+```
+before:  bank_known_good  2    bank_pending  3    bootcount  1
+         rootdev_good     2    rootpart      3    rootdev    2
+
+p3 confirmed and is now the fallback. The other bank still holds the previous system.
+
+after:   bank_known_good  3    bank_pending  <unset>    bootcount  0
+         rootdev_good     2    rootpart      3          rootdev    2
+         k_path_good      /boot/Image-6.1.24-lmp-xeno4
+         dtb_path_good    /boot/devicetree/arduino_portenta-x8.dtb
+
+selected bank p3, fallback p3
+No bank is on trial.
+```
+
+So every verb in the cycle has now run on hardware: `clone-bank`, `activate`,
+the trial boot, the automatic revert, and `confirm`. The next update targets
+p2, and if it fails the loader returns to p3.
+
+**`confirm` was changed first, because it wrote three of the four variables
+that make up the fallback record.** `rootdev_good` was left alone, on the
+reasoning that both banks are on the eMMC so it could not be wrong. It can
+be: a card excursion sets `rootdev` to the card, and a stale `rootdev_good`
+would leave a fallback naming the card with a bank's partition number — a
+device with no such partition. `confirm` has already established that the
+running root is on the eMMC by the time it writes, so that is the value, and
+all four are written together now.
+
+**What `confirm` checks here is thinner than what a real update needs**, and
+that is a property of this rehearsal rather than of the design. Bank 3 is a
+byte-identical copy of bank 2, so there is nothing in it whose health could be
+tested: the gate verifies that the running root IS the bank on trial, which is
+the one thing that distinguishes "the bank booted" from "the upload returned
+success". An update carrying new content would gate on that content answering
+for itself.
+
+### Left on trial on purpose, until it was confirmed
 
 `bootlimit` was put back to 3 and the trial was **not** confirmed, because
 that is what activation means:
