@@ -81,6 +81,20 @@ TXBUF=${TXBUF:-0x24000200}
 # phase-locked loop this board does not run.
 RCC=${RCC:-0x58024400}
 
+# The external interrupt controller.
+#
+# WHICH EDGE, SETTLED STATICALLY. The rising-trigger and falling-trigger
+# selection registers say exactly which edges a line is armed for, with no
+# dependence on when a handler got around to reading a pin. Bit 15 is the
+# slave-select line.
+#
+# A level read inside the handler cannot answer this: by the time the handler
+# runs, the controller may have asserted chip select again, so the pin reads
+# low after a rising-edge trigger. That measurement was tried and returned
+# both answers - 217 low against 119 high - which is what an ambiguous probe
+# looks like rather than a both-edges configuration.
+EXTI=${EXTI:-0x58000000}
+
 GPIOA=${GPIOA:-0x58020000}
 GPIOC=${GPIOC:-0x58020800}
 
@@ -134,6 +148,9 @@ timeout 180 openocd -f "$CFG" \
   -c "mdb $((RXBUF + 256)) 16" \
   -c 'echo "--- tx_buf set 0, first 16 bytes: what we were sending ---"' \
   -c "mdb $TXBUF 16" \
+  -c 'echo "--- EXTI RTSR1 then FTSR1: bit 15 is the slave-select line ---"' \
+  -c "mdw $EXTI 1" \
+  -c "mdw $((EXTI + 4)) 1" \
   -c 'echo "--- RCC CR: bit0 HSION, bit2 HSIRDY ---"' \
   -c "mdw $RCC 1" \
   -c 'echo "--- RCC D1CCIPR: CKPERSEL in bits 29:28, 0 means the internal oscillator ---"' \

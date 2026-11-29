@@ -81,6 +81,167 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — THE LINK WORKS. A full exchange completes when our interrupt handler is told not to touch it
+
+`X8H7_ARM_ONCE 1`: arm one exchange at startup, and the slave-select handler
+only counts edges - no counter reads, no abort, no re-arm, nothing written to
+the peripheral. One flash, two possible outcomes, both conclusive.
+
+### A valid superframe arrived
+
+```
+  --- rx_buf set 0, first 16 bytes ---
+  0x24000000: 04 00 51 55 06 02 00 00 00 00 00 00 00 00 00 00
+```
+
+| field | bytes | value |
+|---|---|---|
+| size | `04 00` | 4 |
+| checksum | `51 55` | `0x5551`, and 4 XOR `0x5555` is `0x5551` |
+| subframe | `06 02 00 00` | peripheral `0x06`, opcode `0x02`, size 0 |
+
+The declared size is 4 and the payload is exactly those 4 bytes. **The
+application processor asked the clock peripheral something and this side
+received the question intact.**
+
+### And the exchange completed, both directions
+
+```
+  TX engine  NDTR 0, enable cleared   -> all 256 bytes moved, finished
+  RX engine  NDTR 0, enable cleared   -> all 256 bytes moved, finished
+  SR = 0x0001907f                     -> EOT set, TXC set, RXWNE set
+```
+
+`UDR` and `OVR` are also set, which is correct for this experiment: after that
+exchange nothing re-armed, so later clocks found no data ready and no space.
+
+### What it proves, and what it costs to admit
+
+**Everything configured is correct.** The peripheral, pin control, kernel
+clock, software slave-select, arming order, transfer size and both engines all
+work - a complete 256-byte exchange crosses and parses.
+
+**The fault is the re-arm path, and it always was.** The handler fires on
+chip-select release and its first act is to abort; that is what destroyed
+every exchange across four images. The arming order, the hand-primed byte, the
+slave-select mode and the abort sequence were all real differences from the
+silicon vendor's driver and worth fixing on their own merits - but **none of
+them was the bug**, and four flashes went into the configuration while the
+defect sat in the event model.
+
+**The reading that should have pointed here sooner** was present from the
+first probe: `IER = 0x00000000`. No peripheral interrupt was ever enabled, so
+completion could never drive anything, and the only event available was a pin
+edge that means "the controller stopped talking" rather than "the transfer
+finished". That was written down after flash 1 and treated as context instead
+of as the lead.
+
+### The owner's correction is what unblocked it
+
+The assumption under investigation was that the slave was at fault and the
+controller's behavior was unknown. Being told plainly that the controller is
+clocking moved the question to the other side of the link, where the
+controller's own counters settled it in one read with no flash at all:
+
+```
+  spi2: messages=3363 transfers=3363 bytes=860928 errors=0 timedout=0
+```
+
+860928 is 3363 times 256 exactly.
+
+### WHICH edge the handler fires on is still open, and this result does not settle it
+
+Two explanations remain, and the arm-once result is consistent with BOTH,
+because in this image the handler does nothing whichever edge it runs on:
+
+- **The handler fires at the END of a transfer** (chip-select released) and
+  aborting there is still too early - the peripheral needs until end-of-
+  transfer, which arrives after the last clock. The cure is to re-arm from the
+  end-of-transfer interrupt, as the silicon vendor's driver and the stock
+  firmware both do.
+- **The handler fires at the START of a transfer** (chip-select asserted),
+  because `GPIO_ACTIVE_LOW` on this pin inverts what `GPIO_INT_EDGE_RISING`
+  asks for. Then it has been switching the peripheral off at the first clock
+  of every exchange, and the cure is one flag.
+
+The second is far cheaper if true, so it is measured first.
+
+Reading the headers says the first: `GPIO_INT_EDGE_RISING` lacks
+`GPIO_INT_LEVELS_LOGICAL` (BIT 23), and the inversion in
+`z_impl_gpio_pin_interrupt_configure` is gated on that bit, so the trigger
+should be the physical edge. **That is a reading, and the question is worth a
+counter rather than a reading** - the stock firmware does not trust the
+trigger either, it reads the pin level in its own handler before deciding.
+
+### Settled: the trigger is the PHYSICAL rising edge, and the handler still runs mid-transfer
+
+Two measurements, and the second is the one that counts.
+
+**The pin level inside the handler was ambiguous**, which is a property of the
+probe rather than of the hardware:
+
+```
+  nss_low_n  = 217      pin low when the handler ran
+  nss_high_n = 119      pin high when the handler ran
+  sum        = 336      exactly the handler's invocation count
+```
+
+A level read after interrupt latency cannot distinguish "triggered on the
+falling edge" from "triggered on the rising edge, and the controller asserted
+chip select again before the handler got to the read".
+
+**The interrupt controller's own registers settle it with no latency:**
+
+```
+  EXTI_RTSR1 = 0x00008000    bit 15 set   -> rising trigger armed
+  EXTI_FTSR1 = 0x00000000    bit 15 clear -> falling trigger NOT armed
+```
+
+So `GPIO_INT_EDGE_RISING` on a pin declared `GPIO_ACTIVE_LOW` produced a
+**physical** rising-edge trigger. The active-low inversion was not applied,
+which is what the header says: the macro lacks `GPIO_INT_LEVELS_LOGICAL`
+(BIT 23) and the inversion is gated on that bit. The edge is correct.
+
+### What the ambiguous measurement revealed instead, which is the mechanism
+
+**217 of 336 invocations found chip select ALREADY ASSERTED AGAIN.** The
+controller's next transfer had begun before this handler reached its first
+register read. So:
+
+1. an exchange completes cleanly - proven by the arm-once image: all 256
+   bytes both directions, a valid header, end-of-transfer set
+2. chip select rises and this handler is entered
+3. two times in three, the NEXT exchange is already under way
+4. the handler's first act aborts the peripheral, destroying it
+5. repeat
+
+**That is why no configuration change could have fixed this.** The arming
+order, the hand-primed byte, the slave-select mode and the abort sequence were
+all genuine differences from the silicon vendor's driver, and fixing them was
+right - but the defect was always that this handler tears down a transfer that
+is already running.
+
+It also explains the one reading that never fitted: a transfer count that
+moves a little and then stops, with a queue that fills once. That is an
+exchange being killed partway, over and over.
+
+### What changes next
+
+Re-arm from the end-of-transfer interrupt, which the peripheral raises when it
+has moved the frames it was armed for. That is what the silicon vendor's
+driver and the stock firmware both do, and it cannot fire during a transfer
+because it IS the end of one.
+
+The pin edge stays, demoted to detecting a SHORT exchange - the one thing a
+completion-driven model cannot see, and the counter that distinguished every
+state through this diagnosis.
+
+`X8H7_ARM_ONCE` stays in the tree at 0. It is the only way to ask whether the
+peripheral or the transport is at fault, and that question returns every time
+this file changes.
+
+---
+
 ## 2026-11-29 — flash 4: aborting properly moves the transfer state for the first time, and stops being predictable
 
 Added the rest of what the silicon vendor's `SPI_AbortTransfer` does and our

@@ -120,6 +120,19 @@ static struct x8h7x xchg;
 static struct x8h7_stats bus_stats;
 static uint32_t arm_failures;
 
+/*
+ * Which edge the slave-select interrupt actually runs on, counted rather than
+ * argued about. `nss_high_n` is the pin reading high when the handler ran -
+ * chip select released, so the END of an exchange. `nss_low_n` is the pin
+ * reading low - chip select asserted, so the START of one, which would mean
+ * this handler has been tearing down every exchange as it began.
+ *
+ * Exactly one of these should be non-zero. If both are, the trigger is set
+ * for both edges, which is a third answer worth having.
+ */
+static uint32_t nss_high_n;
+static uint32_t nss_low_n;
+
 /* Raised by the interrupt when an exchange finished; consumed by the thread. */
 static K_SEM_DEFINE(exchange_done, 0, 1);
 
@@ -300,6 +313,35 @@ static struct gpio_callback nss_cb;
  * previous design had caught three of four header bytes - and a transport that
  * assumed four would have reported a clean exchange of garbage.
  */
+/*
+ * ==========================================================================
+ * X8H7_ARM_ONCE - A MEASUREMENT, NOT A MODE. Leave it 0 for normal operation.
+ * ==========================================================================
+ *
+ * Set to 1 and this handler only counts: it does not read the counters, does
+ * not abort, does not re-arm, and does not touch the peripheral at all. One
+ * exchange is armed at startup and then left completely alone.
+ *
+ * WHAT IT SEPARATES. After four images the receive path had never captured a
+ * frame - `RXP` clear, `RXPLVL` zero, `OVR` clear, receive buffer all zeros -
+ * while the application processor's controller was clocking 256 bytes per
+ * transfer, thousands of times, with no errors of its own. Two explanations
+ * remained and no register could tell them apart:
+ *
+ *   the peripheral cannot receive in this configuration at all
+ *   the peripheral can, and this handler destroys each transfer
+ *
+ * With this set to 1, nothing of ours runs during or after a transfer. If the
+ * receive buffer then holds a real superframe header, the peripheral was
+ * always fine and the arming path is the fault. If it stays zero, the fault
+ * is in the configuration and the arming path was never the problem.
+ *
+ * It is kept rather than deleted because it is the only way to ask that
+ * question, and the question will come back whenever this transport is
+ * changed.
+ */
+#define X8H7_ARM_ONCE 1
+
 static void nss_rising(const struct device *port, struct gpio_callback *cb,
 		       gpio_port_pins_t pins)
 {
@@ -313,6 +355,39 @@ static void nss_rising(const struct device *port, struct gpio_callback *cb,
 	ARG_UNUSED(port);
 	ARG_UNUSED(cb);
 	ARG_UNUSED(pins);
+
+	/*
+	 * WHICH EDGE IS THIS? Recorded rather than reasoned about.
+	 *
+	 * The pin is declared active-low and the interrupt is asked for with
+	 * `GPIO_INT_EDGE_RISING`. Whether that means the physical rising edge
+	 * or the logical one decides whether this handler runs at the END of a
+	 * transfer or at its START - and running at the start means it has
+	 * been switching the peripheral off at the first clock of every
+	 * exchange.
+	 *
+	 * Reading the framework's headers says physical: the macro does not
+	 * carry `GPIO_INT_LEVELS_LOGICAL`, and the inversion is gated on that
+	 * bit. But `gpio_pin_get_raw` costs one register read and settles it
+	 * as a fact, and the stock firmware does not trust the trigger either
+	 * - it reads this very pin in its own handler before deciding what
+	 * happened.
+	 *
+	 * Raw, not logical: the logical accessor would apply the same
+	 * active-low inversion this is trying to measure.
+	 */
+	if (gpio_pin_get_raw(nss.port, nss.pin) != 0) {
+		nss_high_n++;        /* pin high: chip select RELEASED, the end */
+	} else {
+		nss_low_n++;         /* pin low: chip select ASSERTED, the start */
+	}
+
+#if X8H7_ARM_ONCE
+	/* Count the edge and return. The peripheral is not touched, so a
+	 * transfer that arrives is left to complete or fail on its own. */
+	xchg.stats.short_exchanges++;
+	return;
+#endif
 
 	armed = (uint16_t)LL_SPI_GetTransferSize(spi);
 	remaining = (uint16_t)LL_SPI_GetRemainingDataFrames(spi);
