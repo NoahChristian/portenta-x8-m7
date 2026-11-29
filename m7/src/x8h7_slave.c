@@ -8,19 +8,21 @@
  * docs/MEASURED.md and are worth restating because they decide the shape of
  * everything below:
  *
- *   - The controller sends one exchange as TWO slave-select phases, and the
- *     protocol document requires this side to have direct memory access armed
- *     "BEFORE the 2nd CS falling edge".
- *   - Arming through that API costs a mutex and a peripheral reconfiguration.
- *     Measured consequence: the peripheral armed too late and caught three of
- *     four header bytes - TSIZE 4, CTSIZE 1 - then waited forever.
+ *   - Arming through that API costs a mutex and a peripheral reconfiguration,
+ *     which does not complete before the controller's next falling edge, so
+ *     the exchange after it opens with an unarmed engine. Measured while this
+ *     transport still followed the document's two-phase exchange: the
+ *     peripheral armed too late and caught three of four header bytes -
+ *     TSIZE 4, CTSIZE 1 - then waited forever. ONE PHASE WIDENS THAT WINDOW
+ *     from the gap between two phases to a whole slave-select assertion, and
+ *     the cost of missing it is unchanged.
  *   - `spi.h` has no slave-select callback of any kind for peripheral mode,
  *     and `spi_stm32.c` exposes no slave-select edge. There is no hook to
  *     re-arm at, and the peripheral path waits `K_FOREVER` by design.
  *   - Direct memory access is refused outright in peripheral mode by that
  *     driver: "SPI DMA is only supported for full-duplex controller mode".
  *
- * So the peripheral is driven directly here, and the phase boundary is an
+ * So the peripheral is driven directly here, and the exchange boundary is an
  * interrupt rather than something inferred from a completion.
  *
  * HOW THE EDGE IS AVAILABLE AT ALL. PA15 is the hardware slave-select input,
@@ -35,7 +37,7 @@
  *   call that would re-mux it to a plain input and silently take slave-select
  *   away from the peripheral.
  *
- * WHAT THE INTERRUPT DOES, AND WHAT IT REFUSES TO DO. It asks the phase state
+ * WHAT THE INTERRUPT DOES, AND WHAT IT REFUSES TO DO. It asks the exchange state
  * machine in shared/x8h7_xchg.c what to arm next, then arms it. It does not
  * parse, does not build, does not take a lock and does not touch the protocol
  * layers. All of that happens on the thread, against the buffer set that is
@@ -77,7 +79,7 @@ int x8h7_bus_pending(void);
 #endif
 
 #if !DT_NODE_HAS_PROP(BUS_NODE, dmas)
-#error "spi3 needs tx and rx dmas: this transport arms them per phase, which \
+#error "spi3 needs tx and rx dmas: this transport arms them per exchange, which \
 is the entire reason it exists."
 #endif
 
@@ -88,7 +90,7 @@ is the entire reason it exists."
 #define NSS_GPIOS_NODE DT_PHANDLE_BY_IDX(USER_NODE, x8h7_nss_gpios, 0)
 #if !DT_NODE_HAS_PROP(USER_NODE, x8h7_nss_gpios)
 #error "zephyr,user needs x8h7-nss-gpios naming the slave-select pin, so the \
-phase boundary can be taken as an interrupt."
+exchange boundary can be taken as an interrupt."
 #endif
 
 static const struct gpio_dt_spec nss = GPIO_DT_SPEC_GET(USER_NODE, x8h7_nss_gpios);
@@ -144,8 +146,8 @@ static struct dma_config tx_cfg;
 static struct dma_config rx_cfg;
 
 /*
- * Arm one phase: prime the transmit path, hand the rest to the engine, then
- * release the peripheral to the controller's clock.
+ * Arm one exchange: prime the transmit path, hand the rest to the engine,
+ * then release the peripheral to the controller's clock.
  *
  * CALLED FROM THE INTERRUPT. Everything here is register writes and
  * `dma_reload`, which exists so a configured channel can be given a new
@@ -163,12 +165,18 @@ static struct dma_config rx_cfg;
  * peripheral, nothing moves. `CSTART` followed immediately, with the transmit
  * first-in-first-out queue still empty.
  *
- * Measured consequence: thirty-five exchanges in which every header phase
- * arrived complete on this side - `short_header` zero, so the arming window
- * was being met - and every payload phase came up short, which is what the
- * controller does when it rejects the header it read. The bytes in the buffer
- * were correct; `0x56a903fc` is exactly the header the protocol wants. They
- * were not in the shift register when the first clock arrived.
+ * Measured consequence, recorded while this transport still used the
+ * document's two-phase exchange: thirty-five exchanges in which every header
+ * phase arrived complete on this side - `short_header` zero, so the arming
+ * window was being met - and every payload phase came up short, which is what
+ * the controller does when it rejects the header it read. The bytes in the
+ * buffer were correct; `0x56a903fc` is exactly the header the protocol wants.
+ * They were not in the shift register when the first clock arrived.
+ *
+ * THE PRIME IS STILL REQUIRED WITH ONE PHASE, and for the same reason: the
+ * first byte of the exchange has to be in the transmit register before the
+ * controller's first clock edge, whatever follows it. One phase removes the
+ * mid-exchange re-arm, not the need to be ready for the opening edge.
  *
  * SO THE FIRST BYTE IS NOW WRITTEN BY HAND, BEFORE `CSTART`. The peripheral
  * is enabled first so the queue will accept it, the byte goes straight into
@@ -178,7 +186,7 @@ static struct dma_config rx_cfg;
  *
  * The engine carries bytes two onward, so its source is advanced by one and
  * its length reduced by one. The peripheral's own transfer size still covers
- * the whole phase, which keeps the bytes-moved arithmetic in the interrupt
+ * the whole exchange, which keeps the bytes-moved arithmetic in the interrupt
  * handler unchanged.
  *
  * IN SLAVE MODE `CSTART` IS A GATE, not a trigger: until it is set the
@@ -186,7 +194,7 @@ static struct dma_config rx_cfg;
  * at all - there is a window in which the queue can be filled and no clock
  * can steal from it.
  */
-static void arm_phase(const struct x8h7x_arm *a)
+static void arm_exchange(const struct x8h7x_arm *a)
 {
 	SPI_TypeDef *spi = SPI_REG;
 	const uint8_t *src = &tx_buf[a->buf][a->offset];
@@ -194,7 +202,7 @@ static void arm_phase(const struct x8h7x_arm *a)
 	int rc;
 
 	/* Disabling is required to change the transfer size, and it also
-	 * clears any residue from a phase that ended early - the case this
+	 * clears any residue from an exchange that ended early - the case this
 	 * design exists to survive. */
 	LL_SPI_Disable(spi);
 	LL_SPI_SetTransferSize(spi, a->len);
@@ -247,12 +255,12 @@ static void arm_phase(const struct x8h7x_arm *a)
 	barrier_dsync_fence_full();
 }
 
-/* --------------------------------------------------- the phase boundary */
+/* ------------------------------------------------ the exchange boundary */
 
 static struct gpio_callback nss_cb;
 
 /*
- * Slave-select went high: a phase ended.
+ * Slave-select went high: an exchange ended.
  *
  * HOW MANY BYTES MOVED IS READ FROM THE PERIPHERAL, not assumed from what was
  * armed. The remaining-count register is what told us, on hardware, that a
@@ -286,12 +294,12 @@ static void nss_rising(const struct device *port, struct gpio_callback *cb,
 		 * start the following exchange immediately and does not wait
 		 * for a thread to be scheduled.
 		 */
-		arm_phase(&next);
+		arm_exchange(&next);
 		k_sem_give(&exchange_done);
 		return;
 	}
 
-	arm_phase(&next);
+	arm_exchange(&next);
 }
 
 /* -------------------------------------------------------- the request line */
@@ -329,9 +337,9 @@ static struct k_thread slave_thread;
 /*
  * Build a superframe into a buffer set and declare the maximum payload.
  *
- * THE DECLARED LENGTH IS ALWAYS THE MAXIMUM, which is what makes the payload
- * phase a constant size and therefore arming it free of any dependence on the
- * bytes just received. The subframes are self-delimiting, so the trailing
+ * THE DECLARED LENGTH IS ALWAYS THE MAXIMUM, which is what keeps every
+ * exchange the same size, so the next one can be armed without reading the
+ * bytes that just arrived. The subframes are self-delimiting, so the trailing
  * zeros are simply not subframes.
  */
 static void build_into(uint8_t which)
@@ -433,10 +441,11 @@ static int configure_peripheral(void)
 	LL_SPI_DisableCRC(spi);
 
 	/*
-	 * HARDWARE SLAVE-SELECT. The peripheral frames each phase itself,
-	 * which is what makes a short phase recoverable rather than a
-	 * permanent loss of step - the counter restarts per phase instead of
-	 * running continuously through a buffer.
+	 * HARDWARE SLAVE-SELECT. The peripheral frames each exchange itself,
+	 * so its frame counter restarts on every falling edge. A short
+	 * exchange therefore costs that one exchange: the next falling edge
+	 * starts counting from zero again, and this side stays in step with
+	 * the controller without being told what went wrong.
 	 */
 	LL_SPI_SetNSSMode(spi, LL_SPI_NSS_HARD_INPUT);
 
@@ -456,7 +465,9 @@ static int configure_dma(void)
 	 * Configured ONCE, here. Everything on the arming path afterwards is
 	 * `dma_reload`, which changes address and length on an already
 	 * configured channel. That distinction is the point of this file: a
-	 * reconfiguration inside the inter-phase gap is what was too slow.
+	 * full reconfiguration between exchanges does not finish before the
+	 * controller's next falling edge, so the exchange after it opens with
+	 * an unarmed engine.
 	 */
 	tx_block.source_address = (uint32_t)&tx_buf[0][0];
 	tx_block.dest_address = (uint32_t)LL_SPI_DMA_GetTxRegAddr(SPI_REG);
@@ -527,7 +538,7 @@ int x8h7_bus_start(void)
 #endif
 
 	/*
-	 * BUILD BEFORE ARMING. The controller can clock a header phase at any
+	 * BUILD BEFORE ARMING. The controller can clock an exchange at any
 	 * moment after this point, and an unbuilt buffer would be transmitted
 	 * as a superframe whose header and body disagree - which nothing in
 	 * this protocol can detect, since its only checksum covers the length.
@@ -552,7 +563,7 @@ int x8h7_bus_start(void)
 		return rc;
 	}
 
-	arm_phase(&first);
+	arm_exchange(&first);
 
 	k_thread_create(&slave_thread, slave_stack,
 			K_THREAD_STACK_SIZEOF(slave_stack), slave_loop,
