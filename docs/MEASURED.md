@@ -81,6 +81,82 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — both attributes answer, and the half of the fix that worked is not the half that was predicted
+
+The corrected patch is built, installed and soaked. The defect is gone, and
+the measurement says which change cured it - which is not the one the patch
+was written around.
+
+```
+version:   20 of 20          chip_uid:  20 of 20
+bad-address errors: 0        empty replies: 0
+oopses: 0                    out-of-sync: 0
+```
+
+Alternating the two attributes is the test. Reading either one repeatedly
+succeeded even before any patch, because the stale reply carried the opcode
+the next read wanted, so only alternating exercises the fault.
+
+### The deadline cured it. The flush never ran.
+
+```
+flush dropped a stale reply:   0 times
+a reply discarded in the wait: 0 times
+```
+
+The patch does two things - drain stale replies before sending, and wait
+against a deadline instead of an attempt count - and the drain was the one
+described as "the one that matters". It fired **zero** times across forty
+reads.
+
+The timing says why:
+
+```
+chip_uid read 1: 346 ms
+chip_uid read 2: 346 ms
+chip_uid read 3: 346 ms
+```
+
+**346 milliseconds, three times, against a wait that was 100.** Once a reader
+waits long enough, it consumes its own reply, so nothing is left over for the
+next request to trip on. The off-by-one was never a property of the
+coprocessor: it was a consequence of giving up early and leaving the answer in
+the slot for whoever asked next.
+
+So the flush is now belt and braces for a case that does not arise in normal
+use - an unsolicited packet - and the honest description of the fix is "wait
+long enough", not "drain first". **The explanation that was written into the
+patch header reads convincingly and is not what the hardware did**, which is
+why the counter was added rather than the message being trusted.
+
+### Patch 0003, read at the right path
+
+The earlier check searched for a file named `wakeup` and found a DIRECTORY of
+that name, which is a different thing. The control is `power/wakeup`:
+
+```
+power/wakeup:        enabled
+power/wakeup_count:  0
+wakeup_sources:      spi2.0   active=0  events=0
+```
+
+So the device is registered and enabled as a wake source. Still nothing to
+demonstrate, because the firmware denies every suspend.
+
+### What is installed where
+
+Bank 3 now carries modules newer than any image: `x8h7_h7.ko`
+`2cbfc2363e240e9c` and `x8h7_drv.ko` `c9728c69b80651eb`. The patches are in
+the recipe, so an image built from it carries them - but **a bank rewritten
+from the current stored image would go back to the old modules**, and that is
+worth knowing before anybody re-flashes a bank and wonders why the identifier
+stopped answering.
+
+The previous set is kept as `extra.bak-<stamp>` beside them, and the first
+rebuild's set is still in the account's home directory.
+
+---
+
 ## 2026-11-29 — the wake patch works, the reply-matching patch was wrong, and the board is back on the old modules
 
 Both patches were built, installed and tested on the hardware. One did what it
