@@ -112,11 +112,17 @@ customization point; the checker is not.
 | `ROM` | read-only memory |
 | `RTC` | real-time clock |
 | `RTOS` | real-time operating system |
+| `CSTART` | serial-peripheral register bit that releases a transfer. In peripheral mode it is a gate rather than a trigger: until it is set the peripheral ignores the clock entirely, which is what makes it possible to fill the transmit queue with no clock able to steal from it |
+| `CTSIZE` | the count of frames STILL OUTSTANDING in the current transfer, in the serial peripheral's status register. `CTSIZE` equal to `TSIZE` means armed and never clocked; between zero and `TSIZE` means a transfer stopped part way |
+| `IER` | interrupt enable register |
 | `SDIO` | secure digital input/output |
 | `SoC` | system on chip |
+| `SPE` | serial peripheral enable, the bit that powers the peripheral up. Set before anything is loaded, because the transmit register will not accept a byte until it is |
 | `SPI` | serial peripheral interface |
+| `SR` | status register |
 | `SRAM` | static random-access memory |
 | `TCM` | tightly coupled memory |
+| `TSIZE` | the number of frames a transfer is armed for, in the serial peripheral's second control register. Both ends of this board's link must set the same value: the coprocessor arms exactly this many and the application processor clocks exactly this many, so a disagreement leaves the slave mid-transfer with frames outstanding and nothing crossing in either direction |
 | `TLS` | transport layer security — it provides confidentiality, which is a different property from the signature that decides whether an image may run |
 | `ULPI` | UTMI+ low pin interface — the universal serial bus transceiver interface |
 | `UART` | universal asynchronous receiver/transmitter |

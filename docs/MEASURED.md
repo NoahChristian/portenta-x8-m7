@@ -81,6 +81,94 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — our firmware runs on the coprocessor, and the link is one byte short of working
+
+**First hardware run of this firmware.** Flashed with `tools/m7load.py`, image
+signed, OpenOCD verified the write, and the image is **on trial** -
+`x8m7confirm.service` reverts it on the next Linux boot unless confirmed.
+
+`gate` FAILED: `whoami` did not answer within 60 s, so the link is silent. It
+is silent for a specific and narrow reason, and no flash cycle was spent
+finding out which.
+
+### What the firmware's own counters say, read over the debug port
+
+```
+  --- xchg: active ready pad, exchanges, short_exchanges, overruns ---
+  0x24000f3c: 00000000 00000000 00000008 00000000
+  --- arm_failures ---
+  0x24000f20: 00000000
+```
+
+**8 short exchanges, 0 complete, 0 arming failures.** Slave-select edges
+arrive, the arming succeeds every time, and every exchange ends early.
+
+The program counter sits unchanged at `0x08005150` across a resume, a 300 ms
+wait and a re-halt, in Thread mode with no exception active. That is
+**correct** here rather than a hang: no exchange completes, so the semaphore is
+never given, the bus thread stays blocked, and the core idles.
+
+### The peripheral is configured correctly, and stops with one byte to go
+
+```
+  --- SPI3: CR1 CR2 CFG1 CFG2 IER SR IFCR, in that register order ---
+  0x40003c00: 00000201 00000100 0007c007 00000000 00000000 00010000 00000000
+```
+
+| register | value | reading |
+|---|---|---|
+| CR1 | `0x201` | SPE set, CSTART set - enabled and released |
+| CR2 | `0x100` | **TSIZE = 256**, armed for the agreed length |
+| CFG1 | `0x7c007` | 8-bit frames, transmit and receive engine requests both on |
+| CFG2 | `0` | peripheral mode, mode 0, most-significant bit first |
+| SR | `0x10000` | **CTSIZE = 1 - one frame still outstanding** |
+
+**255 of 256 bytes move, every time.** The controller's side is not in doubt:
+`x8h7_pkt_send` sets `len = FIXED_PACKET_LEN`, and that is 256.
+
+### The hypothesis this points at, which is NOT confirmed
+
+The transmit path is primed by hand - one byte written straight to the data
+register before `CSTART` - and the engine is then given `len - 1` bytes
+starting at the second. That totals 256 only if the primed byte counts against
+TSIZE. **If it does not, the engine supplies 255 frames for a 256-frame
+transfer and the peripheral stalls on the last one waiting for data that never
+arrives**, which is exactly `CTSIZE = 1`.
+
+That fits every number above and is still a hypothesis. The prime exists
+because of a failure measured in the other direction, recorded in
+`m7/src/x8h7_slave.c`: starting the engines before enabling the peripheral
+left the queue empty at the first clock, and 35 exchanges caught a complete
+header and a short payload.
+
+Which way the accounting actually goes is a reference-manual question and a
+source question. **Neither is a reason to flash.** The next flash should carry
+a change that was decided before it.
+
+### What this does not yet explain
+
+`active` and `ready` are both 0 and `bus_stats` is entirely zero. Both follow
+from nothing ever completing, so neither is independent evidence - written down
+so a later reader does not count them as further symptoms.
+
+### A probe reading the wrong peripheral reported zeros as though they meant something
+
+The first run of `tools/x8m7probe_board.sh` read `0x40003800` and reported CR1,
+CR2, CFG1, CFG2, IER and SR all zero - which looks exactly like a peripheral
+that was never configured, and would have sent the next hour into the clock and
+pin-control code.
+
+**`0x40003800` is SPI2 on this part.** SPI3 is at `0x40003C00`, which the
+build's own device tree states: `/soc/spi@40003c00`, nodelabel `spi3`. The
+zeros were an unused peripheral. Read at the right address, the same registers
+show a correctly configured bus.
+
+The script now takes the base as a parameter and prints the register map beside
+the values, for the same reason the counter addresses are passed in: a
+hardcoded address reads a confidently wrong word after anything moves.
+
+---
+
 ## 2026-11-29 — our coprocessor firmware compiles and links, and the environment that does it had to be rebuilt from nothing
 
 **Host-side only. Nothing was flashed and no hardware was involved.** Built
