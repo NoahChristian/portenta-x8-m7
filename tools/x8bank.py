@@ -933,12 +933,27 @@ class Board(object):
         ok, err = self.mount_boot(True)
         if not ok:
             return False, err
+        # THE VALUE IS QUOTED, AND THAT IS A CORRECTNESS FIX. Without the
+        # quotes `fw_setenv -c <cfg> <name> <value>` receives one argument per
+        # WORD of the value, and this fw_setenv stores the first one and
+        # discards the rest - with exit status 0 and nothing on stderr.
+        #
+        # Every variable this tool had written until 2026-11-29 was a single
+        # word, so it never showed. It showed the first time a multi-word
+        # value was written: the loader's 16-name `overlays` list came back as
+        # `ov_som_lbee5kl1dx` alone, which is a board that boots with no
+        # bridge link, no wireless and no carrier peripherals, and nothing
+        # reporting a failure. Caught by reading the value back, which is why
+        # callers do that.
+        #
+        # sudo() wraps the whole command in single quotes and escapes any
+        # inside it, so these quotes survive both shells.
         args = []
         for k, v in pairs:
             if v is None:
                 args.append(k)
             else:
-                args.append("%s %s" % (k, v))
+                args.append("%s '%s'" % (k, v))
         # One fw_setenv per variable: the tool rewrites the whole block each
         # time, and a single failure part way through a list would otherwise
         # leave a half-applied selection with nothing saying which half.

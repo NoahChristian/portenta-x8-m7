@@ -81,6 +81,122 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — a memory-backed persistent store cannot work on this part: a reset does not keep DRAM
+
+**The answer is no, and it is a useful no.** `pstore` with a `ramoops` region
+was the item "that unblocks the most" in `NEXT.md`. It is now built, installed,
+registered by the kernel, and shown not to do the one thing it was wanted for.
+
+### What was built
+
+A device tree overlay rather than a command-line carve or a replacement device
+tree, and the reasons are measurements rather than preferences.
+
+**Not a `mem=` carve at the top of memory.** The loader relocates itself to the
+top of the memory the device tree declares, and its own configuration here is
+
+```
+CONFIG_SYS_MALLOC_LEN=0x8000000      128 MiB of heap
+CONFIG_STACK_SIZE=0x1000000           16 MiB of stack
+CONFIG_SYS_LOAD_ADDR=0x40400000
+```
+
+so a region carved off the top sits inside the loader's footprint. Clearing it
+would have cost about 160 MiB of the 2 GiB.
+
+**Not a replacement device tree on the boot partition**, because both banks
+load it and this board has no local console to recover a bad one through.
+
+**An overlay**, because the stock boot script applies them as
+`${ovlload} ... && fdt apply` - an overlay that fails to load is skipped and
+the boot continues - and because the file lives in the bank's own filesystem,
+so the two banks can differ. `tools/x8pstore.py` builds it with the `dtc`
+already on the board, installs it, and reverts.
+
+It worked as a region:
+
+```
+[    0.367315] printk: console [ramoops-1] enabled
+[    0.371101] pstore: Registered ramoops as persistent store backend
+[    0.377074] ramoops: using 0x100000@0xb0000000, ecc: 0
+[    1.453920] pstore: Using crash dump compression: deflate
+/dev/pmsg0 present
+```
+
+### And it kept nothing across a reset, at two addresses
+
+```
+0x50000000   marker written to /dev/pmsg0, reboot, pstore entries: 0
+0xb0000000   marker written to /dev/pmsg0, reboot, pstore entries: 0
+```
+
+Not the marker, and **not the console zone either**, which the kernel writes
+continuously while the board runs. Zero entries of any kind. The two addresses
+are 1.5 GiB apart, one 256 MiB above the base of memory and one 224 MiB below
+the top, so this is not a collision with the loader, with the kernel load
+address, or with the secure firmware.
+
+**So the DRAM does not survive a reset on this part.** A reset re-runs the boot
+ROM and the first-stage loader, which re-initializes LPDDR4 from scratch rather
+than bringing it out of self-refresh, and the contents go with it. Nothing in
+memory can be a persistent store here, at any address, with any zone layout.
+
+### What was eliminated along the way, so it is not re-tried
+
+- **Error correction was not the cause.** The first build used `ecc-size =
+  <16>` and logged `ramoops: uncorrectable error in header` eight times, once
+  per zone, on every boot - which is correct on a first boot and should not
+  recur once ramoops has written the zones itself. That made the correction
+  code the leading suspect. Rebuilt with `ecc-size = <0>`: the messages
+  stopped and **nothing else changed**. The suspicion was reasonable and
+  wrong.
+- **The direct test could not be run.** Writing a pattern to the physical
+  address and reading it back after a reset would settle it in one step;
+  `/dev/mem` refuses a reserved region here, so that route proves nothing
+  either way and the two-address comparison stands in for it.
+- **A panic was NOT tried.** It goes through the same reset path, and the cost
+  of being wrong is a board that hangs where nobody can reach the power. The
+  remaining doubt is recorded in `NEXT.md` rather than resolved.
+
+### What to do instead, which is simpler than what was attempted
+
+The motivating case was the light sleep state resetting the board and
+destroying the evidence. That does not need a crash dump: it needs an intention
+written down before the risky operation. A marker written to a file and flushed
+to flash survives a reset by being on flash, and the first attempt at this
+failed only because it wrote to `/var/log`, which is a temporary filesystem
+here. `CONFIG_PSTORE_BLK is not set`, so pstore's own block backend would need
+a kernel rebuild.
+
+### What was left on the board
+
+Nothing. The loader environment is back to its sixteen overlays, with
+`carrier_custom` deleted rather than emptied - `bootcmd_ovl_auto_detect` tests
+`env exist`, so an empty value would still read as set. Verified after a
+reboot: the bridge link's flow-control property present, nine bridge modules,
+the wireless interface up, no ramoops node.
+
+### A defect in `x8bank.py` that this found, and it was one reboot from mattering
+
+`Board.setenv` built `fw_setenv -c <cfg> <name> <value>` with the value
+**unquoted**. This `fw_setenv` then receives one argument per word and stores
+the first alone, exiting 0 with nothing on stderr.
+
+Every variable the tool had ever written was a single word - a partition
+number, a device number, a path - so it never showed. The first multi-word
+value was the loader's sixteen-name overlay list, and it came back as:
+
+```
+overlays = 'ov_som_lbee5kl1dx'
+```
+
+That is a board which boots with no bridge link, no wireless and no carrier
+peripherals, and nothing reporting a failure. It was caught because the caller
+read the value back and compared it, and repaired before any reboot. Fixed by
+quoting, with the whole list rewritten and verified byte for byte.
+
+---
+
 ## 2026-11-29 — a timed-out analog read is now an error, proved by holding the coprocessor in reset
 
 Modules rebuilt with patch 0006. Only the two intended modules changed, which

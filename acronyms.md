@@ -61,6 +61,7 @@ customization point; the checker is not.
 |---|---|
 | `AI` | STM32H747 package suffix — 112 pins. The one on this board |
 | `CMSIS` | Cortex Microcontroller Software Interface Standard |
+| `DRAM` | dynamic random-access memory — the board's 2 GiB of LPDDR4, which a reset does not preserve |
 | `GNU` | GNU's Not Unix — the recursive name of the project behind the GPL |
 | `MX` | as in `i.MX`, NXP's applications-processor family |
 | `NXP` | the semiconductor manufacturer; the name is not an abbreviation of anything current |

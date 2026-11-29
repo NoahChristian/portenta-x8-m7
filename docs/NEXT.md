@@ -11,24 +11,31 @@ gets forgotten and then rediscovered.
 
 ## Instrumentation that other work is waiting on
 
-### A persistent store, so a reset leaves a record
+### A record that survives a reset — and it cannot be in memory
 
-**The one that unblocks the most.** `pstore` is mounted and has **no backing
-region**: zero `ramoops` nodes in the device tree, so a reset keeps nothing.
+**Answered 2026-11-29, in the negative.** A `ramoops` region was built,
+installed and registered, and kept nothing across a reset at two addresses
+1.5 GiB apart - not even the console zone, which the kernel writes
+continuously. A reset re-initializes LPDDR4 from scratch, so **no address and
+no zone layout makes memory persistent on this part.** Measured in
+`MEASURED.md`; the tool is `tools/x8pstore.py` and the board is back to its
+prior state.
 
-That is why the light sleep state's reset is undiagnosed - it restarts the
-board and destroys its own evidence, and the first attempt at it wrote a log
-to `/var/log`, which is a tmpfs here, so the reboot deleted the record of
-itself.
+What is left of the item:
 
-- **What it needs:** a reserved-memory node for `ramoops` in the device tree,
-  which means an image rebuild. The device tree source is in the build host's
-  kernel tree and the image build is now a known quantity.
-- **What it would then answer:** why writing `freeze` to the sleep control
-  resets the board; any kernel oops that takes the board down before the log
-  reaches disk; and the coprocessor driver's own faults across a reset.
-- **Worth doing before** any further sleep work, because without it every
-  attempt costs a reboot and yields nothing.
+- **The motivating case needs no crash dump.** The light sleep state resets
+  the board; what that needs is an intention written to flash and flushed
+  before the attempt. The first try at this failed only because it wrote to
+  `/var/log`, which is a temporary filesystem here. That is a small script,
+  not a kernel change, and it unblocks the sleep work.
+- **A real crash dump needs a kernel rebuild.**
+  `# CONFIG_PSTORE_BLK is not set`, so pstore's block backend is not
+  available; enabling it would write dumps to a partition rather than to
+  memory, which is the only thing that can survive here.
+- **One doubt, deliberately not resolved.** A panic was not tried. It goes
+  through the same reset path, so it is expected to behave the same, and the
+  cost of being wrong is a board hung where nobody can reach the power. Try
+  it only with somebody at the bench.
 
 ### Coprocessor firmware instrumentation
 
