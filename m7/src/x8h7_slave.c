@@ -146,8 +146,8 @@ static struct dma_config tx_cfg;
 static struct dma_config rx_cfg;
 
 /*
- * Arm one exchange: prime the transmit path, hand the rest to the engine,
- * then release the peripheral to the controller's clock.
+ * Arm one exchange: start both engines, declare the length, then enable the
+ * peripheral and let the engines fill the queue before any clock arrives.
  *
  * CALLED FROM THE INTERRUPT. Everything here is register writes and
  * `dma_reload`, which exists so a configured channel can be given a new
@@ -155,66 +155,66 @@ static struct dma_config rx_cfg;
  * path; it runs once at init.
  *
  * ==========================================================================
- * THE ORDER IS THE WHOLE POINT, AND THE FIRST VERSION HAD IT WRONG.
+ * THE ORDER IS THE WHOLE POINT, AND IT IS NOW THE VENDOR'S ORDER.
  * ==========================================================================
  *
- * That version started both engines and THEN enabled the peripheral. A
- * peripheral-mode transmit engine cannot write the transmit register until
- * the peripheral is enabled, because the request that moves each byte comes
- * from the peripheral - so between starting the engine and enabling the
- * peripheral, nothing moves. `CSTART` followed immediately, with the transmit
- * first-in-first-out queue still empty.
+ * Taken from `HAL_SPI_TransmitReceive_DMA` in the vendor's own driver for this
+ * part, which does: start the receive engine, start the transmit engine, set
+ * the transfer size, then enable the peripheral LAST - and sets `CSTART` only
+ * inside `if (hspi->Init.Mode == SPI_MODE_MASTER)`.
  *
- * Measured consequence, recorded while this transport still used the
- * document's two-phase exchange: thirty-five exchanges in which every header
- * phase arrived complete on this side - `short_header` zero, so the arming
- * window was being met - and every payload phase came up short, which is what
- * the controller does when it rejects the header it read. The bytes in the
- * buffer were correct; `0x56a903fc` is exactly the header the protocol wants.
- * They were not in the shift register when the first clock arrived.
+ * WHY THIS ORDER WORKS. A peripheral-mode transmit engine cannot move a byte
+ * until the peripheral is enabled, because the request that moves each byte
+ * comes from the peripheral. So with both engines already started and their
+ * requests already enabled in CFG1, enabling the peripheral is what releases
+ * the first request - and it is served immediately, while the controller has
+ * not yet asserted slave-select, let alone produced a clock edge. The queue
+ * is therefore full before the first edge without anything being written by
+ * hand.
  *
- * THE PRIME IS STILL REQUIRED WITH ONE PHASE, and for the same reason: the
- * first byte of the exchange has to be in the transmit register before the
- * controller's first clock edge, whatever follows it. One phase removes the
- * mid-exchange re-arm, not the need to be ready for the opening edge.
+ * ==========================================================================
+ * WHAT WAS HERE BEFORE, AND WHY IT WENT
+ * ==========================================================================
  *
- * SO THE FIRST BYTE IS NOW WRITTEN BY HAND, BEFORE `CSTART`. The peripheral
- * is enabled first so the queue will accept it, the byte goes straight into
- * the transmit register, and only then is the transfer released. Whatever the
- * controller's chip-select does after that, the first bit shifted out is this
- * side's first bit.
+ * This function used to enable the peripheral FIRST, write the exchange's
+ * first byte straight into the transmit register, and give the engine
+ * `len - 1` bytes starting at the second. That existed to fix a real measured
+ * failure: an even earlier version started the engines and then enabled the
+ * peripheral and immediately set `CSTART`, which left the queue empty at the
+ * first clock - thirty-five exchanges, under the document's two-phase
+ * exchange, every header arriving complete and every payload short.
  *
- * The engine carries bytes two onward, so its source is advanced by one and
- * its length reduced by one. The peripheral's own transfer size still covers
- * the whole exchange, which keeps the bytes-moved arithmetic in the interrupt
- * handler unchanged.
+ * MEASURED 2026-11-29, first hardware run: the primed version moved NOTHING.
+ * Both engines sat at their full remaining counts with their enable bits set,
+ * the receive buffer was all zeros, and 24 slave-select edges were counted.
+ * See docs/MEASURED.md.
  *
- * IN SLAVE MODE `CSTART` IS A GATE, not a trigger: until it is set the
- * peripheral ignores the clock entirely. That is what makes priming possible
- * at all - there is a window in which the queue can be filled and no clock
- * can steal from it.
+ * The prime was a patch for a window that the old ordering created. Enabling
+ * the peripheral before the engines are running is what leaves the queue
+ * empty; arming first removes the window, so the hand-written byte has
+ * nothing left to fix and the engine gets the whole buffer.
+ *
+ * `CSTART` IS NOT SET HERE AT ALL. The vendor's driver sets it only for a
+ * controller, and the reference header describes it as "Start effective
+ * transfer on wire for Master configuration". A previous comment in this file
+ * asserted the opposite - that in peripheral mode it is a gate the hardware
+ * needs before it will look at the clock - and that claim had no support in
+ * the vendor's code, which never sets it for a peripheral.
  */
 static void arm_exchange(const struct x8h7x_arm *a)
 {
 	SPI_TypeDef *spi = SPI_REG;
 	const uint8_t *src = &tx_buf[a->buf][a->offset];
-	uint16_t dma_len;
 	int rc;
 
-	/* Disabling is required to change the transfer size, and it also
-	 * clears any residue from an exchange that ended early - the case this
-	 * design exists to survive. */
+	/* Disabling is required to change the transfer size, and it clears any
+	 * residue from an exchange that ended early - the case this design
+	 * exists to survive. */
 	LL_SPI_Disable(spi);
-	LL_SPI_SetTransferSize(spi, a->len);
 
-	/*
-	 * Enabled BEFORE anything is loaded, so the transmit register will
-	 * accept the primed byte. Nothing can be clocked yet: `CSTART` is
-	 * still clear.
-	 */
-	LL_SPI_Enable(spi);
-
-	/* The receive side first, because it has nowhere to lose data to. */
+	/* The receive engine first, because it has nowhere to put a byte until
+	 * it is armed, and the first byte arrives on the same edge as the
+	 * first one sent. */
 	rc = dma_reload(dma_rx_dev, DMA_RX_CHANNEL,
 			(uint32_t)LL_SPI_DMA_GetRxRegAddr(spi),
 			(uint32_t)&rx_buf[a->buf][a->offset], a->len);
@@ -222,36 +222,35 @@ static void arm_exchange(const struct x8h7x_arm *a)
 		arm_failures++;
 		return;
 	}
-
-	/* THE PRIME. One byte, by hand, into the queue. */
-	LL_SPI_TransmitData8(spi, src[0]);
-
-	dma_len = (a->len > 1u) ? (uint16_t)(a->len - 1u) : 0u;
-	if (dma_len > 0u) {
-		rc = dma_reload(dma_tx_dev, DMA_TX_CHANNEL,
-				(uint32_t)&src[1],
-				(uint32_t)LL_SPI_DMA_GetTxRegAddr(spi),
-				dma_len);
-		if (rc < 0) {
-			arm_failures++;
-			return;
-		}
-		if (dma_start(dma_tx_dev, DMA_TX_CHANNEL) < 0) {
-			arm_failures++;
-			return;
-		}
-	}
-
 	if (dma_start(dma_rx_dev, DMA_RX_CHANNEL) < 0) {
 		arm_failures++;
 		return;
 	}
 
+	/* The transmit engine gets the WHOLE buffer. No byte is written by
+	 * hand, so there is no length to adjust and nothing to account for
+	 * against the transfer size. */
+	rc = dma_reload(dma_tx_dev, DMA_TX_CHANNEL,
+			(uint32_t)src,
+			(uint32_t)LL_SPI_DMA_GetTxRegAddr(spi), a->len);
+	if (rc < 0) {
+		arm_failures++;
+		return;
+	}
+	if (dma_start(dma_tx_dev, DMA_TX_CHANNEL) < 0) {
+		arm_failures++;
+		return;
+	}
+
+	LL_SPI_SetTransferSize(spi, a->len);
+
 	/*
-	 * Everything is loaded. Release the transfer, and make sure that is
-	 * visible before the controller's next falling edge.
+	 * ENABLED LAST. Both engines are running, so the transmit request is
+	 * raised and served the moment the peripheral comes up - before the
+	 * controller's next falling edge. The fence makes that write visible
+	 * before this handler returns.
 	 */
-	LL_SPI_StartMasterTransfer(spi);
+	LL_SPI_Enable(spi);
 	barrier_dsync_fence_full();
 }
 
