@@ -81,6 +81,101 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — unloading the bridge driver oopses this kernel, and the pin was blamed for it twice
+
+The repinned module could not be tested by swapping it on the running board.
+Two attempts reset the board, and the fault is in the driver already
+installed, on a path a boot never takes.
+
+### The log had to leave the board to exist at all
+
+journald on this image is volatile — there is no `/var/log/journal` — and
+there is no pstore, so the first attempt destroyed its own evidence: the
+previous boot's log does not exist after a reset. The second attempt streamed
+`dmesg --follow` off the board over one connection while a second connection
+triggered the insert through `systemd-run`, so what the kernel printed on its
+way down had already arrived here.
+
+### What it says
+
+```
+[  628.289507] x8h7_uart:------:x8h7_uart_remove:destroying work queue
+[  628.582585] Unable to handle kernel paging request at virtual address ffffffc000f80aa0
+[  628.590551] Mem abort info:
+[  628.593375]   ESR = 0x0000000096000007
+[  628.597150]   EC = 0x25: DABT (current EL), IL = 32 bits
+[  628.608701]   EA = 0, S1PTW = 0
+[  628.613598]   FSC = 0x07: level 3 translation fault
+[  628.616481]   ISV = 0, ISS = 0x00000007
+[  628.620340]   CM = 0, WnR = 0
+```
+
+A read of unmapped memory 0.29 s after `x8h7_uart_remove` tears down its work
+queue. **The module being removed is the board's own `c0b3550` build, not the
+repinned one** — the unload runs before any insert.
+
+### Two conclusions this retracts, both mine
+
+- *"The insert crashed the board."* No. `rmmod` returned success and printed
+  "all nine unloaded", the kernel faulted behind it, and the `insmod` that
+  followed appeared to hang because the system was already going down. The
+  order of the output invited the wrong reading and I took it.
+- *"Booting the new image would hit the same fault."* No, and this one
+  mattered because it was an argument against the only remaining test. A boot
+  inserts modules and never removes them, so this code does not run. The
+  reasoning that produced it was sound — the new image carries a byte-identical
+  kernel, device tree and module, confirmed by digest — and the premise it
+  rested on was wrong.
+
+```
+device tree:  new image 2eec9eda97d5dc91   running 2eec9eda97d5dc91   identical
+kernel:       new image 66beca860b0b2d22   running 66beca860b0b2d22   identical
+module:       in image  f3f2b0433e384571   inserted f3f2b0433e384571  identical
+```
+
+That identity is what makes the retraction necessary rather than convenient:
+the swap was not a mismatched hybrid, so the fault had to be explained by
+something other than the pairing, and the oops names it.
+
+### The vendor ships this unload path, which is why it was reasonable to use
+
+`/usr/arduino/extra/unload_modules.sh` does exactly these `rmmod` calls in a
+fixed order, and `load_modules_pre.sh` and `load_modules_post.sh` reload them
+either side of flashing the coprocessor. So unloading is a supported operation
+on this board and it faults on this kernel — which means **the vendor's own
+coprocessor flashing procedure would reset this board too.** Worth knowing
+before `m7load.py` is ever pointed at hardware, since it was written to use
+that procedure.
+
+### The wire, captured for the first time
+
+The packet dump in the same log shows the variant mismatch directly, which
+until now was read from source rather than observed:
+
+```
+x8h7_pkt_send:
+Send: Header size 4 0004, checksum 5551 OK
+TX: len = 256, data = [ 04 00 51 55 09 10 00 00 00 00 ... ]
+RX: len = 256, data = [ 00 00 00 00 00 00 00 00 00 00 ... 1F FF FF FF FF FE 00 ]
+x8h7_h7:------:x8h7_h7_pkt_get:ERROR:timeout expired
+```
+
+The host declares a four-byte header — `0x0004`, checksum `0x5551`, which is
+`0x0004 ^ 0x5555` and correct — and then clocks **256 bytes in one transfer**.
+The coprocessor answers `size = 0x0000, checksum = 0xFFFF`: it is waiting for
+chip select to lift after the header phase before arming a payload phase, and
+that never happens. Every read then times out. This is the fault the pin
+exists to fix, seen on the wire.
+
+### What this leaves
+
+The pin cannot be tested by swapping modules on a running system, because
+getting to the swap requires an unload that faults. It can be tested by
+booting the new image, where modules are only ever inserted — which is the
+bank delivery the carve was built for.
+
+---
+
 ## 2026-11-29 — the bridge driver repinned behind "Use fixed packet size", and the module built
 
 The link blocker, diagnosed 2026-11-25 and not fixed until now: the driver
