@@ -81,6 +81,103 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the 216 us is per TRANSFER, not per byte, so streaming is bounded by the frame size
+
+The goal is faster streaming; the converter is one load, not the target. So
+the question is what the 216 us of per-transfer overhead is made of and
+whether it scales.
+
+### Direct memory access is already in use
+
+```
+                                    idle    busy   per transfer
+232 GICv3 Level dma-controller         0    1557       1.99
+IPI1 Function call interrupts         32    1556       1.95
+```
+
+Two memory-access completion interrupts per transfer, one per channel. So the
+216 us is **not** the processor moving bytes through a queue by hand, which
+was the leading guess and would have been the easiest thing to fix. It is
+setup, mapping and completion around a transfer that is already offloaded.
+
+### And two cross-processor calls per transfer, which IS a co-kernel cost
+
+1.95 function-call interprocessor interrupts per transfer, against 32 in an
+idle window of the same length - measured both ways, because an interrupt
+rate taken only while busy says nothing about what idle looked like.
+
+This is a real co-kernel cost in a specific place, and it does not contradict
+the entry below: the bridge's own interrupt reaches its threaded handler in
+18.5 us, which is what that entry measured - that is the bridge's own
+interrupt line. The memory-access completion path
+is a different path, and handing out-of-band work to the in-band stage costs a
+remote call per channel. The `oob arch_timer` and `proxy tick` lines in
+`/proc/interrupts` are the co-kernel's own, so the machinery is visible.
+
+**How much of the 216 us this is has NOT been measured** - two interrupts and
+two remote calls, at some tens of microseconds. Recorded as a quantity with a
+count and no timing.
+
+### The consequence for streaming, which is the whole point
+
+The overhead is charged **per transfer**. The protocol fixes every transfer at
+256 bytes, of which 248 carry payload, so the overhead is paid 3900 times a
+second to move 248 bytes at a time. Projected from the measured 216 us:
+
+```
+16.67 MHz (what we run)                     wire ceiling 2083 kB/s
+  transfer    wire us  total us  usable B      kB/s
+  256           122.9     339.0       248       732
+  1024          491.5     707.6      1016      1436
+  4096         1966.1    2182.2      4088      1873
+
+25 MHz (asked 25, lands exactly on 50/2)    wire ceiling 3125 kB/s
+  256            81.9     298.0       248       832
+  1024          327.7     543.8      1016      1868
+  4096         1310.7    1526.8      4088      2677
+```
+
+**Two levers, and they multiply:**
+
+- **A bigger frame.** 256 to 1024 bytes is twice the rate; 4096 is 2.6 times.
+  This is where the overhead goes away, because it stops being charged every
+  248 bytes.
+- **25 MHz instead of 20.** One number in a device tree overlay. The module
+  clock is 50 MHz and the controller can only divide it, so 20 is served with
+  16.67 and 25 is served exactly. Worth 41 us a transfer now and more as
+  frames grow, because the wire starts to dominate.
+
+Together: **732 kB/s today, about 2677 kB/s at 4096 bytes and 25 MHz** - 86%
+of the wire, and 5.2 times the converter's top rate.
+
+### What the frame size costs to change, and why it is not just a constant
+
+The 256 is not a driver choice. The coprocessor arms its transfer for exactly
+256 bytes - read off its own register as `TSIZE = 256` - and this project has
+already learned what happens when the two sides disagree: a four-byte header
+against a 256-byte transfer left the slave stalled mid-transfer with nothing
+crossing in either direction. So the firmware's buffer and the driver's
+`X8H7_BUF_SIZE` have to change **together**, and the pairing is the thing that
+makes the link work at all.
+
+Both are now reachable: the firmware builds here, matches the running
+revision, and flashes with no Linux downtime.
+
+### The assumption in that table, and how to test it
+
+**The projection assumes the 216 us does not grow with the frame**, which is
+true of descriptor setup and completion and NOT true of the cache maintenance
+inside the mapping - that scales with the bytes touched, 64 cache lines for
+4096 bytes against 4 for 256. So the large-frame figures are an upper bound
+rather than a measurement.
+
+It cannot be tested from this side: every transfer on this link is 256 bytes
+by construction, so there is no size to sweep until the firmware changes. The
+honest order is to change both sides, then measure the same four intervals
+again, rather than to trust the table.
+
+---
+
 ## 2026-11-29 — the hole is found: the bus controller driver costs 216 us on top of the wire, on every transfer
 
 Measured from inside the driver, with no kernel tracing and nothing printed.

@@ -81,6 +81,40 @@ landed. Measurements in `MEASURED.md`.
 
 ## Stage 1, which is the project's own first milestone
 
+### Make the frame bigger, which is where streaming speed now lives
+
+**The highest-value item in this file.** The per-transfer overhead is measured
+at 216 us against 123 us of wire, and it is charged **per transfer, not per
+byte** - so a protocol that moves 248 bytes at a time pays it 3900 times a
+second. Direct memory access is already in use, so the overhead is setup and
+completion, not byte copying, and it does not shrink by tuning.
+
+```
+                              now     1024 B    4096 B
+at 16.67 MHz               732 kB/s  1436 kB/s  1873 kB/s
+at 25 MHz                  832 kB/s  1868 kB/s  2677 kB/s
+```
+
+- **What it needs:** the coprocessor's buffer and the driver's
+  `X8H7_BUF_SIZE` changed **together**. The coprocessor arms its transfer for
+  exactly 256 bytes, read off its own register. When the two sides disagreed,
+  four bytes went out against a 256-byte transfer and the slave stalled
+  mid-transfer with nothing crossing in either direction - a dead link that
+  cost a day to trace, because both sides looked correct on their own.
+- **Both sides are reachable:** the firmware builds here, is matched to the
+  running revision, and flashes with no Linux downtime; the driver series is
+  tracked in `kernel/x8h7/`.
+- **Also worth doing, and nearly free:** ask for **25 MHz** rather than 20 in
+  the device tree overlay. The module clock is 50 MHz and the controller only
+  divides it, so 20 is served with 16.67 and 25 lands exactly. The overlay
+  mechanism is proven - `tools/x8pstore.py` builds and installs one, and a
+  bad overlay is skipped rather than fatal.
+- **The projection is an upper bound, not a measurement.** It assumes the
+  216 us does not grow with the frame, which is true of descriptor setup and
+  false of the cache maintenance inside the mapping. There is no size to sweep
+  until the firmware changes, so change both sides and re-measure the same
+  four intervals rather than trusting the table.
+
 ### The throughput half of the measurement
 
 **The remaining Stage 1 measurement, and the numbers around it are now
