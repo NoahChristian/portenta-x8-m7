@@ -81,6 +81,117 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — suspend: the deep state refuses cleanly, the light state resets the board
+
+The capability was read off the kernel earlier and reported as "can sleep".
+Tried on the hardware, neither state actually sleeps, and the two fail in
+very different ways. The difference matters because one of them costs a
+reboot.
+
+### Suspend-to-idle resets the board
+
+With a clock alarm armed and verified 91 seconds out, writing `freeze`:
+
+```
+uptime before 2502 s   ->   uptime after 24 s
+```
+
+It did not suspend and it did not resume - it restarted. **And it destroyed
+the evidence**: the test wrote its log to `/var/log`, which is a tmpfs on
+this image, so the reboot being investigated deleted the record of itself.
+Persistent places, measured:
+
+```
+/var/log   tmpfs  VOLATILE        /var/lib   ext4  persists
+/home/fio  ext4   persists        /etc, /    ext4  persists
+```
+
+The leading suspect was a watchdog nobody was feeding across the suspend.
+**Wrong**: `RuntimeWatchdogUSec` is 0, systemd is petting nothing, and while
+`/dev/watchdog0` exists its state and timeout are empty.
+
+### The phase ladder, which cost nothing
+
+`pm_test` makes the kernel run the suspend sequence to a chosen phase, wait,
+and resume by itself - no wake source, nothing powered down, every step
+survivable. Repeating the real suspend would have cost another reboot and
+learned less.
+
+```
+                freeze          mem
+freezer         ok,  5 s        ok,  5 s
+devices         ok,  8 s        ok,  7 s
+platform        ok,  5 s        ok,  6 s
+processors      EAGAIN          ok, 22 s
+core            EAGAIN          ok,  5 s
+
+uptime 108 s -> 173 s, no reboot
+```
+
+The two `EAGAIN` results are the expected answer rather than a fault: those
+phases do not apply to suspend-to-idle. **The whole sequence is healthy up to
+and including `core` for the deep state**, which places the failure in the
+final power transition - the one thing `pm_test` deliberately never performs.
+
+### The deep state aborts safely, with nothing failing
+
+Deep suspend, for real, alarm armed:
+
+```
+uptime 269 s -> 392 s, climbing straight through: no reboot
+echo: write error: No such process (ESRCH), status 1, after 2 s
+```
+
+Instrumented with `pm_debug_messages`, the sequence is complete and clean:
+
+```
+PM: suspend entry (deep)
+PM: suspend of devices complete after 1116.228 msecs
+PM: late suspend of devices complete after 2.942 msecs
+PM: noirq suspend of devices complete after 2.262 msecs
+Calling ledtrig_cpu_syscore_suspend / sched_clock_suspend /
+        timekeeping_suspend / irq_gc_suspend / kvm_suspend / fw_suspend /
+        mxc_gpio_syscore_suspend / cpu_pm_suspend
+Calling cpu_pm_resume / ... / ledtrig_cpu_syscore_resume
+PM: resume of devices complete after 163.728 msecs
+PM: suspend exit
+```
+
+**Every device suspended and every syscore callback ran.** Nothing reported a
+failing callback. The syscore chain completes, the final transition is
+attempted, and the kernel unwinds from `cpu_pm_resume` backwards.
+
+The transition is delegated to firmware on this platform:
+
+```
+psci.c:500  .valid = suspend_valid_only_mem,
+psci.c:501  .enter = psci_system_suspend_enter,
+psci.c:496  return cpu_suspend(0, psci_system_suspend);
+psci.c:524  suspend_set_ops(&psci_suspend_ops);
+```
+
+so what refuses is the secure firmware's own system-suspend call, not Linux.
+
+**Where the ESRCH comes from is NOT established.** It appears nowhere in
+`kernel/power`, the firmware interface or the architecture's suspend path, and
+the error mapping in that interface does not produce it. Saying which line
+returns it would be a guess, and the guess would be believed. What is measured
+is that the sequence unwinds at the final transition with every earlier stage
+having succeeded.
+
+### What this leaves
+
+- **Do not write `freeze` on this board.** It costs a reboot and produces no
+  diagnosis. The deep state is the one to experiment with: it refuses and
+  comes back.
+- Sleeping is not available today, so the wake-source work is preparation
+  rather than a feature: the driver change can be correct and still have
+  nothing to demonstrate until the firmware's system-suspend call succeeds.
+- Going further needs the coprocessor's serial console, which this carrier
+  does not bring out - already recorded as a bench dependency.
+
+---
+
 ## 2026-11-29 — one clock is already set up and the other is a stub in the firmware
 
 Asked to set up both real-time clocks. One needed nothing and the other
