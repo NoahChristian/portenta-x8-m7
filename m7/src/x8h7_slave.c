@@ -59,6 +59,7 @@
 #include <zephyr/drivers/dma/dma_stm32.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/pinctrl.h>
+#include <zephyr/irq.h>
 #include <zephyr/sys/barrier.h>
 
 #include <stm32_ll_spi.h>
@@ -132,6 +133,22 @@ static uint32_t arm_failures;
  */
 static uint32_t nss_high_n;
 static uint32_t nss_low_n;
+
+/*
+ * The completion-driven cycle's own counters.
+ *
+ * `eot_n` is exchanges the peripheral reported finished, and is the number
+ * that says this transport is running at all. `nss_edges_n` is chip-select
+ * releases seen. `spi_spurious_n` is this peripheral's interrupt firing for
+ * something other than completion, which is where an overrun or underrun
+ * shows up instead of being silent.
+ *
+ * eot_n climbing with nss_edges_n is a working link. nss_edges_n climbing
+ * while eot_n stays put means exchanges are being started and not finished.
+ */
+static uint32_t eot_n;
+static uint32_t nss_edges_n;
+static uint32_t spi_spurious_n;
 
 /* Raised by the interrupt when an exchange finished; consumed by the thread. */
 static K_SEM_DEFINE(exchange_done, 0, 1);
@@ -237,6 +254,9 @@ static void arm_exchange(const struct x8h7x_arm *a)
 	LL_SPI_Disable(spi);
 	LL_SPI_DisableDMAReq_TX(spi);
 	LL_SPI_DisableDMAReq_RX(spi);
+	LL_SPI_DisableIT_EOT(spi);
+	LL_SPI_DisableIT_OVR(spi);
+	LL_SPI_DisableIT_UDR(spi);
 
 	/* Every flag the vendor's abort clears, in the same order. These are
 	 * write-to-clear, so clearing one that was not set costs nothing. */
@@ -292,6 +312,18 @@ static void arm_exchange(const struct x8h7x_arm *a)
 	LL_SPI_SetTransferSize(spi, a->len);
 
 	/*
+	 * The completion interrupt, re-enabled per exchange because the abort
+	 * above disabled it. This is what drives the cycle; without it the
+	 * peripheral finishes an exchange and nothing ever hears about it.
+	 *
+	 * The error interrupts come with it so an overrun or underrun arrives
+	 * as a count rather than as a link that has quietly stopped.
+	 */
+	LL_SPI_EnableIT_EOT(spi);
+	LL_SPI_EnableIT_OVR(spi);
+	LL_SPI_EnableIT_UDR(spi);
+
+	/*
 	 * ENABLED LAST. Both engines are running and both request lines are
 	 * open, so the transmit request is raised and served the moment the
 	 * peripheral comes up - before the controller's next falling edge. The
@@ -313,6 +345,37 @@ static struct gpio_callback nss_cb;
  * previous design had caught three of four header bytes - and a transport that
  * assumed four would have reported a clean exchange of garbage.
  */
+/*
+ * ==========================================================================
+ * COMPLETION DRIVES THE CYCLE. THE PIN EDGE ONLY REPORTS.
+ * ==========================================================================
+ *
+ * The peripheral raises end-of-transfer when it has moved the frames it was
+ * armed for, and THAT is what hands the buffer up and arms the next exchange.
+ * It cannot fire part way through a transfer, because it is the end of one.
+ *
+ * WHY IT IS NOT THE PIN EDGE ANY MORE. It used to be, and that was the
+ * defect. Measured 2026-11-29: the handler ran on chip-select release and its
+ * first act was to abort - and 217 of 336 times the controller had ALREADY
+ * asserted chip select for the next transfer before the handler reached its
+ * first register read. So each exchange was torn down while the following one
+ * was running, forever. Proved by arming once and touching nothing
+ * afterwards: a full 256-byte exchange completed both directions with a valid
+ * header and end-of-transfer set. See docs/MEASURED.md.
+ *
+ * WHAT THE PIN EDGE IS STILL FOR. A SHORT exchange - the controller releasing
+ * chip select before the agreed length - never raises end-of-transfer, so
+ * completion alone cannot see it. The edge handler counts those. It does not
+ * abort and does not re-arm, because that is exactly what destroyed the link.
+ *
+ * KNOWN GAP, written down rather than guessed at: a genuinely short exchange
+ * leaves the peripheral armed and waiting with no completion coming, so the
+ * link stalls until something re-arms it. Recovery belongs on the thread with
+ * a timeout, where it can act on a stall it has confirmed rather than on an
+ * edge it has misread. Not built; the counter is what will show whether it is
+ * ever needed.
+ */
+
 /*
  * ==========================================================================
  * X8H7_ARM_ONCE - A MEASUREMENT, NOT A MODE. Leave it 0 for normal operation.
@@ -340,10 +403,16 @@ static struct gpio_callback nss_cb;
  * question, and the question will come back whenever this transport is
  * changed.
  */
-#define X8H7_ARM_ONCE 1
+#define X8H7_ARM_ONCE 0
 
-static void nss_rising(const struct device *port, struct gpio_callback *cb,
-		       gpio_port_pins_t pins)
+/*
+ * End of transfer: the peripheral has moved every frame it was armed for.
+ *
+ * THIS IS THE ONLY PLACE THAT RE-ARMS. It runs after the last clock of an
+ * exchange, so it cannot tear down a transfer that is still going - which is
+ * the whole reason the cycle moved here off the pin edge.
+ */
+static void x8h7_spi_isr(const void *arg)
 {
 	SPI_TypeDef *spi = SPI_REG;
 	struct x8h7x_arm next;
@@ -352,6 +421,51 @@ static void nss_rising(const struct device *port, struct gpio_callback *cb,
 	uint16_t moved;
 	uint8_t finished_buf;
 
+	ARG_UNUSED(arg);
+
+	if (!LL_SPI_IsActiveFlag_EOT(spi)) {
+		/*
+		 * Something else woke this. The error flags are enabled so an
+		 * overrun or underrun is visible rather than silent; count it
+		 * and clear, because a flag left set would re-enter this
+		 * handler forever.
+		 */
+		spi_spurious_n++;
+		LL_SPI_ClearFlag_OVR(spi);
+		LL_SPI_ClearFlag_UDR(spi);
+		LL_SPI_ClearFlag_FRE(spi);
+		LL_SPI_ClearFlag_MODF(spi);
+		return;
+	}
+
+	LL_SPI_ClearFlag_EOT(spi);
+	LL_SPI_ClearFlag_TXTF(spi);
+	eot_n++;
+
+	/* Read what moved rather than assuming the full length: the count is
+	 * what told us, on hardware, that a previous design reported a clean
+	 * exchange of data it had never received. */
+	armed = (uint16_t)LL_SPI_GetTransferSize(spi);
+	remaining = (uint16_t)LL_SPI_GetRemainingDataFrames(spi);
+	moved = (remaining > armed) ? 0u : (uint16_t)(armed - remaining);
+
+	finished_buf = xchg.active;
+
+	if (x8h7x_exchange_done(&xchg, moved, &next)) {
+		completed_buf = finished_buf;
+		/* Arm before waking anyone: the controller may start the next
+		 * exchange immediately and does not wait for a thread. */
+		arm_exchange(&next);
+		k_sem_give(&exchange_done);
+		return;
+	}
+
+	arm_exchange(&next);
+}
+
+static void nss_rising(const struct device *port, struct gpio_callback *cb,
+		       gpio_port_pins_t pins)
+{
 	ARG_UNUSED(port);
 	ARG_UNUSED(cb);
 	ARG_UNUSED(pins);
@@ -383,31 +497,25 @@ static void nss_rising(const struct device *port, struct gpio_callback *cb,
 	}
 
 #if X8H7_ARM_ONCE
-	/* Count the edge and return. The peripheral is not touched, so a
-	 * transfer that arrives is left to complete or fail on its own. */
 	xchg.stats.short_exchanges++;
 	return;
 #endif
 
-	armed = (uint16_t)LL_SPI_GetTransferSize(spi);
-	remaining = (uint16_t)LL_SPI_GetRemainingDataFrames(spi);
-	moved = (remaining > armed) ? 0u : (uint16_t)(armed - remaining);
-
-	finished_buf = xchg.active;
-
-	if (x8h7x_exchange_done(&xchg, moved, &next)) {
-		completed_buf = finished_buf;
-		/*
-		 * Arm the next header BEFORE waking anyone. The controller may
-		 * start the following exchange immediately and does not wait
-		 * for a thread to be scheduled.
-		 */
-		arm_exchange(&next);
-		k_sem_give(&exchange_done);
-		return;
-	}
-
-	arm_exchange(&next);
+	/*
+	 * REPORT ONLY. No abort, no re-arm, nothing written to the peripheral.
+	 *
+	 * End-of-transfer owns the cycle. This handler exists for the one case
+	 * completion cannot see: the controller releasing chip select before
+	 * the agreed length, which raises no completion at all.
+	 *
+	 * It does not try to tell a short exchange from a complete one here.
+	 * By the time it runs the next transfer is often already under way, so
+	 * the peripheral's counters describe THAT transfer rather than the one
+	 * that just ended - which is how reading them here produced a figure
+	 * for bytes moved that no engine, buffer or error flag agreed with.
+	 * The edge is counted; completion reports the lengths.
+	 */
+	nss_edges_n++;
 }
 
 /* -------------------------------------------------------- the request line */
@@ -461,11 +569,40 @@ static void build_into(uint8_t which)
 	}
 	payload = (uint16_t)(total - X8H7_HDR_BYTES);
 
+	/* Clear the rest of the region so no previous exchange's bytes are
+	 * clocked out behind this one's subframes. */
 	if (payload < X8H7X_PAYLOAD_BYTES) {
 		memset(&tx_buf[which][X8H7_HDR_BYTES + payload], 0,
 		       X8H7X_PAYLOAD_BYTES - payload);
 	}
-	x8h7_write_header(tx_buf[which], X8H7X_PAYLOAD_BYTES);
+
+	/*
+	 * DECLARE WHAT WAS BUILT, NOT THE MAXIMUM.
+	 *
+	 * This used to always declare the full region, on the reasoning that a
+	 * constant declared length keeps the arming free of any dependence on
+	 * the bytes just received. That reasoning does not apply: the arming
+	 * uses the peripheral's transfer size, which is constant regardless,
+	 * and the declared length only tells the other end how many payload
+	 * bytes to parse.
+	 *
+	 * And always declaring the maximum made every frame illegal. The
+	 * application processor's driver bounds the declared size at
+	 * `X8H7_PKT_SIZE`, which is the exchange less EIGHT - 248 at this
+	 * size - while the full region is the exchange less the four-byte
+	 * header, 252. So every frame this side built declared 252 and was
+	 * discarded by the driver's own header check:
+	 *
+	 *     x8h7: header claims 252 bytes, buffer holds 248, discarded
+	 *
+	 * Found 2026-11-29, by the header validation this project added to
+	 * that driver, which counted 177 discards before anything else noticed
+	 * - see docs/MEASURED.md.
+	 *
+	 * Declaring the real length also means the other end parses only the
+	 * subframes that exist instead of walking the whole region.
+	 */
+	x8h7_write_header(tx_buf[which], payload);
 }
 
 static void slave_loop(void *a, void *b, void *c)
@@ -700,10 +837,29 @@ int x8h7_bus_start(void)
 	if (rc < 0) {
 		return rc;
 	}
+	/*
+	 * THE PHYSICAL rising edge, which is chip select being released.
+	 *
+	 * `GPIO_INT_EDGE_RISING` does not carry `GPIO_INT_LEVELS_LOGICAL`, and
+	 * the framework applies the active-low inversion only when that bit is
+	 * present - so declaring this pin active-low in the device tree does
+	 * not flip the trigger. Confirmed in silicon rather than read off the
+	 * header: `EXTI_RTSR1` bit 15 set, `EXTI_FTSR1` bit 15 clear.
+	 */
 	rc = gpio_pin_interrupt_configure_dt(&nss, GPIO_INT_EDGE_RISING);
 	if (rc < 0) {
 		return rc;
 	}
+
+	/*
+	 * The peripheral's own interrupt, which is what drives the exchange
+	 * cycle. Connected before the first arming, because `arm_exchange`
+	 * enables the completion interrupt and a pending one with no handler
+	 * installed would fault.
+	 */
+	IRQ_CONNECT(DT_IRQN(BUS_NODE), DT_IRQ(BUS_NODE, priority),
+		    x8h7_spi_isr, NULL, 0);
+	irq_enable(DT_IRQN(BUS_NODE));
 
 	arm_exchange(&first);
 

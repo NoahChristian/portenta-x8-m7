@@ -81,6 +81,103 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — THE TRANSPORT IS DONE: every exchange completes, and our own driver patch caught the frame bug
+
+Completion now drives the cycle. The peripheral's end-of-transfer interrupt
+hands the buffer up and arms the next exchange; the slave-select edge only
+counts.
+
+### The rate, measured against the controller's own counter
+
+`tools/x8m7rate_board.sh` provokes a known number of transfers and reads the
+firmware's completion counter either side of them, so neither number is an
+inference:
+
+```
+  controller transfers:    24
+  coprocessor completions: 24
+  completed: 100%
+```
+
+Supporting counters after the change:
+
+```
+  exchanges        15 -> 57     short_exchanges   0
+  arm_failures      0           spi_spurious_n    0
+  IER = 0x00000068              end-of-transfer, underrun and overrun enabled
+  rx_buf set 0     04 00 51 55 06 02 00 00
+  rx_buf set 1     04 00 51 55 06 02 00 00     both sets receiving
+```
+
+Valid headers in both buffer sets, so the swap works. **Zero short exchanges
+and zero arming failures across every exchange since.**
+
+### A counter used as a denominator, and the correction
+
+An intermediate reading looked like a 4% completion rate: 15 completions
+against `nss_edges_n` of 359. **`nss_edges_n` is not a transfer count.** The
+external interrupt line it comes from is shared across six pins, so it
+over-counts, and dividing by it produced a failure rate where there was none.
+The controller's own byte total is the denominator, and against that the rate
+is 100%.
+
+The lesson is the same one this file keeps recording: a count is evidence
+about the thing it counts. `eot_n` counts completions, and only the
+controller's own counter can say how many were offered.
+
+### Then the frames were discarded, by the check this project added
+
+With the transport working, nothing above it answered - and the reason was in
+the kernel log, named, counted, and put there by driver patch 0001:
+
+```
+  x8h7: header claims 252 bytes, buffer holds 248, discarded (177 so far)
+```
+
+Every frame this side built declared the full payload region - the exchange
+less its four-byte header, 252 - while the driver bounds a declared size at
+`X8H7_PKT_SIZE`, the exchange less **eight**, 248. So every frame was legal by
+this side's arithmetic and illegal by the other side's, and 177 went in the
+bin before anything else noticed.
+
+**This repository's own note had the arithmetic wrong.** `shared/x8h7.h` said
+248 "is 256 less the four-byte frame header and a four-byte subframe header -
+so 256 here agrees with the driver exactly and needs no driver change". The
+first half is how the number is composed; the conclusion does not follow,
+because the driver applies that bound to the WHOLE declared payload rather
+than to one subframe's data.
+
+Fixed by declaring the length actually built instead of the maximum. The old
+reasoning for declaring the maximum - that a constant length keeps the arming
+independent of the bytes received - does not hold: the arming uses the
+peripheral's transfer size, which is constant either way, and the declared
+size only tells the other end how much to parse.
+
+**The discard message is gone and frames are now accepted.**
+
+### A defect left in patch 0001, recorded rather than fixed
+
+That bound is too strict by four. The driver's receive buffer is 256 bytes and
+the payload starts at offset 4, so a declared 252 fits exactly and is legal.
+Patch 0001 compares against `X8H7_PKT_SIZE` (248), which is the largest data
+field of one subframe, not the largest payload.
+
+The vendor's firmware never hit it because it declares small sizes; ours hit
+it on every single frame because it declared the maximum. The correct bound is
+`X8H7_BUF_SIZE - 4`.
+
+Not changed yet: it needs the kernel module rebuilt, and nothing needs a
+252-byte payload today. **It will reject a legitimate maximal frame from any
+firmware**, so it has to be fixed before frame sizes are raised.
+
+### What is left, and it is not the transport
+
+Peripheral `0x09` still does not answer: the frames cross and are accepted,
+but this side is not putting a reply in them. That is the protocol layer -
+receive, dispatch, queue a response - above a transport that now works.
+
+---
+
 ## 2026-11-29 — THE LINK WORKS. A full exchange completes when our interrupt handler is told not to touch it
 
 `X8H7_ARM_ONCE 1`: arm one exchange at startup, and the slave-select handler
