@@ -81,6 +81,155 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the bridge driver repinned behind "Use fixed packet size", and the module built
+
+The link blocker, diagnosed 2026-11-25 and not fixed until now: the driver
+this image builds exchanges ONE fixed 256-byte transfer, and every coprocessor
+firmware for this board exchanges TWO phases, so nothing crosses in either
+direction whatever firmware is loaded.
+
+### Which revision, decided from the source and not from commit subjects
+
+The recipe is `meta-partner-arduino/recipes-kernel/kernel-modules/x8h7.bb`,
+pinning `SRCREV = c0b3550` on `main`. The history of that repository, read out
+of the build's own download mirror so nothing was fetched:
+
+```
+c0b3550 Fix: update path to location of *.ko kernel modules.
+...
+cc4be31 Use fixed packet size
+f64ada7 Change method position to avoid build errors
+```
+
+`cc4be31` is the commit that did it, and its diff says so in two lines:
+
+```
++#define FIXED_PACKET_LEN  64
+-  len = max(hdr->size, spidev->x8h7_txl);
++  len = FIXED_PACKET_LEN;
+```
+
+**Counting `spi_sync` calls was the wrong test and reported nothing.** Every
+revision has exactly one, because `x8h7_spi_trx()` is a one-transfer helper;
+two transfers per exchange means the *caller* invokes it twice. Comparing the
+callers settles it:
+
+| | `c0b3550`, which this board runs | `f64ada7` |
+|---|---|---|
+| calls to the helper | one | **two** |
+| first phase | — | `sizeof(x8h7_pkthdr_t)` |
+| second phase | — | `len = max(hdr->size, spidev->x8h7_txl)` |
+| length | `FIXED_PACKET_LEN` | negotiated |
+| `X8H7_PKT_SIZE` | 248, from a 256-byte buffer | **1024** |
+
+`f64ada7` is `cc4be31`'s parent — the newest revision that still exchanges two
+phases — and `git merge-base --is-ancestor` confirms it is reachable from
+`main`, so this is a pin and not a fork. It was already in the download
+mirror, so the change needed no network.
+
+**The subject of the commit that left this board mute is "Fix: update path to
+location of \*.ko kernel modules".** Nothing in the log would have found this.
+
+### It also fixes the size ceiling, which our own rejection log had recorded
+
+```
+[  533.559126] x8h7: header claims 1020 bytes, buffer holds 248, discarded (1 so far)
+```
+
+That line came from the local header-validation patch. The coprocessor
+declares 1020 — `X8H7P_PAYLOAD_BYTES`, which is `X8H7_MAX_SUPERFRAME - 4` and
+exactly what `shared/x8h7_phase.h` says it always declares — and the pinned
+host could accept 248. At `f64ada7` the host's ceiling is 1024, so 1020 fits.
+
+**No firmware change is needed, and that is a property of the firmware's own
+design** rather than luck. `shared/x8h7_phase.h`: "THE PAYLOAD LENGTH IS
+CONSTANT. The controller clocks max(our length, their length), so this side
+always declares the maximum." The firmware was built for this host.
+
+### Three things checked before changing the pin
+
+- **The local patch does not apply** to `f64ada7`, tested with `git apply
+  --check` against a throwaway worktree rather than discovered at `do_patch`.
+  It is dropped. Most of what it added is already upstream here, and placed
+  better: a header whose checksum does not match its size is refused *before*
+  the payload phase rather than after a transfer has happened. What is
+  genuinely lost is the oversize check and two rejection counters — both
+  instrumentation for a silent link, worth reinstating against this revision
+  if the link is still silent.
+- **The packet dump still reaches the module.** `EXTRA_OEMAKE:append:pn-x8h7 =
+  " CFLAGS_MODULE=-DDEBUG"` is keyed on the recipe name, not a revision.
+- **What pinning back gives up**: commits after `f64ada7` carry
+  controller-area-network fixes, general-purpose input/output interrupt rework
+  and serial work. Each drives a peripheral that is unreachable *because* of
+  this link, so they can be brought forward once something crosses.
+
+### A build that reported total success and had never run
+
+The first attempt looked like this and was wrong in three ways at once:
+
+```
+NOTE: Tasks Summary: Attempted 1037 tasks of which 972 didn't need to be rerun and all succeeded.
+Summary: There were 2 WARNING messages.
+```
+
+That log was dated **2026-11-24**. The build had not run at all:
+
+- `nohup ./lmp_build.sh 3 &` inside `wsl -- sh -c` **does not outlive the
+  invocation**. The process died when `wsl` returned.
+- Two signals said so and were passed over: `echo "pid $!"` printed an empty
+  pid, and the output file stayed **0 bytes**.
+- Liveness was then "confirmed" with `pgrep -f bitbake`, **which matches its
+  own command line** — the shell running the check contains the word it
+  searches for. That same self-match left a waiting loop running forever.
+
+**What caught it was checking which source the build compiled, not whether
+tasks succeeded.** That check existed because shared-state reuse can report
+total success while rebuilding nothing, and it found a different fault than
+the one it was aimed at:
+
+```
+HEAD:   c0b3550...     wanted: f64ada7...
+len = FIXED_PACKET_LEN;
+```
+
+Re-run in the foreground of a tracked task, so the process is owned by
+something that reports its exit rather than inferred from a process list.
+
+### The module, verified three ways
+
+`rm_work` deletes a recipe's source once it finishes, so the first
+verification could only report "no git checkout" — not a wrong revision. The
+module binary survives, and the source restores with one task:
+
+```
+log.do_fetch    11-28 17:26:18      log.do_compile  11-28 17:26:19
+log.do_unpack   11-28 17:26:18      log.do_install  11-28 17:26:24
+
+x8h7_drv.ko  21096 bytes  17:26:24
+  vermagic: 6.1.24-lmp-xeno4 SMP preempt mod_unload aarch64
+  packet-dump strings present: 2
+  the out-of-sync message: Out of sync %04X %04X
+  Transaction length is zero: 1
+
+HEAD:   f64ada7055653de752b9d3f2a2a871b0448ba03c
+wanted: f64ada7055653de752b9d3f2a2a871b0448ba03c   MATCHES
+payload length line:  len = max(hdr->size, spidev->x8h7_txl);
+calls to the transfer helper: 3
+X8H7_PKT_SIZE 1024
+```
+
+`Out of sync %04X %04X` and `Transaction length is zero` exist only on the
+two-phase path, so the binary itself is evidence independent of the checkout.
+
+### What the frame-layout reference at the top of this file now describes
+
+That section states `X8H7_PKT_SIZE` is 248 and a subframe payload caps there.
+**That is a property of `c0b3550` and not of the protocol.** It stays until
+the new image is running and the figure is re-measured on the board, because
+editing it now would replace a measured number with an expected one.
+
+---
+
 ## 2026-11-29 — one reboot, and everything today changed is still in force
 
 Today changed four layers that each have a different way of not surviving a

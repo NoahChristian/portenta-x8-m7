@@ -114,6 +114,10 @@ NOT_ACRONYMS = {
     # environment runs, what it holds, and whether a command took effect -
     # "the STORED chain is what runs", "/uEnv.txt is INERT", "saveenv WRITES".
     'STORED', 'CHAIN', 'INERT', 'WORKS', 'SCRIPT', 'WRITES', 'FULLY',
+    # quoting the firmware's own capitalized comment: "THE PAYLOAD LENGTH IS
+    # CONSTANT". The word is also a protocol term, expanded where it is
+    # introduced.
+    'PAYLOAD',
     # 'NEW FILE' is git's own phrase for a created path, written in caps for
     # emphasis.  'NEW' was already listed; 'FILE' was not, so the pair fired.
     'FILE', 'FILES', 'HUNK', 'HUNKS',
