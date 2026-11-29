@@ -1,7 +1,29 @@
 /*
- * x8h7_phase - the slave side of the exchange, as a state machine.
+ * x8h7_phase - the slave side of a TWO-PHASE exchange, as a state machine.
  *
  * SPDX-License-Identifier: MIT
+ *
+ * UNREFERENCED SINCE 2026-11-29, AND KEPT ON PURPOSE. The transport now uses
+ * x8h7_xchg.{c,h}, which does one transfer per exchange instead of two.
+ *
+ * Why the change: the application processor's bus controller costs about
+ * 216 us per transfer on top of the wire time, charged per TRANSFER whatever
+ * its length. Two phases pay it twice an exchange - four times per
+ * request-and-reply read instead of twice. Measured; see docs/MEASURED.md,
+ * 2026-11-29. The Linux driver that works on this board also does one fixed
+ * transfer, so one phase is what the other end speaks.
+ *
+ * Why it is still here: two phases are what the published protocol document
+ * specifies, so a future driver revision could require them, and rebuilding
+ * this machinery would cost more than carrying it. It compiles and its
+ * selftest still passes; the build-host harness checks that so it does not
+ * rot into something that merely looks available.
+ *
+ * What it carries that the single-phase version does not need: the per-phase
+ * offset arithmetic, the mid-exchange re-arm inside the window the document
+ * calls "before the 2nd CS falling edge", and the short-header case. That
+ * window is where three of four header bytes were once caught, and not
+ * needing it is the largest part of the simplification.
  *
  * WHY THIS IS A SEPARATE FILE. The transport underneath it cannot be tested
  * anywhere but on the board: it is slave-select edges, direct memory access
