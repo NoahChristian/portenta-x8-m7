@@ -81,6 +81,124 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the state bundle restored onto a fresh image, and a read that reported a set variable as unset
+
+Bank 2 is confirmed and carries the repinned driver plus this board's whole
+configuration. The restore was the first against a filesystem that had never
+been configured, which `docs/OTA.md` had recorded as an untested gap.
+
+### Nine items, onto a bank that had none of them
+
+```
+  arp       /etc/sysctl.d/10-arp-dualhome.conf              written
+  mdns      /etc/systemd/resolved.conf.d/10-mdns-to-avahi.conf  written
+  ifpin     /etc/avahi/avahi-daemon.conf                    written
+  ifswitch  /etc/NetworkManager/dispatcher.d/50-avahi-iface written
+  wifi      /etc/NetworkManager/system-connections/x8-wifi.nmconnection  written
+  avahi     /etc/avahi/services/x8status.service            written
+  unit      /etc/systemd/system/x8status.service            written
+  statusd   /usr/local/lib/x8status/statusd.py              written
+  whoami    /usr/local/lib/x8status/whoami.py               written
+  no-hold-shadow                                            GONE
+```
+
+Every follow-up command reported ok, and the result was checked rather than
+taken from that:
+
+```
+  avahi allow-interfaces: allow-interfaces=eth0
+  avahi use-ipv6:         use-ipv6=no
+  avahi publish-aaaa:     publish-aaaa-on-ipv4=no
+  resolved protocols:     -LLMNR -mDNS
+  arp_ignore/announce:    1 / 2
+  dispatcher:             present 0755
+  x8status:               active, 11841 bytes served
+  avahi name:             Host name is portenta-x8.local.
+  name conflicts:         0
+```
+
+Then the wireless fallback, which was loaded but had never associated — a
+profile that has never come up is not evidence that it would:
+
+```
+  wlan0:connected:x8-wifi
+  eth0    192.0.2.87/22      default via ... dev eth0  metric 100
+  wlan0   192.0.2.100/22     default via ... dev wlan0 metric 600
+  name conflicts: 0
+```
+
+Both interfaces on one subnet and no rename, on a bank that got the pinning
+by restore rather than by hand.
+
+### The key never left the board
+
+The restore reads the wireless key from an environment variable and refuses
+without it, which would have meant carrying the key through a conversation
+and a command line to put it somewhere it already was. Instead the restore
+ran with a deliberately fake value and the profile was then replaced from
+bank 3, on the board:
+
+```
+  bank2 is the placeholder: 1   ->   placeholder remaining: 0
+  identical to bank 3:      yes
+  mode:                     600
+```
+
+Nothing printed could carry the key: the checks count lines and compare, and
+no line of the profile is echoed. **The tool should grow a way to take a
+secret from a path on the board**, because bank-to-bank restore is the normal
+case for a two-bank system and the environment variable is the wrong
+interface for it.
+
+### A set variable reported as unset, which could have caused a wrong action
+
+Immediately after `confirm`, `status` said:
+
+```
+  rootpart         <unset>
+  The loader has no bank selection stored, so it boots the
+  way this board boots today: bank 2 ...
+```
+
+Read directly from the environment, one variable at a time, `rootpart` was
+**2**. The state was right and the report was wrong.
+
+**The cause: this image's `sudo` echoes its password prompt into the output
+stream.** With `2>&1` the prompt lands ahead of the first line, so
+`fw_printenv`'s first answer arrives as `Password: rootpart=2`. `getenv`
+split each line on `=`, got the name `Password: rootpart`, found it was not
+one of the names it asked for, and dropped it — reporting a set variable as
+unset.
+
+It is worth more than a cosmetic fix for three reasons:
+
+- **It reads as "no bank selection stored"**, which invites re-activating or
+  re-carving a board that is correctly configured.
+- **It is position-dependent.** Only the first variable of each read is
+  affected, so most of the report is right and the wrong line sits among
+  correct ones.
+- **The same tool read one bank correctly and the other wrongly**, because
+  whether `sudo` echoes the prompt differs between these two images. A tool
+  that works on the bank you tested and misreports the bank you updated to is
+  the shape of defect a two-bank system invites.
+
+Fixed at the source with `sudo -S -p ''`, and the parser now matches the name
+at the end of whatever precedes it rather than trusting the split. `getenv`
+also now **fails loudly when a name produced no reading at all**, because a
+dropped variable and an unset one were indistinguishable downstream.
+
+```
+  rootpart         2
+  selected bank p2, fallback p2
+  No bank is on trial.
+```
+
+`bootlimit` was returned to 3 afterwards; it had been lowered to 1 for the
+trial boot and leaving it there would quietly change how the next update
+behaves.
+
+---
+
 ## 2026-11-29 — the repinned driver exchanges two phases on the wire, and the coprocessor is silent
 
 The image built from the repinned recipe is running from bank 2. The host

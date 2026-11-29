@@ -832,9 +832,21 @@ class Board(object):
         self.mounted = None
 
     def sudo(self, cmd, timeout=180):
+        # `-p ''` SILENCES THE PASSWORD PROMPT, and that is a correctness fix
+        # rather than tidiness. With `2>&1` the prompt lands in the output
+        # stream ahead of the command's first line, and `getenv` parses that
+        # output by splitting each line on `=`. A line arriving as
+        # "Password: rootpart=2" yields the name "Password: rootpart", which
+        # is not one of the names asked for, so the variable was dropped and
+        # reported UNSET. It reported exactly that for rootpart immediately
+        # after a confirm, on a board whose stored rootpart was 2 - a set
+        # selection shown as no selection at all.
+        #
+        # Whether sudo echoes the prompt differs between these images, so the
+        # same tool read one bank correctly and the other wrongly.
         quoted = "'" + cmd.replace("'", "'\\''") + "'"
         stdin, stdout, _ = self.client.exec_command(
-            "sudo -S sh -c %s 2>&1" % quoted, timeout=timeout)
+            "sudo -S -p '' sh -c %s 2>&1" % quoted, timeout=timeout)
         stdin.write(self.password + "\n")
         stdin.flush()
         out = stdout.read().decode("utf-8", "replace")
@@ -886,13 +898,27 @@ class Board(object):
         out, _ = self.sudo("for v in %s; do fw_printenv -c %s $v 2>/dev/null "
                            "|| echo \"$v=\"; done"
                            % (" ".join(names), ENV_CONFIG))
+        # THE NAME IS MATCHED AT THE END OF WHATEVER PRECEDES IT, not by
+        # splitting the line and hoping the left side is clean. Silencing the
+        # password prompt removes the one known way a line gets a prefix; this
+        # removes the class, because a dropped variable is reported as an
+        # unset one and nothing distinguishes the two downstream.
         env = {}
         for line in out.splitlines():
             if "=" not in line:
                 continue
             k, v = line.split("=", 1)
+            k = k.strip()
+            if k not in names:
+                tail = k.rsplit(None, 1)[-1] if k.split() else ""
+                if tail in names:
+                    k = tail
             if k in names:
                 env[k] = v.strip() or None
+        missing = [n for n in names if n not in env]
+        if missing:
+            return None, ("no reading at all came back for %s; the output "
+                          "was %r" % (", ".join(missing), out[:160]))
         return env, None
 
     def setenv(self, pairs):
