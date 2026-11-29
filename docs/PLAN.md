@@ -101,8 +101,31 @@ caused it.
    `m7/src/x8h7_slave.c`; keep `shared/x8h7_phase.{c,h}` and its selftest in
    the tree, unused, with the cost of two phases recorded beside them.
 2. **Build and flash, at 256 bytes**, so the only variable is whose firmware is
-   running. Verified by the bridged analog channel still reading and `0x09`
-   still answering - the two checks that caught every link fault this month.
+   running.
+
+   **The verification this step was given was wrong, and would have failed on
+   correct behavior.** It said to check that the bridged analog channel still
+   reads and that `0x09` still answers - the pair that caught every link fault
+   this month. But our firmware serves **only `0x09` and `0x0A`**, which
+   `m7/src/main.c` says in its opening comment: flashing it removes the
+   bridged analog, pulse, controller-area-network, clock and serial devices,
+   and reading an industrial input/output channel afterwards returns an error.
+   So "the analog channel still reads" cannot hold, and treating it as the
+   pass condition would read a correct flash as a dead link.
+
+   What actually proves it, and each says something different:
+
+   - **`0x09` answers with OUR version string**, `portenta-x8-m7 0.1.0`,
+     rather than the vendor's. This is the marker test: a version that changed
+     proves the image is *executing*, where a successful write only proves it
+     was stored.
+   - **`0x0A` carries a frame round trip** through `/dev/x8h7_ui`. That is the
+     exchange working in both directions, which is the thing being brought up.
+   - **The analog channel returning an error is EXPECTED** and is itself
+     evidence the replacement happened. Record it as a pass, not a regression.
+   - **`stats` reports exchanges climbing with `short_exchanges` at zero.**
+     The counter that distinguishes a working link from one that is being
+     clocked and coming up short every time.
 
    The asymmetry runs the opposite way to expectation:
    `X8H7_MAX_SUPERFRAME` is **already 1024** and the slave's buffers follow it,
