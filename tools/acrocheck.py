@@ -107,7 +107,8 @@ NOT_ACRONYMS = {
     'MERGES', 'MISSING', 'MIN', 'MOVE', 'MOVES', 'NOTHING', 'ODD', 'OPEN',
     'PARITY', 'PENDING', 'RANGED', 'RAW', 'READ', 'REPORTED', 'RESULT',
     'RUN', 'RUNS', 'SAFE', 'SHAPE', 'SHOULD', 'SINK', 'SIZE', 'SLOPE',
-    'STAGE', 'STATUS', 'STOP', 'SUM', 'TASK', 'THEREFORE', 'TRUE', 'USED',
+    'STAGE', 'STARTS', 'STATUS', 'STOP', 'SUM', 'TASK', 'THEREFORE', 'TRUE',
+    'USED',
     'VERSION', 'WORKING', 'WORST', 'WOULD', 'WRONG', 'ZERO',
     # words the sequencer and the record use in caps as plain words
     'ARM', 'DONE', 'IDLE', 'OFF',

@@ -81,6 +81,115 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the prime is confirmed unnecessary, and the remaining fault is the re-arm model rather than any single bit
+
+Three images flashed, each carrying one decided change, each probed over the
+debug port rather than guessed at. The prime question is **answered and
+closed**. The link still does not run, for a reason that is now located.
+
+### Flash 2: the vendor's arming order, and the prime confirmed unnecessary
+
+Engines started before the peripheral is enabled; no byte written by hand; no
+`CSTART`.
+
+| | flash 1, primed | flash 2, engines first |
+|---|---|---|
+| CR1 | `0x201` - enabled, `CSTART` set | `0x001` - enabled, `CSTART` clear |
+| transmit engine source | `tx_buf + 1` | `tx_buf` |
+| transmit engine remaining | **255 of 255** | **240 of 256** |
+
+**16 bytes moved, which is exactly one queue's worth**, the moment the
+peripheral was enabled and before any clock could arrive. That is precisely
+the mechanism the reordering was predicted to produce.
+
+**So the prime was a patch for a window the old ordering created.** Arming
+first removes the window. There is no hand-written byte to account for, no
+`len - 1` engine length, and no question about whether a register write counts
+against the transfer size. **Closed.**
+
+### Flash 3: software slave-select, which is what the vendor uses
+
+`MX_SPI3_Init` in the vendor's own firmware sets `SPI_NSS_SOFT`; ours had
+`LL_SPI_NSS_HARD_INPUT`. With hardware management the peripheral gates
+shifting on its own slave-select input; with software management it shifts on
+the clock and the exchange is bounded by the transfer size.
+
+Applied and confirmed in the register: `CFG2` went from `0x00000000` to
+`0x04000000`, bit 26.
+
+**It changed nothing measurable.** Transmit engine still 240 of 256, receive
+engine still 256 of 256, receive buffer still all zeros.
+
+The vendor also leaves PA15 a plain input rather than handing it to the
+peripheral - `GPIO_MODE_INPUT`, pull-up, where ours muxes it to function 6.
+With software management the peripheral ignores the pin, so this is
+consistency rather than a requirement, and it was left alone to keep one
+variable per flash.
+
+### What actually differs, found by reading how the vendor STARTS an exchange
+
+The init was matched bit for bit and the fault survived, because the
+difference is not in the configuration. It is in what drives the cycle.
+
+**The vendor re-arms on TRANSFER COMPLETION. We re-arm on the slave-select
+edge.**
+
+```c
+void HAL_SPI_TxRxCpltCallback(SPI_HandleTypeDef *hspi)
+{
+  ...copy out, reset the outgoing header...
+  dma_load(false);          /* <- the re-arm lives here */
+}
+
+void dma_load(bool const swap_tx_buf)
+{
+  HAL_SPI_Abort(&hspi3);    /* <- a full abort first, every time */
+  ...
+  HAL_SPI_TransmitReceive_DMA(&hspi3, tx_buf, rx_buf, SPI_DMA_BUFFER_SIZE);
+}
+```
+
+Three consequences, none of which our transport has:
+
+- **`HAL_SPI_Abort` before every arm.** A full abort, not the `SPE` clear ours
+  does. It aborts both engines, empties the queues and resets the transfer
+  state. Our arming only toggles `SPE` and rewrites the transfer size.
+- **The serial-peripheral interrupt is enabled** - `HAL_NVIC_EnableIRQ(SPI3_IRQn)`
+  with `HAL_SPI_IRQHandler` wired up - because completion is what drives the
+  cycle. Our `IER` reads `0x00000000`: we enable no peripheral interrupt at
+  all, and take only the slave-select edge from the external interrupt
+  controller.
+- **The slave-select edge is not the re-arm trigger there.** Their
+  `EXTI15_10_IRQHandler` watches PA15 going high, but the re-arm happens in the
+  completion callback.
+
+The engine channels are identical - controller 1 stream 0 for transmit,
+stream 1 for receive, requests 62 and 61 - so that was never the difference.
+
+### The reading that points at stale state
+
+`SR.CTSIZE` has read **1** in all three images, with `CR2.TSIZE` reading 256
+and no transfer having run. Freshly enabled, it should hold 256. A transfer
+state that a `SPE` clear does not reset is consistent with every observation:
+the queue fills once from the engine, no frame ever shifts, and the count
+never moves. It is also exactly what an abort exists to clear.
+
+**Not yet proven.** It names the next change: a real abort-and-flush in the
+arming path, and if that is not enough, moving the re-arm onto completion as
+the vendor does - which is a change of event source, not a bit, and so is a
+considered change rather than a fourth flash today.
+
+### What three flashes bought, stated plainly
+
+Two real defects fixed and confirmed in the registers - the arming order with
+its hand-primed byte, and the slave-select mode - and the remaining fault
+narrowed from "the link is silent" to "the peripheral's transfer state is
+never reset and nothing drives completion". The vendor firmware was flashed
+back between each one and answered immediately every time, so the controller,
+the pins, the driver and the wiring are all repeatedly proved sound.
+
+---
+
 ## 2026-11-29 — RETRACTION: nothing crosses the wire at all, and the prime is a patch for a problem the ordering creates
 
 **Retracts the "255 of 256 bytes move" entry below.** That number came from one
