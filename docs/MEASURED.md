@@ -124,10 +124,16 @@ http://portenta-x8.local:8080/    -> URLError
 ```
 
 **`portenta-x8.local` was not being answered by multicast at all.** The 6.7 s
-is the multicast query timing out, after which the router's unicast answer
-arrives from the hostname its dynamic-address service registered for the
-wired lease. So the name resolved, to the correct address, by a mechanism
-nobody configured — and the status page URL built on it failed.
+is the multicast query timing out, after which something else answers. So the
+name resolved, to the correct address, by a mechanism nobody chose — and the
+status page URL built on it failed.
+
+> **Correction, same session.** The paragraph above first named the router's
+> unicast service as that something else. It is not, and two direct questions
+> disproved it: `nslookup portenta-x8.local` against the configured resolver
+> and against the local gateway both answer "Non-existent domain". The real
+> second responder is identified two sections down. The guess was plausible,
+> cost nothing to test, and was wrong.
 
 **That is how this hid, and it caught me out in this session.** Earlier the
 same day I tested the URL, saw it serve 10,329 bytes, and told the owner to
@@ -225,6 +231,84 @@ Both files are in the state bundle now, so a reflash reproduces them:
 
 `tools/50-avahi-iface` in the repository hashes to the same `b508f621a8eb046a`
 as the captured copy, so a restore writes what the board is running.
+
+### The second responder, which spoke the other protocol
+
+With the name stable at 21 ms, browsing it still took 3.5 seconds. Two costs,
+and separating them took measuring the address directly:
+
+```
+192.0.2.87           10452 bytes in   1468 ms     <- the page generating itself
+portenta-x8.local    10452 bytes in   3537 ms     <- plus ~2.1 s
+
+getaddrinfo order:  IPv6 2603:...:1009 first, then IPv4 192.0.2.87
+```
+
+An IPv6 address was offered first, the client waited on it and fell back. The
+first guess — that the responder was advertising it — was tested by setting
+`use-ipv6=no`, and the address was still offered after a cache flush and a
+full record lifetime. The next two guesses, the configured resolver and the
+local gateway, were each disproved by asking them directly.
+
+**What was answering: systemd-resolved's link-local responder.**
+
+```
+Protocols: +LLMNR -mDNS
+/proc/net/udp    00000000:14EB uid 993        (5355, IPv4)
+/proc/net/udp6   ...:14EB       uid 993        (5355, IPv6)
+LLMNR: eth0 yes, wlan0 yes, Global yes
+```
+
+**The earlier "one responder instead of two" fix named one protocol and the
+responder speaks two.** `MulticastDNS=no` was set; `LLMNR` was left at its
+default of yes. So resolved stopped answering multicast queries and went on
+answering link-local ones, on every link, for the system hostname, with every
+address the system has — including the global IPv6 address on each interface.
+
+That is what hid the rename. Avahi had given the name up, and the name went on
+resolving through the responder nobody had turned off. **A name that resolves
+is not a name that is published, and only one of those was being checked.**
+
+`LLMNR=no` added to the same drop-in, which now explains both halves:
+
+```
+Protocols: -LLMNR -mDNS
+```
+
+### And one more setting that looked right and was not
+
+With both responders apparently restricted to IPv4, the IPv6 address was
+*still* offered. `use-ipv6=no` stops the responder **joining** the IPv6
+multicast groups — its log shows only `eth0.IPv4` afterwards — and it goes on
+publishing the host's IPv6 addresses as AAAA records over the IPv4 transport,
+because that is a separate option which defaults to yes:
+
+```
+54:#publish-aaaa-on-ipv4=yes
+55:#publish-a-on-ipv6=no
+```
+
+Setting `publish-aaaa-on-ipv4=no` is what actually removed it:
+
+```
+addresses offered: [('IPv4', '192.0.2.87')]
+families: ['IPv4']
+resolution: 8/8, median 20 ms
+http://portenta-x8.local:8080/  10455 bytes in 1922 ms
+```
+
+Three settings in force, each for a reason that was measured rather than
+assumed:
+
+| setting | what it stops |
+|---|---|
+| `allow-interfaces=eth0` | one name announced with two addresses, which the responder reads as a foreign claim |
+| `use-ipv6=no` | joining the IPv6 multicast groups on an interface whose IPv6 does not complete from here |
+| `publish-aaaa-on-ipv4=no` | advertising those addresses over the IPv4 transport anyway |
+
+**The remaining ~1.5 s is the status page generating itself**, measured by
+fetching the address directly, and has nothing to do with naming. It is not
+addressed here and is recorded as its own open item.
 
 ---
 

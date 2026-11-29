@@ -188,11 +188,13 @@ customization point; the checker is not.
 
 | Term | Expansion |
 |---|---|
+| `AAAA` | the name-system record type carrying an IPv6 address, four times the width of the original `A` record and named for it |
 | `ACM` | abstract control model |
 | `API` | application programming interface |
 | `CDC` | communications device class |
 | `HTTP` | hypertext transfer protocol |
 | `LED` | light-emitting diode |
+| `LLMNR` | link-local multicast name resolution — a second name protocol `systemd-resolved` answers by default, independently of `mDNS` |
 | `mDNS` | multicast domain name system |
 | `TCP` | transmission control protocol |
 | `UDP` | user datagram protocol |
