@@ -81,6 +81,120 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the hole is found: the bus controller driver costs 216 us on top of the wire, on every transfer
+
+Measured from inside the driver, with no kernel tracing and nothing printed.
+Modules rebuilt with patch 0007, `x8h7_drv.ko` `754e2e3f601e4034`; the other
+eight unchanged.
+
+### The question, and why the earlier instruments could not answer it
+
+A bridged analog read costs about 982 us. Subtracting the wire time for two
+256-byte transfers, the coprocessor's handler and three thread wakeups left
+roughly 570 us unaccounted for, and every instrument that could attribute it
+had been unavailable: the kernel's tracepoints need `CONFIG_FTRACE`, which
+this kernel lacks; dynamic debug is compiled in but the bus core has no debug
+call on the transfer path; and the driver's own packet dump costs more than
+the interval it would measure.
+
+`CONFIG_MODULE_SIG` is not set on this kernel, so a module built here loads -
+and this driver is ours. Four `ktime` intervals, summed into read-only module
+parameters, read as a difference across 400 reads.
+
+### The measurement
+
+```
+400 reads over 0.41 s   p50 982.3 us   cadence 987 /s
+transfers in that time: 800  (2.00 per read)
+interrupts from the coprocessor: 400  (1.00 per read)
+
+one transfer (spi_sync)   n 800   mean  339.0 us   2.00 per read ->  678.0 us
+coprocessor turnaround    n 400   mean  553.9 us   1.00 per read ->  553.9 us
+interrupt to thread       n 400   mean   18.5 us   1.00 per read ->   18.5 us
+thread to transfer        n 400   mean    1.0 us   1.00 per read ->    1.0 us
+```
+
+### The answer
+
+```
+one read                        982.3 us
+  two transfers                 678.0 us   69% of the read
+    of which wire               245.8 us
+    of which the DRIVER         432.2 us
+  interrupt to thread            18.5 us
+  thread to transfer              1.0 us
+  turnaround, by subtraction    284.8 us
+```
+
+**One 256-byte transfer costs 339.0 us where the wire needs 122.9 us at the
+16.67 MHz the divider produces. The controller driver adds 216.1 us to every
+transfer** - and there are two per read, so **432 us of the missing 570 us
+was inside the transfers all along.** It was invisible because I kept
+crediting them with wire time only, which is a figure from a datasheet rather
+than a measurement.
+
+The fastest transfer seen was 310.1 us, so this is not an occasional stall:
+the floor is 2.5 times the wire time.
+
+### What this exonerates, with numbers
+
+**The co-kernel, finally and properly.** Interrupt to threaded handler is
+**18.5 us** and threaded handler to transfer is **1.0 us** - about 20 us of
+Linux in a 982 us read. Every form of "the real-time kernel is slow" that was
+proposed today is wrong by more than an order of magnitude, and this is the
+measurement that settles it rather than another argument.
+
+**The coprocessor** is 285 us by subtraction, which is its handler plus
+raising its line - consistent with the 32 us of handler measured separately
+and a few hundred microseconds of firmware round trip.
+
+### The number the acquisition design actually needs
+
+The per-transfer cost is the streaming figure, because streaming is one
+transfer per payload with no request and no wait:
+
+```
+1/339.0 us = 2950 transfers a second
+2950 x 248 bytes of payload = 732 kB/s
+the converter's top rate      512 kB/s
+```
+
+**So the link carries the converter's top rate with about 43% to spare**, and
+that is now a measured per-transfer cost rather than a figure derived from a
+round trip. The earlier 518 kB/s estimate came from dividing the round-trip
+cadence, which charges streaming for a reply it never waits for.
+
+### Where the headroom is, if more is ever wanted
+
+The 216 us the driver adds per transfer, against 123 us of wire. The
+controller has direct memory access channels declared in its device tree
+(`dma-names = "rxtx"`), so an overhead more than one and a half times the
+wire time is worth a look: halving it would take the link from 2950 to about
+4400 transfers a second. Not needed for the converter, and the first place to
+look if a second one is ever added.
+
+### What the instrument got wrong, and it is in the counter not the conclusion
+
+The turnaround accumulator reads 553.9 us where subtraction gives 284.8 us.
+It measures from the end of the last completed transfer to the coprocessor's
+interrupt, and the assumption that the last completed transfer is always the
+request is not safe - when the interrupt arrives while the request transfer
+is still in flight, the interval is measured from the previous read's reply
+instead and spans a whole read. So that one figure is an over-count of about
+two, and the budget is closed by subtraction rather than by it.
+
+The three other intervals are measured between events that cannot reorder,
+and the two counted quantities - 2.00 transfers and 1.00 interrupt per read -
+agree with the bus core's own statistics and with `/proc/interrupts`.
+
+**A first run also reported the turnaround as 16.5 ms**, because the counter
+has no reset and its first sample was the 6.4-second idle gap since the
+previous session. Fixed by warming the link before taking the opening
+snapshot; the lifetime maximum is now labeled as such rather than printed
+beside a run mean.
+
+---
+
 ## 2026-11-29 — tracing built into the kernel, and the bank revert earns its keep on a kernel that will not boot
 
 ### The metric was wrong, and the correction matters more than the measurement

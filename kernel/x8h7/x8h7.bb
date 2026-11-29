@@ -44,6 +44,7 @@ SRC_URI = " \
     file://0004-stop-the-clock-and-expander-reporting-stale-data.patch \
     file://0005-make-the-per-transfer-dump-switchable-at-runtime.patch \
     file://0006-stop-reporting-a-failed-read-as-a-reading.patch \
+    file://0007-time-the-four-parts-of-a-round-trip.patch \
 "
 SRCREV = "c0b3550691d234c043b5cd69b36275154cb19a8f"
 
