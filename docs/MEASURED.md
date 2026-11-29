@@ -81,6 +81,205 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the wake patch works, the reply-matching patch was wrong, and the board is back on the old modules
+
+Both patches were built, installed and tested on the hardware. One did what it
+was for. The other made the defect it targeted worse, and the measurement that
+proved it also explains the original defect properly for the first time.
+
+### The build, and getting the modules out of it
+
+```
+Tasks Summary: Attempted 1037 tasks of which 1020 didn't need to be rerun
+               and all succeeded.
+```
+
+The modules are NOT in the work tree afterwards - `rm_work` deletes it - and
+the recipe's own package is 908 bytes carrying only a blacklist file, because
+the module class splits each module into its own package. They came out of
+those, from a feed that sits beside the images rather than under the temporary
+tree:
+
+```
+9 modules, all vermagic 6.1.24-lmp-xeno4
+x8h7_h7.ko  "discarding a reply":    1
+x8h7_h7.ko  "reply carries no data": 2
+x8h7_drv.ko "wake source":           1
+```
+
+Installed with every module replaced rather than only the two that changed:
+they are built from one tree against one kernel and loaded together.
+
+### Patch 0003 works: the device is a registered wake source
+
+```
+power/wakeup:                enabled
+/sys/kernel/debug/wakeup_sources:  spi2.0   0  0  0 ...
+```
+
+`device_init_wakeup()` took effect, the control exists, and the kernel lists
+the device among those that may wake the board. **It cannot be demonstrated
+end to end**, because the firmware denies every suspend - so this is a
+correct change with nothing to show yet, which was predicted before it was
+written.
+
+### Patch 0002 is wrong, and here is the proof
+
+```
+version succeeded:  1 of 5          chip_uid succeeded: 0 of 5
+bad-address errors: 0               discards logged:    9
+
+discarding a reply for peripheral 9 opcode 120 while waiting for opcode 16
+discarding a reply for peripheral 9 opcode  16 while waiting for opcode 120
+discarding a reply for peripheral 9 opcode 120 while waiting for opcode 16
+...alternating, one discard per request, then a timeout
+```
+
+Opcode 16 is the firmware version, 120 the unique identifier. **Every reply
+arrives one request late.** The coprocessor's answer to request N comes back
+during request N+1, about 350 ms afterwards:
+
+```
+83.67  discard                 84.56  PKT opcode  16, size 34
+84.02  discard                 84.91  PKT opcode 120, size 12
+84.37  discard                 85.26  PKT opcode  16, size 34
+```
+
+And the wait is far shorter than that:
+
+```c
+#define X8H7_RX_TIMEOUT (HZ/10)        /* 100 ms */
+```
+
+**So the original defect was never a mismatch to be detected.** Reading the
+same attribute twice worked by accident, because the stale reply from read N
+carries exactly the opcode read N+1 is waiting for. Alternating two
+attributes always failed. That is why the identifier "worked on the second
+try" and why reading the version straight after it failed.
+
+My patch discarded the stale reply and waited for the fresh one, which cannot
+arrive inside 100 ms. It turned a wrong answer that was accepted into the
+right answer being thrown away.
+
+**And a second defect of my own, in the same function:**
+
+```c
+    if (x8h7_h7_pkt_get(priv) < 0)
+      return -ETIMEDOUT;
+```
+
+A timeout inside the retry loop *aborts* instead of continuing to wait, so the
+loop never spends its four attempts: one discard plus one 100 ms wait, about
+200 ms, against a 350 ms reply. The retry limit was decoration.
+
+### What the corrected shape has to be
+
+Two changes, and the first is the one that matters:
+
+- **Drain stale replies BEFORE sending the request**, so the wait is not
+  consumed by an answer to the previous question.
+- **Wait against a deadline rather than a fixed number of attempts**, treating
+  each 100 ms expiry as "keep waiting" until the deadline, since one reply
+  takes three or four of those windows.
+
+The two fixes that were not wrong stay: the error code, and the bound on the
+copy into a 12-byte buffer.
+
+### The board was put back
+
+```
+drv  c9728c69b80651eb  ->  50d2a365e27dd8ea
+h7   5ce5e6bbc68ec385  ->  20bd459c56fb4f99
+
+after rebooting: link up, analog input reading, 0 oopses,
+                 reachable by name, status page serving
+```
+
+The rebuilt set is kept on the board beside the restored one rather than
+deleted, so the next attempt starts from it.
+
+**Stopping here with the rebuilt modules in place would leave a board whose
+identifier attribute never answers at all**, and whoever used it next would be
+debugging the coprocessor rather than a patch nobody told them about. The wake
+registration that is given up by restoring is inert until a suspend succeeds,
+so nothing working was traded for it.
+
+---
+
+## 2026-11-29 — three builds that never started, and a light that can be driven
+
+### The build host asks a question nothing was going to answer
+
+Three attempts to build the bridge driver produced no process, an empty log,
+and a task that never finished. Each was reported as "the build is running".
+None of them had started. The environment script opens an interactive menu:
+
+```
+┌──────────┤ Available Machines ├──────────┐
+│ Please choose a machine                   │
+│  aarch32-tc    meta-xilinx/...            │
+│  am335x-evm    meta-ti/meta-ti-bsp        │
+│            <Ok>        <Cancel>           │
+```
+
+It draws that menu **even with its input closed**, and waits. The build
+directory has been configured for this board since the first image was built -
+`MACHINE ?= "portenta-x8"`, `DISTRO ?= "lmp-base"`, in its own conf - and the
+script asks anyway unless the choice is in the environment.
+
+Passing `MACHINE` and `DISTRO` is what skips it.
+
+Two earlier diagnoses of the same silence were both wrong and both plausible:
+
+- **`set -u` was blamed first**, correctly as far as it went: the environment
+  script reads variables it has not set, and under `set -u` the sourcing shell
+  *exits* rather than returning, so the `|| true` after it catches nothing. That
+  was a real fault and fixing it did not fix the silence.
+- **A pipe into `head` was blamed second**, also correctly: it held every line
+  in the pipe buffer, so output never reached the file being watched. Also
+  real, also not the cause.
+
+**Three independent ways to produce an identical silence**, and fixing the
+first two made the third look like progress each time. What finally settled it
+was keeping the environment script's own output instead of discarding it - the
+menu was in there, drawn in escape codes, all along.
+
+The general shape is one this file keeps meeting: a control that reports
+nothing is not evidence of a control that is working. Here the thing reporting
+nothing was the build itself.
+
+### The lights are general-purpose outputs with class devices
+
+Asked whether a class device is mapped to line 130. It is:
+
+```
+/sys/class/leds/   ledB  ledG  ledR  mmc0::  mmc1::  mmc2::
+
+ledR   brightness=0  max=1  trigger=gpio       driver leds-gpio
+ledB   brightness=1  max=1  trigger=heartbeat  driver leds-gpio
+ledG   brightness=0  max=1  trigger=none       driver leds-gpio
+
+gpio-124 ( |ledG ) out hi ACTIVE LOW
+gpio-129 ( |ledB ) out hi ACTIVE LOW
+gpio-130 ( |ledR ) out hi ACTIVE LOW
+
+device tree: /leds, compatible "gpio-leds", children ledB, ledG, ledR
+```
+
+Line 130 is on the controller based at 128, so it is **line 2 of the fifth
+input controller**, and it is **active low**. The name in the controller's
+dump is the consumer's, which is why it reads `ledR`: the class device owns
+the line.
+
+Two things to know before driving one:
+
+- **`ledR` has a trigger bound**, so its brightness is not simply a userspace
+  value until the trigger is set to `none`. Writing brightness under a trigger
+  produces a light that changes back.
+- **`ledB` is the heartbeat** and is in use. `ledG` is free.
+
+---
+
 ## 2026-11-29 — the coprocessor's interrupt line is real, wired and now observed working
 
 The driver's header names two things that can start a transfer:

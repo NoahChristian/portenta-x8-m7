@@ -225,8 +225,15 @@ def scan_lines(lines, label, out):
 
 def tracked_files():
     try:
+        # DECODED AS UTF-8 EXPLICITLY. Without it Python uses the platform's
+        # locale encoding, which on this machine cannot decode a byte over
+        # 0x7F and raises instead of returning - so the gate CRASHED on a
+        # document containing box-drawing characters, and a crashing gate
+        # reports neither a pass nor a finding. `acrocheck.py` already reads
+        # git this way, which is why it survived the same commit.
         out = subprocess.run(["git", "ls-files"], capture_output=True,
-                             text=True, check=False)
+                             text=True, check=False,
+                             encoding="utf-8", errors="replace")
     except OSError:
         return []
     if out.returncode != 0:
@@ -237,8 +244,11 @@ def tracked_files():
 
 def staged_added():
     """{path: [added lines]} from the staged diff."""
+    # Same explicit decoding as above: a staged diff carries whatever the
+    # document carries, and the gate has to survive all of it.
     out = subprocess.run(["git", "diff", "--cached", "--unified=0",
                           "--no-color"], capture_output=True, text=True,
+                         encoding="utf-8", errors="replace",
                          check=False)
     if out.returncode != 0:
         return {}
