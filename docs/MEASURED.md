@@ -81,6 +81,105 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — one clock is already set up and the other is a stub in the firmware
+
+Asked to set up both real-time clocks. One needed nothing and the other
+cannot be set at all.
+
+### rtc0 needs no setting up, because the kernel does both halves
+
+```
+CONFIG_RTC_HCTOSYS=y    CONFIG_RTC_HCTOSYS_DEVICE="rtc0"
+CONFIG_RTC_SYSTOHC=y    CONFIG_RTC_SYSTOHC_DEVICE="rtc0"
+
+timedatectl: synchronized yes, NTP active, server time1.google.com
+rtc0  snvs_rtc  2026-11-29 04:24:29   hctosys=1   wakealarm available
+```
+
+The kernel reads it at boot and writes it back once network time is
+synchronized, so it is the authoritative clock and it is correct. It is also
+the only one that can arm a wake alarm, which is what makes a suspend
+recoverable.
+
+### rtc1 accepts a set, stores nothing, and answers with a constant
+
+Writing system time appeared to succeed and produced a clock reading
+2000-01-15 15:15:17 that then ticked correctly, with none of the bytes that
+had been sent appearing in it. Arithmetic on two timestamps cannot tell a
+reordered field from an ignored request, so the bytes were read instead:
+
+```
+the driver's own log      x8h7_rtc_set_time:04:25:55 126/10/29
+
+what it sent  opcode 1 (SET_DATE), size 7:   37 19 04 1D 0A 1A 00
+              sec 55, min 25, hour 4, mday 29, mon 10 (zero-based: November),
+              year 26, weekday 0            -> correct in every field
+
+what came back  opcode 2 (GET_DATE), size 7:  0F 0F 0F 0F 00 00 00
+                                              11 0F 0F 0F 00 00 00
+                                              12 0F 0F 0F 00 00 00
+```
+
+Minute, hour and day fixed at 15, month and year zero, and only the first
+byte advancing. That is `2000-01-15 15:15:1x` - exactly what the clock
+reported. **The host side is correct and the coprocessor's clock is not
+implemented in this firmware**: it accepts a set, keeps none of it, and
+answers a date request with a constant plus a running seconds counter.
+
+`rtc1` also exposes no `wakealarm` at all, so it could never bring the board
+back from a suspend, whatever its time said.
+
+### Why this one is worth putting on the status page
+
+A reading of 2000-01-15 looks like a clock that has lost its backup battery.
+It is not: it is a clock that was never implemented, and the difference
+decides whether anybody tries to fix it by setting it again. Anything
+timestamping with it would produce records that look merely stale rather than
+fabricated. The page now names it:
+
+```
+rtc0 (snvs_rtc)   2026-11-29 04:32:20
+note              the system clock is set from this one at boot
+rtc1 (x8h7_rtc)   2000-01-15 15:21:40
+note              it cannot arm a wake alarm, so it cannot bring the board
+                  back from a suspend
+note              this reading is a constant, not a clock: the coprocessor
+                  firmware accepts a set, stores nothing, and advances only
+                  the seconds
+```
+
+**The first version of that section reported every clock as unreadable.** The
+row renderer treats a row's third element as an error, prefixes it with "could
+not read" and drops the value; the explanations had been passed there. The
+file already had a convention for annotations - a row keyed `note` - and it is
+used now. `timedatectl` also had to be added to the allowed-program list,
+which it was not, and the refusal had been discarded into `_`.
+
+### A defect in the read path, found while reading it
+
+```c
+  } else {
+    DBG_ERROR("Invalid response\\n");
+  }
+  return 0;
+```
+
+`x8h7_rtc_read_time` returns success after an invalid response, leaving the
+caller's `rtc_time` untouched. Whatever that structure held is then reported
+as the time. Not patched in this series - the responses being seen are valid
+by that test, so it is not what produces the constant - and recorded because
+it turns a link failure into a plausible wrong answer.
+
+### What it means for the plan
+
+The coprocessor's clock is the one that would stamp acquired samples, so
+**our own firmware has to implement it** rather than inherit the vendor's
+stub. Until then the authoritative time is the application processor's, and
+anything crossing the link has to be stamped on this side or carry a counter
+the host converts.
+
+---
+
 ## 2026-11-29 — the application processor can sleep, and the coprocessor cannot wake it without a driver change
 
 Asked directly: can this processor sleep its core while the coprocessor keeps

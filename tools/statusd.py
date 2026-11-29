@@ -145,7 +145,7 @@ PKG_MANAGERS = (
 # The complete set of programs this service may execute, fixed at import.
 # Anything absent is refused before execution, which is what keeps the
 # wireless key out of reach: no tool that can read it is in here.
-ALLOWED = ({"ip", "iw", "uptime", "systemctl"}
+ALLOWED = ({"ip", "iw", "uptime", "systemctl", "timedatectl"}
            | {argv[0] for _, argv in TOOLS}
            | {argv[0] for _, argv in PKG_MANAGERS})
 
@@ -580,6 +580,72 @@ def toolchains():
             text, _ = run(argv)
             pkg.append((name, first_version_line(text) or "present"))
     return found, missing, extra, pkg
+
+
+@cached(LIVE_TTL)
+def clocks():
+    """Both real-time clocks, and which one anything should believe.
+
+    THE TWO ARE NOT INTERCHANGEABLE AND ONE OF THEM LIES. rtc0 is this
+    processor's own, in the secure non-volatile storage block: the kernel
+    reads it at boot and writes it back once network time is synchronized, so
+    it is the authoritative clock. rtc1 is the coprocessor's, reached over the
+    inter-chip link, and the firmware this board carries answers a date
+    request with a constant - measured 2026-11-29: minute, hour and day all
+    fixed at 15 with month and year zero, and only the seconds byte
+    advancing. A set is accepted and discarded.
+
+    It is on the page because its reading is PLAUSIBLE rather than obviously
+    broken: a date in 2000 looks like a clock that has lost its backup rather
+    than one that was never implemented, and anything timestamping with it
+    would produce records that look merely stale.
+    """
+    rows = []
+    base = "/sys/class/rtc"
+
+    # THE THIRD ELEMENT OF A ROW IS AN ERROR, NOT A NOTE, and the renderer
+    # puts "could not read" in front of it and drops the value entirely. The
+    # first version of this section passed its explanations there, so every
+    # clock was reported unreadable while its reading sat right beside the
+    # code that discarded it. Annotations go in a row keyed "note", which is
+    # this file's existing convention for exactly that.
+    sync, serr = run(["timedatectl", "show", "-p", "NTPSynchronized",
+                      "--value"], 8)
+    rows.append(("network time synchronized",
+                 (sync or "").strip() or None, serr))
+
+    if not os.path.isdir(base):
+        return rows + [("clocks", None, "absent: " + base)]
+
+    for d in sorted(os.listdir(base)):
+        name, _ = readfile("%s/%s/name" % (base, d))
+        date, derr = readfile("%s/%s/date" % (base, d))
+        clock, cerr = readfile("%s/%s/time" % (base, d))
+        hcto, _ = readfile("%s/%s/hctosys" % (base, d))
+        label = "%s (%s)" % (d, (name or "unnamed").split()[0])
+
+        if date is None or clock is None:
+            rows.append((label, None, derr or cerr or "unreadable"))
+            continue
+
+        date, clock = date.strip(), clock.strip()
+        rows.append((label, "%s %s" % (date, clock), None))
+
+        notes = []
+        if (hcto or "").strip() == "1":
+            notes.append("the system clock is set from this one at boot")
+        if not os.path.exists("%s/%s/wakealarm" % (base, d)):
+            notes.append("it cannot arm a wake alarm, so it cannot bring the "
+                         "board back from a suspend")
+        # The stub answers with these exact fields. Saying so beats leaving a
+        # reader to judge whether a date in 2000 is plausible.
+        if clock.startswith("15:15") or date.startswith("2000-01-15"):
+            notes.append("this reading is a constant, not a clock: the "
+                         "coprocessor firmware accepts a set, stores "
+                         "nothing, and advances only the seconds")
+        for n in notes:
+            rows.append(("note", n))
+    return rows
 
 
 @cached(SLOW_TTL)
@@ -1045,6 +1111,9 @@ def page():
 
     p.append("<h2>STM32H747 coprocessor%s</h2>" % esc(age_note("coprocessor")))
     p.append(kv_table(coprocessor()))
+
+    p.append("<h2>Real-time clocks%s</h2>" % esc(age_note("clocks")))
+    p.append(kv_table(clocks()))
 
     p.append("<h2>Temperature</h2>")
     p.append(kv_table(thermal()))
