@@ -81,6 +81,150 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — flash memory bandwidth: the card against the internal device
+
+Measured because the choice of where acquired data lands depends on it. Both
+figures are from the board, with direct transfers so the page cache is not
+what is being timed, and three passes each because a first pass on either
+device can differ.
+
+### The buses, which explain the result rather than restating it
+
+```
+mmc0    50 MHz   4-bit   sd high-speed              (the wireless part)
+mmc1   200 MHz   4-bit   sd uhs SDR104              -> mmcblk1, the card
+mmc2   200 MHz   8-bit   mmc HS400 enhanced strobe  -> mmcblk2, internal
+```
+
+Same clock on both storage devices. The internal one has **twice the bus
+width**, and HS400 transfers on both clock edges, which is where the read
+difference comes from.
+
+### Read, raw, 256 MB, direct
+
+```
+             pass 1    pass 2    pass 3
+card         59.8      60.9      60.9   MB/s
+internal      233       230       232   MB/s
+```
+
+**3.8 times.**
+
+### Write
+
+```
+card,     file on its own ext4     10.3, 14.2      MB/s
+internal, file on its own ext4      103, 106       MB/s
+internal, raw to the data partition 110, 104, 103  MB/s
+```
+
+**About 8 times**, and the gap is wider than the read gap because sustained
+writing is where consumer card flash is weakest. The internal figure is given
+both raw and through a filesystem so the two file numbers are comparable with
+each other and the filesystem's own cost is visible - which is to say almost
+none, 103 against 110.
+
+**No raw write was made to the card.** It still carries the partition set the
+internal storage was repartitioned from, and a raw write would destroy that
+rig. Its figure is therefore filesystem-level only, and the file it wrote was
+removed afterwards.
+
+### What this means for the work it was measured for
+
+```
+four channels, 4 kSPS, 4 bytes a sample   =  64 kB/s
+the converter's top rate, same width      = 512 kB/s
+```
+
+**Neither device is anywhere near a bottleneck for that.** Even the card, at
+10 MB/s sustained, is twenty times the top rate. The internal device's
+advantage is in bulk work - writing a bank takes a quarter of the time - and
+not in streaming samples. So this measurement argues against spending any
+design effort on storage throughput for the acquisition path, which is the
+useful conclusion even though it is a negative one.
+
+### What this entry does not cover
+
+This is flash bandwidth. **Main memory bandwidth has not been measured** and
+no figure for it should be inferred from these numbers; they are different
+subsystems and nothing here touches the memory controller.
+
+---
+
+## 2026-11-29 — both banks now carry the same image, and a fresh image ships a home its own account cannot write
+
+Both root filesystems hold the image built today, with this board's
+configuration carried into each, and p2 was trialed before being kept.
+
+### The order was forced, and the reason is worth keeping
+
+p2 could be written while p3 ran, but p3 could not be written until something
+else was running - and `write` refuses while a trial is pending, because the
+other bank IS the way back. So: write p2, trial it, confirm it, then write p3
+from p2.
+
+```
+p2 written and verified   sha256 dce56c1021e297a8eed3613e907785c9...
+trial boot: rootpart 2, pending 2, known_good 3, bootcount 1 of 3
+confirmed, then p3 written and verified, same hash
+both grown: 1048576 4k blocks, df 3.9G total 3.1G free
+```
+
+### Booting a fresh bank as shipped would have stranded the board
+
+p2 held a freshly built image, which carries none of the configuration: no
+wireless profile, no responder pinning, no status service, no coprocessor
+resync, no serial gadget. The wired segment has no lease server on it, so a
+p2 booted as it stood would have come up **with no network and no console**,
+and a board that boots successfully does not retry - so returning to p3 would
+have cost a power cycle per attempt, up to three.
+
+So the configuration was installed into p2 offline first, from the running
+system, with the wireless key copied on the board rather than through a
+workstation. Units were enabled with `systemctl --root`, which writes the same
+symlinks into an offline tree that enabling them on a running system would.
+
+It worked on the first boot:
+
+```
+root: /dev/mmcblk2p2          machine id 84073c04, newly generated
+wlan0 = 192.0.2.100           the offline-installed profile associated
+responder on wlan0, 0 name conflicts
+resync: attempt 1: reset, link up
+serial gadget active          status page 12229 bytes
+link and identifier both answer, 0 oopses
+```
+
+### The home directory defect
+
+Writing p3 failed with permission denied, staging a 200 MB artifact into the
+account's own home. The image ships it owned by root:
+
+```
+drwxr-xr-x 3 root root  /home/fio
+drwx------ 2 fio  fio   /home/fio/.ssh
+```
+
+Only `.ssh` belongs to the account. So the account cannot write its own home,
+and **the bank writer cannot stage there** - on a fresh image, which is
+exactly when a bank most needs writing. The error names a path and not a
+cause, which is what made it look like a tooling fault the first time it
+appeared.
+
+Corrected on both banks. On the offline one the ownership is set numerically,
+because names resolve in the running system rather than in the one being
+prepared, and the account's identifier was read rather than assumed: 1000.
+
+### Where this leaves the two banks
+
+Identical images, identical configuration, p2 running and confirmed, p3 a
+fallback that has never been booted. **Neither carries a machine identifier
+until it boots**, so p3's first boot will generate one and new host keys with
+it - the identity change that was twice mistaken for a board that had not
+come back.
+
+---
+
 ## 2026-11-29 — a full image carrying the patches, written into p2, and the card is doing nothing
 
 ### The image
