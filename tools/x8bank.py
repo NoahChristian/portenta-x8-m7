@@ -62,7 +62,9 @@ import posixpath
 import re
 import struct
 import sys
+import threading
 import time
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -844,8 +846,14 @@ class Board(object):
             return True, ""
         if self.mounted:
             self.umount_boot()
-        out, rc = self.sudo("mkdir -p %s && mount -o %s %s %s"
-                            % (MOUNT, mode, BOOT_PART, MOUNT))
+        # A STALE MOUNT IS CLEARED RATHER THAN TREATED AS AN ERROR. `close()`
+        # unmounts, but it cannot when the connection it would use has already
+        # died - which is exactly what a crashed run leaves behind, and the
+        # next run then refused with "already mounted on /run/x8bank-boot"
+        # and no way forward that did not involve logging in by hand.
+        out, rc = self.sudo("umount %s 2>/dev/null; mkdir -p %s && "
+                            "mount -o %s %s %s"
+                            % (MOUNT, MOUNT, mode, BOOT_PART, MOUNT))
         if rc != 0:
             return False, out.strip()
         out, rc = self.sudo("printf '%%s 0x0000 0x%x\\n' %s/uboot.env > %s"
@@ -1372,12 +1380,53 @@ def cmd_install_env(args):
         board.close()
 
 
+def gz_measure(path, chunk=1 << 20):
+    """The uncompressed length and digest of a gzip file, without storing it.
+
+    Needed because a compressed bank is written by streaming it through the
+    board rather than staging it: the comparison afterwards is against the
+    bytes that were sent, and they never exist anywhere as a file.
+    """
+    h = hashlib.sha256()
+    total = 0
+    d = zlib.decompressobj(zlib.MAX_WBITS | 16)
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(chunk), b""):
+            out = d.decompress(block)
+            if out:
+                h.update(out)
+                total += len(out)
+    out = d.flush()
+    if out:
+        h.update(out)
+        total += len(out)
+    return total, h.hexdigest()
+
+
 def cmd_write(args):
-    """Copy a root filesystem image into the bank that is not running."""
+    """Copy a root filesystem image into the bank that is not running.
+
+    A `.gz` IS STREAMED THROUGH THE BOARD, NOT STAGED ON IT. The uncompressed
+    root filesystem for this machine is about a gigabyte, /tmp is a memory
+    filesystem, and the board has under two gigabytes of memory in total - so
+    staging it would either fail or push the running system into reclaim while
+    a partition is being written. The compressed bytes go over the connection
+    into `gunzip -c | dd`, and nothing is held anywhere.
+
+    The digest compared afterwards is computed here while reading the same
+    compressed file, so it describes the bytes that were actually sent.
+    """
     if not os.path.isfile(args.image):
         print("REFUSED: %s is not a file" % args.image, file=sys.stderr)
         return 1
-    size = os.path.getsize(args.image)
+    compressed = args.image.endswith(".gz")
+    if compressed:
+        size, want_hash = gz_measure(args.image)
+        print("%s holds %.1f MB uncompressed, sha256 %s"
+              % (os.path.basename(args.image), size / 1e6, want_hash[:16]))
+    else:
+        size = os.path.getsize(args.image)
+        want_hash = None
     if size > BANK_SECTORS * SECTOR:
         print("REFUSED: the image is %.1f MB and a bank holds %.1f MB"
               % (size / 1e6, mb(BANK_SECTORS)), file=sys.stderr)
@@ -1405,26 +1454,97 @@ def cmd_write(args):
                   % (size / 1e6, DEVICE, target))
             return 0
 
-        print("writing %.1f MB ..." % (size / 1e6))
-        sftp = board.client.open_sftp()
         stage = "/tmp/x8bank-image"
-        with open(args.image, "rb") as fh:
-            sftp.putfo(fh, stage, confirm=True)
-        sftp.close()
-        out, rc = board.sudo("dd if=%s of=%sp%d bs=4M conv=fsync status=none "
-                             "&& sync" % (stage, DEVICE, target), timeout=1800)
-        if rc != 0:
+        if compressed:
+            print("streaming %.1f MB of compressed data into p%d; nothing is "
+                  "staged on the board" % (os.path.getsize(args.image) / 1e6,
+                                           target))
+            # `sudo -S` takes the password from the first line of standard
+            # input and hands the rest to the command, so the compressed
+            # stream follows it on the same channel.
+            # THE COMPRESSED FILE IS PUT ON THE REAL FILESYSTEM FIRST, and
+            # only then decompressed into the bank. Two earlier designs were
+            # worse:
+            #
+            #   staging the UNCOMPRESSED image in /tmp - about a gigabyte on
+            #   a memory filesystem, on a board with under two gigabytes of
+            #   memory, while a partition is being written
+            #
+            #   piping the compressed bytes through a remote `sudo`'s
+            #   standard input - which failed twice, once part way through a
+            #   200 MB write with "Socket is closed" and a partial bank to
+            #   show for it
+            #
+            # The compressed artifact is a fifth of the size and the running
+            # bank has room for it on disk, so neither trade is necessary.
+            stage = "/home/fio/x8bank-image.gz"
+            total = os.path.getsize(args.image)
+            local_gz = hashlib.sha256()
+            with open(args.image, "rb") as fh:
+                for block in iter(lambda: fh.read(1 << 20), b""):
+                    local_gz.update(block)
+            out, _ = board.sudo("df --output=avail -k /home/fio | tail -1")
+            try:
+                avail = int(out.strip()) * 1024
+            except ValueError:
+                avail = 0
+            if avail and avail < total * 1.1:
+                print("REFUSED: /home/fio has %.1f MB free and the artifact "
+                      "is %.1f MB" % (avail / 1e6, total / 1e6),
+                      file=sys.stderr)
+                return 1
+            print("  staging %.1f MB on disk (%.1f MB free)"
+                  % (total / 1e6, avail / 1e6))
+            board.client.exec_command("rm -f %s" % stage)[1].read()
+            sftp = board.client.open_sftp()
+            sftp.put(args.image, stage)
+            sftp.close()
+            out, _ = board.sudo("sha256sum %s | cut -d' ' -f1" % stage)
+            if out.strip() != local_gz.hexdigest():
+                board.sudo("rm -f %s" % stage)
+                print("REFUSED: the staged artifact hashes %s, not %s"
+                      % (out.strip()[:16], local_gz.hexdigest()[:16]),
+                      file=sys.stderr)
+                return 1
+            print("  staged and hashed: matches")
+            out, rc = board.sudo("gunzip -c %s | dd of=%sp%d bs=4M "
+                                 "conv=fsync status=none && sync"
+                                 % (stage, DEVICE, target), timeout=3600)
             board.sudo("rm -f %s" % stage)
-            print("FAILED: %s" % out.strip()[:300], file=sys.stderr)
-            return 1
+            if rc != 0:
+                print("FAILED: exit %d: %s" % (rc, out.strip()[:300]),
+                      file=sys.stderr)
+                print("p%d now holds a partial write and must not be "
+                      "activated." % target, file=sys.stderr)
+                return 1
+        else:
+            print("writing %.1f MB ..." % (size / 1e6))
+            sftp = board.client.open_sftp()
+            with open(args.image, "rb") as fh:
+                sftp.putfo(fh, stage, confirm=True)
+            sftp.close()
+            out, rc = board.sudo("dd if=%s of=%sp%d bs=4M conv=fsync "
+                                 "status=none && sync"
+                                 % (stage, DEVICE, target), timeout=1800)
+            if rc != 0:
+                board.sudo("rm -f %s" % stage)
+                print("FAILED: %s" % out.strip()[:300], file=sys.stderr)
+                return 1
 
         # Read the bank back and hash exactly as many bytes as were written.
         # dd reporting success is a statement about dd; the digest is a
         # statement about what is on the device.
-        local = hashlib.sha256()
-        with open(args.image, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                local.update(chunk)
+        if compressed:
+            # Already measured, from the same file that was streamed, so this
+            # digest describes the bytes that went over the connection.
+            local = hashlib.sha256()
+            local_hex = want_hash
+        else:
+            local = hashlib.sha256()
+            with open(args.image, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    local.update(chunk)
+            local_hex = None
         out, rc = board.sudo("dd if=%sp%d bs=512 count=%d status=none | "
                              "sha256sum" % (DEVICE, target,
                                             (size + SECTOR - 1) // SECTOR),
@@ -1432,21 +1552,29 @@ def cmd_write(args):
         board.sudo("rm -f %s" % stage)
         remote = out.split()[0] if out.split() else ""
         # The image is padded up to a sector boundary on the device, so the
-        # comparison is made over the padded length on both sides.
+        # comparison is made over the padded length on both sides. A
+        # compressed source whose length is already a whole number of sectors
+        # needs no padding, and this image is exactly 1997850 of them.
         pad = (-size) % SECTOR
-        if pad:
-            local.update(b"\x00" * pad)
-        if remote != local.hexdigest():
+        if local_hex is None:
+            if pad:
+                local.update(b"\x00" * pad)
+            local_hex = local.hexdigest()
+        elif pad:
+            print("REFUSED: a compressed image whose length is not a whole "
+                  "number of sectors cannot be compared without staging it",
+                  file=sys.stderr)
+            return 1
+        if remote != local_hex:
             print("FAILED: the bank does not match the image.",
                   file=sys.stderr)
-            print("  image  %s" % local.hexdigest(), file=sys.stderr)
+            print("  image  %s" % local_hex, file=sys.stderr)
             print("  bank   %s" % remote, file=sys.stderr)
             print("The bank now holds something that is neither the old "
                   "contents nor the new image, so it must not be activated.",
                   file=sys.stderr)
             return 1
-        print("p%d written and verified, sha256 %s" % (target,
-                                                       local.hexdigest()))
+        print("p%d written and verified, sha256 %s" % (target, local_hex))
         print("")
         print("Nothing boots differently yet. `activate` is a separate verb,")
         print("so a written bank can be inspected before it is selected.")

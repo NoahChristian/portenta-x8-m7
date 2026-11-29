@@ -118,6 +118,9 @@ NOT_ACRONYMS = {
     # CONSTANT". The word is also a protocol term, expanded where it is
     # introduced.
     'PAYLOAD',
+    # the official pinout's own label for three lines between the two
+    # microcontrollers: "SPARE (free for user code)".
+    'SPARE',
     # 'NEW FILE' is git's own phrase for a created path, written in caps for
     # emphasis.  'NEW' was already listed; 'FILE' was not, so the pair fired.
     'FILE', 'FILES', 'HUNK', 'HUNKS',

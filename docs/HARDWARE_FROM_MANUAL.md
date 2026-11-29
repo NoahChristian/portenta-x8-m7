@@ -143,6 +143,71 @@ Source: `arduino/portentax8-stm32h7-fw` `doc/PROTOCOL.md` and `src/spi.c`;
 | `GPIO1_IO9` | STM32 interrupt to the host — **edge-triggered (falling)**, from `/proc/interrupts`; the device tree says level and is overridden |
 | `GPIO1_IO14` | flow control, role not explained in the vendor source |
 
+### The STM32 side of those lines, from the official pinout
+
+Added 2026-11-29 from `ABX00049-full-pinout.pdf` page 5, which carries the
+mapping the vendor source only gives as comments. The page's labels are vector
+outlines rather than text, so it has to be rendered to be read.
+
+| STM32H747AII6 | i.MX8M Mini | what uses it |
+|---|---|---|
+| `PA_13` | `GPIO 8` | serial wire debug data |
+| `PA_14` | `GPIO 15` | serial wire debug clock |
+| `RESET` | `GPIO 10` | reset |
+| `BOOT0` | `GPIO 11` | boot mode |
+| `PA_0` | `GPIO 7` | marked **SPARE**; the vendor device tree comments it as the M4's red light |
+| `PC_1` | `GPIO 9` | marked **SPARE**; the bridge uses it as its interrupt |
+| `PE_5` | `GPIO 14` | marked **SPARE**; the bridge uses it as flow control |
+
+**Arduino marks three of these "SPARE (free for user code)" and the bridge
+protocol uses two of them anyway.** That matters for firmware written here
+rather than forked: a replacement Cortex-M7 image has to drive `PC_1` as the
+transfer request and `PE_5` as flow control, or the host never learns there is
+anything to collect, and nothing in the pinout says so.
+
+**The page is a summary and not a complete list.** Its
+microcontroller-to-microcontroller block shows these seven lines and omits the
+serial peripheral interface link entirely — the link the whole bridge runs on.
+So absence from that page is not evidence that a connection does not exist.
+
+### Is there a serial port between the two chips? Not one Linux uses
+
+Asked 2026-11-29. There is a `ttyX0`, and it is **not a wire**:
+
+```
+x8h7uart: ttyX0 at I/O 0x0 (irq = 0, base_baud = 1500000) is a unknown
+/sys/class/tty/ttyX0/device -> ../../../x8h7uart
+```
+
+Address zero and interrupt zero, on a platform device the bridge driver
+creates. It is a serial port tunnelled through the link as subframes.
+
+The device tree carries exactly one device facing the coprocessor, and it is
+on the serial peripheral interface:
+
+```
+x8h7 node: /soc@0/bus@30800000/spba-bus@30800000/spi@30840000/x8h7@0
+on bus:    spi@30840000     compatible: fsl,imx8mm-ecspi
+```
+
+All four of the i.MX's own serial ports are enabled, and only the console is
+open:
+
+```
+serial@30860000 okay    serial@30880000 okay    serial@30890000 okay    serial@30a60000 okay
+ttymxc0 0 opener(s)   ttymxc1 0   ttymxc2 3   ttymxc3 0
+```
+
+Per the pinout, one goes to the wireless module and one to the J1 connector.
+**What this establishes is that nothing Linux uses ties a serial port to the
+coprocessor** — it does not rule out an unused trace, which would need the
+schematic rather than the pinout.
+
+A trap worth repeating, because this repository already recorded it and it was
+walked into again: **`find /proc/device-tree` returns nothing**, because that
+path is a symbolic link and `find` treats one as a leaf. The queries above use
+`/sys/firmware/devicetree/base`.
+
 **Linux reflashes the STM32 by bit-banging serial wire debug (SWD) over these
 general-purpose input/output (GPIO) lines**, using OpenOCD running on the i.MX
 with the `imx_gpio` adapter driver. No external probe and no cable are
