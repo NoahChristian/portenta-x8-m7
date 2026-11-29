@@ -81,6 +81,82 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the application processor can sleep, and the coprocessor cannot wake it without a driver change
+
+Asked directly: can this processor sleep its core while the coprocessor keeps
+running, and can the coprocessor wake it?
+
+### Sleeping: yes, and the coprocessor is unaffected either way
+
+```
+/sys/power/state       freeze mem
+/sys/power/mem_sleep   s2idle [deep]
+```
+
+Both suspend-to-idle and suspend-to-memory are built in, with the deeper one
+selected. The coprocessor is a separate part with its own clock and its own
+reset line, so it keeps running through any of this - the same property that
+made a wedged link survive every reboot, read the other way round.
+
+**Not yet verified by suspending.** Suspending drops the connection this is
+measured over, and a suspend that does not resume costs a power cycle at the
+bench. The safe way to try it is to arm the real-time clock alarm first, and
+that alarm exists:
+
+```
+rtc0   snvs_rtc 30370000.snvs:snvs-rtc-lp   wakealarm=available
+rtc1   x8h7_rtc                             wakealarm=NOT available
+```
+
+Worth noting that the bridged clock cannot arm one, so the wake-up clock has
+to be the application processor's own.
+
+### Waking from the coprocessor: possible, and nothing arms it
+
+The capability is there the whole way down. The input controller's interrupt
+chip implements the wake hook:
+
+```
+gpio-mxc.c:328  static int gpio_set_wake_irq(struct irq_data *d, u32 enable)
+gpio-mxc.c:339      ret = enable_irq_wake(port->irq);
+gpio-mxc.c:394      ct->chip.irq_set_wake = gpio_set_wake_irq;
+```
+
+and the power controller that has to pass a wake through is present:
+`gpc@303a0000`, `compatible = "fsl,imx8mm-gpc"`. The coprocessor's interrupt
+is already one of these inputs - interrupt 47 on controller line 9, the line
+the official pinout gives as `PC_1`.
+
+What is missing is any request for it. The bridge driver has no suspend path
+at all:
+
+```
+device_init_wakeup   absent
+enable_irq_wake      absent
+device_may_wakeup    absent
+.suspend / .resume   absent
+dev_pm_ops           absent
+```
+
+and the kernel's own list of what may wake the board does not mention it:
+
+```
+gpio-keys.1.auto  mmc1  mmc0  mmc2  alarmtimer.0.auto
+30370000.snvs:snvs-rtc-lp   30370000.snvs:snvs-powerkey
+```
+
+**So the answer is: the hardware can, the software does not.** Making it work
+is a driver change - `device_init_wakeup()` on the device, `enable_irq_wake()`
+on its interrupt across suspend, and a `wakeup-source` property on the node -
+after which the coprocessor asserting the line it already uses to request a
+transfer would wake the application processor.
+
+It is a small change and it is not made here, because it cannot be called
+done without suspending the board to see it work, and that is a bench
+decision rather than a code one.
+
+---
+
 ## 2026-11-29 — a reboot, and the board repaired the link by itself
 
 The boot-time coprocessor reset was installed and the board rebooted. Every
