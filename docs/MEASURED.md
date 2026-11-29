@@ -81,6 +81,103 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the name was published nowhere, and the original driver fails too
+
+### The responder followed an event instead of the interfaces
+
+The requirement is that the multicast name is served on the wired path and
+falls back to the wireless one, and back again. `50-avahi-iface` decided from
+NetworkManager's **event name**: `up` meant publish on the wired interface,
+`down` meant fall back. Bank 3 booted with no wired address and the name was
+published **nowhere at all**:
+
+```
+allow-interfaces=eth0        addresses: wlan0=192.0.2.100/22 only
+portenta-x8.local            -> gaierror, from the workstation
+```
+
+Two defects, and the board showed both:
+
+- **A board that boots wireless-only never receives a wired event.** The
+  dispatcher only runs on events, so nothing ran, the stored value stayed at
+  the wired interface, and the responder published on an interface with no
+  address. The board was reachable by address and unreachable by name.
+- **"up" and "usable" are different claims.** The wired interface read
+  `carrier 1, operstate up, speed 1000` while NetworkManager held it
+  disconnected with no address. An event-derived answer and the interface
+  disagreed.
+
+Rewritten to read the addresses rather than the event, preferring the wired
+path, and paired with `avahi-iface.service` so the state the board *boots*
+into is evaluated too. Both are bundle items now, so a bank gets them by restore.
+
+**One direction is proved on hardware, and one is not.**
+
+```
+before   allow-interfaces=eth0    addresses: wlan0 only
+after    allow-interfaces=wlan0   conflicts=0
+log      boot state: publishing on wlan0 (was 'eth0'), restarting the responder
+avahi    Registering new address record for 192.0.2.100 on wlan0
+name     portenta-x8.local -> 192.0.2.100   (and portenta-x8-2.local absent)
+```
+
+The switch BACK to the wired path **has not been tested**, because the wired
+path could not get an address to switch back to. What that run did show is
+the distinction the rewrite was for: an interface with a carrier and no
+address did **not** take the name.
+
+### The wired segment has a link partner and almost nothing behind it
+
+```
+nmcli            eth0 ip-config-unavailable after a 45-second transaction
+udhcpc           3 discovers, no lease
+static + ping    3 transmitted, 0 received, gateway FAILED in the neighbor table
+arping           3 probes, 0 responses
+rx_packets       4 frames in 20 s, 102 since boot
+link             carrier=1 speed=1000 duplex=full, 1 carrier change
+```
+
+Frames do arrive, so the segment is not dead; there is no lease server on it
+and the gateway does not answer. That is a port or switch isolated from the
+rest of the network, and it is a cable-side fact rather than a board one. It
+is recorded because it is **the whole reason bank 3 looked like a stalled
+reboot**: it booted correctly, got only a wireless address, and had its name
+pinned to a dead interface.
+
+### The original driver fails too, and the reply arrives late rather than wrong
+
+Bank 3 carries the driver as the vendor pinned it, and it does send what the
+coprocessor's transfer size register asks for:
+
+```
+TX: len = 256, data = [ 04 00 51 55 06 02 00 00 00 ... ]
+RX: len = 256, data = [ 00 00 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF
+                        00 00 55 55 00 00 ... ]
+```
+
+256 bytes, matching `TSIZE = 256`. **So the repin was the wrong direction and
+reverting it is not the fix either** - the attribute still times out and the
+interrupt count stays at 0.
+
+But the reply is not noise. `00 00 55 55` is a **valid header**: size 0 with
+checksum `0 XOR 0x5555`. It appears at **byte offset 18** in that exchange and
+at **offset 32** in a later one:
+
+```
+RX: [ 00 00 ... 00 1F FF FF FF FF FE 00 01 FF FF FF 00 00 55 55 00 ... ]
+```
+
+A constant offset would point at a clock phase or chip-select alignment error.
+**An offset that moves points at latency**: the coprocessor is composing its reply
+after it has seen the header, and the master has already clocked out tens of
+bytes by the time it starts driving. Which makes the flow-control line the
+thing to look at next - the driver logged `Flow control GPIO value: 0` at
+probe, and that line exists to let the slave say "not yet".
+
+This is a hypothesis with a measurement attached to it, not a conclusion.
+
+---
+
 ## 2026-11-29 — the coprocessor is healthy, and the driver pin was changed in the wrong direction
 
 Read over the debug port from Linux, with no probe and nothing written to
@@ -171,16 +268,37 @@ Two things follow, and the second is a caution about the first:
   across the whole uptime is consistent with a core that was never running,
   and it is not proof. Say the count, not the cause.
 
-### The vendor image is a symlink, and one size reading was the link's own
+### The vendor image is a symlink, and this file had already recorded it
 
 `stat` and `ls` report `STM32H747AII6_CM7.bin` as **66 bytes** while `wc -c`
 reads **272208**. It is a symbolic link and 66 is the length of its target
 path. A dump of the file built on the 66-byte reading ran to 34 kilobytes and
 truncated every measurement after it.
 
-**A size that decides how much output a command will produce is worth two
-sources.** The giveaway was free and was not taken: the file's own first bytes
-were a plausible vector table, which a 66-byte file cannot hold.
+**This was a rediscovery, and the record it rediscovered was four days old.**
+The 2026-11-25 entry below prints the link and its real size outright:
+
+```
+# /usr/arduino/extra/STM32H747AII6_CM7.bin -> ../../../usr/lib/firmware/arduino/stm32h7-fw/STM32H747AII6_CM7.bin
+size: 272208   version (offset 0x40000): 0.0.5-next-53df799-20250314:072359
+```
+
+So the cost was not a missing fact. It was not reading the file that holds the
+facts before measuring the same thing again, and the measurement that followed
+destroyed its own run's output.
+
+A size that decides how much output a command will produce is worth two
+sources. The giveaway here was free and was not taken: the file's own first
+bytes were a plausible vector table, which a 66-byte file cannot hold.
+
+**The same caution applies to the version string above, and that entry is
+where it is written down.** It records flash at `0x08040000` still decoding to
+an older version string while the vector table was a different image
+entirely - a short image never erased that far, so the string was a leftover.
+**A version read out of flash can name firmware that cannot run.** Today's
+reading is not open to that, because the vector table and the version string
+both match the same vendor file, but the reading alone would not have settled
+it and the entry below is why.
 
 ### What the debug path cost, which was nothing
 

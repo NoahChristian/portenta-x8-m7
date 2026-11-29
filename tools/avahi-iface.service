@@ -1,0 +1,26 @@
+[Unit]
+# Evaluate which interface the multicast name should be published on, once,
+# at boot.
+#
+# WHY A UNIT AS WELL AS THE DISPATCHER. NetworkManager's dispatcher only fires
+# on events. A board that boots with no wired carrier never produces a wired
+# event, so nothing ran and the stored allowed interface - the wired one -
+# stayed in force while the only working path was wireless. The name was then
+# published nowhere, and the board was reachable by address and unreachable by
+# name. The dispatcher handles every later change; this handles the state the
+# board boots into.
+#
+# After the responder, because this restarts it when it changes the setting,
+# and after the network is up so the addresses it reads are the real ones.
+Description=Point the multicast responder at the interface that has an address
+After=NetworkManager.service avahi-daemon.service network-online.target
+Wants=network-online.target
+Requires=avahi-daemon.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+ExecStart=/etc/NetworkManager/dispatcher.d/50-avahi-iface
+
+[Install]
+WantedBy=multi-user.target

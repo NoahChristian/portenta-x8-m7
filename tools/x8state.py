@@ -107,8 +107,23 @@ ITEMS = [
         "why": "pinning the responder to the wired interface alone would "
                "leave no name at all when the wired carrier drops, which is "
                "the one condition the wireless path exists for; this moves "
-               "the allowed interface with the carrier instead",
+               "the allowed interface to whichever one holds an address, "
+               "preferring the wired path",
         "repo": "tools/50-avahi-iface",
+    },
+    {
+        "key": "ifboot",
+        "path": "/etc/systemd/system/avahi-iface.service",
+        "mode": 0o644,
+        "why": "the dispatcher only fires on NetworkManager events, so a "
+               "board that boots with no wired address never ran it and kept "
+               "publishing on an interface that had none - reachable by "
+               "address and unreachable by name; this evaluates the state the "
+               "board boots into",
+        "repo": "tools/avahi-iface.service",
+        "after": ["systemctl daemon-reload",
+                  "systemctl enable avahi-iface.service",
+                  "systemctl start avahi-iface.service"],
     },
     {
         "key": "wifi",

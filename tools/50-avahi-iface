@@ -1,26 +1,44 @@
 #!/bin/sh
-# Keep one stable multicast name on a board with two paths to one subnet.
+# Keep one stable multicast name on a board with two paths to one subnet,
+# serving on the wired path and falling back to the wireless one - and back
+# again when the wired path returns.
 #
-# WHY THIS EXISTS. Both interfaces hold an address on the same segment, and
-# avahi publishes on every interface it is not told to ignore. It then
-# announces one host name with two different addresses, sees its own
-# announcement arrive on the other interface, reads that as a foreign host
-# claiming the name, withdraws everything and renames itself:
+# WHY PINNING IS NEEDED AT ALL. Both interfaces can hold an address on the
+# same segment, and avahi publishes on every interface it is not told to
+# ignore. It then announces one host name with two different addresses, sees
+# its own announcement arrive on the other interface, reads that as a foreign
+# host claiming the name, withdraws everything and renames itself:
 #
 #   Host name conflict, retrying with portenta-x8-2
 #
-# Pinning avahi to one interface removes the conflict. Pinning it to the
-# WIRED one alone would mean no multicast name at all when the wired carrier
-# drops, which is the one condition the wireless path exists for. So the
-# allowed interface follows the wired carrier instead of being fixed.
+# So exactly one interface is allowed at a time, and which one has to follow
+# the paths that actually work.
 #
-# NetworkManager runs this with the interface as $1 and the event as $2.
+# THIS DECIDES FROM STATE, NOT FROM THE EVENT, and that is a correction.
+# The previous version read NetworkManager's event name: "up" meant publish on
+# the wired interface, "down" meant fall back. Two things were wrong with it,
+# and the board demonstrated both:
 #
-# IT MUST BE IDEMPOTENT AND IT MUST NOT RESTART AVAHI FOR NOTHING. A restart
-# withdraws and re-announces every record, so a dispatcher that fires on
-# unrelated events would make the name flap - which is the symptom it is
-# here to cure. The configured value is read first and the restart is skipped
-# when it is already right.
+#   - A BOARD THAT BOOTS WIRELESS-ONLY NEVER GETS A WIRED EVENT, so nothing
+#     ran, the stored value stayed at the wired interface, and the name was
+#     published nowhere at all. Everything that reaches the board by name
+#     then fails to find it: the advertised status page, and any script
+#     holding the name rather than an address the lease can change.
+#   - "UP" AND "USABLE" ARE DIFFERENT FACTS. The wired interface was found
+#     carrying a link while NetworkManager held it disconnected with no
+#     address, so an event-derived answer disagreed with the interface.
+#
+# Reading the addresses instead covers both, and covers them the same way
+# whether this runs from a dispatcher event or once at boot.
+#
+# NetworkManager passes the interface as $1 and the event as $2. Run with no
+# arguments it simply evaluates the current state, which is what the boot-time
+# unit does.
+#
+# IT MUST BE IDEMPOTENT AND MUST NOT RESTART AVAHI FOR NOTHING. A restart
+# withdraws and re-announces every record, so firing on unrelated events would
+# make the name flap - the symptom this is here to cure. The configured value
+# is read first and the restart is skipped when it is already right.
 
 set -u
 
@@ -32,20 +50,42 @@ WIRELESS=wlan0
 
 log() { logger -t avahi-iface -- "$*"; }
 
-# Only the wired interface's own up and down events change anything. Events
-# for the wireless interface are ignored on purpose: if the wired path is up,
-# the wireless one must stay unpublished, and if it is down the dispatcher has
-# already switched over.
+# Only these two interfaces can change the answer. Anything else - a bridge a
+# container brought up, a tunnel - is ignored, so an unrelated event cannot
+# restart the responder.
 case "$IFACE" in
-  "$WIRED") ;;
+  ""|"$WIRED"|"$WIRELESS") ;;
   *) exit 0 ;;
 esac
 
+# pre-down fires while the address is still present, so the state read here
+# would still show it and the fallback would not happen until too late. Treat
+# the named interface as already gone for this run.
+going_down=""
 case "$EVENT" in
-  up|dhcp4-change) want="$WIRED" ;;
-  down|pre-down)   want="$WIRELESS" ;;
-  *) exit 0 ;;
+  pre-down|down) going_down="$IFACE" ;;
 esac
+
+has_address() {
+  [ "$1" = "$going_down" ] && return 1
+  [ -n "$(ip -4 -o addr show dev "$1" scope global 2>/dev/null)" ]
+}
+
+# THE WIRED PATH WINS WHEN IT HAS AN ADDRESS. That is the requirement: serve
+# on the wired interface, fall back to the wireless one.
+if has_address "$WIRED"; then
+  want="$WIRED"
+elif has_address "$WIRELESS"; then
+  want="$WIRELESS"
+else
+  # NEITHER PATH HAS AN ADDRESS, so there is nothing to publish on and no
+  # better guess available. The stored value is left alone deliberately: a
+  # blank allow-interfaces means "every interface", which is the setting that
+  # causes the rename this script exists to prevent.
+  log "${IFACE:-boot} ${EVENT:-state}: no interface holds an address, leaving \
+the configuration as it is"
+  exit 0
+fi
 
 current=$(sed -n 's/^[[:space:]]*allow-interfaces[[:space:]]*=[[:space:]]*//p' \
           "$CONF" | head -1)
@@ -69,6 +109,7 @@ if [ "$new" != "$want" ]; then
   exit 1
 fi
 
-log "$IFACE $EVENT: publishing on $want (was '${current:-unset}'), restarting"
+log "${IFACE:-boot} ${EVENT:-state}: publishing on $want (was \
+'${current:-unset}'), restarting the responder"
 systemctl restart avahi-daemon || log "avahi-daemon restart failed"
 exit 0
