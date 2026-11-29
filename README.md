@@ -189,6 +189,7 @@ recorded here so that it stays a decision rather than becoming a discovery.
 
 | File | What belongs in it |
 |---|---|
+| `docs/PLAN.md` | the staging, and what the measurements changed about it |
 | `docs/MEASURED.md` | observed here, with the command that produced it |
 | `docs/HARDWARE_FROM_MANUAL.md` | read from a datasheet, never seen on hardware |
 | `docs/PROTOCOL.md` | frame format, verb table, acquisition seam |
