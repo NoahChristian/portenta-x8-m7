@@ -51,6 +51,20 @@ import os
 import posixpath
 import sys
 
+# Print the board's own output without crashing on it.
+#
+# This tool relays text from the board, and the board writes UTF-8. A Windows
+# console defaults to a code page that has no arrow character, so
+# `install-revert` died with UnicodeEncodeError on a '→' AFTER the remote
+# work had already succeeded - leaving the operator with a traceback and no
+# statement of what the board now had. A flash sequence is the wrong place to
+# learn that the reporting path is narrower than the data going through it.
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
@@ -103,9 +117,24 @@ class Board(object):
         self.client = client
 
     def sudo(self, cmd, timeout=300):
+        """Run a command as root and return what IT printed, nothing else.
+
+        `-p ''` IS LOAD-BEARING. `sudo -S` writes its own password prompt to
+        stderr, and this runs with `2>&1` because the command's real stderr is
+        wanted - so without an emptied prompt, every single remote read came
+        back beginning `Password: `.
+
+        That is not cosmetic. `sha256()` takes the first whitespace-separated
+        field, so it returned the string `Password:` as the board's hash of
+        the staged image; `stage` compared it against the real digest, found
+        them different, reported the transfer incomplete and deleted the file
+        it had just copied correctly. `read_json()` failed to parse for the
+        same reason. An empty prompt leaves sudo printing nothing, so the
+        output is the command's alone.
+        """
         quoted = "'" + cmd.replace("'", "'\\''") + "'"
         stdin, stdout, _ = self.client.exec_command(
-            "sudo -S sh -c %s 2>&1" % quoted, timeout=timeout)
+            "sudo -S -p '' sh -c %s 2>&1" % quoted, timeout=timeout)
         stdin.write(self.password + "\n")
         stdin.flush()
         out = stdout.read().decode("utf-8", "replace")
