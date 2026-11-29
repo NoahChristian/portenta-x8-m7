@@ -1456,9 +1456,10 @@ def cmd_write(args):
 
         stage = "/tmp/x8bank-image"
         if compressed:
-            print("streaming %.1f MB of compressed data into p%d; nothing is "
-                  "staged on the board" % (os.path.getsize(args.image) / 1e6,
-                                           target))
+            print("%.1f MB compressed -> %.1f MB into p%d; the compressed "
+                  "artifact is staged on disk and the uncompressed one is "
+                  "never written to a file"
+                  % (os.path.getsize(args.image) / 1e6, size / 1e6, target))
             # `sudo -S` takes the password from the first line of standard
             # input and hands the rest to the command, so the compressed
             # stream follows it on the same channel.

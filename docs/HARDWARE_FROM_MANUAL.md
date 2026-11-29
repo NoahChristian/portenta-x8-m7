@@ -167,8 +167,20 @@ anything to collect, and nothing in the pinout says so.
 
 **The page is a summary and not a complete list.** Its
 microcontroller-to-microcontroller block shows these seven lines and omits the
-serial peripheral interface link entirely — the link the whole bridge runs on.
-So absence from that page is not evidence that a connection does not exist.
+serial peripheral interface link entirely — the link the whole bridge runs on,
+which is recorded above under "The inter-chip link" from the schematic and the
+vendor protocol document. So absence from that page is not evidence that a
+connection does not exist; it is evidence about the page.
+
+**And the link's pads are named after serial ports, which is worth knowing
+before anyone goes looking for one.** From the table above: the clock is on
+`UART1_RXD`, the master output on `UART1_TXD`, the master input on
+`UART2_RXD`, and the chip select on `UART2_TXD_GPIO5_IO25`. These are i.MX8M
+Mini pad names with `ECSPI3` mux options, so on a schematic the nets between
+the two microcontrollers carry UART labels while carrying a serial peripheral
+interface. Reading those labels as a serial port between the chips is the
+natural mistake and it is wrong by one layer: the port is the pad's name, not
+its function here.
 
 ### Is there a serial port between the two chips? Not one Linux uses
 
