@@ -121,6 +121,7 @@ customization point; the checker is not.
 | `SPI` | serial peripheral interface |
 | `SR` | status register |
 | `SRAM` | static random-access memory |
+| `ST` | STMicroelectronics, who make the coprocessor on this module. The authority for anything about that part's registers: they publish the reference manual and a permissively licensed driver, so a register-level question goes to them first. See docs/PROVENANCE.md |
 | `TCM` | tightly coupled memory |
 | `TSIZE` | the number of frames a transfer is armed for, in the serial peripheral's second control register. Both ends of this board's link must set the same value: the coprocessor arms exactly this many and the application processor clocks exactly this many, so a disagreement leaves the slave mid-transfer with frames outstanding and nothing crossing in either direction |
 | `TLS` | transport layer security — it provides confidentiality, which is a different property from the signature that decides whether an image may run |

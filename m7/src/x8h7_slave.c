@@ -146,8 +146,9 @@ static struct dma_config tx_cfg;
 static struct dma_config rx_cfg;
 
 /*
- * Arm one exchange: start both engines, declare the length, then enable the
- * peripheral and let the engines fill the queue before any clock arrives.
+ * Arm one exchange: abort whatever the peripheral was doing, start both
+ * engines, declare the length, then enable the peripheral and let the engines
+ * fill the queue before any clock arrives.
  *
  * CALLED FROM THE INTERRUPT. Everything here is register writes and
  * `dma_reload`, which exists so a configured channel can be given a new
@@ -207,14 +208,45 @@ static void arm_exchange(const struct x8h7x_arm *a)
 	const uint8_t *src = &tx_buf[a->buf][a->offset];
 	int rc;
 
-	/* Disabling is required to change the transfer size, and it clears any
-	 * residue from an exchange that ended early - the case this design
-	 * exists to survive. */
+	/*
+	 * ------------------------------------------------------------------
+	 * ABORT. Not just clearing the enable bit.
+	 * ------------------------------------------------------------------
+	 *
+	 * `SPI_AbortTransfer` in the silicon vendor's driver clears the enable
+	 * bit, GATES BOTH ENGINE REQUESTS, and clears every status flag. This
+	 * path used to do only the first of those, and left the request lines
+	 * enabled permanently from initialization - so the peripheral could be
+	 * asserting a stale request while the engines were being reloaded
+	 * underneath it, and a flag latched by the previous attempt was never
+	 * cleared by anything.
+	 */
 	LL_SPI_Disable(spi);
+	LL_SPI_DisableDMAReq_TX(spi);
+	LL_SPI_DisableDMAReq_RX(spi);
 
-	/* The receive engine first, because it has nowhere to put a byte until
-	 * it is armed, and the first byte arrives on the same edge as the
-	 * first one sent. */
+	/* Every flag the vendor's abort clears, in the same order. These are
+	 * write-to-clear, so clearing one that was not set costs nothing. */
+	LL_SPI_ClearFlag_EOT(spi);
+	LL_SPI_ClearFlag_TXTF(spi);
+	LL_SPI_ClearFlag_OVR(spi);
+	LL_SPI_ClearFlag_UDR(spi);
+	LL_SPI_ClearFlag_FRE(spi);
+	LL_SPI_ClearFlag_MODF(spi);
+	LL_SPI_ClearFlag_SUSP(spi);
+
+	/*
+	 * ------------------------------------------------------------------
+	 * ARM. Each engine started, then ITS OWN request enabled.
+	 * ------------------------------------------------------------------
+	 *
+	 * The order is the vendor's: start the engine, then open the request
+	 * line to it. Opening the request before the engine is running is what
+	 * lets the peripheral ask for a byte that nothing is listening for.
+	 */
+
+	/* Receive first, because it has nowhere to put a byte until armed, and
+	 * the first byte arrives on the same edge as the first one sent. */
 	rc = dma_reload(dma_rx_dev, DMA_RX_CHANNEL,
 			(uint32_t)LL_SPI_DMA_GetRxRegAddr(spi),
 			(uint32_t)&rx_buf[a->buf][a->offset], a->len);
@@ -226,10 +258,11 @@ static void arm_exchange(const struct x8h7x_arm *a)
 		arm_failures++;
 		return;
 	}
+	LL_SPI_EnableDMAReq_RX(spi);
 
-	/* The transmit engine gets the WHOLE buffer. No byte is written by
-	 * hand, so there is no length to adjust and nothing to account for
-	 * against the transfer size. */
+	/* Transmit gets the WHOLE buffer: no byte is written by hand, so there
+	 * is no length to adjust and nothing to account for against the
+	 * transfer size. */
 	rc = dma_reload(dma_tx_dev, DMA_TX_CHANNEL,
 			(uint32_t)src,
 			(uint32_t)LL_SPI_DMA_GetTxRegAddr(spi), a->len);
@@ -241,14 +274,15 @@ static void arm_exchange(const struct x8h7x_arm *a)
 		arm_failures++;
 		return;
 	}
+	LL_SPI_EnableDMAReq_TX(spi);
 
 	LL_SPI_SetTransferSize(spi, a->len);
 
 	/*
-	 * ENABLED LAST. Both engines are running, so the transmit request is
-	 * raised and served the moment the peripheral comes up - before the
-	 * controller's next falling edge. The fence makes that write visible
-	 * before this handler returns.
+	 * ENABLED LAST. Both engines are running and both request lines are
+	 * open, so the transmit request is raised and served the moment the
+	 * peripheral comes up - before the controller's next falling edge. The
+	 * fence makes that write visible before this handler returns.
 	 */
 	LL_SPI_Enable(spi);
 	barrier_dsync_fence_full();
@@ -474,8 +508,16 @@ static int configure_peripheral(void)
 	 */
 	LL_SPI_SetNSSMode(spi, LL_SPI_NSS_SOFT);
 
-	LL_SPI_EnableDMAReq_TX(spi);
-	LL_SPI_EnableDMAReq_RX(spi);
+	/*
+	 * THE ENGINE REQUEST LINES ARE NOT OPENED HERE ANY MORE. They used to
+	 * be enabled once, at initialization, and left on for the life of the
+	 * firmware. `arm_exchange` now gates them per exchange, the way the
+	 * silicon vendor's driver does: closed while the engines are reloaded,
+	 * and each one opened immediately after its own engine is started.
+	 *
+	 * Leaving them open across a reload means the peripheral can raise a
+	 * request against an engine that is being reprogrammed underneath it.
+	 */
 
 	return 0;
 }
