@@ -83,58 +83,63 @@ landed. Measurements in `MEASURED.md`.
 
 ### The throughput half of the measurement
 
-**Now the item the design question turns on.** The cadence is measured and the
-answer makes this urgent rather than optional:
+**The remaining Stage 1 measurement, and the numbers around it are now
+encouraging rather than alarming.** Corrected 2026-11-29 after counting
+transfers instead of inferring them:
 
 ```
-usable payload in one exchange     248 bytes
-round trips a second, measured    1045      so request-reply gives 259 kB/s
-four channels at 4 kSPS            64 kB/s  a quarter of that - comfortable
-the converter's top rate          512 kB/s  twice that - NOT reachable this way
-the wire ceiling at 20 MHz        2.4 MB/s  so only 11% of the wire is in use
+transfers a second, measured      2090      (2.00 per read, counted)
+usable payload in a transfer       248 bytes
+so a streaming floor of            518 kB/s
+the converter's top rate           512 kB/s  MET by the slowest regime measured
+four channels at 4 kSPS             64 kB/s  an eighth of it
+request-reply, for comparison      259 kB/s  one payload per round trip
+the wire ceiling at 20 MHz        2500 kB/s  so 21% in use
 ```
 
-The measured figure is a **synchronous round trip**: one request out, one
-answer back, one at a time. Streaming does not work that way, and whether the
-per-exchange overhead can be amortized across a fuller frame is exactly what
-has not been tested. The wire being 89% idle says there is headroom to look
-for; it does not say the overhead will amortize.
+An earlier version of this item divided by round trips and concluded the top
+rate was not reachable. A round trip is **two** transfers, and in a streaming
+pattern every transfer can carry a full payload, so the right divisor is
+transfers. The 518 kB/s is a **floor**: those 2090 transfers a second were
+achieved with a 731 us wait in the middle of every pair, which streaming does
+not have.
 
 - **What it needs:** something that echoes on the byte pipe, which means an
   application on the coprocessor's second core - and that core's flash bank
   reads erased, so there is none. That makes this wait on Stage 1.5.
-- **What it would decide:** whether the converter's top rate is reachable at
-  all over this link, and therefore where the reduction boundary goes. That is
-  the question the whole plan defers to.
+- **What it would decide:** how much margin there is above the converter's top
+  rate, and therefore where the reduction boundary goes. The question is no
+  longer whether the link can carry it.
 
-### Close the factor of 2.3, which is now the Stage 1 question
+### Account for the 731 microseconds between the two transfers
 
-```
-2026-11-23  vendor image, kernel 5.10.93, no patches     302.5 us   2380 /s
-2026-11-29  our image, kernel 6.1.24 real-time, patched  913.8 us   1045 /s
-```
+**Not urgent, and no longer the Stage 1 question.** The "factor of 2.3
+regression against the vendor image" was withdrawn on 2026-11-29: the two
+images run different protocols - a two-phase header-then-payload exchange of
+tens of bytes against our one fixed 256-byte transfer - so the round-trip
+times were never comparable. Counted in bytes a second, ours moves about five
+times what that image did. See `MEASURED.md`.
 
-**This decides whether the converter's top rate is reachable at all.** 2380
-exchanges a second at 248 usable bytes is 590 kB/s, above the 512 kB/s the
-converter needs. 1045 is 259 kB/s, below it by half. The transfer length is
-fixed at 256 bytes, so filling frames is already counted in those figures and
-cannot close the gap - what has to come down is the per-exchange overhead.
+What is left is a plain unknown rather than a regression. A read is **2.00
+transfers of 256 bytes**, measured from the kernel's own serial-peripheral
+statistics, so 204.8 us of the 935.8 us is wire time at 20 MHz and about
+731 us is the gap between the two transfers - where the coprocessor notices
+the request, runs its handler, queues the answer and asks for another
+transfer.
 
-**It is above the wire, which rules out a whole class of cause.** Our round
-trip is 913.8 us of which 102.4 us is wire time at the 20 MHz read off this
-image, so 811 us is not the bus. The 11-23 run's entire round trip was
-302.5 us, with a minimum of 275.2 us - less than our overhead alone.
-
-- **Candidates, none yet separated:** the kernel version (5.10.93 against
-  6.1.24), the real-time scheduling model, and our own patch series.
-- **Cheapest discriminator first:** build the same kernel without the
-  real-time scheduling model and measure. That separates one candidate from
-  the other two without touching the driver.
-- **Then the patches**, one at a time if needed - the series is now tracked in
-  `kernel/x8h7/` and the installer takes a subset, so this is a build each
-  rather than an archaeology exercise.
-- **Both measured on the board** by the same script, so the host transport is
-  in neither number.
+- **Already eliminated:** frequency scaling and idle states. There is no
+  frequency driver on this kernel, the deep idle state's usage count is zero
+  so it has never been entered, and pinning what could be pinned moved the
+  figure from 935.8 us to 936.0 us.
+- **Also eliminated as a leading candidate:** the real-time scheduling model.
+  It was listed because it was available, not because anything pointed at it.
+- **Two instruments are not available here.** A write-only operation would
+  price one transfer without a turnaround, and the board's python is a trimmed
+  build with no `fcntl` so the clock's set cannot be driven from a script;
+  the kernel's tracepoints would give the gap by subtraction, and
+  `# CONFIG_FTRACE is not set`, so that needs a kernel rebuild.
+- **Worth doing when a kernel is rebuilt anyway** - enable tracing in the same
+  build - rather than as a thing of its own.
 
 ### Record the image version in every capture
 

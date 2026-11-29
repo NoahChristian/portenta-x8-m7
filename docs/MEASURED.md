@@ -81,6 +81,128 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — WITHDRAWN: there is no "factor of 2.3 regression". The two images run different protocols.
+
+Challenged by the hardware owner, who did not believe the vendor stack could
+be faster and did not believe a real-time kernel would explain it. **Both
+doubts were right**, and the comparison the claim rested on does not survive
+being checked.
+
+### The arithmetic contains a contradiction, and that was the tell
+
+```
+vendor, 2026-11-23, 10 MHz   p50 302.5 us
+ours,   2026-11-29, 20 MHz   p50 913.8 us
+```
+
+Two fixed 256-byte transfers at 10 MHz need **409.6 us** of wire time. The
+vendor's whole round trip was 302.5 us. **A round trip on that image therefore
+cannot have moved 512 bytes**, so it was not doing the same work, and the
+ratio between the two numbers measures nothing.
+
+### What a read on our stack actually is, counted rather than assumed
+
+The kernel's serial-peripheral core keeps its own statistics per controller,
+so this needs no driver change:
+
+```
+2.00 transfers per read       256 bytes per transfer
+```
+
+So 204.8 us of the 935.8 us is wire time at 20 MHz and about 731 us is not.
+
+### The two images run different protocols, and that is the whole answer
+
+| | vendor image, 11-23 | ours, 11-29 |
+|---|---|---|
+| coprocessor firmware | `0.0.2-next-0980463-20221013` | `0.0.5-next-53df799-20250314:072359` |
+| exchange shape | two phases: a 4-byte header, then a payload sized to the data | one fixed 256-byte transfer |
+| link clock | 10 MHz | 20 MHz |
+| bytes per round trip | tens | 512 |
+
+A two-phase round trip of, say, two 4-byte headers and two 16-byte payloads is
+40 bytes - **32 us** of wire at 10 MHz, leaving about 270 us of overhead
+against our 731 us. So our per-exchange overhead is larger, by something like
+2.7 times rather than 8, and the headline figure was never about speed at all:
+
+```
+bytes moved per second on the wire
+  ours    2090 transfers  x 256 bytes  =  535 kB/s
+  vendor  2380 round trips x ~40 bytes =   95 kB/s
+```
+
+**The vendor stack was not moving data faster. It was moving far less data per
+exchange**, and a round trip that carries 40 bytes finishes sooner than one
+that carries 512. Counted the way the acquisition design actually cares about,
+ours is some five times ahead.
+
+### And the real-time kernel was a bad hypothesis, now partly eliminated
+
+Listing it as a leading candidate was unfounded. What has since been measured:
+
+```
+scaling_governor              <absent>   - there is no frequency driver at all
+state0  WFI          latency     1 us   usage 148082
+state1  cpu-pd-wait  latency  1700 us   usage      0   <- never once entered
+```
+
+And pinning what could be pinned changed nothing:
+
+```
+as found                p50  935.8 us   cadence 1032.6 /s
+pinned, deep idle off   p50  936.0 us   cadence 1023.2 /s
+```
+
+**So power management is not the cause**, and the deep idle state the
+hypothesis needed has never been entered in the life of this boot. The
+co-kernel's deferral of ordinary interrupt delivery remains a real mechanism
+and is not evidence for anything; it was listed as a candidate because it was
+available, not because anything pointed at it.
+
+### What the capacity figures become
+
+The earlier entry divided by round trips and got 259 kB/s, which is correct
+**for a request-reply pattern** - one payload arrives per round trip. Streaming
+does not work that way: the coprocessor pushes, so every transfer can carry a
+full payload.
+
+```
+transfers a second, measured              2090
+usable payload in a transfer               248 bytes
+so a streaming floor of                    518 kB/s
+the converter's top rate                   512 kB/s
+request-reply, for comparison              259 kB/s
+the wire ceiling at 20 MHz                2500 kB/s, so 21% in use
+```
+
+**That floor already meets the converter's top rate**, and it is a floor
+rather than a ceiling: the 2090 transfers a second were achieved with a 731 us
+wait in the middle of every pair, which a streaming pattern does not have.
+Stage 1's verdict changes from "the top rate is not reachable" to "the top
+rate is met by the slowest regime measured, and the streaming measurement
+should beat it."
+
+### What is still unattributed, and what it would take
+
+About 731 us per read, between the two transfers. That is where the
+coprocessor notices the request, runs its handler, queues the answer and asks
+for another transfer - none of it Linux and none of it the wire.
+
+Two instruments were tried and neither is available here:
+
+- **A write-only operation**, to price one transfer without a turnaround. The
+  clock's set is exactly that and the board's python is a trimmed build with
+  no `fcntl`, so the call cannot be made from a script there. The only other
+  write paths on the bridge drive carrier pins with hardware attached.
+- **The kernel's tracepoints**, which would timestamp both transfers and give
+  the gap by subtraction. `# CONFIG_FTRACE is not set`, so it cannot be turned
+  on at runtime and needs a kernel rebuild.
+
+So the split is left open rather than guessed at, and the number that matters
+for the design - bytes a second - does not depend on it.
+
+---
+
 ## 2026-11-29 — the running coprocessor firmware IS the local source, matched field by field
 
 The caveat the entry below ends on, closed. Every reading of that source now
