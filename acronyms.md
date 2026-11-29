@@ -114,6 +114,7 @@ customization point; the checker is not.
 | `RTOS` | real-time operating system |
 | `CSTART` | serial-peripheral register bit that releases a transfer. In peripheral mode it is a gate rather than a trigger: until it is set the peripheral ignores the clock entirely, which is what makes it possible to fill the transmit queue with no clock able to steal from it |
 | `CTSIZE` | the count of frames STILL OUTSTANDING in the current transfer, in the serial peripheral's status register. `CTSIZE` equal to `TSIZE` means armed and never clocked; between zero and `TSIZE` means a transfer stopped part way |
+| `EOT` | end of transfer — the serial peripheral's statement that it has moved every frame it was armed for. It drives this project's exchange cycle, because unlike a slave-select edge it cannot occur part way through a transfer |
 | `IER` | interrupt enable register |
 | `SDIO` | secure digital input/output |
 | `SoC` | system on chip |

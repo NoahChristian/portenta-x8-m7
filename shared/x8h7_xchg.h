@@ -34,7 +34,15 @@
  *
  * with N fixed and agreed by both sides in advance. This side must have the
  * peripheral armed before each falling edge, which it cannot predict, so the
- * arming happens on the rising edge of the one before.
+ * arming happens as soon as the previous exchange finishes.
+ *
+ * WHAT TELLS IT AN EXCHANGE FINISHED: the peripheral's own end-of-transfer
+ * interrupt, raised once it has moved the frames it was armed for. NOT the
+ * slave-select edge. The edge was used for this and it was the defect -
+ * measured 2026-11-29, the controller had already begun the next exchange
+ * before the edge handler reached its first register read two times in three,
+ * so re-arming there tore down a transfer that was still running. End of
+ * transfer cannot fire part way through one, because it is the end of one.
  *
  * TWO BUFFER SETS, AND WHY. The set being clocked cannot be the set being
  * built into, because the controller may begin the next exchange immediately

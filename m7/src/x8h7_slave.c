@@ -37,11 +37,26 @@
  *   call that would re-mux it to a plain input and silently take slave-select
  *   away from the peripheral.
  *
- * WHAT THE INTERRUPT DOES, AND WHAT IT REFUSES TO DO. It asks the exchange state
- * machine in shared/x8h7_xchg.c what to arm next, then arms it. It does not
- * parse, does not build, does not take a lock and does not touch the protocol
- * layers. All of that happens on the thread, against the buffer set that is
- * not being clocked - which is why there are two of each.
+ * TWO INTERRUPTS, AND ONLY ONE OF THEM ACTS.
+ *
+ *   The PERIPHERAL's end-of-transfer interrupt drives the cycle: it asks the
+ *   exchange state machine in shared/x8h7_xchg.c what to arm next, arms it,
+ *   and wakes the thread. It does not parse, does not build, does not take a
+ *   lock and does not touch the protocol layers. All of that happens on the
+ *   thread, against the buffer set that is not being clocked - which is why
+ *   there are two of each.
+ *
+ *   The SLAVE-SELECT edge only counts. It writes nothing to the peripheral.
+ *   It is kept for the one case completion cannot see: the controller
+ *   releasing chip select before the agreed length, which raises no
+ *   end-of-transfer at all.
+ *
+ * THE EDGE USED TO DRIVE THE CYCLE, AND THAT WAS THE DEFECT. Measured
+ * 2026-11-29: 217 of 336 times the handler ran, the controller had already
+ * asserted chip select for the next exchange before the handler reached its
+ * first register read - so aborting there destroyed a transfer in flight,
+ * every time. Proved by arming once and touching nothing afterwards, which
+ * delivered a complete 256-byte exchange with a valid header.
  *
  * THE BUFFERS ARE UNCACHED. This core has a data cache and the direct memory
  * access engine does not see through it, so a cached buffer gives the far end
@@ -120,19 +135,6 @@ static uint8_t rx_buf[2][X8H7X_EXCHANGE_BYTES] __nocache __aligned(4);
 static struct x8h7x xchg;
 static struct x8h7_stats bus_stats;
 static uint32_t arm_failures;
-
-/*
- * Which edge the slave-select interrupt actually runs on, counted rather than
- * argued about. `nss_high_n` is the pin reading high when the handler ran -
- * chip select released, so the END of an exchange. `nss_low_n` is the pin
- * reading low - chip select asserted, so the START of one, which would mean
- * this handler has been tearing down every exchange as it began.
- *
- * Exactly one of these should be non-zero. If both are, the trigger is set
- * for both edges, which is a third answer worth having.
- */
-static uint32_t nss_high_n;
-static uint32_t nss_low_n;
 
 /*
  * The completion-driven cycle's own counters.
@@ -469,32 +471,6 @@ static void nss_rising(const struct device *port, struct gpio_callback *cb,
 	ARG_UNUSED(port);
 	ARG_UNUSED(cb);
 	ARG_UNUSED(pins);
-
-	/*
-	 * WHICH EDGE IS THIS? Recorded rather than reasoned about.
-	 *
-	 * The pin is declared active-low and the interrupt is asked for with
-	 * `GPIO_INT_EDGE_RISING`. Whether that means the physical rising edge
-	 * or the logical one decides whether this handler runs at the END of a
-	 * transfer or at its START - and running at the start means it has
-	 * been switching the peripheral off at the first clock of every
-	 * exchange.
-	 *
-	 * Reading the framework's headers says physical: the macro does not
-	 * carry `GPIO_INT_LEVELS_LOGICAL`, and the inversion is gated on that
-	 * bit. But `gpio_pin_get_raw` costs one register read and settles it
-	 * as a fact, and the stock firmware does not trust the trigger either
-	 * - it reads this very pin in its own handler before deciding what
-	 * happened.
-	 *
-	 * Raw, not logical: the logical accessor would apply the same
-	 * active-low inversion this is trying to measure.
-	 */
-	if (gpio_pin_get_raw(nss.port, nss.pin) != 0) {
-		nss_high_n++;        /* pin high: chip select RELEASED, the end */
-	} else {
-		nss_low_n++;         /* pin low: chip select ASSERTED, the start */
-	}
 
 #if X8H7_ARM_ONCE
 	xchg.stats.short_exchanges++;

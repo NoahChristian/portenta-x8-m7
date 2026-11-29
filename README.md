@@ -77,7 +77,9 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | Acquisition seam | done — four invariants, each proved |
 | Host client and block reader | done — both checked against firmware output |
 | M4 firmware | builds — layers wired |
-| M7 firmware | builds and has been flashed and proved resident; the board currently carries vendor `0.0.5` instead, with our image preserved |
+| M7 firmware | builds, flashes, and **runs** — our own Zephyr image, not a fork of the vendor's |
+| The inter-chip transport, our side | **done — every exchange the application processor offers completes, measured at 100% against its own byte counter.** Single-phase, completion-driven, with valid frames received in both buffer sets |
+| Replies to the bridged peripherals | **not yet** — frames cross and are accepted, but this side does not put a response in them, so `0x09` does not answer. The protocol layer above a transport that works |
 | What is still open | `docs/NEXT.md` — the measurements not yet taken and the defects located but not fixed, each with what it is blocked on. A persistent store is the item that unblocks the most: `pstore` is mounted with no backing region, so a reset keeps nothing and the light sleep state destroys its own evidence |
 | Where the two systems live, and why there is no "bank 1" | `p1` is the shared boot partition (kernel, device tree, boot script, loader environment). The two root filesystems are **`p2`** at sector 196608 and **`p3`** at sector 8585216, 4 GiB each, with `p4` a 6.5 GiB shared data partition. They are named after their partition numbers because that number is what the loader stores in `rootpart` and what the kernel mounts — renumbering them from 1 would put a translation between what a person says and what is stored, which is the off-by-one that has cost this project time more than once |
 | The removable card | **present and unused.** It was needed once, to boot from while the internal storage was repartitioned, and nothing references it now: no mount, no `fstab` entry, and the loader points at the internal device throughout (`rootdev 2`, `mmcdev 2`, `devnum 2`). It can be removed |

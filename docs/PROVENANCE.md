@@ -27,7 +27,9 @@ driver, so a register-level question goes to ST first.
 | Register field positions - `CR2.TSIZE` at 15:0, `SR.CTSIZE` at 31:16, `CFG2.MASTER` at 22, `CFG2.SSM` at 26 | `stm32h747xx.h` | BSD-3 |
 | Engine stream register layout, `base + 0x10 + 0x18 * stream`, and that the remaining count is the authoritative measure | ST reference material | BSD-3 |
 | **Software slave-select is what this topology needs** | **Arduino's `MX_SPI3_Init`** | **GPL-3.0** |
-| Abort and re-arm rather than toggling enable | `HAL_SPI_Abort` exists in ST's driver and the completion-callback pattern is ST's API design | BSD-3 |
+| Abort and re-arm rather than toggling enable: clear the enable bit, gate BOTH engine request lines closed, clear every status flag, then start each engine and open its own request line | `SPI_AbortTransfer` and `HAL_SPI_TransmitReceive_DMA` | BSD-3 |
+| **Completion drives the exchange cycle**, through the end-of-transfer interrupt, rather than a slave-select edge | ST's driver signals a finished transfer through its completion callback and enables the peripheral's interrupt to do it | BSD-3 |
+| The end-of-transfer, overrun and underrun interrupt helpers, and the flag-clear helpers | `stm32h7xx_ll_spi.h` | BSD-3 |
 
 ## The one GPL-sourced item, stated plainly
 

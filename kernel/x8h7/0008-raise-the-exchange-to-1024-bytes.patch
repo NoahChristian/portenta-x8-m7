@@ -1,8 +1,8 @@
 diff --git a/x8h7.h b/x8h7.h
-index 52f3450..8584241 100644
+index 52f3450..6107b40 100644
 --- a/x8h7.h
 +++ b/x8h7.h
-@@ -6,7 +6,46 @@
+@@ -6,9 +6,66 @@
  
  #define X8H7_RX_TIMEOUT (HZ/10)
  
@@ -17,8 +17,8 @@ index 52f3450..8584241 100644
 + * amortizes the same 216 us over four times the data.
 + *
 + * It is also what makes one application frame fit one exchange. At 256 the
-+ * payload is 248 bytes, so a 1 KB frame is split across five exchanges and
-+ * pays the per-transfer cost five times.
++ * largest declared payload is 248 bytes, so a 1 KB frame is split across five
++ * exchanges and pays the per-transfer cost five times.
 + *
 + * ========================================================================
 + * BOTH SIDES MUST CHANGE TOGETHER. THIS PATCH ALONE BREAKS THE LINK.
@@ -38,15 +38,36 @@ index 52f3450..8584241 100644
 + *
 + * WHAT DERIVES FROM THIS, so that nothing else needs editing:
 + *   FIXED_PACKET_LEN  = 1024   the length of the one transfer per exchange
-+ *   X8H7_PKT_SIZE     = 1016   the largest payload one subframe can carry,
-+ *                              being 1024 less the 4-byte frame header and
-+ *                              the 4-byte subframe header
-+ *   x8h7_pkt_t.data   = 1016   the per-peripheral packet buffer
++ *   X8H7_PKT_SIZE     = 1020   the largest payload a frame may DECLARE, and
++ *                              the data field of x8h7_pkt_t
 + *
 + * The packet type grows with it, and it is held per peripheral hook, so the
-+ * driver's resident memory grows by 768 bytes for each of them.
++ * driver's resident memory grows for each of them.
 + */
 +#define X8H7_BUF_SIZE   (1024)
  #define FIXED_PACKET_LEN  X8H7_BUF_SIZE
- #define X8H7_PKT_SIZE   (X8H7_BUF_SIZE - 8)
+-#define X8H7_PKT_SIZE   (X8H7_BUF_SIZE - 8)
++
++/* Widened from `X8H7_BUF_SIZE - 8`, which was four bytes too tight.
++ *
++ * This bounds the payload size a received frame may DECLARE. The receive
++ * buffer is X8H7_BUF_SIZE bytes and the payload starts after the four-byte
++ * frame header, so a declared `X8H7_BUF_SIZE - 4` fits exactly and is legal.
++ * The old value is the largest data field of one maximal subframe, which is a
++ * different quantity, and using it rejected frames that fit.
++ *
++ * MEASURED 2026-11-29: the vendor's firmware never hit this, because it
++ * declares small sizes. Our firmware declared the full region on every frame
++ * and the header check in patch 0001 discarded all of them -
++ *
++ *     x8h7: header claims 252 bytes, buffer holds 248, discarded (177 so far)
++ *
++ * - which is the check doing its job against a bound that was wrong. The
++ * firmware now declares what it built, so it stays well under either value;
++ * this is corrected so that a maximal frame is legal rather than relying on
++ * nobody sending one.
++ */
++#define X8H7_PKT_SIZE   (X8H7_BUF_SIZE - 4)
  
+ typedef struct {
+   uint8_t   peripheral;

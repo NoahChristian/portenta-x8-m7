@@ -91,49 +91,50 @@ package, and the second converter board.
 
 ### Stage 2 (new) — our coprocessor firmware, on hardware for the first time.
 
-The stage that did not exist, and the one everything else waits on. Everything
-in `m7/` and `boards/` exists and has never run; this is getting it running,
-one variable at a time, because a dead link gives the same symptom whatever
-caused it.
+The stage that did not exist, and the one everything else waits on.
 
-1. **Simplify the slave to single-phase.** One transfer per exchange, armed
-   once. Retire the per-phase offset arithmetic and the mid-exchange reload in
-   `m7/src/x8h7_slave.c`; keep `shared/x8h7_phase.{c,h}` and its selftest in
-   the tree, unused, with the cost of two phases recorded beside them.
-2. **Build and flash, at 256 bytes**, so the only variable is whose firmware is
-   running.
+**Steps 1 and 2 are DONE as of 2026-11-29. The transport carries every
+exchange the application processor offers, at 100%.** Eight images; what each
+one cost and taught is in `docs/MEASURED.md`.
 
-   **The verification this step was given was wrong, and would have failed on
-   correct behavior.** It said to check that the bridged analog channel still
-   reads and that `0x09` still answers - the pair that caught every link fault
-   this month. But our firmware serves **only `0x09` and `0x0A`**, which
-   `m7/src/main.c` says in its opening comment: flashing it removes the
-   bridged analog, pulse, controller-area-network, clock and serial devices,
-   and reading an industrial input/output channel afterwards returns an error.
-   So "the analog channel still reads" cannot hold, and treating it as the
-   pass condition would read a correct flash as a dead link.
+1. **Simplify the slave to single-phase.** DONE. `shared/x8h7_xchg.{c,h}`,
+   selftested at both 256 and 1024. `shared/x8h7_phase.{c,h}` kept
+   unreferenced with the measurement that retired it.
+2. **Build and flash at 256 bytes.** DONE, and it took four defects:
 
-   What actually proves it, and each says something different:
+   - the arming order, which enabled the peripheral before the engines and
+     needed a hand-primed byte to paper over the gap
+   - `CSTART`, set on a peripheral where it is controller-only
+   - hardware slave-select where this topology needs software
+   - **and the one that actually broke it: re-arming on the slave-select
+     edge.** Two times in three the next exchange had already begun before
+     the handler ran, so aborting there destroyed a transfer in flight.
+     Completion drives the cycle now.
 
-   - **`0x09` answers with OUR version string**, `portenta-x8-m7 0.1.0`,
-     rather than the vendor's. This is the marker test: a version that changed
-     proves the image is *executing*, where a successful write only proves it
-     was stored.
-   - **`0x0A` carries a frame round trip** through `/dev/x8h7_ui`. That is the
-     exchange working in both directions, which is the thing being brought up.
-   - **The analog channel returning an error is EXPECTED** and is itself
-     evidence the replacement happened. Record it as a pass, not a regression.
-   - **`stats` reports exchanges climbing with `short_exchanges` at zero.**
-     The counter that distinguishes a working link from one that is being
-     clocked and coming up short every time.
+   Verified, and the criterion it was given was wrong - this firmware serves
+   only `0x09` and `0x0A`, so **the analog channel erroring is expected**, not
+   a regression:
 
-   The asymmetry runs the opposite way to expectation:
-   `X8H7_MAX_SUPERFRAME` is **already 1024** and the slave's buffers follow it,
-   so our firmware is built for 1024 while the driver is at 256. It is
-   temporarily lowered to match, and raised back in step 3.
+   | | |
+   |---|---|
+   | exchanges complete | **100%**, measured against the controller's own byte counter by `tools/x8m7rate_board.sh` |
+   | short exchanges | 0 |
+   | arming failures | 0 |
+   | frames received | valid headers in both buffer sets |
+
+   **Still open: `0x09` does not answer.** Frames cross and are accepted; this
+   side is not putting a reply in them. That is the protocol layer, not the
+   transport, and it belongs to Stage 3.
 3. **Raise the frame to 1024 on both sides together.** The firmware's exchange
-   constant back to 1024, and the driver's `X8H7_BUF_SIZE` from 256 to 1024 as
-   driver patch 0008, which also moves `X8H7_PKT_SIZE` from 248 to 1016.
+   constant to `X8H7_SUPERFRAME_ONE_FRAME`, and the driver's `X8H7_BUF_SIZE`
+   from 256 to 1024 as driver patch 0008.
+
+   **Patch 0008 also widens the driver's cap on a declared payload** from
+   `X8H7_BUF_SIZE - 8` to `- 4`. The old bound is four bytes tighter than the
+   payload region, so it rejects a legitimate maximal frame; it discarded 177
+   of ours before the arithmetic was corrected. The patch is written and
+   verified to apply, and is **deliberately not in the recipe's source list**
+   until the firmware moves with it.
 4. **Re-measure.** Patch 0007's four intervals, unchanged. This is the number
    Stage 1 is waiting for.
 5. **A check field.** Hardware on the coprocessor - its bus peripheral

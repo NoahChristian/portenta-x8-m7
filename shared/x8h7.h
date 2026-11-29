@@ -91,13 +91,25 @@ extern "C" {
  * a number someone edited.
  *
  * 256 is what the stock driver uses: `X8H7_BUF_SIZE (256)`, one fixed
- * transfer. Its `X8H7_PKT_SIZE` is 248, which is 256 less the four-byte frame
- * header and a four-byte subframe header - so 256 here agrees with the driver
- * exactly and needs no driver change.
+ * transfer, needing no driver change.
+ *
+ * THE DRIVER'S OWN CAP ON A DECLARED PAYLOAD IS `X8H7_BUF_SIZE - 8`, 248 at
+ * this size - and that is a separate number from the payload region, which is
+ * the exchange less its four-byte header, 252. An earlier version of this
+ * comment said the two "agree exactly"; they do not, and the mistake cost
+ * every frame this side sent. The driver discarded all of them:
+ *
+ *     x8h7: header claims 252 bytes, buffer holds 248, discarded
+ *
+ * So a declared size must stay at or under 248 here. `build_into` declares
+ * what it actually built rather than the maximum, which keeps it under the
+ * cap in normal use. See docs/MEASURED.md, 2026-11-29.
  *
  * 1024 is what this firmware is for: one application frame per exchange,
- * which 248 bytes of payload cannot hold. It requires the driver's
- * `X8H7_BUF_SIZE` raised to match, which is driver patch 0008.
+ * which 248 bytes cannot hold. It requires the driver's `X8H7_BUF_SIZE`
+ * raised to match, which is driver patch 0008 - and that patch must also fix
+ * the cap, because `X8H7_BUF_SIZE - 8` is four bytes tighter than the payload
+ * region and rejects a legitimate maximal frame.
  *
  * Selected: 256, for bring-up. Our firmware replaces the vendor's with the
  * exchange size held constant, so "whose firmware is running" is the only
