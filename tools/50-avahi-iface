@@ -1,0 +1,74 @@
+#!/bin/sh
+# Keep one stable multicast name on a board with two paths to one subnet.
+#
+# WHY THIS EXISTS. Both interfaces hold an address on the same segment, and
+# avahi publishes on every interface it is not told to ignore. It then
+# announces one host name with two different addresses, sees its own
+# announcement arrive on the other interface, reads that as a foreign host
+# claiming the name, withdraws everything and renames itself:
+#
+#   Host name conflict, retrying with portenta-x8-2
+#
+# Pinning avahi to one interface removes the conflict. Pinning it to the
+# WIRED one alone would mean no multicast name at all when the wired carrier
+# drops, which is the one condition the wireless path exists for. So the
+# allowed interface follows the wired carrier instead of being fixed.
+#
+# NetworkManager runs this with the interface as $1 and the event as $2.
+#
+# IT MUST BE IDEMPOTENT AND IT MUST NOT RESTART AVAHI FOR NOTHING. A restart
+# withdraws and re-announces every record, so a dispatcher that fires on
+# unrelated events would make the name flap - which is the symptom it is
+# here to cure. The configured value is read first and the restart is skipped
+# when it is already right.
+
+set -u
+
+CONF=/etc/avahi/avahi-daemon.conf
+IFACE="${1:-}"
+EVENT="${2:-}"
+WIRED=eth0
+WIRELESS=wlan0
+
+log() { logger -t avahi-iface -- "$*"; }
+
+# Only the wired interface's own up and down events change anything. Events
+# for the wireless interface are ignored on purpose: if the wired path is up,
+# the wireless one must stay unpublished, and if it is down the dispatcher has
+# already switched over.
+case "$IFACE" in
+  "$WIRED") ;;
+  *) exit 0 ;;
+esac
+
+case "$EVENT" in
+  up|dhcp4-change) want="$WIRED" ;;
+  down|pre-down)   want="$WIRELESS" ;;
+  *) exit 0 ;;
+esac
+
+current=$(sed -n 's/^[[:space:]]*allow-interfaces[[:space:]]*=[[:space:]]*//p' \
+          "$CONF" | head -1)
+if [ "$current" = "$want" ]; then
+  exit 0
+fi
+
+if ! grep -qE '^[[:space:]]*allow-interfaces[[:space:]]*=' "$CONF"; then
+  log "no allow-interfaces line in $CONF; refusing to guess where it goes"
+  exit 0
+fi
+
+# One line rewritten in place. The file is small and owned by the package, so
+# a whole-file rewrite would be the thing that loses a future vendor change.
+sed -i "s|^[[:space:]]*allow-interfaces[[:space:]]*=.*|allow-interfaces=$want|" \
+    "$CONF"
+new=$(sed -n 's/^[[:space:]]*allow-interfaces[[:space:]]*=[[:space:]]*//p' \
+      "$CONF" | head -1)
+if [ "$new" != "$want" ]; then
+  log "failed to set allow-interfaces to $want (reads '$new')"
+  exit 1
+fi
+
+log "$IFACE $EVENT: publishing on $want (was '${current:-unset}'), restarting"
+systemctl restart avahi-daemon || log "avahi-daemon restart failed"
+exit 0

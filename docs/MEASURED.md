@@ -81,6 +81,153 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the board had renamed itself, and the name that answered was not multicast
+
+Addresses are placeholders on the same terms as the dual-homing entry below:
+documentation space (`192.0.2.0/24`, Request for Comments 5737) stands in for
+the real subnet.
+
+Reported by the owner as "the mDNS did not seem to work". It did not, and the
+measurement said so against this repository's own recorded baseline of 10 of
+10 at 39 ms:
+
+```
+resolving portenta-x8.local, 10 attempts
+   1  192.0.2.87         6798 ms
+   2  FAILED             6712 ms   gaierror
+   ...
+7 of 10 resolved
+  fastest 6716 ms   median 6770 ms   slowest 6798 ms
+192.0.2.87    open in 19 ms
+```
+
+The address was right and the board answered on it in 19 ms, so the fault was
+in the lookup. Every attempt took the same ~6.7 s whether it succeeded or
+failed, which is a timeout and not a lookup.
+
+### The board had renamed itself, and said so
+
+```
+23:32:20  Server startup complete. Host name is portenta-x8.local.
+23:32:38  Host name conflict, retrying with portenta-x8-2
+23:32:40  Server startup complete. Host name is portenta-x8-2.local.
+```
+
+Confirmed by asking for both names:
+
+```
+portenta-x8-2.local    6/6 resolved   median    21 ms   -> 192.0.2.100 (wlan0)
+portenta-x8.local      5/6 resolved   median  6754 ms   -> 192.0.2.87  (eth0)
+
+http://portenta-x8-2.local:8080/  -> 10451 bytes
+http://portenta-x8.local:8080/    -> URLError
+```
+
+**`portenta-x8.local` was not being answered by multicast at all.** The 6.7 s
+is the multicast query timing out, after which the router's unicast answer
+arrives from the hostname its dynamic-address service registered for the
+wired lease. So the name resolved, to the correct address, by a mechanism
+nobody configured — and the status page URL built on it failed.
+
+**That is how this hid, and it caught me out in this session.** Earlier the
+same day I tested the URL, saw it serve 10,329 bytes, and told the owner to
+prefer the name because it was stable. The test passed for the wrong reason.
+A name that resolves is not a name that is published: the two have to be
+distinguished by asking what the responder claims, not by whether a lookup
+returns something.
+
+### The cause, and what it is not
+
+```
+eth0     192.0.2.87/22     metric 100
+wlan0    192.0.2.100/22    metric 600
+#allow-interfaces=eth0
+```
+
+With `allow-interfaces` commented out the responder publishes on every
+interface, so one name went out on eth0 with `.87` and on wlan0 with `.100`.
+Each announcement arrives on the other interface as a different address for
+the same name, the responder reads that as a foreign host claiming it,
+withdraws every record and renames.
+
+**The earlier "one responder instead of two" fix is intact and is not this.**
+`/etc/systemd/resolved.conf.d/10-mdns-to-avahi.conf` still sets
+`MulticastDNS=no`, and exactly one socket is bound to port 5353. This is a
+second, distinct consequence of the dual-homing whose *first* consequence was
+already fixed: the address-resolution entry below stopped the board answering
+for an address configured on another interface, which kept sessions from
+dropping. Nothing covered the name. One mitigation does not imply the other,
+and the second only showed up when a lease moved between interfaces.
+
+### The fix keeps both the stable name and the fallback
+
+Pinning the responder to the wired interface alone removes the conflict and
+removes the name whenever the wired carrier drops — which is the one condition
+the wireless path exists for, and the requirement that already ruled out
+switching the wireless profile off. So the allowed interface follows the
+carrier:
+
+```
+/etc/avahi/avahi-daemon.conf                      allow-interfaces=eth0
+/etc/NetworkManager/dispatcher.d/50-avahi-iface   0755, root:root
+```
+
+The script reads the configured value before writing and skips the restart
+when it is already right. A restart withdraws and re-announces every record,
+so a dispatcher firing on unrelated events would make the name flap, which is
+the symptom it exists to cure.
+
+Back at the baseline immediately:
+
+```
+10 of 10 resolved
+  fastest 17 ms   median 21 ms   slowest 61 ms
+  answers: {'192.0.2.87': 10}
+```
+
+### Proved by taking the carrier away, watched from off the board
+
+The disconnect and restore are owned by init, because the command that removes
+Ethernet kills the session carrying it. The observation is from the host,
+because asking the board what it publishes would mean reaching it, which is
+the thing under test:
+
+```
+  t+91       192.0.2.100      WIRELESS
+  t+141      192.0.2.100      WIRELESS
+  t+154      192.0.2.87       wired
+  t+194      192.0.2.87       wired
+what was seen: {'wired': 7, 'WIRELESS': 13}
+```
+
+```
+00:22:59  avahi-iface: eth0 down: publishing on wlan0 (was 'eth0'), restarting
+00:25:29  avahi-iface: eth0 dhcp4-change: publishing on eth0 (was 'wlan0'), restarting
+conflicts since the pinning: 0
+```
+
+The name followed the carrier to the wireless path and came back, keeping
+`portenta-x8.local` across all three restarts.
+
+**The restore event was `dhcp4-change`, not `up`.** The script handles both,
+which is the only reason it recovered — a dispatcher written for `up` alone
+would have left the board publishing on wireless after Ethernet returned, a
+state that works and is wrong, and would be found only the next time the
+wireless path went away.
+
+Both files are in the state bundle now, so a reflash reproduces them:
+
+```
+  ok     ifpin       1806 bytes  ae7a72967781e654
+  ok     ifswitch    2690 bytes  b508f621a8eb046a
+# 9 file(s) matched, 0 problem(s)
+```
+
+`tools/50-avahi-iface` in the repository hashes to the same `b508f621a8eb046a`
+as the captured copy, so a restore writes what the board is running.
+
+---
+
 ## 2026-11-28 — bank 3 activated and booted, with the kernel loaded out of a bank by `ext4load`
 
 Image 1007. First attempt, first boot.

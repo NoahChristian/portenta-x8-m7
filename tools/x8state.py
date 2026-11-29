@@ -88,6 +88,29 @@ ITEMS = [
                   "systemctl restart avahi-daemon"],
     },
     {
+        "key": "ifpin",
+        "path": "/etc/avahi/avahi-daemon.conf",
+        "mode": 0o644,
+        "why": "with both interfaces holding an address on one subnet, the "
+               "responder published one name with two addresses, saw its own "
+               "announcement arrive on the other interface, read it as a "
+               "foreign claim and renamed the board to portenta-x8-2 - after "
+               "which the name resolved 7 times in 10 and took 6.8 s, "
+               "through the router's unicast answer rather than multicast",
+        "after": ["grep -E '^allow-interfaces' /etc/avahi/avahi-daemon.conf",
+                  "systemctl restart avahi-daemon"],
+    },
+    {
+        "key": "ifswitch",
+        "path": "/etc/NetworkManager/dispatcher.d/50-avahi-iface",
+        "mode": 0o755,
+        "why": "pinning the responder to the wired interface alone would "
+               "leave no name at all when the wired carrier drops, which is "
+               "the one condition the wireless path exists for; this moves "
+               "the allowed interface with the carrier instead",
+        "repo": "tools/50-avahi-iface",
+    },
+    {
         "key": "wifi",
         "path": "/etc/NetworkManager/system-connections/x8-wifi.nmconnection",
         "mode": 0o600,
