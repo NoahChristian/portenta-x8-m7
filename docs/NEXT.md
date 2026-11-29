@@ -45,48 +45,46 @@ mean diagnosing the link over the link.
 
 ## Stage 1, which is the project's own first milestone
 
-### Turn off the per-transfer log dump and re-measure
-
-**The most valuable item in this file, and it should be quick.** The link
-sustained **2380 round trips a second** on 2026-11-23 and sustains **3** on
-our stack - about a thousandfold regression that we introduced.
-
-The driver is dumping both 256-byte buffers to the kernel log on every single
-exchange: 512 formatting calls and two log lines of some 800 characters, per
-transfer. That is the leading explanation and it fits the tight single-mode
-distribution, the absence of any timer in the driver, and the reply collected
-one cycle late.
-
-- **What to find first:** where the flag enabling that dump is set. It is not
-  in the recipe, the module's Makefile, any of the four patches, or the module
-  class, and the compile log that would settle it is deleted by `rm_work`.
-  Build with `rm_work` disabled for this recipe, or print the flags from the
-  Makefile, and the answer falls out.
-- **Then:** rebuild without it and run `tools/linkbench.py` again. If the
-  cadence returns to thousands per second, the regression is closed and Stage
-  1 has a number that can be designed against.
-- **Keep the dump available.** Every link diagnosis this week was read out of
-  it, so the aim is to make it switchable rather than to delete it.
-- **Already ruled out:** host-side timers, and processor throttling - the die
-  went 73 to 74 C and did not throttle at any sample point.
-
-### Reproduce the fast figure on a build we can rebuild
-
-The 2380-per-second measurement was taken on the vendor image over the debug
-bridge, which is not an image this project can reproduce. **A number measured
-once, on something nobody can rebuild, is not a foundation** - so it needs
-reproducing on our own image before the acquisition design leans on it.
-
 ### The throughput half of the measurement
 
-The cadence is measured; bytes per second at payload sizes up to 1024 is not.
-It needs something that echoes on the byte pipe, which means an application on
-the coprocessor's second core - and that core's flash bank reads erased, so
-there is none.
+**Now the item the design question turns on.** The cadence is measured and the
+answer makes this urgent rather than optional:
 
-Worth doing only after the pacing question above, because a throughput figure
-taken at three exchanges a second measures the pace again rather than the
-payload.
+```
+usable payload in one exchange     248 bytes
+round trips a second, measured    1045      so request-reply gives 259 kB/s
+four channels at 4 kSPS            64 kB/s  a quarter of that - comfortable
+the converter's top rate          512 kB/s  twice that - NOT reachable this way
+the wire ceiling at 20 MHz        2.4 MB/s  so only 11% of the wire is in use
+```
+
+The measured figure is a **synchronous round trip**: one request out, one
+answer back, one at a time. Streaming does not work that way, and whether the
+per-exchange overhead can be amortized across a fuller frame is exactly what
+has not been tested. The wire being 89% idle says there is headroom to look
+for; it does not say the overhead will amortize.
+
+- **What it needs:** something that echoes on the byte pipe, which means an
+  application on the coprocessor's second core - and that core's flash bank
+  reads erased, so there is none. That makes this wait on Stage 1.5.
+- **What it would decide:** whether the converter's top rate is reachable at
+  all over this link, and therefore where the reduction boundary goes. That is
+  the question the whole plan defers to.
+
+### Close the remaining factor of 2.3
+
+```
+2026-11-23  vendor image, kernel 5.10.93, no patches     302.5 us   2380 /s
+2026-11-29  our image, kernel 6.1.24 real-time, patched  913.8 us   1045 /s
+```
+
+Both measured on the board by the same script, so the host transport is in
+neither number. The candidates are the kernel version, the real-time
+scheduling model, and our five patches; nothing so far separates them.
+
+**Lower priority than it looks.** The thousandfold regression is closed, this
+is a factor of two, and the throughput question above could make it irrelevant
+either way. Worth a look when something else needs a kernel rebuild anyway.
 
 ### The second converter board
 
@@ -95,17 +93,56 @@ against a synthetic source behind the acquisition seam.
 
 ## Defects located and not fixed
 
-### The pulse and analog peripherals' wait
+### The analog peripheral reports a timed-out read as a reading of -110
 
-`pwm` and `adc` share the wait-then-check shape that was fixed in the clock,
-the input expander and the coprocessor's own peripheral. They are left alone
-on purpose: **neither checks an opcode at all**, so there is nothing to
-discriminate and a stale reply carries the same kind of answer, one sample old
-at worst.
+**Found 2026-11-29 by counting, not by reading, and it should be fixed next
+time these modules are built.** From `x8h7_adc.c`:
+
+```c
+*val = x8h7_adc_read_chan(adc, chan->channel);
+mutex_unlock(&adc->lock);
+if (*val == -1) {
+  return -EIO;
+```
+
+`x8h7_adc_read_chan` returns `-ETIMEDOUT`, which is **-110, not -1**, so the
+test misses and the read succeeds carrying -110 where a sample should be.
+
+- **Measured:** 345 receive timeouts on a wedged link, every one of them
+  reported to the reading program as a successful read of -110. Nothing
+  raised an error.
+- **Why it matters beyond tidiness:** this is the instrument Stage 1's
+  cadence is measured with, so a run against a wedged link produces a full
+  set of plausible-looking timings and no complaint. The 2000-sample capture
+  would still be written.
+- **The fix is the error path, not the opcode check:** compare against the
+  real return value, or have the reader return the error separately from the
+  value. Both of this driver's other readers were given the same treatment in
+  patch 0004.
+- **Check `pwm` in the same pass** - same family, same shape, not yet read.
+
+### The pulse and analog peripherals' opcode check
+
+A different defect from the one above, in the same two files. `pwm` and `adc`
+share the wait-then-check shape that was fixed in the clock, the input
+expander and the coprocessor's own peripheral. They are left alone on purpose:
+**neither checks an opcode at all**, so there is nothing to discriminate and a
+stale reply carries the same kind of answer, one sample old at worst.
+
+Worth keeping the two apart, because the reason for leaving this one alone
+does not extend to the one above: **not checking an opcode makes a stale reply
+harmless; not checking the error value makes a missing reply invisible.**
 
 Recorded so the shape is not rediscovered and mistaken for an oversight. If
 either ever grows a second request type, it acquires the defect at that
 moment.
+
+### The dump wedges the link, so a diagnostic session needs a resync after it
+
+Not a defect to fix - a property to know before using the instrument. Running
+with `pkt_debug` set leaves the link timing out on every read, and it does not
+recover on its own. `x8h7-resync` brings it back in one attempt with no
+reboot. Measured, both the wedge and the recovery.
 
 ### Tidying on the board
 

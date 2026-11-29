@@ -81,6 +81,230 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the dump is switchable, Stage 1 has a number, and the dump wedges the link it observes
+
+Image `c342f1811d7386f5` on `/dev/mmcblk2p3`, bridge modules rebuilt with a
+fifth patch, `x8h7_drv.ko` `0f388fa95cc815d1`. Coprocessor firmware
+`0.0.5-next-53df799-20250314:072359`.
+
+### Where the debug flag is set, which the entry below says is not established
+
+It is set in the build configuration, and it has a comment there explaining
+itself:
+
+```
+EXTRA_OEMAKE:append:pn-x8h7 = " CFLAGS_MODULE=-DDEBUG"
+```
+
+**`kernel/README.md` has recorded that line since 2026-11-24**, twice. The
+search that failed looked in the recipe, the module's Makefile, all four
+patches and the module class - everywhere the flag might have been put - and
+never in the place it was put, nor in this project's own notes about putting
+it there. Worth naming the shape rather than the oversight: **the file that
+answers a question is often the one written when the question was decided,
+not the one being debugged when it is asked.**
+
+### The dump now has a switch, and the switch was proved in both directions
+
+Patch 0005 keeps the dump compiled in and stops it running unless asked:
+
+```
+/sys/module/x8h7_drv/parameters/pkt_debug
+```
+
+`DBG_ERROR` is left unconditional - it fires on a fault rather than on every
+exchange, and every link diagnosis this week was read out of it. Removing the
+flag would have taken that with it.
+
+The parameter is declared only where `DEBUG` is defined, so **its presence is
+also the answer to "is the real dump in this module or the empty stub"** - the
+question `kernel/verify_pktdump.sh` was written to settle by measuring the
+symbol's size. On the built module, before it went anywhere:
+
+```
+parm:  pkt_debug:log every transfer; costs hundreds of milliseconds per
+       exchange while a serial console is enabled (bool)
+pkt_dump is 484 bytes
+  (the real implementation measured 376 before this patch, the empty stub 24)
+```
+
+Measured on the board, 300 samples a setting, with the per-transfer log lines
+counted during each run:
+
+```
+  dump off          p50      935.8 us   cadence   1009.1 /s   dump lines   0   timeouts   0
+  dump on           p50   326694.2 us   cadence      3.0 /s   dump lines  71   timeouts   0
+  dump off again    p50   107962.8 us   cadence      8.9 /s   dump lines -11   timeouts 335
+```
+
+**The third row is the finding, and it is not the one that was being looked
+for.** The first two settle the dump's cost: a factor of about 330, and 0 log
+lines off against 71 on, which is what makes this a demonstrated switch rather
+than a fast reading that would look identical if the parameter did nothing.
+
+### Running the dump wedges the link, and it does not recover on its own
+
+After the dump-on run, every read timed out and kept timing out:
+
+```
+  read 1: -110      107497.8 us
+  read 2: -110      107908.9 us
+  read 3: -110      107986.5 us
+  read 4: -110      107909.6 us
+  read 5: -110      107969.9 us
+
+  receive timeouts in the log:  345
+  header rejections:              0
+  coprocessor firmware version: cat: /sys/kernel/x8h7_firmware/version: Connection timed out
+  oopses:                         0
+```
+
+So the instrument wedges the thing it exists to observe. That is worth
+knowing before a diagnostic session rather than during one, and it is a second
+reason the default is off.
+
+It is recoverable without a reboot, by the tool already written for this:
+
+```
+x8h7-resync: attempt 1: reset, link up, firmware 0.0.5-next-53df799-20250314:072359
+  6008
+  5837
+  5945
+```
+
+The `-11` in the dump-lines column is the ring buffer wrapping - the flood
+evicts older lines faster than the run adds them, so that count is not a
+control and should not be read as one.
+
+### A timed-out read is reported as a successful reading of -110
+
+The 335 timeouts above produced **no error** in the reading program, which is
+how they went unnoticed until something counted them. From `x8h7_adc.c`:
+
+```c
+*val = x8h7_adc_read_chan(adc, chan->channel);
+mutex_unlock(&adc->lock);
+if (*val == -1) {
+  return -EIO;
+```
+
+`x8h7_adc_read_chan` returns `-ETIMEDOUT` on a timeout, which is **-110, not
+-1**, so the test misses and the read succeeds carrying -110 as the sample
+value. Every `-110` in the capture above is a failure wearing a reading's
+clothes.
+
+This is the same shape fixed in the clock and the input expander in the entry
+below, in the one peripheral that was not touched - and the reason given for
+not touching the pulse and analog peripherals was that neither checks an
+opcode, which is true and is a different defect from this one. **Not checking
+an opcode made a stale reply harmless; not checking the error value makes a
+missing reply invisible.** Recorded in `NEXT.md` rather than fixed here,
+because fixing it mid-measurement would mean the number came from an untested
+module.
+
+### Stage 1's cadence, on an image this project can rebuild
+
+The whole point of the switch. Pasted from the capture:
+
+```
+before:  die 60.0 C   throttle cpufreq=None devfreq=0
+
+single channel, 2000 samples over 1.91 s
+  round trip   min    893.9 us   p50    913.8 us   p90    956.2 us
+               p99   1501.4 us   max   1921.6 us   mean    934.4 us
+               sd      92.9 us   jitter p99-p50 587.6 us   max-min 1027.7 us
+  CADENCE      1045 round trips per second sustained
+
+    893.9 -   931.9 us | #####################################  1620  81.0%
+    931.9 -   969.8 us | ########                                236  11.8%
+    969.8 -  1007.8 us | ##                                       62   3.1%
+   1501.4 +          us | #                                       20   1.0%   <- beyond p99
+
+all 8 channels in sequence, 200 sweeps over 1.51 s
+  per sweep    min   7308.3 us   p50   7426.3 us   max   8802.8 us
+  per channel     928.3 us  (p50 sweep / 8)
+  CADENCE      1058 channel reads per second sustained
+
+after:   die 60.0 C   throttle cpufreq=None devfreq=0
+die temperature over the run: min 60.0 C  max 60.0 C
+```
+
+Three things fall out of that, beyond the headline:
+
+- **The cost is per exchange, not per byte.** Eight channels in sequence cost
+  928 us each, within 2% of a single channel's 914 us, measured
+  independently of it.
+- **The die sat at 60.0 C throughout**, against 73 to 74 C on the dump-on run
+  below. The earlier run's temperature was the logging, not the link.
+- **The 653-second run below took 1.91 seconds.** That is the same tool, the
+  same board and the same 2000 samples.
+
+### What that means for the acquisition design, stated carefully
+
+The cadence figure is a **synchronous round trip** - a request out and its
+answer back, one at a time - because each sample is one sysfs read. It is not
+a streaming throughput figure, and the two must not be conflated:
+
+```
+usable payload in one exchange     248 bytes   (256 fixed, less two headers)
+round trips a second, measured    1045
+so request-reply gives            259 kB/s
+the wire ceiling at 20 MHz        2.4 MB/s     so this uses about 11% of it
+```
+
+Against the two rates that matter:
+
+```
+four channels, 4 kSPS, 4 bytes a sample   =  64 kB/s   258 exchanges/s needed
+the converter's top rate, same width      = 512 kB/s  2065 exchanges/s needed
+```
+
+**So the lowest rate has room and the top rate does not, in request-reply.**
+64 kB/s needs a quarter of the measured cadence. The converter's top rate
+needs twice what was measured, which request-reply does not reach.
+
+That is not a verdict on the link. It says the **remaining** Stage 1
+measurement - throughput with several subframes per exchange and no wait for
+an answer each time - is the one that decides whether the top rate is
+reachable, and it is now the measurement the design question turns on. The
+wire is only 11% used, so there is headroom to find; whether the per-exchange
+overhead can be amortized across a fuller frame is exactly what is untested.
+
+### Still 2.3 times slower than the vendor image, and that is left open
+
+```
+2026-11-23  vendor image, kernel 5.10.93, no patches   302.5 us   2380 /s
+2026-11-29  our image, kernel 6.1.24 real-time, five patches   913.8 us   1045 /s
+```
+
+Both measured on the board by the same script, so the host transport is not in
+either number. The candidates are the kernel, the real-time scheduling model,
+and our five patches, and nothing here distinguishes them. **The thousandfold
+regression is closed; a factor of 2.3 is not, and it is the smaller problem.**
+
+This figure is on an image that can be rebuilt from this repository, so a
+later change to the kernel or the patches can be measured against it. The
+2380 figure cannot be re-measured at all - the image it was taken on is not
+reproducible here - so it can only ever be quoted.
+
+### Commands
+
+```
+wsl bash gen_patch5.sh          generate the patch against the applied series
+wsl bash get_modules5.sh        unpack, check the parameter is declared, copy out
+python install_modules.py       install all nine, reboot, verify
+python onboard.py run_switch_proof.sh switch_proof.py
+python tools/linkbench.py --host <address>
+```
+
+The parameter check in `get_modules5.sh` is on the built module before
+anything is installed, because `modinfo` can answer it and the previous build
+of this module could not be told from this one by any other quick check. A
+skipped copy-out step installed the previous build once already, and only a
+hash caught it.
+
+---
+
 ## 2026-11-29 — Stage 1's measurement, and a thousandfold regression we introduced
 
 The measurement the whole design defers to, run for the first time against a
@@ -108,11 +332,11 @@ so the timing is the link's and not the processor's
 ### This is a regression, not the link's speed
 
 The same tool was run on 2026-11-23, and its captures were still on disk.
-They are NOT in the repository -  is ignored by design, and the
-capture files say so themselves, in a header line calling each one a raw
-capture and directing that it be curated into this document. So the numbers
-below are the surviving record of that run,
-and the raw file behind them exists on one machine only:
+They are NOT in the repository - the capture directory is ignored by design,
+and the capture files say so themselves, in a header line calling each one a
+raw capture and directing that it be curated into this document. So the
+numbers below are the surviving record of that run, and the raw file behind
+them exists on one machine only:
 
 ```
 2026-11-23   2000 samples over   0.84 s   p50    302.5 us   2380 round trips/s
@@ -168,6 +392,9 @@ in the module class - and the per-recipe compile log that would settle it was
 deleted by `rm_work`. So the dump is established by observation and its origin
 is not.
 
+> Superseded the same day: it is in the build configuration, and
+> `kernel/README.md` had recorded it since 2026-11-24. See the entry above.
+
 ### The honest status of Stage 1
 
 The cadence measurement works and has now been run twice, five days apart,
@@ -175,6 +402,10 @@ with a thousandfold difference between them. **The number that belongs in a
 design decision is the 11-23 one**, and it should be reproduced on a build
 with the dump disabled before being relied on - a figure measured once, on an
 image nobody can rebuild, is not yet a foundation.
+
+> Done the same day, and the figure to use is neither of these two: 1045
+> round trips a second on our own image with the dump switched off. See the
+> entry above.
 
 ### The distribution says this is a pace, not a limit
 
@@ -212,6 +443,13 @@ platform that can stream acquisition and one that cannot.
 
 Worth noting and not over-reading: 326 ms is about 3.26 times the 100 ms
 receive wait. That is suggestive and it is not evidence.
+
+> Settled the same day, and the suggestive arithmetic above was a coincidence
+> worth having distrusted. The 326 ms is the dump writing to an enabled
+> serial console; with the dump off the round trip is 914 us, which is nowhere
+> near a multiple of the receive wait. The 100 ms figure does appear in the
+> measurements of the entry above, but as the timeout of a link the dump had
+> wedged - a different thing that happens to share the number.
 
 ---
 

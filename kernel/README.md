@@ -95,6 +95,27 @@ Uncommenting line 49 swaps the stub for the real dump and enables
 which bytes the application processor read from the coprocessor and rejected.
 That message is the whole reason for this build.
 
+The flag is not set by uncommenting that line here. It is set in the build
+configuration, as `EXTRA_OEMAKE:append:pn-x8h7 = " CFLAGS_MODULE=-DDEBUG"`,
+so the vendor's source needs no patch. Worth saying twice because it was
+looked for in the recipe, the module's Makefile, every patch in the series
+and the module class before anybody looked in the configuration - or in this
+file, which had recorded it from the start.
+
+**Since patch 0005 the flag only compiles the dump in.** Whether it runs is a
+module parameter that defaults to off, because writing both 256-byte buffers
+to a serial console on every exchange paced the link at three round trips a
+second. `DBG_ERROR` is unaffected and stays on.
+
+```
+echo 1 > /sys/module/x8h7_drv/parameters/pkt_debug
+```
+
+That file exists only in a build where `DEBUG` was defined, so its presence
+is also the answer to "is the real dump in this module or the stub" - a
+question `verify_pktdump.sh` was written to settle by measuring the symbol's
+size, and which the parameter now answers by existing.
+
 ## The recipe builds a DIFFERENT protocol from the one on this board
 
 This matters more than anything else here.
