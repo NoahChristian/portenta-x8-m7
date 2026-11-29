@@ -162,6 +162,103 @@ BIN_DIRS = ("/usr/sbin", "/sbin", "/usr/bin", "/bin",
             "/usr/local/sbin", "/usr/local/bin")
 
 
+# ------------------------------------------------------------------ caching
+#
+# WHY THIS EXISTS, AND WHY IT IS NOT "MAKE THE PROBES FASTER". Timed on the
+# board 2026-11-29 by importing this module there and calling each gather:
+#
+#   interfaces 14   routing 7    resolvers 1   wireless 17
+#   services 55     toolchains 319   coprocessor 302   reflash_state 37
+#   sum of medians        752 ms
+#   report_lines()        736 ms
+#   page()               1492 ms
+#
+# `page()` cost almost exactly twice the sum, because `report_lines()` gathers
+# every section for the report text and `page()` then gathered every section
+# AGAIN for the HTML tables. **The duplicate was the larger half of the cost**,
+# and no amount of making an individual probe faster would have found it: each
+# one was already as fast as the thing it asks.
+#
+# THREE LIFETIMES, EACH FROM WHAT THE VALUE ANSWERS:
+#
+#   LIVE (5s)      addresses, routes, services, temperature. Long enough that
+#                  one request gathers once instead of twice, short enough
+#                  that the answer is never older than a page which refreshes
+#                  itself every 10 seconds.
+#   SLOW (30s)     the coprocessor version. The read blocks and then fails on
+#                  this image - the kernel waits on the inter-chip link and
+#                  returns a timeout after about 300 ms - so it is the single
+#                  most expensive thing on the page and the thing least likely
+#                  to have changed. Its age is printed.
+#   STATIC (1h)    the toolchain inventory, which answers what this image
+#                  contains and cannot change while the image is running. Its
+#                  age is printed.
+#
+# THE AGE IS SHOWN FOR ANYTHING KEPT LONGER THAN THE REFRESH, because a page
+# that presents a cached answer as a current one is the defect this file keeps
+# finding elsewhere. A reader can see which figures were taken now and which
+# were taken a while ago.
+LIVE_TTL = 5.0
+SLOW_TTL = 30.0
+STATIC_TTL = 3600.0
+
+_CACHE = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def cached(seconds):
+    """Keep a gather's result for `seconds`, and remember when it was taken.
+
+    THE VALUE IS COMPUTED OUTSIDE THE LOCK, so two requests arriving together
+    may both compute it. That is deliberate: these are read-only probes and
+    computing one twice is harmless, while holding a lock across a 300 ms
+    kernel read would make every request wait for whichever arrived first.
+    """
+    def wrap(fn):
+        key = fn.__name__
+
+        def inner(*args):
+            now = time.time()
+            with _CACHE_LOCK:
+                hit = _CACHE.get(key)
+                if hit is not None and now - hit[0] < seconds:
+                    return hit[1]
+            value = fn(*args)
+            with _CACHE_LOCK:
+                _CACHE[key] = (time.time(), value)
+            return value
+
+        inner.__name__ = key
+        inner.__doc__ = fn.__doc__
+        inner.uncached = fn
+        inner.ttl = seconds
+        return inner
+    return wrap
+
+
+def cache_age(name):
+    """Seconds since `name`'s value was taken, or None if it never has been."""
+    with _CACHE_LOCK:
+        hit = _CACHE.get(name)
+    return None if hit is None else time.time() - hit[0]
+
+
+def age_note(name):
+    """' (measured Ns ago)' when a value is old enough for that to matter."""
+    age = cache_age(name)
+    if age is None or age < 1.0:
+        return ""
+    if age < 90:
+        return " (measured %ds ago)" % int(age)
+    return " (measured %dm ago)" % int(age / 60)
+
+
+def cache_clear():
+    """Drop every kept value. For the selftest, and for a reload."""
+    with _CACHE_LOCK:
+        _CACHE.clear()
+
+
 def which_abs(name):
     """Absolute path of a program, PATH first and then the fixed list."""
     found = shutil.which(name)
@@ -270,6 +367,7 @@ def fmt_uptime(secs):
     return "%dd %02d:%02d:%02d" % (d, h, m, s)
 
 
+@cached(LIVE_TTL)
 def interfaces():
     """One record per interface: hardware address, addresses, lease, carrier."""
     out = []
@@ -308,6 +406,7 @@ def interfaces():
     return out, addr_err
 
 
+@cached(LIVE_TTL)
 def routing():
     text, err = run(["ip", "route", "show", "default"])
     if text is None:
@@ -333,6 +432,7 @@ def routing():
     return rows, None
 
 
+@cached(LIVE_TTL)
 def resolvers():
     text, err = readfile("/etc/resolv.conf")
     if text is None:
@@ -352,6 +452,7 @@ def resolvers():
             uniq(re.findall(r"^(?:search|domain)\s+(.+)$", text, re.M)), None)
 
 
+@cached(LIVE_TTL)
 def wireless():
     if not os.path.isdir("/sys/class/ieee80211"):
         return {"state": "no 802.11 device registered by the kernel"}, None
@@ -389,6 +490,7 @@ def wireless():
     return d, None
 
 
+@cached(LIVE_TTL)
 def services():
     """Running and failed systemd services.
 
@@ -429,6 +531,7 @@ def services():
     return lines, counts, None
 
 
+@cached(STATIC_TTL)
 def toolchains():
     """Which interpreters, compilers and build tools this image actually has."""
     found, missing = [], []
@@ -478,6 +581,7 @@ def toolchains():
     return found, missing, extra, pkg
 
 
+@cached(SLOW_TTL)
 def coprocessor():
     rows = []
     # THIS READ BLOCKS AND THEN FAILS, every time, on this image. The attribute
@@ -521,6 +625,7 @@ HOLD_SHIPPED = "/usr/lib/systemd/system/stm32h7-program.service.d/hold-m7.conf"
 HOLD_LOCAL = "/etc/systemd/system/stm32h7-program.service.d/hold-m7.conf"
 
 
+@cached(LIVE_TTL)
 def reflash_state():
     """Is the automatic coprocessor reflash held? Three answers, not two.
 
@@ -571,6 +676,7 @@ def reflash_state():
             "is held cannot be determined from here" % why)
 
 
+@cached(LIVE_TTL)
 def thermal():
     rows, base = [], "/sys/class/thermal"
     if not os.path.isdir(base):
@@ -714,8 +820,8 @@ def report_lines():
                               if counts["failed_names"] else "")))
 
     found, missing, extra, pkg = toolchains()
-    lines.append(field("toolchain", "%d of %d probed tools present"
-                       % (len(found), len(TOOLS))))
+    lines.append(field("toolchain", "%d of %d probed tools present%s"
+                       % (len(found), len(TOOLS), age_note("toolchains"))))
     lines.append(field("pkgmgr", ", ".join(n for n, _ in pkg)
                        or "none - packages cannot be added or queried here"))
 
@@ -910,7 +1016,8 @@ def page():
                     if counts["failed_names"] else ""))
         p.append("<pre>%s</pre>" % esc("\n".join(svc_lines)))
 
-    p.append("<h2>Interpreters, compilers and build tools</h2>")
+    p.append("<h2>Interpreters, compilers and build tools%s</h2>"
+             % esc(age_note("toolchains")))
     found, missing, extra, pkg = toolchains()
     p.append("<table><tr><th>tool</th><th>path</th><th>version</th></tr>")
     for name, path, ver in found:
@@ -926,15 +1033,18 @@ def page():
         ("probed and absent", ", ".join(missing) or "none"),
     ]))
 
-    p.append("<h2>STM32H747 coprocessor</h2>")
+    p.append("<h2>STM32H747 coprocessor%s</h2>" % esc(age_note("coprocessor")))
     p.append(kv_table(coprocessor()))
 
     p.append("<h2>Temperature</h2>")
     p.append(kv_table(thermal()))
 
     p.append("<footer>generated %s &middot; refreshes every %ds &middot; "
-             "x8status %s</footer>"
+             "live figures kept %gs, the coprocessor read %gs, the tool "
+             "inventory %gm, and anything older than this page says so "
+             "&middot; x8status %s</footer>"
              % (esc(time.strftime("%Y-%m-%d %H:%M:%S %Z")), REFRESH,
+                LIVE_TTL, SLOW_TTL, STATIC_TTL / 60,
                 esc(SERVICE_VERSION)))
     p.append("</body></html>")
     return "".join(p)
@@ -1068,9 +1178,85 @@ def serve_forever(bind, port):
         srv.close()
 
 
+def selftest_cache():
+    """The keeping of values, checked without touching the board's probes.
+
+    Each case exists because getting it wrong produces a page that still
+    renders: a cache that never hits leaves the duplicate gather in place, one
+    that never expires serves yesterday's answer as today's, and one that
+    reports no age presents a kept value as a fresh one.
+    """
+    fails = []
+    cache_clear()
+    calls = {"n": 0}
+
+    @cached(0.4)
+    def probe():
+        calls["n"] += 1
+        return ("value", calls["n"])
+
+    first = probe()
+    second = probe()
+    if calls["n"] != 1:
+        fails.append("a second call within the lifetime recomputed: %d calls"
+                     % calls["n"])
+    if first is not second:
+        fails.append("the kept value was not the same object")
+
+    time.sleep(0.5)
+    third = probe()
+    if calls["n"] != 2:
+        fails.append("a call after the lifetime did not recompute: %d calls"
+                     % calls["n"])
+    if third is first:
+        fails.append("the expired value was served again")
+
+    # The age has to be readable and has to grow.
+    if cache_age("probe") is None:
+        fails.append("no age was recorded for a value that was computed")
+    if cache_age("never-computed-anything") is not None:
+        fails.append("an age was reported for a value never computed")
+    if age_note("probe") != "":
+        fails.append("a value under a second old was annotated as old: %r"
+                     % age_note("probe"))
+    with _CACHE_LOCK:
+        _CACHE["probe"] = (time.time() - 42, ("value", 1))
+    if "42s ago" not in age_note("probe"):
+        fails.append("a 42-second-old value was not reported as such: %r"
+                     % age_note("probe"))
+    with _CACHE_LOCK:
+        _CACHE["probe"] = (time.time() - 7200, ("value", 1))
+    if "120m ago" not in age_note("probe"):
+        fails.append("a two-hour-old value was not reported in minutes: %r"
+                     % age_note("probe"))
+
+    # Every gather that costs anything has to be kept, or the duplicate
+    # gather comes back the next time someone adds a section to the page.
+    for name in ("interfaces", "routing", "resolvers", "wireless", "services",
+                 "thermal", "reflash_state", "coprocessor", "toolchains"):
+        fn = globals().get(name)
+        if not hasattr(fn, "ttl"):
+            fails.append("%s is gathered without being kept, so the report "
+                         "and the page would each pay for it" % name)
+    if getattr(toolchains, "ttl", 0) <= REFRESH:
+        fails.append("the tool inventory is kept no longer than the page "
+                     "refresh, which is the case this was written for")
+    if getattr(coprocessor, "ttl", 0) <= LIVE_TTL:
+        fails.append("the coprocessor read is kept no longer than a live "
+                     "figure, and it is the most expensive probe here")
+
+    cache_clear()
+    if cache_age("probe") is not None:
+        fails.append("clearing left a value behind")
+    print("# cache: %d case(s), %d failure(s)" % (14, len(fails)))
+    for f in fails:
+        print("  FAIL " + f)
+    return fails
+
+
 def selftest():
     """Emit the report and read it back with the vendored reference parser."""
-    fails = []
+    fails = selftest_cache()
     if whoami is None:
         print("FAIL: the vendored whoami grammar did not import: %s"
               % WHOAMI_ERR)

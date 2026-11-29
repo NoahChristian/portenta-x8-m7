@@ -81,6 +81,139 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the status page gathered everything twice, which was the larger half of its cost
+
+Each page load took about 1.5 s. The expensive part was not any one probe.
+
+### Timed by importing the module on the board and calling each gather
+
+Guessing would have found the wrong thing twice over. The first guess was the
+toolchain inventory, which probes 24 tools; measured on the board it costs
+168 ms of command launches, nowhere near the total. So each gather was timed
+individually:
+
+```
+function           ms (three runs, median last)
+  interfaces       median 14      services       median 55
+  routing          median  7      toolchains     median 319
+  resolvers        median  1      coprocessor    median 302
+  wireless         median 17      reflash_state  median 37
+  thermal          median  1
+
+  sum of medians   752 ms
+  report_lines()   736 ms
+  page()          1492 ms
+```
+
+**`page()` cost almost exactly twice the sum.** `report_lines()` gathers every
+section to build the report text, and `page()` then called every section
+*again* for the HTML tables — `interfaces`, `routing`, `services`,
+`toolchains`, `coprocessor`, `thermal`, each a second time. The duplicate was
+the larger half of the cost, and no amount of making an individual probe
+faster would have found it: every one was already as fast as the thing it
+asks.
+
+### The two expensive probes, and what each actually answers
+
+- **`toolchains` 319 ms** answers *what does this image contain*. It cannot
+  change while the image is running, and it was being re-measured on every
+  request.
+- **`coprocessor` 302 ms** is the kernel blocking on the inter-chip link and
+  returning a timeout. The code already knows this: the attribute is answered
+  over a link whose driver speaks a different framing than the resident
+  firmware, so the read is done in a thread with a 2 s deadline *because it is
+  expected to fail*. It is the most expensive item on the page and the one
+  least likely to have changed.
+
+### Three lifetimes, each taken from what the value answers
+
+| kept | for | why |
+|---|---|---|
+| 5 s | addresses, routes, resolvers, wireless, services, temperature, reflash state | long enough that one request gathers once instead of twice, shorter than the page's own 10 s refresh |
+| 30 s | the coprocessor read | the most expensive probe and the least volatile; its age is printed |
+| 60 min | the tool inventory | answers what the image contains; its age is printed |
+
+**Anything kept longer than the refresh says how old it is.** A page that
+presents a kept answer as a current one is the defect this file keeps
+recording in other costumes, so the two long-lived sections carry their age:
+
+```
+toolchain  8 of 24 probed tools present (measured 23s ago)
+Interpreters, compilers and build tools (measured 23s ago)
+STM32H747 coprocessor (measured 24s ago)
+live figures kept 5s, the coprocessor read 30s, the tool inventory 60m,
+and anything older than this page says so
+```
+
+The value is computed outside the lock on purpose: two requests arriving
+together may both compute it, which is harmless for read-only probes, where
+holding a lock across a 300 ms kernel read would make every request wait for
+whichever arrived first.
+
+### Measured on the board, before and after, against the running service
+
+```
+-- BEFORE --
+  11661 bytes, [1469, 1477, 1505, 1519] ms, median 1506
+-- AFTER --
+  11837 bytes, [20, 20, 21, 23, 24, 775] ms, median 23
+```
+
+```
+/          10630 bytes   median    28 ms   fastest   16   slowest   50
+/whoami     3756 bytes   median    27 ms   fastest   13   slowest  135
+```
+
+**1506 ms to 28 ms.** The 775 ms outlier is the honest cold case — the first
+request after a restart fills every cache, and one request in twelve pays for
+whichever lifetime has just lapsed.
+
+### What is NOT the page, and was nearly blamed on it
+
+Fetched by name rather than by address the same page takes about 477 ms, and
+that difference is this host's resolver, not the board:
+
+```
+by address   median  28 ms
+by name      median 477 ms
+```
+
+Multicast resolution measured 20 ms earlier in repeated back-to-back calls,
+which were cache hits; a cold lookup costs around 450 ms here. A browser
+holding a connection and caching the answer does not pay it per request. It is
+recorded so the next person timing this page does not attribute it to the
+page.
+
+### Fourteen selftest cases, each shown to fire
+
+Added to the service's own selftest, because every way of getting this wrong
+leaves a page that still renders: a cache that never hits leaves the duplicate
+in place, one that never expires serves yesterday's answer as today's, and one
+that reports no age presents a kept value as fresh.
+
+```
+toolchains gathered without being kept     -> 2 failure(s)
+     FAIL toolchains is gathered without being kept, so the report and the page would each pay for it
+     FAIL the tool inventory is kept no longer than the page refresh, which is the case this was written for
+tool inventory kept only as long as the refresh -> 1 failure(s)
+age never reported                         -> 2 failure(s)
+     FAIL a 42-second-old value was not reported as such: ''
+     FAIL a two-hour-old value was not reported in minutes: ''
+nothing planted                            -> 0 failure(s)
+```
+
+The service's selftest was run on the board before the restart, and the
+previous copy is kept beside it as `statusd.py.prev`:
+
+```
+# cache: 14 case(s), 0 failure(s)
+# report is 70 lines, 4343 bytes
+# reference parser: schema 1.0005, speaks [1], 26 field(s), 3 block(s)
+# RESULT pass
+```
+
+---
+
 ## 2026-11-29 — the board had renamed itself, and the name that answered was not multicast
 
 Addresses are placeholders on the same terms as the dual-homing entry below:

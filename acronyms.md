@@ -192,6 +192,7 @@ customization point; the checker is not.
 | `ACM` | abstract control model |
 | `API` | application programming interface |
 | `CDC` | communications device class |
+| `HTML` | hypertext markup language |
 | `HTTP` | hypertext transfer protocol |
 | `LED` | light-emitting diode |
 | `LLMNR` | link-local multicast name resolution — a second name protocol `systemd-resolved` answers by default, independently of `mDNS` |
