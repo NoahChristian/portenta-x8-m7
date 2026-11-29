@@ -15,8 +15,9 @@ WHY THE WHOAMI FORMAT RATHER THAN SOMETHING AD HOC. This bench already has a
 frozen grammar for "what are you", with reference readers in eleven languages
 and a test corpus, and two other emitters on this board family already use it.
 A second format would mean a second parser in every script that reads either.
-The grammar is a label in columns 1 to 11 and a value from column 12, so
-parsing a line is a slice rather than a search for whitespace.
+The grammar is a label in character positions 1 to 11 and a value from
+position 12, so parsing a line is a slice rather than a search for
+whitespace.
 
 THE GRAMMAR IS NOT REIMPLEMENTED HERE. `shared/whoami.py` is the vendored
 reference emitter and parser, byte-identical to the one in the spec
@@ -706,8 +707,8 @@ def hottest():
 # ------------------------------------------------------------ whoami report
 
 def field(label, value):
-    """One report line. The label occupies columns 1 to 11 and the value
-    starts at column 12, which is what makes parsing a slice."""
+    """One report line. The label occupies character positions 1 to 11 and
+    the value starts at position 12, which is what makes parsing a slice."""
     lab = str(label)
     if len(lab) > 10:
         raise ValueError("label %r is longer than the 10-character field; a "
@@ -947,9 +948,18 @@ def page():
          'this page is a credential.</p>']
 
     p.append("<h2>Identity report</h2>")
-    p.append('<p class="sub">The whoami grammar: label in columns 1 to 11, '
-             'value from column 12. Machine-readable copy at '
-             '<a href="/whoami">/whoami</a>.</p>')
+    # "COLUMNS" MEANT CHARACTER POSITIONS AND WAS READ AS TABLE COLUMNS.
+    # Reported by the owner: the sentence sat above a fixed-width block on a
+    # page whose every other section is a two-column table, so "columns 1 to
+    # 11" invited counting columns in a table and finding two. The format is
+    # the point of the grammar - a label padded to a fixed width means a
+    # reader can slice a line instead of parsing it - so the sentence stays,
+    # saying which kind of column it means.
+    p.append('<p class="sub">The block below is fixed-width, which is what '
+             'the whoami grammar is for: each line carries its label in '
+             'character positions 1 to 11 and its value from position 12, so '
+             'a reader can slice a line rather than parse it. The same text '
+             'on its own is at <a href="/whoami">/whoami</a>.</p>')
     p.append("<pre>%s</pre>" % esc(report_text()))
 
     p.append("<h2>Network interfaces</h2>")
