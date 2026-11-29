@@ -128,6 +128,9 @@ NOT_ACRONYMS = {
     # BACK". The words are ordinary and only capitalized because the message
     # is.
     'COME', 'BACK',
+    # emphasis on the pin that the vendor originally shipped, against the one
+    # it was changed to.
+    'SHIPPED',
     # 'NEW FILE' is git's own phrase for a created path, written in caps for
     # emphasis.  'NEW' was already listed; 'FILE' was not, so the pair fired.
     'FILE', 'FILES', 'HUNK', 'HUNKS',

@@ -81,6 +81,121 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the coprocessor is healthy, and the driver pin was changed in the wrong direction
+
+Read over the debug port from Linux, with no probe and nothing written to
+flash. This answers the question the silent link had left open and it reverses
+an earlier conclusion of mine.
+
+### The part, and the firmware it carries
+
+```
+SWD DPIDR     0x6ba02477    the debug port answers
+CPUID         0x411fc271    Cortex-M7 r1p1
+DBGMCU_IDC    0x20036450    device 0x450 (STM32H74x/75x), revision 0x2003
+bank 1 vectors  24080000 0800d771 08001175 08001179
+version at 0x08040000   "0.0.5-next-53df799-20250314:072359"
+```
+
+The vector table's first two words and the version string are **byte-identical
+to the vendor image staged on the filesystem**, so the coprocessor is
+programmed with vendor firmware 0.0.5 and that image is intact.
+
+### It is not crashed. It is idle.
+
+```
+CFSR HFSR DFSR MMFAR BFAR   all 0x00000000
+xPSR  0x61000000             IPSR = 0, so thread mode, not in a handler
+pc    0x080005b8             identical on all 8 samples, msp 0x2407ffe8 too
+instruction at 0x080005b6    0xbf30 = WFI
+```
+
+No fault has ever been taken. **Halting a core asleep in WFI reports the
+program counter of the instruction after it**, which is why eight samples
+return the same address: the core is parked in an idle loop with nothing to
+wake it. A tight error-handler spin would look the same from one sample, which
+is why eight were taken.
+
+Flash bank 2 reads `ffffffff`, so there is no Cortex-M4 application. The
+firmware's validity test is `(first_word & 0xFF000000) == 0x10000000`, which
+an erased word fails, so the M7 correctly never starts one.
+
+### The transfer size says the driver pin is wrong, and it was my change
+
+```
+SPI3 CR1   0x00000001   SPE set, the peripheral is enabled
+SPI3 CFG2  0x04000000   MASTER clear, so slave - correct for this part
+SPI3 CR2   0x00000100   TSIZE = 256
+SPI3 SR    0x00150000   CTSIZE = 21 outstanding, mid-transfer
+```
+
+A stalled count is a consequence and cannot say what was intended, so the part
+was reset and the register read three times with no history:
+
+```
+after reset   CR2 0x00000100   TSIZE = 256   (CTSIZE 0xa5, 0xb1, 0xb1)
+```
+
+**The resident firmware arms a 256-byte transfer.** That is the single fixed
+exchange the ORIGINALLY SHIPPED driver pin implemented, and the repinned
+driver sends a 4-byte header instead. The firmware waits for 256 bytes,
+receives 4, desynchronizes, and stalls - which is the whole of the symptom.
+
+**So the repin was in the wrong direction.** The two-phase protocol it
+implements belongs to a newer firmware than this board carries, and the pin
+that shipped was the one that matched. The reasoning that produced the change
+read the protocol document and never read the part.
+
+### And the coprocessor had not been running at all
+
+The interrupt line had fired **exactly 0 times** across the whole of a
+2000-second uptime. During the debug session it reached 4, and the bridged
+serial port received characters from the coprocessor for the first time:
+
+```
+x8h7_uart:------:x8h7_uart_rx_chars:add char '9'
+x8h7_uart:------:x8h7_uart_rx_chars:add char '
+```
+
+It then stopped at 4 and stayed there, because the length mismatch wedges the
+exchange again within moments of each reset.
+
+Two things follow, and the second is a caution about the first:
+
+- **The link can work.** The line asserts, the i.MX sees it, and real bytes
+  crossed. Nothing is broken in the wiring or the pin mapping.
+- **Whether the core was stopped BEFORE the debug session is not settled.**
+  The first reading of the halting control register already had C_DEBUGEN set,
+  because attaching sets it, so that reading cannot distinguish a core stopped
+  by the part from one stopped by the debugger. The zero interrupt count
+  across the whole uptime is consistent with a core that was never running,
+  and it is not proof. Say the count, not the cause.
+
+### The vendor image is a symlink, and one size reading was the link's own
+
+`stat` and `ls` report `STM32H747AII6_CM7.bin` as **66 bytes** while `wc -c`
+reads **272208**. It is a symbolic link and 66 is the length of its target
+path. A dump of the file built on the 66-byte reading ran to 34 kilobytes and
+truncated every measurement after it.
+
+**A size that decides how much output a command will produce is worth two
+sources.** The giveaway was free and was not taken: the file's own first bytes
+were a plausible vector table, which a 66-byte file cannot hold.
+
+### What the debug path cost, which was nothing
+
+OpenOCD 0.11.0 is on the image and the transport is the vendor's own:
+`imx_gpio`, peripheral base `0x30200000`, SWCLK on i.MX line 15, SWDIO on 8,
+reset on 10. On GPIO1 only line 14 is claimed, so none of the debug lines had
+to be taken from another driver. **Nothing in this session wrote flash**, and
+the vendor's config was copied rather than used, because it ends in
+`reset halt` and a reset destroys the state being asked about.
+
+Also confirmed: the reflash hold works. `stm32h7: automatic reflash held by
+local policy`, so the vendor service did not reprogram the part.
+
+---
+
 ## 2026-11-29 — the state bundle restored onto a fresh image, and a read that reported a set variable as unset
 
 Bank 2 is confirmed and carries the repinned driver plus this board's whole

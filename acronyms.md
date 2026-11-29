@@ -119,6 +119,7 @@ customization point; the checker is not.
 | `TLS` | transport layer security — it provides confidentiality, which is a different property from the signature that decides whether an image may run |
 | `ULPI` | UTMI+ low pin interface — the universal serial bus transceiver interface |
 | `UART` | universal asynchronous receiver/transmitter |
+| `WFI` | wait for interrupt - the Arm instruction that puts a core to sleep until one arrives. Halting a core asleep in one reports the program counter of the instruction AFTER it |
 
 ## The inter-chip link
 
