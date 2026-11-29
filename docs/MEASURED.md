@@ -178,7 +178,40 @@ The fragment is now tracepoints only, which is all the measurement needs:
 ```
 CONFIG_FTRACE=y
 CONFIG_ENABLE_DEFAULT_TRACERS=y
+# CONFIG_FUNCTION_TRACER is not set
+# CONFIG_FUNCTION_GRAPH_TRACER is not set
+# CONFIG_DYNAMIC_FTRACE is not set
 ```
+
+### Deleting a line from a kernel config fragment does not turn the option off
+
+Worth its own heading because it cost a second build and would have cost a
+third. The three function-tracing options were simply **removed** from the
+fragment, which looked like the obvious way to disable them. The rebuild's
+merged configuration came back with:
+
+```
+CONFIG_TRACING=y
+CONFIG_FTRACE=y
+CONFIG_FUNCTION_TRACER=y
+CONFIG_FUNCTION_GRAPH_TRACER=y
+CONFIG_DYNAMIC_FTRACE=y
+```
+
+Unchanged. Fragments are merged onto a `.config` that persists between
+builds, so removing a line stops *setting* the option and leaves whatever it
+was last set to. **Turning one off means writing `# CONFIG_X is not set`.**
+
+**And the build script's own check passed it.** It tested only that
+`CONFIG_FTRACE=y` was present, so it reported success on a configuration
+that still contained the option known to stop the kernel booting. A check
+that looks only for what should be there will pass a configuration that also
+contains what should not. It now asserts both directions and refuses.
+
+That is three checks in one session that could not fail - the absent `build
+dir`, this one, and the `--check-env` guard in the firmware script that read
+its own assignment. The common shape: **a check written from the same
+assumption as the thing it checks.**
 
 The removed options are recorded in the fragment with this evidence beside
 them, so the next person to want function-level detail knows it is a separate
