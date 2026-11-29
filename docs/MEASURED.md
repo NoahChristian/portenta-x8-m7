@@ -81,6 +81,96 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the coprocessor's interrupt line is real, wired and now observed working
+
+The driver's header names two things that can start a transfer:
+
+```
+ * a) From this module (peripheral subdrivers ioctl'ed typically) to H7
+ * b) When an interrupt event from H7 is received
+```
+
+Direction (b) needs a physical line. It exists, it is claimed, and it has now
+been seen doing its job - which it had not, for the whole of an earlier
+uptime, because the link was desynchronized rather than the line missing.
+
+### The line
+
+```
+47: 402  gpio-mxc  9  Edge  x8h7
+```
+
+Interrupt 47, on line 9 of the first input controller, edge triggered. From
+the official pinout that is the coprocessor's `PC_1`, which the pinout lists
+only as spare. Requested as a threaded interrupt:
+
+```c
+    ret = devm_request_threaded_irq(&spi->dev, spi->irq,
+                                    NULL, x8h7_threaded_isr,
+                                    IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+                                    "x8h7", spidev);
+```
+
+### It fires, and only when there is something to say
+
+```
+count now:            411
+count 10 s later:     411   (+0)
+after one attribute read: 412   (+1)
+handler entries logged:   35   ("Got IRQ from H7")
+```
+
+Idle adds nothing, so the line is not being toggled by polling. Asking the
+coprocessor a question adds exactly one, so the coprocessor raises it when it
+has an answer ready.
+
+### What the line can and cannot do, which is the part worth knowing
+
+```c
+static irqreturn_t x8h7_threaded_isr(int irq, void *data)
+{
+  mutex_lock(&spidev->lock);
+  DBG_PRINT("Got IRQ from H7\n");
+  x8h7_pkt_send();
+  mutex_unlock(&spidev->lock);
+  return IRQ_HANDLED;
+}
+```
+
+The handler's whole job is to run an exchange. **The coprocessor cannot send
+anything on its own** - every transfer is clocked by the application
+processor, and this line is how the coprocessor asks for one. So direction (b)
+is a request for service rather than a delivery, and the data still arrives
+only inside a transfer the host performs.
+
+That matters for the planned acquisition work: a coprocessor with a block of
+samples ready raises this line and waits. The latency of a block therefore
+includes however long the host takes to notice, which is a scheduling
+property of this side rather than a property of the link's bandwidth.
+
+### The other line is still inert
+
+```
+gpio-14 ( |flow-ctrl ) in hi ACTIVE LOW
+```
+
+Held by the driver, never asserted, and never read after probe - recorded
+separately. So the coprocessor has a way to *request* a transfer and no way to
+say "not yet" once one starts.
+
+### And it is still not a wake source
+
+```
+listed in the kernel's wake sources: 0
+a wakeup control on the device:      none
+```
+
+Which is what the pending driver change adds, and this is the line it would
+arm: the coprocessor already asserts it to request service, so a coprocessor
+with something to say is exactly the event worth waking for.
+
+---
+
 ## 2026-11-29 — there IS a serial console over the device port, and this image was offering nothing
 
 The previous entry said there was no serial link to this workstation. That
