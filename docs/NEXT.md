@@ -59,15 +59,22 @@ landed. Measurements in `MEASURED.md`.
   goes to a serial port this carrier does not bring out. Init mode demonstrably
   works from outside, so the candidates are the handle's state after
   initialization and whether `Error_Handler` is being reached at all.
-- **The running firmware has not been matched to the source.** The part
-  reports `0.0.5-next-53df799` and nothing has shown the local tree is that
-  revision - so the correct source read so far may not be the code running.
-  **Settle that before instrumenting anything.**
+- **The running firmware IS the local source**, matched 2026-11-29: the
+  revision `53df799` exists in the checkout, the version string's tag, commit
+  and commit-date fields all decompose correctly, there is no `-dirty`
+  suffix, the string read out of flash over the debug port agrees with what
+  the link reports, and the clock code is identical between that revision and
+  the local `HEAD`. So the source read above is the code running, and that
+  caveat is closed.
 - **Ready when it is wanted:** the toolchain is installed, the firmware
   builds, the flash path needs no Linux downtime, and the vendor image is on
   the board to return to. The current source still does one fixed 256-byte
   exchange, so flashing it will not break the pairing that makes the link
   work.
+- **Pass `NAME=STM32H747AII6_CM7` on the make line.** The Makefile defaults it
+  with `?=`, and the subsystem this builds under puts the machine's name into
+  `NAME`, so the artifacts come out named after the build machine and a step
+  looking for the intended name finds nothing.
 - **The instrument, if it comes to that,** is a memory buffer the handler
   writes and the debug port reads. Reading registers over the debug port has
   now answered two questions without it, so try that first.

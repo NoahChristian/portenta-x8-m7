@@ -81,6 +81,112 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the running coprocessor firmware IS the local source, matched field by field
+
+The caveat the entry below ends on, closed. Every reading of that source now
+stands.
+
+### The version string decomposes exactly, and the Makefile says how
+
+```
+running:  0.0.5-next-53df799-20250314:072359
+```
+
+From the firmware's own Makefile:
+
+```make
+TAG_COMMIT := $(shell git rev-list --abbrev-commit --tags --max-count=1)
+TAG        := $(shell git describe --abbrev=0 --tags ${TAG_COMMIT})
+COMMIT     := $(shell git rev-parse --short HEAD)
+DATE       := $(shell git log -1 --format=%cd --date=format:"%Y%m%d:%H%M%S")
+VERSION    := $(TAG:v%=%)
+ifneq ($(COMMIT), $(TAG_COMMIT))
+    VERSION := $(VERSION)-next-$(COMMIT)-$(DATE)
+endif
+ifneq ($(shell git status --porcelain),)
+    VERSION := $(VERSION)-dirty
+endif
+```
+
+Each field checked against the local checkout:
+
+| field | means | checked |
+|---|---|---|
+| `0.0.5` | newest tag in the repository | tags are `0.0.3`, `0.0.4`, `0.0.5`; `0.0.5` is `f9f0ec1` |
+| `53df799` | the revision built | exists here: "Merge pull request #60 from arduino/fix-buf-overflow", and exactly one commit after `0.0.5` |
+| `20250314:072359` | commit date of that revision | `git log -1 53df799` gives 2025-03-14 07:23:59 +0100 |
+| no `-dirty` | the checkout was clean | the suffix is appended when `git status --porcelain` is non-empty, and it is absent |
+
+### And the code that matters is identical
+
+`53df799` is an ancestor of the local `HEAD` (`efe0c1a`). What differs between
+them:
+
+```
+.github/workflows/smoke-test.yml  |  2 +-
+.github/workflows/spell-check.yml |  2 +-
+.github/workflows/sync-labels.yml | 10 +++++-----
+3 files changed, 7 insertions(+), 7 deletions(-)
+```
+
+Three continuous-integration workflow files and nothing else. Asked
+specifically about the clock - `src/rtc.c`, `include/rtc.h`,
+`src/rtc_handler.c`, `src/main.c`, `include/opcodes.h` - the diff is empty.
+
+### Read out of flash, not asked of the firmware
+
+`/sys/kernel/x8h7_firmware/version` is the firmware reporting on itself. The
+same bytes read over the debug port at `0x08040000`, where the linker puts
+`.fw_version_section` and where the vendor's own update script looks:
+
+```
+0x08040000: 30 2e 30 2e 35 2d 6e 65 78 74 2d 35 33 64 66 37 39 39 2d 32 30 32 35 30 33 31 34 3a 30 37 32 33
+0x08040020: 35 39 00 00 ...
+```
+
+Which decodes to `0.0.5-next-53df799-20250314:072359` - identical to what the
+link reports. So the match does not depend on the firmware telling the truth
+about itself.
+
+### `git describe` and the Makefile disagree about the version, and both are right
+
+`git describe --always` in that tree says `0.0.3-138-gefe0c1a`, which looked
+like a contradiction of `0.0.5`. It is not: `git describe` without `--tags`
+considers only annotated tags, and `0.0.4` and `0.0.5` are lightweight. The
+Makefile passes `--tags` and also picks the newest tag by date rather than the
+nearest ancestor. Worth writing down because the next person to check a
+version here will run `git describe` first and get a number that disagrees.
+
+### Every firmware build here has been naming its output after this machine
+
+Found while clearing that checkout, and it is a defect rather than untidiness.
+
+```
+Makefile:14   NAME ?= STM32H747AII6_CM7
+NAME in the environment: [the build machine's hostname]
+```
+
+**The build runs under the Windows Subsystem for Linux, which puts the Windows
+machine name into `NAME` for every shell it starts**, and `?=` yields to an
+environment value. So the artifacts were `<machine>.bin`, `<machine>.elf` and
+`<machine>.hex` rather than `STM32H747AII6_CM7.*`.
+
+Two consequences, and the second is the one that costs something:
+
+- **The machine name travels.** A build log, a flashing command or a
+  documented path quoting that filename carries the hostname into wherever it
+  is written, which this bench's rules exist to prevent.
+- **A flashing step looking for the intended name finds nothing.** It would
+  either fail for a reason that looks unrelated, or pick up an older file and
+  flash that, reporting success.
+
+Cured by passing `NAME=STM32H747AII6_CM7` on the make line rather than
+relying on the default. Verified: `make -n NAME=STM32H747AII6_CM7` produces
+`STM32H747AII6_CM7.bin`, `.elf` and `.hex`. The three machine-named files are
+removed and that checkout is clean.
+
+---
+
 ## 2026-11-29 — the coprocessor's clock is set and correct, and there was never a stale payload
 
 `rtc1` now reads the right time and keeps it across a reboot. The route is the
