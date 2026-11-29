@@ -160,6 +160,24 @@ static K_SEM_DEFINE(exchange_done, 0, 1);
  * lock - but it does need to not be cached in a register across the wait. */
 static volatile uint8_t completed_buf;
 
+/*
+ * How many payload bytes each buffer set is carrying, and therefore whether
+ * anything is still waiting for a clock.
+ *
+ * WHY THIS IS NOT A QUESTION FOR THE PROTOCOL LAYER. Building empties its
+ * queues, so asking them afterwards always answers "nothing pending" while a
+ * reply sits in a buffer. And a reply reaches the buffer AFTER the arming for
+ * the next exchange has already happened, so it leaves one exchange later
+ * than the one that asked for it - the request line has to stay asserted
+ * across that gap, or the reply waits for traffic that may never come and its
+ * reader times out.
+ *
+ * Measured 2026-11-29: asserting on what was just built got the identity
+ * reply out two attempts in three. Asserting on what is actually armed is
+ * what closes the third.
+ */
+static volatile uint16_t tx_payload[2];
+
 /* ----------------------------------------------------------------- DMA */
 
 static const struct device *dma_tx_dev =
@@ -455,6 +473,9 @@ static void x8h7_spi_isr(const void *arg)
 
 	if (x8h7x_exchange_done(&xchg, moved, &next)) {
 		completed_buf = finished_buf;
+		/* That set's payload has been clocked out, so it is no longer
+		 * waiting for anything. */
+		tx_payload[finished_buf] = 0u;
 		/* Arm before waking anyone: the controller may start the next
 		 * exchange immediately and does not wait for a thread. */
 		arm_exchange(&next);
@@ -534,7 +555,7 @@ static struct k_thread slave_thread;
  * bytes that just arrived. The subframes are self-delimiting, so the trailing
  * zeros are simply not subframes.
  */
-static void build_into(uint8_t which)
+static uint16_t build_into(uint8_t which)
 {
 	size_t total;
 	uint16_t payload;
@@ -579,6 +600,17 @@ static void build_into(uint8_t which)
 	 * subframes that exist instead of walking the whole region.
 	 */
 	x8h7_write_header(tx_buf[which], payload);
+
+	/* Recorded so the request line can be held until this actually goes
+	 * out, and returned for the caller's convenience. */
+	tx_payload[which] = payload;
+	return payload;
+}
+
+/* Is any buffer set still holding payload that has not been clocked out? */
+static inline int tx_waiting(void)
+{
+	return (tx_payload[0] != 0u) || (tx_payload[1] != 0u);
 }
 
 static void slave_loop(void *a, void *b, void *c)
@@ -589,6 +621,7 @@ static void slave_loop(void *a, void *b, void *c)
 
 	for (;;) {
 		uint8_t done;
+		uint16_t built;
 		uint16_t their_payload = 0;
 
 		k_sem_take(&exchange_done, K_FOREVER);
@@ -607,10 +640,22 @@ static void slave_loop(void *a, void *b, void *c)
 		}
 
 		/* Fill the set that is not being clocked, then publish it. */
-		build_into(x8h7x_build_target(&xchg));
+		built = build_into(x8h7x_build_target(&xchg));
 		x8h7x_buffer_ready(&xchg);
 
-		if (x8h7_bus_pending() != 0) {
+		/*
+		 * ASK FOR AN EXCHANGE WHILE ANYTHING IS STILL WAITING TO GO.
+		 *
+		 * `tx_waiting` covers both buffer sets, which is what matters:
+		 * a reply built now is armed for the exchange AFTER the one
+		 * already armed, so the line has to stay asserted until it has
+		 * actually been clocked rather than until it has been built.
+		 *
+		 * `built` is folded in so a payload built this pass counts
+		 * immediately, without depending on the interrupt that clears
+		 * the other set having run yet.
+		 */
+		if (built > 0u || tx_waiting() || x8h7_bus_pending() != 0) {
 			request_assert();
 		}
 	}
@@ -798,7 +843,9 @@ int x8h7_bus_start(void)
 	 * as a superframe whose header and body disagree - which nothing in
 	 * this protocol can detect, since its only checksum covers the length.
 	 */
-	build_into(0);
+	/* Nothing to ask for yet: the request line is for a reply waiting to
+	 * go out, and at startup there is none. */
+	(void)build_into(0);
 	x8h7x_init(&xchg, &first);
 
 	/*

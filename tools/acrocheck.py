@@ -100,8 +100,8 @@ NOT_ACRONYMS = {
     'OR', 'SAME', 'SO', 'THAT', 'THE', 'THEN', 'THIS', 'TO', 'TWO', 'UP',
     'WAS', 'WHAT', 'WHEN', 'WHERE', 'WHY', 'WITH', 'YES',
     # longer emphasis words, all observed in this repository's prose
-    'AGAIN', 'ALREADY', 'BIT', 'END', 'LINK', 'NEXT', 'START', 'WHICH',
-    'WHOLE',
+    'AGAIN', 'ALREADY', 'BIT', 'EMPTIES', 'END', 'LINK', 'NEXT', 'START',
+    'THEM', 'WHICH', 'WHOLE',
     'ABSENT', 'ADDED', 'ADDS', 'ALWAYS', 'ARMED', 'BEFORE', 'BELOW',
     'BETTER', 'BLOBS', 'BLOCK', 'BOOT', 'CLEAN', 'CLOSED', 'CODES', 'DEAD',
     'EXACTLY', 'FAILED', 'FIRST', 'GAP', 'HEADER', 'HOLDS', 'LOSES',

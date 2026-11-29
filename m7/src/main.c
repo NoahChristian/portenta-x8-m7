@@ -36,6 +36,8 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/sys/printk.h>
+#include <soc.h>                /* UID_BASE, the part's unique identifier */
+#include <string.h>
 
 #include "acq.h"
 #include "linkframe.h"
@@ -69,6 +71,31 @@ static uint8_t g_tx_buf[LINKF_MAX_FRAME];
 static uint8_t g_out[X8H7_MAX_SUPERFRAME];
 static size_t g_out_len;
 static struct k_spinlock g_out_lock;
+
+/*
+ * ONE PENDING REPLY FOR THE IDENTITY PERIPHERAL.
+ *
+ * Separate from the byte pipe's queue above, because the two are different
+ * shapes. The pipe is a stream: bytes accumulate and go out in whatever
+ * subframe carries them. Identity is request and response: the application
+ * processor asks a question and waits for an answer with the SAME opcode, so
+ * the reply has to keep its opcode and cannot be appended to a stream.
+ *
+ * ONE SLOT, NOT A QUEUE. The driver sends one request and blocks until it is
+ * answered or its two-second timeout expires, so a second request cannot be
+ * outstanding. A slot that is already full means the previous answer has not
+ * been collected yet, which is counted rather than queued - a second answer
+ * to a question nobody is still asking is of no use to anyone.
+ *
+ * Guarded by `g_out_lock`, the same lock as the pipe, so that one exchange's
+ * worth of outgoing state is decided atomically.
+ */
+#define H7_REPLY_MAX 32u
+static uint8_t g_h7_reply[H7_REPLY_MAX];
+static uint16_t g_h7_reply_len;
+static uint8_t g_h7_reply_opcode;
+static bool g_h7_reply_pending;
+static uint32_t g_h7_reply_dropped;
 
 static uint64_t now_us(void)
 {
@@ -255,6 +282,56 @@ static int on_frame(void *ctx, uint8_t type, const uint8_t *payload,
 
 /* ------------------------------------------------------ the bus peripherals */
 
+/*
+ * Hold an answer for the identity peripheral until an exchange can carry it.
+ *
+ * Called from the bus thread, with the lock taken here rather than by the
+ * caller so that the one place that fills the slot is the one place that
+ * knows the rule for a slot already full.
+ */
+static void h7_reply(uint8_t opcode, const uint8_t *data, uint16_t len)
+{
+	k_spinlock_key_t key;
+
+	if (len > H7_REPLY_MAX) {
+		len = H7_REPLY_MAX;
+	}
+
+	key = k_spin_lock(&g_out_lock);
+	if (g_h7_reply_pending) {
+		/* The previous answer has not gone out yet. Counted, not
+		 * queued: see the note on the slot. */
+		g_h7_reply_dropped++;
+	} else {
+		memcpy(g_h7_reply, data, len);
+		g_h7_reply_len = len;
+		g_h7_reply_opcode = opcode;
+		g_h7_reply_pending = true;
+	}
+	k_spin_unlock(&g_out_lock, key);
+}
+
+/*
+ * The unique identifier, as three 32-bit words in the order the silicon
+ * presents them.
+ *
+ * READ FROM THE CHIP, not stored. The address is the one the part documents
+ * for its unique identifier. A firmware carrying a built-in value would give
+ * the same answer on every board flashed with that image, so anything using
+ * this to tell one unit from another would see them all as one.
+ */
+static void h7_reply_uid(uint8_t opcode)
+{
+	const volatile uint32_t *uid = (const volatile uint32_t *)UID_BASE;
+	uint32_t words[3];
+
+	words[0] = uid[0];
+	words[1] = uid[1];
+	words[2] = uid[2];
+
+	h7_reply(opcode, (const uint8_t *)words, (uint16_t)sizeof(words));
+}
+
 static int on_subframe(void *ctx, uint8_t periph, uint8_t opcode,
                        const uint8_t *data, uint16_t len)
 {
@@ -270,8 +347,39 @@ static int on_subframe(void *ctx, uint8_t periph, uint8_t opcode,
 		return 1;
 
 	case X8H7_PERIPH_H7:
-		/* Identity, so the vendor's flashing script still works. */
-		return 1;
+		/*
+		 * Identity, so the vendor's flashing script still works: it
+		 * reads the version through this peripheral to decide whether
+		 * to reflash, and a version it cannot read means it reflashes
+		 * on every boot.
+		 *
+		 * THE REPLY CARRIES THE SAME OPCODE AS THE REQUEST. The
+		 * driver matches on it - `rx_pkt.opcode == X8H7_H7_OC_FW_GET`
+		 * - and discards anything else, so an answer with the wrong
+		 * opcode is the same as no answer.
+		 */
+		switch (opcode) {
+		case X8H7_OP_FW_VERSION:
+			/* The driver requires size >= 1 and null-terminates
+			 * at `data[size]`, so the length EXCLUDES the
+			 * terminator. */
+			h7_reply(opcode, (const uint8_t *)fw_version_string,
+			         (uint16_t)strlen(fw_version_string));
+			return 1;
+
+		case X8H7_OP_GET_UID:
+			/* Three 32-bit words, which is what the driver's own
+			 * union for this reply is sized for. */
+			h7_reply_uid(opcode);
+			return 1;
+
+		default:
+			/* An identity opcode this firmware does not answer -
+			 * counted by returning 0, so a request that goes
+			 * unanswered is visible rather than looking like an
+			 * idle bus. */
+			return 0;
+		}
 
 	default:
 		/* A peripheral this firmware does not serve. Returning 0 has
@@ -300,6 +408,21 @@ size_t x8h7_build_outgoing(uint8_t *buf, size_t cap)
 	}
 
 	key = k_spin_lock(&g_out_lock);
+
+	/*
+	 * THE IDENTITY REPLY GOES FIRST, because something is blocked waiting
+	 * for it with a two-second timeout, while the byte pipe is a stream
+	 * whose bytes keep until the next exchange. If only one subframe fits,
+	 * it should be the one with a reader behind it.
+	 */
+	if (g_h7_reply_pending) {
+		if (x8h7_add(&b, X8H7_PERIPH_H7, g_h7_reply_opcode,
+		             g_h7_reply, g_h7_reply_len) == X8H7_OK) {
+			g_h7_reply_pending = false;
+			g_h7_reply_len = 0;
+		}
+	}
+
 	n = g_out_len;
 	if (n > 0u) {
 		if (x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, g_out,
@@ -347,7 +470,13 @@ int x8h7_bus_pending(void)
 	int pending;
 
 	key = k_spin_lock(&g_out_lock);
-	pending = (g_out_len > 0u);
+	/*
+	 * EITHER queue counts. An identity reply with nothing in the byte pipe
+	 * would otherwise sit unsent until the application processor happened
+	 * to start an exchange of its own, and the thing waiting for it gives
+	 * up after two seconds.
+	 */
+	pending = (g_out_len > 0u) || g_h7_reply_pending;
 	k_spin_unlock(&g_out_lock, key);
 	return pending;
 }

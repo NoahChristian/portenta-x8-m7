@@ -81,6 +81,90 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the identity peripheral answers, 10 of 10, and Linux reads our firmware's own version
+
+```
+  --- version, ten attempts ---
+   1 portenta-x8-m7 0.1.0
+   ...
+  10 portenta-x8-m7 0.1.0
+  version: 10 ok, 0 failed
+
+  --- unique identifier, three attempts ---
+  1 <chip UID>
+  2 <chip UID>
+  3 <chip UID>
+
+  --- any frame rejected by the header check ---
+  discard lines: 0
+```
+
+**This is the marker test passing.** `/sys/kernel/x8h7_firmware/version` is the
+attribute the vendor's own flashing script reads to decide whether to reflash,
+and it now returns a string that only our firmware can produce. A version that
+changed proves the image is EXECUTING; a successful write proves only that it
+was stored.
+
+The unique identifier is read out of the part at `UID_BASE` rather than stored
+in the image, so two boards cannot claim the same identity. It reads the same
+every time.
+
+### What was missing: nothing queued a reply
+
+`on_subframe` accepted peripheral `0x09` and returned without answering, and
+`x8h7_build_outgoing` could only ever emit a `0x0A` subframe. The frames were
+crossing and being accepted; this side simply had nothing to put in them.
+
+The contract comes from the driver, which is explicit about it:
+
+```c
+#define X8H7_H7_OC_FW_GET   0x10     /* data treated as a string */
+#define X8H7_GET_UID_REQ    0x78
+x8h7_pkt_send_sync(X8H7_H7_PERIPH, X8H7_H7_OC_FW_GET, 0, NULL);
+...
+if (rx_pkt.opcode == X8H7_H7_OC_FW_GET && rx_pkt.size >= 1)
+```
+
+**The reply must carry the same opcode as the request**, because the driver
+matches on it and discards anything else - an answer with the wrong opcode is
+the same as no answer. And the length excludes the terminator, because the
+driver null-terminates at `data[size]` itself.
+
+### Two defects in the request line, found by measuring instead of assuming
+
+The reply is held in a one-deep slot and goes out in the next exchange the
+controller runs. The controller initiates every exchange, so this side has to
+ask for one - and asking was wrong twice.
+
+**First: it asked about the wrong thing.** The condition was
+`x8h7_bus_pending()`, which reads the protocol layer's queues - but BUILDING
+EMPTIES THEM. By the time the line was tested the reply had already moved into
+the buffer, so the answer was always "nothing pending" and the line stayed
+released. The reply then waited for traffic the controller happened to start
+for some other peripheral. **One attempt in three succeeded.**
+
+**Second: it released too early.** Asking about what was just built got two in
+three. A reply built now is armed for the exchange after the one already
+armed, so it leaves one exchange later than the request that asked for it -
+and the line was released in between.
+
+Fixed by tracking the declared payload of each buffer set and holding the line
+while either is non-zero, clearing a set when the completion interrupt
+confirms it was clocked. **Ten of ten.**
+
+The general shape, which is the third time this file has recorded it: a
+condition read from the wrong side of a hand-off answers truthfully about a
+state that has already moved on.
+
+### What is left
+
+`whoami` over the byte pipe `0x0A` still does not answer, so `m7load.py gate`
+still fails. That is the inner frame layer and the verb table - a different
+layer from this one, with its own selftests, riding a transport and a reply
+path that now both work.
+
+---
+
 ## 2026-11-29 — THE TRANSPORT IS DONE: every exchange completes, and our own driver patch caught the frame bug
 
 Completion now drives the cycle. The peripheral's end-of-transfer interrupt
