@@ -81,6 +81,77 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — one reboot, and everything today changed is still in force
+
+Today changed four layers that each have a different way of not surviving a
+restart, so the test is one reboot with every value taken before and after and
+compared. **Taken before as well as after**, because "it was already like
+that" would otherwise pass as "it survived".
+
+```
+what                   before                             after
+  running root         /dev/mmcblk2p3                     /dev/mmcblk2p3
+  kernel cmdline       console=... root=/dev/mmcblk2p3     same
+  partitions           p1:16384:170392 p2:196608:8388608   same
+                       p3:8585216:8388608 p4:16973824:13602816
+  avahi allow-iface    allow-interfaces=eth0              same
+  avahi ipv6           use-ipv6=no                        same
+  avahi aaaa           publish-aaaa-on-ipv4=no            same
+  resolved protocols   -LLMNR -mDNS                       same
+  avahi name           Host name is portenta-x8.local.    same
+~ avahi conflicts      1                                  0
+  dispatcher present   0755-and-executable                same
+  arp_ignore / announce  1 / 2                            same
+  statusd size         55828                              same
+  x8status             active                             same
+  interfaces           eth0=...87/22 wlan0=...100/22      same
+  env rootpart         3                                  3
+  env rootdev          2                                  2
+  env bank_known_good  3                                  3
+  env rootdev_good     2                                  2
+  env bank_pending     (unset)                            (unset)
+  env bootcount        0                                  0
+  env k_path           /boot/Image-6.1.24-lmp-xeno4       same
+  env dtb_path         /boot/devicetree/arduino_portenta-x8.dtb   same
+~ uptime seconds       5220                               42
+~ page median ms       35                                 32
+  name resolves        6 of 6, IPv4                       6 of 6, IPv4
+
+it rebooted: uptime 5220s -> 42s
+```
+
+Four things in that table are the point of it:
+
+- **The board came up on bank 3**, which means the loader read its selection
+  from the stored environment and loaded the kernel and device tree out of the
+  bank's own filesystem with `ext4load` — the confirmed bank surviving a cold
+  start rather than only a tested one.
+- **`avahi conflicts` went 1 to 0.** The 1 was from the boot before the fix;
+  this boot had none. The rename was a boot-time race between two interfaces
+  and it did not recur.
+- **The dispatcher logged nothing this boot**, which is the designed quiet
+  case rather than an absence of wiring. `allow-interfaces` was already `eth0`,
+  so the idempotence check skipped the restart — and that check is the reason
+  the name does not flap on every interface event during boot. Its firing was
+  proved separately by removing the carrier.
+- **The name resolves 6 of 6, IPv4 only**, so both responder settings and the
+  record-publishing setting all came back from `/etc`.
+
+### The one failed unit, which is the vendor's and not new
+
+```
+ModemManager.service loaded failed failed Modem Manager
+  modem_off.sh[429]: Env file /var/run/arduino_hw_info.env not found
+  ModemManager.service: Control process exited, code=exited, status=1/FAILURE
+```
+
+A vendor pre-start script looking for a file this image never creates. It has
+failed on every boot in the journal, there is no modem on this board, and
+nothing in this session touched it. Recorded so it is not read as fallout from
+today.
+
+---
+
 ## 2026-11-29 — the status page gathered everything twice, which was the larger half of its cost
 
 Each page load took about 1.5 s. The expensive part was not any one probe.
