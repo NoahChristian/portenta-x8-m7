@@ -18,10 +18,10 @@ Wants=stm32h7-program.service
 [Service]
 Type=oneshot
 RemainAfterExit=no
-# Long enough for two resets with their settling time and two ten-second
+# Long enough for three resets with their settling time and three ten-second
 # attribute reads, so a silent coprocessor is reported rather than killed
 # part way through being tested.
-TimeoutStartSec=90
+TimeoutStartSec=120
 ExecStart=/usr/local/sbin/x8h7-resync
 
 [Install]

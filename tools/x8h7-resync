@@ -25,7 +25,12 @@ set -u
 
 LINE=10
 ATTR=/sys/kernel/x8h7_firmware/version
-TRIES=2
+# THREE, BECAUSE THE FIRST REAL BOOT NEEDED TWO. Measured 2026-11-29 on the
+# first boot this ran at: "attempt 2: reset, link up". One reset was not
+# enough and two were, so a limit of two would have left no margin at all on
+# the only boot there is evidence from. Each failed attempt costs about four
+# seconds, and the unit's timeout allows for them.
+TRIES=3
 
 log() { logger -t x8h7-resync -- "$*"; echo "x8h7-resync: $*"; }
 

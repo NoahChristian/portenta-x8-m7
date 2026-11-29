@@ -81,6 +81,51 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — a reboot, and the board repaired the link by itself
+
+The boot-time coprocessor reset was installed and the board rebooted. Every
+part of the chain came back unaided, including the one that needed repairing.
+
+```
+back in 30 s, and reached BY NAME
+portenta-x8.local      -> 192.0.2.100
+portenta-x8-2.local    -> absent, so no rename happened
+
+bank:            /dev/mmcblk2p3   confirmed, no trial
+responder on:    wlan0            chosen at boot from the addresses present
+name conflicts:  0
+resync said:     attempt 2: reset, link up, firmware 0.0.5-next-53df799-...
+link firmware:   answers          out-of-sync 0, interrupts 8
+analog input:    -110
+status service:  active           page 11389 bytes
+kernel oopses:   0
+```
+
+Three things that each failed earlier the same day now work without
+intervention: the multicast name resolves, the bank selection is confirmed
+rather than on trial, and **the link was silent at boot and was repaired**.
+
+That last line is the direct confirmation of the cause: the coprocessor came
+out of a Linux reboot still not talking, exactly as predicted, and the reset
+fixed it.
+
+### It took two resets, and the limit was raised because of it
+
+```
+attempt 2: reset, link up
+```
+
+The first reset did not bring the link up and the second did, on the only
+boot there is evidence from. The retry limit was 2, which would have left no
+margin at all, so it is 3 now and the unit's timeout went from 90 to 120
+seconds. **A limit that was exactly enough once is not a limit with margin**,
+and this one was set before anything had been observed.
+
+Why a second reset would be needed is not established. Worth noting rather
+than explaining.
+
+---
+
 ## 2026-11-29 — the link carries traffic at last: a Linux reboot does not reset the coprocessor, so the wedge outlived every reboot
 
 The first successful exchange over the inter-chip link on this board, and the

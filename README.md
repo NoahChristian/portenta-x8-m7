@@ -78,7 +78,11 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | Host client and block reader | done — both checked against firmware output |
 | M4 firmware | builds — layers wired |
 | M7 firmware | builds and has been flashed and proved resident; the board currently carries vendor `0.0.5` instead, with our image preserved |
-| Why the link carries nothing | **diagnosed** — the kernel's bridge driver does one fixed 256-byte transfer and every vendor firmware this image ships does two, so no vendor firmware will talk to this kernel; the fix is a recipe revision, not a firmware change |
+| The inter-chip link | **working** — 10 of 10 attribute reads answered, framed packets parsed with correct checksums, 0 out-of-sync errors, and a live reading out of the bridged analog input |
+| Why it carried nothing for days | the shipped driver was right all along: the coprocessor arms a 256-byte transfer, which is what that revision sends. The earlier diagnosis read the protocol document and inverted the fix. What was missing is that **the coprocessor has its own reset line, so rebooting Linux leaves a desynchronized link desynchronized** — it survived two banks and several reboots |
+| Keeping it working | done — a boot-time unit resets the coprocessor when the link is silent and verifies it answers afterwards. Proved on a reboot: the link came up silent and the unit repaired it, needing two resets, so the retry limit is three |
+| Flashing the coprocessor | done, **with no Linux downtime** — erase, write and verify from the application processor over the debug port in 9 s, while the bridge driver stayed loaded: uptime unbroken, 9 modules loaded, 0 oopses, services up. No probe, no cable, no jumper |
+| The flow control line | wired, claimed and **never used** — the driver reads it once at probe under a comment calling itself an example, and the transfer path does one unconditional exchange. A protocol here cannot rely on the coprocessor applying back pressure |
 | Vendor state restorable | done — vendor firmware and the automatic reflash both restored and exercised from a cold boot, then the reflash held again, which is the resting state |
 | Second path to the board | done — wireless configured on the i.MX and proved to associate unprompted from a cold boot |
 | Network failover proved | done — Ethernet carrier removed with no reboot; wireless held the session and took the default route by itself, and Ethernet restored itself |
