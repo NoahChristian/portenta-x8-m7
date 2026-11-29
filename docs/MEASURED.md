@@ -81,6 +81,66 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — p3 booted and verified, and the revert threshold is not what a one-line summary of it said
+
+p3 had never been booted: a freshly written bank with an empty machine
+identifier. It was selected on trial and came up working.
+
+```
+root: /dev/mmcblk2p3        machine id 593326d3, newly generated
+h7  2cbfc2363e240e9c        drv c9728c69b80651eb
+filesystem 3.9G total, 3.1G free
+wlan0 holds an address      responder on wlan0, 0 name conflicts
+resync: attempt 1: reset, link up
+serial gadget active        status page 12353 bytes
+home writable by the account: yes
+version 5 of 5, chip_uid 5 of 5, alternated
+analog input -110           wake control enabled
+out-of-sync 0               oopses 0
+```
+
+Every item the offline preparation installed came up on a bank that had never
+run, which is the thing worth proving: the preparation is the whole reason a
+freshly written bank is reachable at all.
+
+### A refused key, again, and this time it cost seconds
+
+```
+  28s  192.0.2.100: key refused (ssh-ed25519)
+  63s  portenta-x8.local: key refused (ssh-ed25519)
+```
+
+The board was up and had been for thirteen minutes. The trust store had p2's
+key because the ordering was wrong: the store was emptied and THEN `activate`
+was run against p2, which connected and recorded p2's key before the reboot.
+
+**The waiter reporting "key refused" separately from "no answer" is what made
+that diagnosable immediately**, where the same situation twice before was
+reported as a board that had not come back and cost a power cycle. The fix
+for the ordering is to empty the store after the last connection to the
+outgoing bank, not before it.
+
+### The revert threshold, corrected
+
+A line printed by the verification script said the next restart would return
+to p2 by itself. **It would not.**
+
+```c
+setexpr bootcount ${bootcount} + 1
+if test ${bootcount} -gt ${bootlimit}; then run bc_revert; fi
+```
+
+With `bootcount` at 1 and `bootlimit` at 3, the revert happens when the count
+*exceeds* the limit - so the next three restarts would each boot p3 again and
+only the fourth would return to p2. A trial left pending also refuses a bank
+write, because the other bank is the way back.
+
+So p3 was confirmed rather than left pending. Both banks hold the same image
+and the same configuration, so which one runs is now arbitrary; what matters
+is that no trial is dangling.
+
+---
+
 ## 2026-11-29 — flash memory bandwidth: the card against the internal device
 
 Measured because the choice of where acquired data lands depends on it. Both
