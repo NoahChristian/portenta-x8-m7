@@ -66,6 +66,21 @@ TXBUF=${TXBUF:-0x24000200}
 # interrupt controller watches the pin independently of which peripheral owns
 # it - so edges get counted while nothing is ever transferred. Mode 2 is
 # alternate function, and the function number has to be 6 for this bus.
+# The clock controller.
+#
+# WHY IT IS READ HERE. The shift register runs from a KERNEL clock that is
+# separate from the bus clock the registers answer on. A peripheral with its
+# bus clock on will accept every configuration write, report them back
+# correctly, let an engine fill its queue - and still be unable to move a
+# single frame, because nothing is clocking the shifter. Every register then
+# reads exactly as configured, so the configuration is read back as proof it
+# is correct and the search goes looking for a fault that is not there.
+#
+# This board points the peripheral's kernel clock at `per_ck`, fed from the
+# internal oscillator, because the silicon's own default names a
+# phase-locked loop this board does not run.
+RCC=${RCC:-0x58024400}
+
 GPIOA=${GPIOA:-0x58020000}
 GPIOC=${GPIOC:-0x58020800}
 
@@ -119,6 +134,14 @@ timeout 180 openocd -f "$CFG" \
   -c "mdb $((RXBUF + 256)) 16" \
   -c 'echo "--- tx_buf set 0, first 16 bytes: what we were sending ---"' \
   -c "mdb $TXBUF 16" \
+  -c 'echo "--- RCC CR: bit0 HSION, bit2 HSIRDY ---"' \
+  -c "mdw $RCC 1" \
+  -c 'echo "--- RCC D1CCIPR: CKPERSEL in bits 29:28, 0 means the internal oscillator ---"' \
+  -c "mdw $((RCC + 0x4c)) 1" \
+  -c 'echo "--- RCC D2CCIP1R: SPI123SEL in bits 14:12, 4 means per_ck ---"' \
+  -c "mdw $((RCC + 0x50)) 1" \
+  -c 'echo "--- RCC CFGR: SWS in bits 5:3 is the live system clock source ---"' \
+  -c "mdw $((RCC + 0x10)) 1" \
   -c 'echo "--- GPIOA MODER OTYPER OSPEEDR PUPDR IDR: PA15 is slave-select ---"' \
   -c "mdw $GPIOA 5" \
   -c 'echo "--- GPIOA AFRL AFRH: PA15 nibble is AFRH bits 31:28, wants 6 ---"' \
