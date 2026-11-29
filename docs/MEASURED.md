@@ -81,6 +81,121 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the "731 microsecond wait" is mostly not a wait, and today's clock figure was wrong
+
+Asked directly why the gap is there. Three candidate causes were eliminated by
+measurement and the remainder turns out to be the transfers themselves.
+
+### First, a correction I introduced today: the bus runs at 16.67 MHz
+
+Every figure below from today used 20 MHz, taken from `spi-max-frequency`.
+**This hardware cannot produce 20 MHz**, and this file said so on 2026-11-24 —
+in an entry prompted by the same objection, headed "the requested rate is not
+achievable". Read again today:
+
+```
+ecspi3            50000000
+ecspi3_root_clk   50000000
+
+n   SCLK
+1   50000000
+2   25000000
+3   16666667   <- largest at or below 20 MHz
+4   12500000
+5   10000000
+```
+
+The module clock is 50 MHz and the controller divides it, so the serial clock
+is **16.67 MHz**, and `spi-max-frequency = 20000000` is a ceiling it rounds
+down from. I read the property and treated it as a rate, which is the exact
+mistake that entry exists to prevent.
+
+```
+                     as written today    corrected
+256 bytes on the wire     102.4 us        122.9 us
+two transfers             204.8 us        245.8 us
+the ceiling              2500 kB/s       2083 kB/s
+share of the wire in use     21%             26%
+```
+
+### The budget, with each part measured rather than apportioned
+
+```
+measured round trip                                     935.8 us
+  wire, 2 transfers of 256 bytes at 16.67 MHz           245.8 us
+  the coprocessor's handler                              ~32 us
+  three in-band thread wakeups                           ~89 us
+  ----------------------------------------------------------------
+  accounted                                             ~367 us
+  not yet accounted                                     ~569 us
+```
+
+**The coprocessor's handler is ~32 us**, and that is measured rather than
+assumed. The same Linux path serves every peripheral — same send, same
+interrupt, same threaded handler, same wait — so handlers of very different
+weight isolate the firmware's contribution:
+
+```
+firmware version   p50  951.7 us   handler returns a string out of flash
+chip identifier    p50  961.9 us
+analog channel     p50  983.8 us   handler runs ConfigChannel/Start/Poll/Get/Stop
+                        ^ 32.1 us apart
+```
+
+All three: **1.00 interrupt and 2.00 transfers per operation**, counted from
+`/proc/interrupts` and the serial-peripheral core's own statistics. So the flow
+read out of the driver is confirmed: `x8h7_pkt_send_sync` performs transfer 1,
+the coprocessor raises its request line, and `x8h7_threaded_isr` performs
+transfer 2, which is what carries the answer.
+
+**Three thread wakeups cost ~89 us.** The path needs three in-band handoffs —
+two `spi_sync` submissions to the controller's `spi2` worker thread, which
+exists and was found in the process list, plus one threaded-interrupt wakeup.
+Priced with a pipe round trip between two processes, which touches no hardware:
+
+```
+min 46.7 us   p50 59.1 us   p90 59.6 us    so about 29.6 us per wakeup
+```
+
+### What was eliminated, and the co-kernel twice
+
+- **Power management.** There is no frequency driver on this kernel at all,
+  and the deep idle state `cpu-pd-wait` has a usage count of **zero** — never
+  entered. Pinning what could be pinned moved 935.8 us to 936.0 us.
+- **The coprocessor's firmware.** ~32 us of 936, above.
+- **The co-kernel, in both the forms I proposed it.** First as "a real-time
+  kernel is slower", which was unfounded. Then, more precisely, as "in-band
+  wakeups are deferred behind the out-of-band stage and this path needs
+  three" — which is a real mechanism and is still not the answer: at ~30 us a
+  wakeup, three is 89 us of 936.
+
+### What the remainder almost certainly is, and this file already measured it
+
+The transfers themselves cost far more than their wire time. From the
+2026-11-24 frequency sweep, on the factory image at 10 MHz:
+
+```
+about 1.79 us per byte, or 4.5 Mbit/s effective,
+with a fixed cost near 40 us per transfer
+```
+
+10 MHz allows 0.8 us per byte. The driver delivered 1.79 — **under half the
+nominal clock** — plus a fixed cost per transfer. Carry that ratio to
+16.67 MHz and 512 bytes costs around 550 us rather than 245.8, which together
+with 80 us of fixed cost, the handler and the wakeups closes most of the 936.
+
+**So "a 731 us wait between the two transfers" was the wrong picture.** Very
+little of it is waiting. It is the i.MX controller driver moving 512 bytes at
+roughly half the rate the clock allows, and the figure to attack is bytes per
+read, not latency.
+
+Not called settled: the ratio comes from a different driver and a different
+protocol on a different image, so it is the right order rather than a
+measurement of this stack. Settling it needs per-transfer timing, which means
+`CONFIG_FTRACE` and a kernel rebuild.
+
+---
+
 ## 2026-11-29 — WITHDRAWN: there is no "factor of 2.3 regression". The two images run different protocols.
 
 Challenged by the hardware owner, who did not believe the vendor stack could

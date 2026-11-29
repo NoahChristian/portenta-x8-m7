@@ -49,7 +49,8 @@ to ask for one.
 | | |
 |---|---|
 | i.MX peripheral | `ecspi3` |
-| `spi-max-frequency` in the device tree | **depends on the image: 20 MHz on ours, 10 MHz on the factory image** — read off the board both times, see below |
+| `spi-max-frequency` in the device tree | **20 MHz on ours, 10 MHz on the factory image** — a ceiling, not a rate |
+| the serial clock actually produced | **16.67 MHz on ours, 10 MHz on the factory image** — the module clock is 50 MHz and the controller divides it, so only 50/n is available and 20 is not on that list |
 | STM32 peripheral | SPI3, slave, mode 0, direct memory access (DMA) both directions |
 | STM32 pins | PA15 negative slave select (NSS), PC10 serial clock (SCK), PC12 master out slave in (MOSI), PC11 master in slave out (MISO) |
 | i.MX pads | `UART1_RXD` clock, `UART1_TXD` MOSI, `UART2_RXD` MISO, chip select software-driven on `UART2_TXD_GPIO5_IO25` |
@@ -60,9 +61,17 @@ Two readings, both taken off the hardware, and the heading above used to say
 "the clock is 10 MHz, not 20" as though one of them were simply wrong:
 
 ```
-2026-11-24   lmp-factory-image 4.0.3-674-88    10 MHz   no flow-ctrl-gpios anywhere
-2026-11-29   our own build                     20 MHz   flow-ctrl-gpios present
+                                           asked for   produced   overlay
+2026-11-24   lmp-factory-image 4.0.3-674-88   10 MHz    10 MHz    no flow-ctrl-gpios
+2026-11-29   our own build                    20 MHz  16.67 MHz   flow-ctrl-gpios present
 ```
+
+**The two columns are not the same thing**, and on 2026-11-29 they were
+confused: the property was read as 20 MHz and used as a rate in a day's worth
+of arithmetic. The module clock is 50 MHz, the controller divides it, so only
+50/n is produced - 50, 25, 16.67, 12.5, 10 - and a request for 20 is served
+with 16.67. The factory image asked for 10 and got exactly 10 because 50/5
+lands on it.
 
 Read on 2026-11-29 as a four-byte big-endian cell from
 `/proc/device-tree/soc@0/bus@30800000/spba-bus@30800000/spi@30840000/x8h7@0/spi-max-frequency`:
@@ -132,10 +141,11 @@ design constraint rather than trivia. An image carrying the vendor's current
 overlay would clock this same silicon at 20 MHz and **double** every capacity
 figure. Anything tuned to 10 MHz is tuned to that image version.
 
-**Confirmed on 2026-11-29: ours is such an image.** 20 MHz, `flow-ctrl-gpios`
-present, so the ceiling for the image this project builds and measures is
-2.5 MB/s. The prediction above was made before there was an image to test it
-on, and it held.
+**Confirmed on 2026-11-29: ours is such an image** - it carries the overlay,
+`flow-ctrl-gpios` and all. But it does not double anything: the overlay asks
+for 20 MHz and the divider delivers **16.67**, so the ceiling for the image
+this project builds is **2.08 MB/s** against the factory image's 1.25, a
+factor of five thirds rather than two.
 
 What follows for the reduction boundary: do not fit it to 10 MHz. Size it so
 the boundary can move, which is what the frame format was chosen for in the

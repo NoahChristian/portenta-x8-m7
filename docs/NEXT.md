@@ -94,8 +94,15 @@ so a streaming floor of            518 kB/s
 the converter's top rate           512 kB/s  MET by the slowest regime measured
 four channels at 4 kSPS             64 kB/s  an eighth of it
 request-reply, for comparison      259 kB/s  one payload per round trip
-the wire ceiling at 20 MHz        2500 kB/s  so 21% in use
+the wire ceiling at 16.67 MHz     2083 kB/s  so 26% in use
 ```
+
+That 518 kB/s agrees closely with the **0.512 MB/s measured through the byte
+pipe on 2026-11-24**, by a different route - that sweep used 1016-byte
+payloads at 10 MHz where this uses 248-byte payloads at 16.67 MHz. Two
+independent arrivals at the same number is the strongest thing here, and that
+entry's reading of it was the more cautious one: at the converter's top rate
+the link is fully committed, with nothing left for anything else on the bus.
 
 An earlier version of this item divided by round trips and concluded the top
 rate was not reachable. A round trip is **two** transfers, and in a streaming
@@ -111,7 +118,7 @@ not have.
   rate, and therefore where the reduction boundary goes. The question is no
   longer whether the link can carry it.
 
-### Account for the 731 microseconds between the two transfers
+### Account for the rest of the 936 microseconds a read costs
 
 **Not urgent, and no longer the Stage 1 question.** The "factor of 2.3
 regression against the vendor image" was withdrawn on 2026-11-29: the two
@@ -120,26 +127,34 @@ tens of bytes against our one fixed 256-byte transfer - so the round-trip
 times were never comparable. Counted in bytes a second, ours moves about five
 times what that image did. See `MEASURED.md`.
 
-What is left is a plain unknown rather than a regression. A read is **2.00
-transfers of 256 bytes**, measured from the kernel's own serial-peripheral
-statistics, so 204.8 us of the 935.8 us is wire time at 20 MHz and about
-731 us is the gap between the two transfers - where the coprocessor notices
-the request, runs its handler, queues the answer and asks for another
-transfer.
+A read is **2.00 transfers of 256 bytes** with **1.00 interrupt**, counted
+rather than inferred. The budget, each part measured:
 
-- **Already eliminated:** frequency scaling and idle states. There is no
-  frequency driver on this kernel, the deep idle state's usage count is zero
-  so it has never been entered, and pinning what could be pinned moved the
-  figure from 935.8 us to 936.0 us.
-- **Also eliminated as a leading candidate:** the real-time scheduling model.
-  It was listed because it was available, not because anything pointed at it.
-- **Two instruments are not available here.** A write-only operation would
-  price one transfer without a turnaround, and the board's python is a trimmed
-  build with no `fcntl` so the clock's set cannot be driven from a script;
-  the kernel's tracepoints would give the gap by subtraction, and
-  `# CONFIG_FTRACE is not set`, so that needs a kernel rebuild.
-- **Worth doing when a kernel is rebuilt anyway** - enable tracing in the same
-  build - rather than as a thing of its own.
+```
+measured round trip                                   935.8 us
+  wire, two transfers at 16.67 MHz                    245.8 us
+  the coprocessor's handler                            ~32 us
+  three in-band thread wakeups                         ~89 us
+  not yet accounted                                   ~569 us
+```
+
+- **Eliminated:** frequency scaling and idle states (no frequency driver
+  exists, the deep idle state's usage count is zero, pinning moved 935.8 us to
+  936.0 us); the coprocessor's firmware (32 us, from comparing three handlers
+  of very different weight on the same Linux path); and the co-kernel in both
+  forms - as "real-time is slower", which was unfounded, and as "three
+  deferred in-band wakeups", which is a real mechanism worth about 89 us.
+- **The remainder is very likely the controller driver**, and this project
+  measured its efficiency on 2026-11-24: about 1.79 us per byte where 10 MHz
+  allows 0.8, plus a fixed cost near 40 us per transfer. Carried to 16.67 MHz
+  that closes most of the gap. **So the figure to attack is bytes per read,
+  not latency** - and our fixed 256-byte transfer moves 512 bytes to carry a
+  two-byte sample.
+- **To settle it** needs per-transfer timing. `# CONFIG_FTRACE is not set`, so
+  enable tracing the next time a kernel is built rather than as a job of its
+  own. A write-only operation would also price one transfer without a
+  turnaround, and the board's python is a trimmed build with no `fcntl`, so
+  the clock's set cannot be driven from a script there.
 
 ### Record the image version in every capture
 
