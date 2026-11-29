@@ -81,6 +81,110 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the secure firmware refuses the suspend, and the error code was a raw firmware value
+
+The deep suspend's cause is settled, and a debugger was not involved. The
+previous entry's closing claim - that going further needs a serial console -
+was wrong, and wrong in two separate ways.
+
+### The kernel's own bookkeeping had already narrowed it
+
+```
+/sys/power/suspend_stats
+  fail 4, success 8          (the successes are the pm_test runs)
+  failed_prepare        0    failed_suspend_noirq   0
+  failed_freeze         0    failed_suspend_late    0
+  failed_suspend        0    failed_resume*         0
+  last_failed_dev    (empty) last_failed_step    (empty)
+  last_failed_errno    -3
+```
+
+No device failed, no step failed. The failure is in the platform's own
+`enter`, which is what the log had suggested and this states outright.
+
+### -3 was never a Linux error code
+
+```c
+#define PSCI_RET_DENIED  -3
+
+static int psci_system_suspend(unsigned long unused)
+{
+	phys_addr_t pa_cpu_resume = __pa_symbol(cpu_resume);
+
+	return invoke_psci_fn(PSCI_FN_NATIVE(1_0, SYSTEM_SUSPEND),
+			      pa_cpu_resume, 0, 0);
+}
+```
+
+**It returns the firmware's value unmapped**, with no translation into a Linux
+error - there is no `psci_to_linux_errno` in this path, and none in this tree.
+`cpu_suspend` passes it through (`ret = fn(arg)` then `return ret`).
+
+So the secure firmware answered `PSCI_RET_DENIED`, the value -3 traveled
+untranslated to userspace, and the shell rendered errno 3 as "No such
+process". **The firmware refused the suspend**, and the message that sent this
+investigation looking for a missing process was an error code from a different
+numbering system.
+
+That is the whole answer for the deep state, and it came from two files and a
+sysfs directory.
+
+### Why a debugger on the application processor is not the instrument
+
+Asked whether OpenOCD would do instead of a console. It would not, and the
+reasons stack:
+
+- **The debug path this board has runs ON the application processor**, driving
+  the coprocessor's debug pins from its own general-purpose outputs. A
+  debugger hosted on the processor being suspended stops when that processor
+  does.
+- **Nothing is connected to the workstation.** No serial port exists, no
+  matching device is attached, and the probe is not plugged in. The board has
+  been reachable only over the network throughout.
+- **OpenOCD is not installed on the workstation**, and the recorded bench
+  constraint is that OpenOCD cannot drive the available probe on this machine
+  at all - the vendor driver is not compatible with the library OpenOCD uses,
+  and the driver swap that would fix it breaks every tool from that vendor.
+- **The probe's device table names this chip's companion core and not its
+  application cores.** `MIMX8MM1_M4` through `MIMX8MM6_M4` are present;
+  the Cortex-A53 entries are other parts entirely, plus one unspecified
+  generic. So attaching would mean the generic entry rather than this device.
+
+And the console confusion, which is the part worth correcting: the console
+this carrier does not bring out is the **coprocessor's**. The suspend fault is
+on the application processor, whose kernel log is fully readable because the
+deep suspend does not reset the board.
+
+### What the board does and does not carry for this work
+
+```
+tracefs (/sys/kernel/debug/tracing)   ABSENT, so no function tracing
+kprobes interface                     present
+kprobe_events                         absent (it lives in tracefs)
+pstore                                mounted
+pstore backing region                 NONE - 0 ramoops regions in the tree
+devmem2                               present
+suspend_stats, pm_debug_messages      present, and they answered the question
+```
+
+### The light state's reset cause is NOT established
+
+The board has not rebooted since that crash - uptime climbed through every
+later test - so the chip's reset-status register still describes it. It was
+read and the reading is inconclusive: the offset could not be confirmed
+against the kernel tree, and the word at the offset the reference manual
+assigns reads zero.
+
+**No interpretation is offered.** Naming a reset cause from an unverified
+offset would be a guess wearing a register's clothes.
+
+**What IS established is why nothing was recoverable**: `pstore` is mounted
+with no backing region, so a reset keeps nothing. Giving it one is a
+reserved-memory node in the device tree, which means an image rebuild - and
+that, not a cable, is what diagnosing the light state actually needs.
+
+---
+
 ## 2026-11-29 — suspend: the deep state refuses cleanly, the light state resets the board
 
 The capability was read off the kernel earlier and reported as "can sleep".
