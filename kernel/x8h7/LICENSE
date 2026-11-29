@@ -1,0 +1,24 @@
+GPL-2.0-or-later
+
+Every patch in this directory is a diff against source files carrying
+
+    SPDX-License-Identifier: GPL-2.0-or-later
+
+from arduino/portentax8-x8h7, so the patches are governed by that license and
+not by the MIT license at the root of this repository. The recipe beside them
+is build metadata from arduino/meta-partner-arduino, unchanged except for the
+SRC_URI lines naming these patches and a comment recording why the pinned
+revision is correct.
+
+The full text of the GNU General Public License version 2 is not duplicated
+here. It ships with the kernel source this code builds against, as COPYING at
+the root of that tree, and is published at
+
+    https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+
+The boundary this creates is the same one the root README draws for the
+coprocessor firmware: a change to a copyleft work travels under that work's
+license, and no other part of this repository is affected. Nothing here is
+linked into, compiled with, or distributed alongside the MIT-licensed host
+tools - these are patches to out-of-tree Linux kernel modules and they are
+applied during an image build.

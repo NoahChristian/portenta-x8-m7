@@ -1,0 +1,226 @@
+Subject: match a reply to the request that asked for it
+
+Reading the unique identifier returned "Bad address", and so did reading the
+firmware version - whichever of the two was read first after the other. The
+coprocessor was answering correctly throughout, and the packet dump taken
+while the identifier reported a fault shows its reply arriving intact:
+
+  PKT peripheral: 9 H7, opcode: 120, size: 12 data: 24 00 36 00 0B ...
+
+REPLIES ON THIS PERIPHERAL ARRIVE ONE REQUEST LATE. Measured on the board:
+the answer to a request comes back during the next exchange, roughly 350 ms
+afterwards, while the wait available to a reader is X8H7_RX_TIMEOUT, which is
+HZ/10 - a tenth of a second.
+
+  83.67  discard                 84.56  PKT opcode  16, size 34
+  84.02  discard                 84.91  PKT opcode 120, size 12
+  84.37  discard                 85.26  PKT opcode  16, size 34
+
+One rx_pkt slot and one counter are shared by every request on the
+peripheral, so x8h7_h7_pkt_get hands a reader the answer to whatever was
+asked before it. The reader then finds an opcode belonging to the previous
+request and reports a failure for a reply that was never its own.
+
+That explains the shape of the original fault exactly: reading one attribute
+twice appeared to work, because the stale reply carried the opcode the second
+read wanted, and reading two attributes alternately never worked at all.
+
+Two changes, and the first is the one that matters.
+
+Replies belonging to earlier requests are dropped BEFORE sending, so the wait
+that follows is spent on this request rather than on an answer to the last
+one. Draining afterwards instead - which an earlier version of this change
+did - discards the wanted reply and returns nothing, turning a wrong answer
+that was accepted into the right answer being thrown away.
+
+The wait is against a deadline rather than a count of attempts. Each attempt
+can only wait X8H7_RX_TIMEOUT and a reply needs three or four of those, so an
+attempt limit expires long before the answer arrives. A timeout from the
+inner wait means "nothing yet" and the loop continues; returning on it makes
+the limit decoration, which is what the earlier version did.
+
+Two further defects in the same function, found while reading it.
+
+A stack buffer was written past its end. msg.buf is 12 bytes, and the copy
+length was bounded by buf_size, which the sysfs caller passes as PAGE_SIZE:
+
+  memcpy(msg.buf, &priv->rx_pkt.data,
+         (priv->rx_pkt.size < buf_size) ? priv->rx_pkt.size : sizeof(msg.buf));
+
+A reply declaring a size from 13 to 4095 takes the first branch and copies
+that many bytes, taken off the wire, into the 12-byte buffer. The size is a
+value the coprocessor sends, so unexpected firmware or a desynchronized
+exchange is enough to produce one. It is bounded by the destination now, and
+cleared first so a short reply cannot print what was on the stack.
+
+EFAULT is shown to userspace as "Bad address" and means a bad pointer came
+from userspace. No userspace pointer is involved here. It reports EIO
+instead, and logs the peripheral and opcode that actually arrived - "Bad
+address" is what sent this investigation toward the wrong half of the system.
+---
+diff --git a/x8h7_h7.c b/x8h7_h7.c
+index 0784ee6..6ef0b2d 100644
+--- a/x8h7_h7.c
++++ b/x8h7_h7.c
+@@ -117,6 +117,70 @@ static int x8h7_h7_pkt_get(struct x8h7_h7_priv *priv)
+   return 0;
+ }
+ 
++/* Replies on this peripheral arrive one request late.
++ *
++ * Measured on the board: the coprocessor's answer to a request comes back
++ * during the NEXT exchange, roughly 350 ms afterwards, while the wait above
++ * is X8H7_RX_TIMEOUT - HZ/10, a tenth of a second. One rx_pkt slot and one
++ * counter are shared by every request on this peripheral, so a reader that
++ * simply waits is handed the answer to whatever was asked before it.
++ *
++ * That is the whole of the original defect. Reading one attribute twice
++ * appeared to work because the stale reply carried exactly the opcode the
++ * second read wanted; reading two attributes alternately never worked, and
++ * reported a bad address for a reply that had arrived intact.
++ */
++
++/* Drop replies belonging to earlier requests, so the wait that follows is
++ * spent on this one. Called before sending rather than after, which is the
++ * difference between discarding a stale answer and discarding the wanted
++ * one.
++ */
++static void x8h7_h7_pkt_flush(struct x8h7_h7_priv *priv)
++{
++  int dropped = 0;
++
++  while (priv->cnt != 0) {
++    priv->cnt--;
++    dropped++;
++  }
++
++  if (dropped)
++    DBG_ERROR("dropped %d stale reply/replies before asking\n", dropped);
++}
++
++/* Wait for a reply carrying the expected peripheral and opcode.
++ *
++ * The deadline is wall time rather than a count of attempts: each attempt can
++ * only wait X8H7_RX_TIMEOUT, and a reply needs three or four of those, so an
++ * attempt limit would expire long before the answer arrived. A timeout from
++ * the inner wait therefore means "nothing yet" and the loop continues -
++ * returning on it, as an earlier version of this did, makes the limit
++ * decoration.
++ */
++#define X8H7_H7_REPLY_MS 1500
++
++static int x8h7_h7_pkt_get_matching(struct x8h7_h7_priv *priv,
++                                    uint8_t peripheral, uint8_t opcode)
++{
++  unsigned long deadline = jiffies + msecs_to_jiffies(X8H7_H7_REPLY_MS);
++
++  do {
++    if (x8h7_h7_pkt_get(priv) == 0) {
++      if ((priv->rx_pkt.peripheral == peripheral) &&
++          (priv->rx_pkt.opcode == opcode))
++        return 0;
++
++      DBG_ERROR("discarding a reply for peripheral %d opcode %d while "
++                "waiting for peripheral %d opcode %d\n",
++                priv->rx_pkt.peripheral, priv->rx_pkt.opcode,
++                peripheral, opcode);
++    }
++  } while (time_before(jiffies, deadline));
++
++  return -ETIMEDOUT;
++}
++
+ static void x8h7_h7_dbg(void *prv, uint8_t *data, uint16_t len)
+ {
+   struct x8h7_h7_priv  *priv = (struct x8h7_h7_priv*)prv;
+@@ -313,21 +377,23 @@ ssize_t x8h7_read_firmware_version(char * buf, size_t const buf_size)
+ {
+   struct x8h7_h7_priv * priv = x8h7_h7;
+ 
+-  x8h7_pkt_send_sync(X8H7_H7_PERIPH, X8H7_H7_OC_FW_GET, 0, NULL);
+-  if (x8h7_h7_pkt_get(priv) < 0)
+-    return -ETIMEDOUT;
++  int rc;
+ 
+-  if ((priv->rx_pkt.peripheral == X8H7_H7_PERIPH) &&
+-      (priv->rx_pkt.opcode == X8H7_H7_OC_FW_GET) &&
+-      (priv->rx_pkt.size >= 1)) {
++  x8h7_h7_pkt_flush(priv);
++  x8h7_pkt_send_sync(X8H7_H7_PERIPH, X8H7_H7_OC_FW_GET, 0, NULL);
++  rc = x8h7_h7_pkt_get_matching(priv, X8H7_H7_PERIPH, X8H7_H7_OC_FW_GET);
++  if (rc < 0)
++    return rc;
+ 
+-      memcpy(buf,
+-             &priv->rx_pkt.data,
+-             (priv->rx_pkt.size < buf_size) ? priv->rx_pkt.size : buf_size);
+-  } else {
+-    return -EFAULT;
++  if (priv->rx_pkt.size < 1) {
++    DBG_ERROR("firmware version reply carries no data\n");
++    return -EIO;
+   }
+ 
++  memcpy(buf,
++         &priv->rx_pkt.data,
++         (priv->rx_pkt.size < buf_size) ? priv->rx_pkt.size : buf_size);
++
+   return strlen(buf);
+ }
+ 
+@@ -347,28 +413,36 @@ ssize_t x8h7_read_chip_uid(char * buf, size_t const buf_size)
+ {
+   struct x8h7_h7_priv * priv = x8h7_h7;
+ 
+-  x8h7_pkt_send_sync(X8H7_H7_PERIPH, X8H7_GET_UID_REQ, 0, NULL);
+-  if (x8h7_h7_pkt_get(priv) < 0)
+-    return -ETIMEDOUT;
+-
+-  if ((priv->rx_pkt.peripheral == X8H7_H7_PERIPH) &&
+-      (priv->rx_pkt.opcode == X8H7_GET_UID_RSP) &&
+-      (priv->rx_pkt.size >= 1)) {
++  union x8h7_h7_uid_message msg;
++  size_t copy_len;
++  int i, len, rc;
+ 
+-    int i, len;
+-    union x8h7_h7_uid_message msg;
++  x8h7_h7_pkt_flush(priv);
++  x8h7_pkt_send_sync(X8H7_H7_PERIPH, X8H7_GET_UID_REQ, 0, NULL);
++  rc = x8h7_h7_pkt_get_matching(priv, X8H7_H7_PERIPH, X8H7_GET_UID_RSP);
++  if (rc < 0)
++    return rc;
+ 
+-    memcpy(msg.buf,
+-           &priv->rx_pkt.data,
+-           (priv->rx_pkt.size < buf_size) ? priv->rx_pkt.size : sizeof(msg.buf));
++  if (priv->rx_pkt.size < 1) {
++    DBG_ERROR("unique identifier reply carries no data\n");
++    return -EIO;
++  }
+ 
+-    i = 0; len = 0;
+-    for (i = 0; (i < sizeof(msg.buf)) && (len < buf_size); i++)
+-    {
+-      len += snprintf(buf + len, buf_size - len, "%02X", msg.buf[i]);
+-    }
+-  } else {
+-    return -EFAULT;
++  /* BOUNDED BY THE DESTINATION. The previous bound was buf_size, which the
++   * sysfs caller passes as PAGE_SIZE, so a reply declaring 13 to 4095 bytes
++   * copied that many bytes off the wire into this 12-byte buffer. Cleared
++   * first so a short reply cannot print what was on the stack.
++   */
++  memset(msg.buf, 0, sizeof(msg.buf));
++  copy_len = priv->rx_pkt.size;
++  if (copy_len > sizeof(msg.buf))
++    copy_len = sizeof(msg.buf);
++  memcpy(msg.buf, &priv->rx_pkt.data, copy_len);
++
++  len = 0;
++  for (i = 0; (i < (int)copy_len) && (len < buf_size); i++)
++  {
++    len += snprintf(buf + len, buf_size - len, "%02X", msg.buf[i]);
+   }
+ 
+   return strlen(buf);

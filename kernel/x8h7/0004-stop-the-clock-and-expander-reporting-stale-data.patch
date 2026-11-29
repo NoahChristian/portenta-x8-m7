@@ -1,0 +1,338 @@
+Subject: stop the clock and the input expander reporting stale or absent data as a reading
+
+Three defects, all in the same family as the one already fixed on the
+coprocessor's own peripheral, and all three turn a link failure into a
+plausible wrong answer rather than an error.
+
+A READ THAT REPORTED SUCCESS AFTER AN INVALID RESPONSE.
+
+  } else {
+    DBG_ERROR("Invalid response\n");
+  }
+  return 0;
+
+x8h7_rtc_read_time returned 0 after a response it had just rejected, leaving
+the caller's rtc_time untouched - so whatever that structure happened to hold
+was reported as the time. For a clock that is the worst available outcome:
+nothing downstream can distinguish it from a real reading. The alarm reader
+had the same shape. Both report EIO now, and the size is checked for what it
+must be rather than for being at least one byte.
+
+AN INPUT READ THAT RETURNED A STALE CACHED BIT.
+
+x8h7_gpio_get fell through on a non-matching reply and returned a bit out of
+inf->gpio_val, the value from some earlier read, with no error at all. A
+caller polling an input would be handed the previous answer indefinitely and
+nothing would say so.
+
+REPLIES THAT BELONG TO AN EARLIER REQUEST.
+
+One reply slot and one counter are shared by every request on each of these
+peripherals - the date and the alarm on one, every operation on the other -
+and the wait available is X8H7_RX_TIMEOUT, a tenth of a second, while a reply
+arrives about 350 ms after its request. Measured on the coprocessor's own
+peripheral, where exactly this made one attribute return another's answer and
+report a bad address for a reply that had arrived intact.
+
+So stale replies are dropped BEFORE sending, and the wait runs against a
+deadline rather than a single timeout. Draining afterwards instead discards
+the wanted reply, and an attempt limit expires before the answer arrives;
+both were tried and both were wrong.
+
+A WEEKDAY THE CHIP DOES NOT DEFINE.
+
+The chip numbers weekdays 1 for Monday to 7 for Sunday. Linux numbers them 0
+for Sunday to 6, so every Sunday the date and alarm writes carried a weekday
+of 0 - and nothing rejected it, because the firmware's argument checking is
+compiled out. Converted in both directions here rather than relying on the far
+end to be tolerant of a value outside its range.
+
+WHAT IS DELIBERATELY NOT TOUCHED.
+
+The pulse and analog peripherals share the same wait-then-check shape and are
+left alone. Neither checks an opcode at all - measured, zero occurrences in
+both - so there is nothing to discriminate and a stale reply there carries the
+same kind of answer, one sample old at worst. They work today, and changing a
+working path for a fault that cannot manifest in it is the wrong trade.
+---
+diff --git a/x8h7_gpio.c b/x8h7_gpio.c
+index 603b58d..8c50c3b 100644
+--- a/x8h7_gpio.c
++++ b/x8h7_gpio.c
+@@ -166,6 +166,44 @@ static int x8h7_gpio_pkt_get(struct x8h7_gpio_info *inf)
+   return 0;
+ }
+ 
++/* Same correction as the clock's, for the same reason: one reply slot is
++ * shared by every request on this peripheral, and a reply arrives later than
++ * a single X8H7_RX_TIMEOUT allows.
++ */
++static void x8h7_gpio_pkt_flush(struct x8h7_gpio_info *inf)
++{
++  int dropped = 0;
++
++  while (inf->rx_cnt != 0) {
++    inf->rx_cnt--;
++    dropped++;
++  }
++
++  if (dropped)
++    DBG_ERROR("dropped %d stale reply/replies before asking\n", dropped);
++}
++
++#define X8H7_GPIO_REPLY_MS 1500
++
++static int x8h7_gpio_pkt_get_matching(struct x8h7_gpio_info *inf,
++                                      uint8_t opcode)
++{
++  unsigned long deadline = jiffies + msecs_to_jiffies(X8H7_GPIO_REPLY_MS);
++
++  do {
++    if (x8h7_gpio_pkt_get(inf) == 0) {
++      if ((inf->rx_pkt.peripheral == X8H7_GPIO_PERIPH) &&
++          (inf->rx_pkt.opcode == opcode))
++        return 0;
++
++      DBG_ERROR("discarding a reply for opcode %d while waiting for %d\n",
++                inf->rx_pkt.opcode, opcode);
++    }
++  } while (time_before(jiffies, deadline));
++
++  return -ETIMEDOUT;
++}
++
+ static int x8h7_gpio_direction_input(struct gpio_chip *chip, unsigned offset)
+ {
+   struct x8h7_gpio_info  *inf = gpiochip_get_data(chip);
+@@ -191,6 +229,7 @@ static int x8h7_gpio_get(struct gpio_chip *chip, unsigned offset)
+ {
+   struct x8h7_gpio_info  *inf = gpiochip_get_data(chip);
+   uint8_t                 data[1];
++  int                     rc;
+ 
+   DBG_PRINT("offset: %d\n", offset);
+   if (offset >= inf->gc.ngpio) {
+@@ -199,19 +238,28 @@ static int x8h7_gpio_get(struct gpio_chip *chip, unsigned offset)
+   }
+ 
+   data[0] = offset;
++  x8h7_gpio_pkt_flush(inf);
+   x8h7_pkt_send_sync(X8H7_GPIO_PERIPH, X8H7_GPIO_OC_RD, 1, data);
+-  if (x8h7_gpio_pkt_get(inf) < 0)
+-    return -ETIMEDOUT;
+-
+-  if ((inf->rx_pkt.peripheral == X8H7_GPIO_PERIPH) &&
+-      (inf->rx_pkt.opcode == X8H7_GPIO_OC_RD) &&
+-      (inf->rx_pkt.size == 2)) {
+-    if (inf->rx_pkt.data[1]) {
+-      inf->gpio_val |= 1 << offset;
+-    } else {
+-      inf->gpio_val &= ~(1 << offset);
+-    }
++  rc = x8h7_gpio_pkt_get_matching(inf, X8H7_GPIO_OC_RD);
++  if (rc < 0)
++    return rc;
++
++  /* A STALE CACHED BIT IS NOT A READING. On a reply that did not match, this
++   * fell through and returned a bit out of inf->gpio_val - the value from
++   * some earlier read - with no error. A caller polling an input would be
++   * handed the previous answer indefinitely and nothing would say so.
++   */
++  if (inf->rx_pkt.size != 2) {
++    DBG_ERROR("read reply carries %d bytes, expected 2\n", inf->rx_pkt.size);
++    return -EIO;
+   }
++
++  if (inf->rx_pkt.data[1]) {
++    inf->gpio_val |= 1 << offset;
++  } else {
++    inf->gpio_val &= ~(1 << offset);
++  }
++
+   DBG_PRINT("read %08X\n", inf->gpio_val);
+   return !!(inf->gpio_val & (1 << offset));
+ }
+diff --git a/x8h7_rtc.c b/x8h7_rtc.c
+index 7cbfb03..5a3a8c7 100644
+--- a/x8h7_rtc.c
++++ b/x8h7_rtc.c
+@@ -69,28 +69,96 @@ static int x8h7_rtc_pkt_get(struct x8h7_rtc *rtc)
+   return 0;
+ }
+ 
++/* Replies on this peripheral are not necessarily answers to the request just
++ * sent: one reply slot and one counter are shared by the date and the alarm,
++ * and a reply arrives later than the wait above allows for. Measured on the
++ * coprocessor's own peripheral, where the same shape made one attribute
++ * return another's answer: a reply lands about 350 ms after its request and
++ * X8H7_RX_TIMEOUT is a tenth of a second.
++ *
++ * So stale replies are dropped BEFORE sending, and the wait runs against a
++ * deadline rather than a single timeout.
++ */
++static void x8h7_rtc_pkt_flush(struct x8h7_rtc *rtc)
++{
++  int dropped = 0;
++
++  while (rtc->rx_cnt != 0) {
++    rtc->rx_cnt--;
++    dropped++;
++  }
++
++  if (dropped)
++    DBG_ERROR("dropped %d stale reply/replies before asking\n", dropped);
++}
++
++#define X8H7_RTC_REPLY_MS 1500
++
++static int x8h7_rtc_pkt_get_matching(struct x8h7_rtc *rtc, uint8_t opcode)
++{
++  unsigned long deadline = jiffies + msecs_to_jiffies(X8H7_RTC_REPLY_MS);
++
++  do {
++    if (x8h7_rtc_pkt_get(rtc) == 0) {
++      if ((rtc->rx_pkt.peripheral == X8H7_RTC_PERIPH) &&
++          (rtc->rx_pkt.opcode == opcode))
++        return 0;
++
++      DBG_ERROR("discarding a reply for opcode %d while waiting for %d\n",
++                rtc->rx_pkt.opcode, opcode);
++    }
++  } while (time_before(jiffies, deadline));
++
++  return -ETIMEDOUT;
++}
++
++/* The chip numbers weekdays 1 (Monday) to 7 (Sunday). Linux numbers them 0
++ * (Sunday) to 6, so a Sunday is sent as 0 - a value the chip does not define,
++ * and nothing checks the range because the firmware's argument checking is
++ * compiled out. Converted in both directions here rather than relying on the
++ * far end to be tolerant.
++ */
++static inline uint8_t x8h7_wday_to_chip(int tm_wday)
++{
++  return (tm_wday == 0) ? 7 : (uint8_t)tm_wday;
++}
++
++static inline int x8h7_wday_from_chip(uint8_t w)
++{
++  return (w == 7) ? 0 : (int)w;
++}
++
+ static int x8h7_rtc_read_time(struct device *dev, struct rtc_time *tm)
+ {
+   struct x8h7_rtc *rtc = dev_get_drvdata(dev);
++  int rc;
+ 
+   DBG_PRINT("\n");
++  x8h7_rtc_pkt_flush(rtc);
+   x8h7_pkt_send_sync(X8H7_RTC_PERIPH, X8H7_RTC_GET_DATE, 0, NULL);
+-  if (x8h7_rtc_pkt_get(rtc) < 0)
+-    return -ETIMEDOUT;
+-
+-  if ((rtc->rx_pkt.peripheral == X8H7_RTC_PERIPH) &&
+-      (rtc->rx_pkt.opcode == X8H7_RTC_GET_DATE) &&
+-      (rtc->rx_pkt.size == 7)) {
+-    tm->tm_sec  = rtc->rx_pkt.data[0x00];
+-    tm->tm_min  = rtc->rx_pkt.data[0x01];
+-    tm->tm_hour = rtc->rx_pkt.data[0x02];
+-    tm->tm_mday = rtc->rx_pkt.data[0x03];
+-    tm->tm_mon  = rtc->rx_pkt.data[0x04];
+-    tm->tm_year = rtc->rx_pkt.data[0x05] + 100;
+-    tm->tm_wday = rtc->rx_pkt.data[0x06];
+-  } else {
+-    DBG_ERROR("Invalid response\n");
++  rc = x8h7_rtc_pkt_get_matching(rtc, X8H7_RTC_GET_DATE);
++  if (rc < 0)
++    return rc;
++
++  /* A FAILURE IS REPORTED AS ONE. This returned 0 after an invalid response,
++   * leaving the caller's rtc_time untouched - so whatever that structure
++   * happened to hold was reported as the time. For a clock that turns a link
++   * failure into a plausible wrong answer, which is worse than no answer at
++   * all: nothing downstream can tell the two apart.
++   */
++  if (rtc->rx_pkt.size != 7) {
++    DBG_ERROR("date reply carries %d bytes, expected 7\n", rtc->rx_pkt.size);
++    return -EIO;
+   }
++
++  tm->tm_sec  = rtc->rx_pkt.data[0x00];
++  tm->tm_min  = rtc->rx_pkt.data[0x01];
++  tm->tm_hour = rtc->rx_pkt.data[0x02];
++  tm->tm_mday = rtc->rx_pkt.data[0x03];
++  tm->tm_mon  = rtc->rx_pkt.data[0x04];
++  tm->tm_year = rtc->rx_pkt.data[0x05] + 100;
++  tm->tm_wday = x8h7_wday_from_chip(rtc->rx_pkt.data[0x06]);
++
+   return 0;
+ }
+ 
+@@ -108,7 +176,7 @@ static int x8h7_rtc_set_time(struct device *dev, struct rtc_time *tm)
+   data[0x03] = tm->tm_mday;
+   data[0x04] = tm->tm_mon ;
+   data[0x05] = tm->tm_year - 100;
+-  data[0x06] = tm->tm_wday;
++  data[0x06] = x8h7_wday_to_chip(tm->tm_wday);
+ 
+   x8h7_pkt_send_sync(X8H7_RTC_PERIPH, X8H7_RTC_SET_DATE, 7, data);
+ 
+@@ -125,30 +193,33 @@ struct rtc_wkalrm {
+ int x8h7_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *wa)
+ {
+   struct x8h7_rtc *rtc = dev_get_drvdata(dev);
++  int rc;
+ 
+   DBG_PRINT("\n");
+ 
+   wa->enabled = rtc->alarm_enabled;
+   wa->pending = rtc->alarm_pending;
+ 
++  x8h7_rtc_pkt_flush(rtc);
+   x8h7_pkt_send_sync(X8H7_RTC_PERIPH, X8H7_RTC_GET_ALARM, 0, NULL);
+-  if (x8h7_rtc_pkt_get(rtc) < 0)
+-    return -ETIMEDOUT;
+-
+-  if ((rtc->rx_pkt.peripheral == X8H7_RTC_PERIPH) &&
+-      (rtc->rx_pkt.opcode == X8H7_RTC_GET_ALARM) &&
+-      (rtc->rx_pkt.size == 7)) {
+-    wa->time.tm_sec  = rtc->rx_pkt.data[0x00];
+-    wa->time.tm_min  = rtc->rx_pkt.data[0x01];
+-    wa->time.tm_hour = rtc->rx_pkt.data[0x02];
+-    wa->time.tm_mday = rtc->rx_pkt.data[0x03];
+-    wa->time.tm_mon  = rtc->rx_pkt.data[0x04];
+-    wa->time.tm_year = rtc->rx_pkt.data[0x05] + 100;
+-    wa->time.tm_wday = rtc->rx_pkt.data[0x06];
+-  } else {
+-    DBG_ERROR("Invalid response\n");
++  rc = x8h7_rtc_pkt_get_matching(rtc, X8H7_RTC_GET_ALARM);
++  if (rc < 0)
++    return rc;
++
++  if (rtc->rx_pkt.size != 7) {
++    DBG_ERROR("alarm reply carries %d bytes, expected 7\n", rtc->rx_pkt.size);
++    return -EIO;
+   }
+-  return rtc_valid_tm(&wa->time);;
++
++  wa->time.tm_sec  = rtc->rx_pkt.data[0x00];
++  wa->time.tm_min  = rtc->rx_pkt.data[0x01];
++  wa->time.tm_hour = rtc->rx_pkt.data[0x02];
++  wa->time.tm_mday = rtc->rx_pkt.data[0x03];
++  wa->time.tm_mon  = rtc->rx_pkt.data[0x04];
++  wa->time.tm_year = rtc->rx_pkt.data[0x05] + 100;
++  wa->time.tm_wday = x8h7_wday_from_chip(rtc->rx_pkt.data[0x06]);
++
++  return rtc_valid_tm(&wa->time);
+ }
+ 
+ int x8h7_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *wa)
+@@ -166,7 +237,7 @@ int x8h7_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *wa)
+   data[0x03] = wa->time.tm_mday;
+   data[0x04] = wa->time.tm_mon ;
+   data[0x05] = wa->time.tm_year - 100;
+-  data[0x06] = wa->time.tm_wday;
++  data[0x06] = x8h7_wday_to_chip(wa->time.tm_wday);
+ 
+   x8h7_pkt_send_sync(X8H7_RTC_PERIPH, X8H7_RTC_SET_ALARM, 7, data);
+ 

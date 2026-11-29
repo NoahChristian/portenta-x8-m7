@@ -71,20 +71,50 @@ for; it does not say the overhead will amortize.
   all over this link, and therefore where the reduction boundary goes. That is
   the question the whole plan defers to.
 
-### Close the remaining factor of 2.3
+### Close the factor of 2.3, which is now the Stage 1 question
 
 ```
 2026-11-23  vendor image, kernel 5.10.93, no patches     302.5 us   2380 /s
 2026-11-29  our image, kernel 6.1.24 real-time, patched  913.8 us   1045 /s
 ```
 
-Both measured on the board by the same script, so the host transport is in
-neither number. The candidates are the kernel version, the real-time
-scheduling model, and our five patches; nothing so far separates them.
+**This decides whether the converter's top rate is reachable at all.** 2380
+exchanges a second at 248 usable bytes is 590 kB/s, above the 512 kB/s the
+converter needs. 1045 is 259 kB/s, below it by half. The transfer length is
+fixed at 256 bytes, so filling frames is already counted in those figures and
+cannot close the gap - what has to come down is the per-exchange overhead.
 
-**Lower priority than it looks.** The thousandfold regression is closed, this
-is a factor of two, and the throughput question above could make it irrelevant
-either way. Worth a look when something else needs a kernel rebuild anyway.
+**It is above the wire, which rules out a whole class of cause.** Our round
+trip is 913.8 us of which 102.4 us is wire time at the 20 MHz read off this
+image, so 811 us is not the bus. The 11-23 run's entire round trip was
+302.5 us, with a minimum of 275.2 us - less than our overhead alone.
+
+- **Candidates, none yet separated:** the kernel version (5.10.93 against
+  6.1.24), the real-time scheduling model, and our own patch series.
+- **Cheapest discriminator first:** build the same kernel without the
+  real-time scheduling model and measure. That separates one candidate from
+  the other two without touching the driver.
+- **Then the patches**, one at a time if needed - the series is now tracked in
+  `kernel/x8h7/` and the installer takes a subset, so this is a build each
+  rather than an archaeology exercise.
+- **Both measured on the board** by the same script, so the host transport is
+  in neither number.
+
+### Record the image version in every capture
+
+`tools/linkbench.py` writes the board serial into each capture header and not
+the image it was taken on. `MEASURED.md`'s own preamble asks for the opposite:
+a measurement without a version is a measurement of nothing in particular.
+
+That is why the 11-23 clock is unknown today. The reading of 10 MHz was taken
+the next day on a named factory image, which is probably what the capture ran
+on, and "probably" is why the comparison above has to be argued rather than
+read off.
+
+- **What it needs:** the firmware version, the image version and the link
+  clock, gathered into the header the capture already writes.
+- **Cheap, and it compounds** - every capture taken before it lands is one
+  that cannot be placed later.
 
 ### The second converter board
 
@@ -93,56 +123,37 @@ against a synthetic source behind the acquisition seam.
 
 ## Defects located and not fixed
 
-### The analog peripheral reports a timed-out read as a reading of -110
-
-**Found 2026-11-29 by counting, not by reading, and it should be fixed next
-time these modules are built.** From `x8h7_adc.c`:
-
-```c
-*val = x8h7_adc_read_chan(adc, chan->channel);
-mutex_unlock(&adc->lock);
-if (*val == -1) {
-  return -EIO;
-```
-
-`x8h7_adc_read_chan` returns `-ETIMEDOUT`, which is **-110, not -1**, so the
-test misses and the read succeeds carrying -110 where a sample should be.
-
-- **Measured:** 345 receive timeouts on a wedged link, every one of them
-  reported to the reading program as a successful read of -110. Nothing
-  raised an error.
-- **Why it matters beyond tidiness:** this is the instrument Stage 1's
-  cadence is measured with, so a run against a wedged link produces a full
-  set of plausible-looking timings and no complaint. The 2000-sample capture
-  would still be written.
-- **The fix is the error path, not the opcode check:** compare against the
-  real return value, or have the reader return the error separately from the
-  value. Both of this driver's other readers were given the same treatment in
-  patch 0004.
-- **Check `pwm` in the same pass** - same family, same shape, not yet read.
-
 ### The pulse and analog peripherals' opcode check
 
-A different defect from the one above, in the same two files. `pwm` and `adc`
-share the wait-then-check shape that was fixed in the clock, the input
-expander and the coprocessor's own peripheral. They are left alone on purpose:
-**neither checks an opcode at all**, so there is nothing to discriminate and a
-stale reply carries the same kind of answer, one sample old at worst.
+`pwm` and `adc` share the wait-then-check shape that was fixed in the clock,
+the input expander and the coprocessor's own peripheral. They are left alone on
+purpose: **neither checks an opcode at all**, so there is nothing to
+discriminate and a stale reply carries the same kind of answer, one sample old
+at worst.
 
-Worth keeping the two apart, because the reason for leaving this one alone
-does not extend to the one above: **not checking an opcode makes a stale reply
-harmless; not checking the error value makes a missing reply invisible.**
+Distinct from the error-value defect patch 0006 fixed in the same two files,
+and the reason for leaving this one alone does not extend to that one: **not
+checking an opcode makes a stale reply harmless; not checking the error value
+made a missing reply invisible.**
 
 Recorded so the shape is not rediscovered and mistaken for an oversight. If
 either ever grows a second request type, it acquires the defect at that
 moment.
 
-### The dump wedges the link, so a diagnostic session needs a resync after it
+### Why the link wedged after a dump-on run, which did not reproduce
 
-Not a defect to fix - a property to know before using the instrument. Running
-with `pkt_debug` set leaves the link timing out on every read, and it does not
-recover on its own. `x8h7-resync` brings it back in one attempt with no
-reboot. Measured, both the wedge and the recovery.
+The link timed out on every read immediately after about 340 continuous
+exchanges with `pkt_debug` set, and `x8h7-resync` brought it back in one
+attempt. A later attempt of 600 exchanges in blocks of 100 left it healthy
+throughout, so **the mechanism is not established** and the dump may not be
+the cause at all.
+
+- **Worth knowing anyway:** a diagnostic session should expect to need a
+  resync after it, and that is a second reason `pkt_debug` defaults to off.
+- **If it is chased:** the difference between the two runs was continuous
+  against interrupted, so try one long block first.
+- **Not worth chasing before** the persistent store above, which would say
+  what the driver logged while it happened.
 
 ### Tidying on the board
 

@@ -81,7 +81,104 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
-## 2026-11-29 — the dump is switchable, Stage 1 has a number, and the dump wedges the link it observes
+## 2026-11-29 — a timed-out analog read is now an error, proved by holding the coprocessor in reset
+
+Modules rebuilt with patch 0006. Only the two intended modules changed, which
+is the signature worth checking before anything is installed:
+
+```
+x8h7_adc.ko  aa8dbb2eda134a52 -> b2c6e080f20274ea
+x8h7_pwm.ko  d8ef557f1cb01a45 -> c20c584ed1238b6c
+x8h7_drv.ko  0f388fa95cc815d1    unchanged, and the other six likewise
+```
+
+### The failure path, made to run on purpose
+
+Two attempts tried to reproduce the wedge with the per-transfer dump, because
+that had wedged the link once. **600 exchanges with the dump on did not
+reproduce it**, so that is not an instrument. The coprocessor's own reset line
+is: hold `GPIO1_IO10` low and the part cannot answer anything, release it and
+it comes back, and nothing is flashed.
+
+```
+== 1. healthy ==
+     1225.1 us  value 5413
+      997.6 us  value 5380
+      919.8 us  value 5389
+
+== 2. holding the coprocessor in reset ==
+   110663.5 us  ERROR errno 110  (ETIMEDOUT)
+   111961.4 us  ERROR errno 110  (ETIMEDOUT)
+   111917.8 us  ERROR errno 110  (ETIMEDOUT)
+   111978.1 us  ERROR errno 110  (ETIMEDOUT)
+  reset line released
+
+== 3. after release ==
+  x8h7-resync: link already up, firmware 0.0.5-next-53df799-...; no reset needed
+     1210.7 us  value 5330
+      979.9 us  value 5569
+      995.0 us  value 5627
+```
+
+**Both sides are measured, on different occasions.** With the previous module,
+the same condition produced `read 1: -110` five times over, each one a
+successful read as far as the reading program was concerned. With this one,
+four of four raise `errno 110` and none returns a number.
+
+The reset line is released in a `finally`, so a failure in the script cannot
+leave the coprocessor held down - which would look exactly like the wedge this
+test exists to be distinct from.
+
+### Also in the patch, and deliberately not in it
+
+- **Stale replies are dropped before asking**, per channel. A reply arriving
+  after its request gave up left that channel's counter at 1, so the next read
+  returned at once with the previous sample and called it current.
+- **The pulse peripheral did NOT have the -110 defect.** `x8h7_pwm_capture`
+  already returns `-ETIMEDOUT` and the framework propagates it. It had a
+  different one of the same family: the two fields the reply handler writes
+  were zeroed *after* the request went out, so a reply arriving in that window
+  was overwritten and 0 duty over 0 period returned as a successful capture.
+  The zeroing is removed rather than moved ahead of the send - the request
+  carries that same structure as its payload, so zeroing first would change
+  what is asked, and nothing on this bench can exercise pulse capture.
+- **The opcode check is still absent from both**, and still deliberately. Not
+  checking an opcode makes a stale reply harmless; not checking the error
+  value made a missing reply invisible. Different defects, and only the second
+  was costing anything.
+
+### The series is now in this repository, which it had never been
+
+All six patches and the recipe lived in the vendor layer's working tree on one
+machine - no commit, no backup - and that layer is a `repo`-managed checkout a
+sync would have discarded. They are in `kernel/x8h7/` now, GPL-2.0-or-later
+because the source they patch is, with `kernel/install_x8h7_patches.py` to put
+them back and check them:
+
+```
+  same, and built               7fab88f5396ccda8  0001-validate-the-received-header.patch
+  same, and built               b1a318ec79188a84  0002-match-a-reply-to-the-request-that-asked-for-it.patch
+  same, and built               44cac08d257694d5  0003-let-the-coprocessor-wake-the-application-processor.patch
+  same, and built               9a785ea08211e430  0004-stop-the-clock-and-expander-reporting-stale-data.patch
+  same, and built               68368c02b634717b  0005-make-the-per-transfer-dump-switchable-at-runtime.patch
+  same, and built               35cb6992f416cd86  0006-stop-reporting-a-failed-read-as-a-reading.patch
+
+the build tree holds exactly this series, in this order
+```
+
+It prints a line per patch including the ones that are fine, because those
+lines are what show the file was compared at all. It refuses a layer it cannot
+find (exit 1, shown), and refuses a gap in the numbering - a dropped patch
+means the ones after it were generated against a tree that included it.
+
+Eleven `.bak-*` files this project had left in that layer are gone, each
+checked against `git ls-files` first rather than matched on the name. The layer
+is down to four intentional modifications and one new directory, every one of
+them reproducible from a script in `kernel/`.
+
+---
+
+## 2026-11-29 — the dump is switchable, Stage 1 has a number, and the link wedged after a dump-on run
 
 Image `c342f1811d7386f5` on `/dev/mmcblk2p3`, bridge modules rebuilt with a
 fifth patch, `x8h7_drv.ko` `0f388fa95cc815d1`. Coprocessor firmware
@@ -142,7 +239,16 @@ for.** The first two settle the dump's cost: a factor of about 330, and 0 log
 lines off against 71 on, which is what makes this a demonstrated switch rather
 than a fast reading that would look identical if the parameter did nothing.
 
-### Running the dump wedges the link, and it does not recover on its own
+### The link wedged right after a dump-on run, and a later attempt did not reproduce it
+
+> **Weakened the same day, and the heading above is the corrected one.** It
+> first read "running the dump wedges the link". A later run made 600
+> exchanges with the dump on, in blocks of 100, and the link stayed healthy
+> throughout. One continuous run of about 340 wedged it; six of 100 did not.
+> So the dump is associated with the wedge and **the mechanism is not
+> established** - it may need continuous running, or the cause may be
+> something else that happened to coincide. What follows is what was observed,
+> which is still worth having.
 
 After the dump-on run, every read timed out and kept timing out:
 
@@ -159,9 +265,9 @@ After the dump-on run, every read timed out and kept timing out:
   oopses:                         0
 ```
 
-So the instrument wedges the thing it exists to observe. That is worth
-knowing before a diagnostic session rather than during one, and it is a second
-reason the default is off.
+A diagnostic session should therefore expect to need a resync after it, and
+that is a second reason for the default being off - but on this evidence
+"expect to need" is as far as it goes.
 
 It is recoverable without a reboot, by the tool already written for this:
 
@@ -242,33 +348,62 @@ Three things fall out of that, beyond the headline:
 ### What that means for the acquisition design, stated carefully
 
 The cadence figure is a **synchronous round trip** - a request out and its
-answer back, one at a time - because each sample is one sysfs read. It is not
-a streaming throughput figure, and the two must not be conflated:
+answer back, one at a time - because each sample is one sysfs read.
+
+**First, the clock, read off this image rather than assumed.** This project
+already measured the factory image at 10 MHz and recorded an instruction with
+it: record the clock beside any throughput number, or a later reading cannot
+tell a faster link from a changed design. The first draft of this entry
+ignored that and used 20 MHz from the vendor's overlay. Read as a four-byte
+big-endian cell:
 
 ```
-usable payload in one exchange     248 bytes   (256 fixed, less two headers)
-round trips a second, measured    1045
-so request-reply gives            259 kB/s
-the wire ceiling at 20 MHz        2.4 MB/s     so this uses about 11% of it
+/proc/device-tree/soc@0/bus@30800000/spba-bus@30800000/spi@30840000/x8h7@0/spi-max-frequency
+  4 byte(s): 01312d00   = 20000000 Hz = 20.0 MHz
+
+flow-ctrl-gpios    present
+interrupts         present
 ```
+
+So **this image does run the link at 20 MHz**, and it is the vendor overlay -
+`flow-ctrl-gpios` is the giveaway, and the factory image had no such property
+anywhere in its tree. The 10 MHz entry predicted exactly this for an image
+built with the current overlay; ours is that image. The figure was right and
+it was asserted before it was read, which is a different thing.
+
+With the clock known:
+
+```
+the transfer is a FIXED 256 bytes             so 102.4 us of wire time
+measured round trip                           913.8 us
+therefore per-exchange overhead               811.4 us of the 913.8
+usable payload in one exchange                248 bytes (256 less two headers)
+wire traffic achieved   1045 x 256 =          267 kB/s of 2500 kB/s, 10.7%
+```
+
+**The transfer length is fixed, so payload is free.** A 1-byte request and a
+248-byte one cost the same 256-byte exchange, which means filling the frame
+needs no new mechanism - it is the same exchange carrying more. The eight
+channel reads cost 928 us each, measured, confirming the cost does not follow
+the bytes.
 
 Against the two rates that matter:
 
 ```
 four channels, 4 kSPS, 4 bytes a sample   =  64 kB/s   258 exchanges/s needed
 the converter's top rate, same width      = 512 kB/s  2065 exchanges/s needed
+measured                                              1045 exchanges/s
 ```
 
-**So the lowest rate has room and the top rate does not, in request-reply.**
-64 kB/s needs a quarter of the measured cadence. The converter's top rate
-needs twice what was measured, which request-reply does not reach.
+**The lowest rate has four times the room it needs. The top rate needs twice
+the measured cadence.** And since payload is free, no amount of frame filling
+closes that: what has to come down is the 811 us of per-exchange overhead.
 
-That is not a verdict on the link. It says the **remaining** Stage 1
-measurement - throughput with several subframes per exchange and no wait for
-an answer each time - is the one that decides whether the top rate is
-reachable, and it is now the measurement the design question turns on. The
-wire is only 11% used, so there is headroom to find; whether the per-exchange
-overhead can be amortized across a fuller frame is exactly what is untested.
+**Which makes the factor of 2.3 below the whole question, not a footnote.**
+The vendor image's 302 us per exchange is 2380 a second, and 2380 x 248 is
+590 kB/s - above the converter's top rate. So that rate is reachable on this
+hardware and is not reachable on our stack as it stands. The gap between the
+two images is exactly the gap between meeting the requirement and missing it.
 
 ### Still 2.3 times slower than the vendor image, and that is left open
 
@@ -278,9 +413,25 @@ overhead can be amortized across a fuller frame is exactly what is untested.
 ```
 
 Both measured on the board by the same script, so the host transport is not in
-either number. The candidates are the kernel, the real-time scheduling model,
-and our five patches, and nothing here distinguishes them. **The thousandfold
-regression is closed; a factor of 2.3 is not, and it is the smaller problem.**
+either number. The candidates are the kernel version, the real-time scheduling
+model, and our patches, and nothing here distinguishes them.
+
+**It is not the smaller problem, which is how it was first written up.** At
+2380 exchanges a second the converter's top rate is met with margin; at 1045
+it is missed by half. Nothing about filling frames changes that, because the
+transfer length is fixed. So this factor of 2.3 is the Stage 1 question, and
+`NEXT.md` now says so.
+
+**Whatever it is, it is above the wire.** Our round trip is 913.8 us of which
+102.4 us is wire time at 20 MHz, so 811 us is not. The 11-23 run's whole round
+trip was 302.5 us, with a minimum of 275.2 us - less than our overhead alone,
+whatever its clock was. So the difference cannot be the bus.
+
+Its clock is not known and should not be guessed. The 10 MHz reading was taken
+the following day on `lmp-factory-image` 4.0.3-674-88, which is probably what
+was running, and "probably" is not a measurement. **The capture file does not
+record the image it was taken on** - it records the board - which is the one
+thing this document's own preamble asks for. Noted in `NEXT.md`.
 
 This figure is on an image that can be rebuilt from this repository, so a
 later change to the kernel or the patches can be measured against it. The

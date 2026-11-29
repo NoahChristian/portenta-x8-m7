@@ -1,0 +1,122 @@
+From: Portenta X8 bring-up
+Subject: [PATCH 5/5] make the per-transfer dump switchable at runtime
+
+With DEBUG defined the driver formats both 256-byte buffers into hex and
+prints them on every exchange, and walks each packet at both ends of a send.
+The console on this board is a serial port - console=ttymxc2,115200, declared
+on the kernel command line and registered enabled - and printk to an enabled
+console is synchronous, so every one of those characters is clocked out of the
+port before the driver continues.
+
+Measured on this board, one sysfs read of a bridged analog channel being one
+request and one reply on the link:
+
+  dump on, written to the console      326 ms per round trip,    3 per second
+  dump on, console threshold lowered   104 ms per round trip,    9 per second
+  no dump compiled in at all           302 us per round trip, 2380 per second
+
+The middle row is the same formatting work with nothing written out, so the
+console write is most of the cost and not all of it.
+
+Removing DEBUG would fix the pacing and take the instrument away with it:
+the flag also enables DBG_ERROR, and every link fault found on this bench was
+read out of those messages - the out-of-sync report, the header checksum
+rejection, and the stale replies dropped by the previous patch. So the dump
+stays compiled in and stops running unless asked for:
+
+  echo 1 > /sys/module/x8h7_drv/parameters/pkt_debug
+
+DBG_ERROR is left unconditional. It fires on a fault rather than on every
+exchange, so it costs nothing while the link is behaving and is exactly what
+is wanted when it is not.
+
+The parameter is declared only where DEBUG is defined. Declared
+unconditionally it would be a knob present in a build whose dump had been
+preprocessed into a stub, where writing 1 to it would do nothing and report
+success - so its presence under /sys/module/x8h7_drv/parameters/ is itself
+proof that the real dump is in the module rather than the stub.
+---
+diff --git a/x8h7_drv.c b/x8h7_drv.c
+index 30adb4a..d460f3b 100644
+--- a/x8h7_drv.c
++++ b/x8h7_drv.c
+@@ -97,6 +97,37 @@ void *x8h7_hook_priv[X8H7_PERIPH_NUM];
+ void (*x8h7_dbg)(void*, uint8_t*, uint16_t);
+ void *x8h7_dbg_priv;
+ 
++/* The per-transfer dump, and why it does not run unless asked for.
++ *
++ * With DEBUG defined this driver formatted both 256-byte buffers into hex and
++ * printed them on every exchange, plus a walk of each packet at both ends of
++ * a send. The console on this board is a serial port - console=ttymxc2,115200
++ * on the kernel command line, registered and enabled - and printk to an
++ * enabled console is synchronous, so each of those lines is clocked out a
++ * character at a time before the driver continues.
++ *
++ * Measured on this board: 326 ms per round trip with the dump writing to the
++ * console, 104 ms with the same dump formatted but the console threshold
++ * lowered so nothing was written out, and 302 us on a build that had no dump
++ * at all. So the console write is most of the cost and not all of it.
++ *
++ * The dump stays compiled in because it is the only view of what crosses the
++ * link, and it starts off. Turn it on and off while the board runs:
++ *
++ *   echo 1 > /sys/module/x8h7_drv/parameters/pkt_debug
++ *   echo 0 > /sys/module/x8h7_drv/parameters/pkt_debug
++ */
++#if defined(DEBUG)
++static bool pkt_debug = false;
++module_param(pkt_debug, bool, 0644);
++MODULE_PARM_DESC(pkt_debug,
++                 "log every transfer; costs hundreds of milliseconds per "
++                 "exchange while a serial console is enabled");
++#define X8H7_PKT_DEBUG  (pkt_debug)
++#else
++#define X8H7_PKT_DEBUG  (0)
++#endif
++
+ /**
+  */
+ #if defined(DEBUG)
+@@ -141,6 +172,10 @@ void pkt_dump(char *title, void *data)
+   int             i;
+   int             err;
+ 
++  if (!pkt_debug) {
++    return;
++  }
++
+   ptr = data;
+   hdr = (x8h7_pkthdr_t*)ptr;
+   err = (hdr->size != 0) && ((hdr->size ^ 0x5555) != hdr->checksum);
+@@ -346,7 +381,7 @@ int x8h7_spi_trx(struct spi_device *spi,
+   }
+ 
+ #ifdef DEBUG
+-  {
++  if (pkt_debug) {
+     char data_str[1024] = {0};
+     uint8_t * data_ptr = 0;
+     int i = 0, l = 0;
+@@ -379,7 +414,9 @@ static int x8h7_pkt_send(void)
+   x8h7_pkthdr_t        *hdr;
+   int                   len;
+ 
+-  DBG_PRINT("\n");
++  if (X8H7_PKT_DEBUG) {
++    DBG_PRINT("\n");
++  }
+ 
+   len = FIXED_PACKET_LEN;
+ 
+@@ -461,7 +498,9 @@ static irqreturn_t x8h7_threaded_isr(int irq, void *data)
+   struct spidev_data  *spidev = (struct spidev_data*)data;
+ 
+   mutex_lock(&spidev->lock);
+-  DBG_PRINT("Got IRQ from H7\n");
++  if (X8H7_PKT_DEBUG) {
++    DBG_PRINT("Got IRQ from H7\n");
++  }
+   x8h7_pkt_send();
+   mutex_unlock(&spidev->lock);
+ 

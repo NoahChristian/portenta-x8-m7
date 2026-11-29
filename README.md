@@ -162,8 +162,14 @@ Full detail, including the verb table and the acquisition seam, is in
 
 ## Licensing, and where the boundary falls
 
-This tree is MIT except for `m7-fw/`, which will hold a fork of Arduino's
-STM32H747 bridge firmware and is GPL-3.0-or-later because that firmware is.
+This tree is MIT except for two places, each with its own `LICENSE` saying so:
+
+- **`m7-fw/`**, which will hold a fork of Arduino's STM32H747 bridge firmware
+  and is GPL-3.0-or-later because that firmware is.
+- **`kernel/x8h7/`**, the patch series for the vendor's Linux kernel modules,
+  which is GPL-2.0-or-later because those modules are. These are diffs against
+  out-of-tree kernel modules, applied during an image build; nothing in them is
+  linked into or shipped with the MIT host tools.
 
 **The boundary is the binary.** The M7 image is one statically linked
 bare-metal binary, so anything compiled into it is governed by the GNU General
@@ -225,5 +231,6 @@ about how much it has been trusted.
 
 ## License
 
-MIT, except `m7-fw/` — see "Licensing, and where the boundary falls" above and
-the `LICENSE` file in each location.
+MIT, except `m7-fw/` (GPL-3.0-or-later) and `kernel/x8h7/` (GPL-2.0-or-later)
+— see "Licensing, and where the boundary falls" above and the `LICENSE` file in
+each location.
