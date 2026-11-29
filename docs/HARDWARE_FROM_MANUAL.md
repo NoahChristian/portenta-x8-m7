@@ -49,12 +49,33 @@ to ask for one.
 | | |
 |---|---|
 | i.MX peripheral | `ecspi3` |
-| `spi-max-frequency` in the device tree | **10 MHz** — read off this board, see below |
+| `spi-max-frequency` in the device tree | **depends on the image: 20 MHz on ours, 10 MHz on the factory image** — read off the board both times, see below |
 | STM32 peripheral | SPI3, slave, mode 0, direct memory access (DMA) both directions |
 | STM32 pins | PA15 negative slave select (NSS), PC10 serial clock (SCK), PC12 master out slave in (MOSI), PC11 master in slave out (MISO) |
 | i.MX pads | `UART1_RXD` clock, `UART1_TXD` MOSI, `UART2_RXD` MISO, chip select software-driven on `UART2_TXD_GPIO5_IO25` |
 
-### Corrected 2026-11-24: the clock is 10 MHz, not 20
+### The clock is a property of the image, not of the board
+
+Two readings, both taken off the hardware, and the heading above used to say
+"the clock is 10 MHz, not 20" as though one of them were simply wrong:
+
+```
+2026-11-24   lmp-factory-image 4.0.3-674-88    10 MHz   no flow-ctrl-gpios anywhere
+2026-11-29   our own build                     20 MHz   flow-ctrl-gpios present
+```
+
+Read on 2026-11-29 as a four-byte big-endian cell from
+`/proc/device-tree/soc@0/bus@30800000/spba-bus@30800000/spi@30840000/x8h7@0/spi-max-frequency`:
+`01312d00`, which is 20,000,000. **So our image does run the vendor overlay
+and does clock the link at 20 MHz**, which is exactly what the 2026-11-24
+entry predicted for an image built with the current overlay.
+
+The instruction that entry ended with stands and is why this heading changed:
+**record the clock beside any throughput number**, because otherwise a later
+reading cannot tell a faster link from a changed design. The first draft of
+2026-11-29's cadence measurement used 20 MHz from the vendor's repository
+without reading it, which happened to be right for that image and was still
+an assumption.
 
 This file previously recorded 20 MHz from the device tree with the Linux
 driver requesting 25 MHz. Both came from reading the vendor's repository
@@ -102,15 +123,19 @@ Read from the running system:
 Four bytes, one big-endian cell, exactly 10 MHz. Whatever a repository says
 about some configuration, the image on this unit is clocked at half of it.
 
-So the raw ceiling is about **1.25 MB/s**, not 2.5. `MEASURED.md` carries the
-revised arithmetic and what it does to the capacity figures — two conclusions
-survive it and one does not.
+So on **that** image the raw ceiling is about **1.25 MB/s**, not 2.5.
+`MEASURED.md` carries the revised arithmetic and what it does to the capacity
+figures — two conclusions survive it and one does not.
 
 **So the clock is a property of the image, not of the board** — and that is a
 design constraint rather than trivia. An image carrying the vendor's current
 overlay would clock this same silicon at 20 MHz and **double** every capacity
-figure in `MEASURED.md`. Anything tuned to 10 MHz is tuned to this image
-version.
+figure. Anything tuned to 10 MHz is tuned to that image version.
+
+**Confirmed on 2026-11-29: ours is such an image.** 20 MHz, `flow-ctrl-gpios`
+present, so the ceiling for the image this project builds and measures is
+2.5 MB/s. The prediction above was made before there was an image to test it
+on, and it held.
 
 What follows for the reduction boundary: do not fit it to 10 MHz. Size it so
 the boundary can move, which is what the frame format was chosen for in the
