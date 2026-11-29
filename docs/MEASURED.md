@@ -81,6 +81,109 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — there IS a serial console over the device port, and this image was offering nothing
+
+The previous entry said there was no serial link to this workstation. That
+was true and the reason given for it was wrong. The cable was connected the
+whole time; **the board presented no USB device at all**, because this image
+has nothing configured to present one.
+
+### What the image is missing, and what it is not
+
+```
+adbd / adb binary            NOT INSTALLED
+units referencing either     0
+processes                    0
+
+/sys/kernel/config/usb_gadget   present, and EMPTY
+ci_hdrc.0 role-switch           device,  state "not attached"
+ci_hdrc.1                       host
+```
+
+The vendor's route to a shell here is a debug bridge over that port, and the
+serial port a workstation sees is a by-product of the gadget that bridge rides
+on. No daemon, no gadget, so nothing to enumerate - and a workstation scan
+found no port and no device, which looked like an absent cable.
+
+But the kernel is not missing anything:
+
+```
+CONFIG_USB_GADGET=y            CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_F_FS=y     (the function the debug bridge itself uses)
+CONFIG_USB_CONFIGFS_ACM=y      CONFIG_USB_CONFIGFS_SERIAL=y
+CONFIG_USB_FUNCTIONFS=m
+```
+
+**So the bridge daemon was never needed.** The serial function is built in,
+and an ordinary serial port is opened by every operating system with no client
+software, which is less machinery than installing a daemon and gives a console
+rather than only a shell.
+
+### Configured, and it works
+
+On the board:
+
+```
+gadgets present:   x8serial
+bound to:          ci_hdrc.0
+vendor/product:    0x1d6b / 0x0104
+product string:    Portenta X8 serial console
+serial number:     31184fba1cb648eb      (the machine identifier)
+controller state:  configured            (so a host enumerated it)
+/dev/ttyGS0        crw-rw---- root dialout 509, 0
+login prompt:      active
+```
+
+On the workstation, where there had been nothing:
+
+```
+USB Serial Device (COM29)   VID_1D6B&PID_0104&MI_00
+USB Composite Device        VID_1D6B&PID_0104\31184FBA1CB648EB
+```
+
+and opening it:
+
+```
+bytes waiting: 44
+  portenta-x8 login:
+```
+
+The serial number in the workstation's device identity is the board's own
+machine identifier, so the port is identifiable rather than merely present,
+and two boards on one workstation would not be confused.
+
+The identifiers are the Linux Foundation's own gadget values, which is what
+configfs examples use. No other vendor's identifiers are claimed: a device
+announcing somebody else's would be misidentified by every host it met.
+
+### What it does and does not buy
+
+- **It covers what the network cannot**: a board mid-boot, or one whose
+  network configuration is the thing being changed.
+- **It is no help with the suspend fault.** The controller suspends along with
+  everything else, so this port disappears exactly when the interesting part
+  happens. The suspend answer came from the kernel's own bookkeeping and the
+  source, and still does.
+- **It is not the coprocessor's console.** This is the application
+  processor's. The coprocessor's own debug output still needs a connection
+  this carrier does not bring out.
+
+### The check that reported this machine's state as the board's
+
+The first verification said the gadget had not bound and the port did not
+exist. Both readings were from the WORKSTATION: the script had been written
+through a `python -c "..."` one-liner, so every `$(...)` in it was evaluated
+by the local shell before Python saw the text, and the missing port node it
+reported was missing here. The gadget script itself went over as a file and
+was unaffected, which is why its own log said the port was present while the
+check said it was not.
+
+**Written as a file with the editor and run by path, the readings came from
+the board.** This is the documented hazard on this machine and it produced a
+false negative about work that had in fact succeeded.
+
+---
+
 ## 2026-11-29 — the secure firmware refuses the suspend, and the error code was a raw firmware value
 
 The deep suspend's cause is settled, and a debugger was not involved. The

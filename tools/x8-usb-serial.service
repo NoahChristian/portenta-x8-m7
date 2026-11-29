@@ -1,0 +1,26 @@
+[Unit]
+# Present a serial port on the board's USB device port, at boot.
+#
+# This image has no debug-bridge daemon, which is the vendor's route to a
+# shell over that port, so a workstation plugged into it sees nothing at all.
+# The kernel does carry the serial gadget function, so an ordinary serial port
+# costs one configfs setup and no extra software on either side.
+#
+# It is wanted for the case the network cannot cover: a board that has not
+# finished booting, or whose network configuration is the thing being changed.
+# It does NOT survive a suspend, because the controller suspends with
+# everything else.
+Description=Present a USB serial console on the device port
+After=systemd-modules-load.service sys-kernel-config.mount
+Wants=sys-kernel-config.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/x8-usb-serial
+# Unbinding on the way down, so a stop leaves no gadget half-configured for
+# the next start to trip over.
+ExecStop=/bin/sh -c 'printf "" > /sys/kernel/config/usb_gadget/x8serial/UDC 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target

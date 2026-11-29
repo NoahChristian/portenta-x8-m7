@@ -126,6 +126,29 @@ ITEMS = [
                   "systemctl start avahi-iface.service"],
     },
     {
+        "key": "usbser",
+        "path": "/usr/local/sbin/x8-usb-serial",
+        "mode": 0o755,
+        "why": "this image has no debug-bridge daemon, which is the vendor's "
+               "route to a shell over the device port, so a workstation "
+               "plugged into it saw nothing at all; the kernel carries the "
+               "serial gadget function, so an ordinary port costs no extra "
+               "software on either side and works when the network does not",
+        "repo": "tools/x8-usb-serial",
+    },
+    {
+        "key": "usbserunit",
+        "path": "/etc/systemd/system/x8-usb-serial.service",
+        "mode": 0o644,
+        "why": "presents the port at boot, which is most of its value: the "
+               "cases it covers are a board that has not finished booting and "
+               "one whose network configuration is being changed",
+        "repo": "tools/x8-usb-serial.service",
+        "after": ["systemctl daemon-reload",
+                  "systemctl enable x8-usb-serial.service",
+                  "systemctl start x8-usb-serial.service"],
+    },
+    {
         "key": "resync",
         "path": "/usr/local/sbin/x8h7-resync",
         "mode": 0o755,

@@ -1,0 +1,104 @@
+#!/bin/sh
+# Offer a serial port to whatever this board's USB device port is plugged into.
+#
+# WHY THIS RATHER THAN THE DEBUG BRIDGE. The vendor's route to a shell here is
+# a debug bridge over USB, and the serial port a workstation sees is a
+# by-product of the gadget that bridge rides on. This image has no bridge
+# daemon at all - measured 2026-11-29, neither the daemon nor its client is
+# installed and no unit references one - so that route is simply absent.
+#
+# It does not need adding. The kernel already carries the serial function:
+#
+#   CONFIG_USB_CONFIGFS=y   CONFIG_USB_CONFIGFS_ACM=y
+#   CONFIG_USB_CONFIGFS_SERIAL=y
+#
+# so the board can present an ordinary serial port, which every operating
+# system opens with no client software. That is less machinery than installing
+# a bridge daemon, and it gives a console rather than only a shell: a getty on
+# the resulting port is reachable when the network is not.
+#
+# WHAT IT DOES NOT SOLVE, stated because it would be reached for: this port
+# goes away when the USB controller suspends, so it is no help diagnosing the
+# suspend fault. It is for the case where the network is down or the board is
+# mid-boot.
+#
+# The identifiers are the Linux Foundation's own gadget values, which is what
+# configfs examples use. No other vendor's identifiers are claimed: a device
+# that announced somebody else's would be misidentified by every host it was
+# plugged into.
+
+set -u
+
+G=/sys/kernel/config/usb_gadget/x8serial
+UDC_WANT=ci_hdrc.0
+
+log() { logger -t x8-usb-serial -- "$*"; echo "x8-usb-serial: $*"; }
+
+if [ ! -d /sys/kernel/config ]; then
+  log "configfs is not mounted; nothing to configure"
+  exit 0
+fi
+if [ ! -d /sys/kernel/config/usb_gadget ]; then
+  modprobe libcomposite 2>/dev/null
+fi
+if [ ! -d /sys/kernel/config/usb_gadget ]; then
+  log "this kernel offers no gadget directory; refusing to guess"
+  exit 0
+fi
+
+# ALREADY BOUND IS A REASON TO STOP. Writing the controller name a second time
+# fails, and tearing a working port down to rebuild it identically would drop
+# a console somebody may be using.
+if [ -d "$G" ] && [ -n "$(cat "$G/UDC" 2>/dev/null)" ]; then
+  log "already bound to $(cat "$G/UDC"); leaving it alone"
+  exit 0
+fi
+
+if [ ! -e "/sys/class/udc/$UDC_WANT" ]; then
+  log "no device controller called $UDC_WANT; this port may be in host mode"
+  exit 0
+fi
+
+mkdir -p "$G" || { log "could not create the gadget directory"; exit 1; }
+cd "$G" || exit 1
+
+# 0x1d6b is the Linux Foundation; 0x0104 is its multifunction composite
+# gadget. Serial numbers are not invented here: the board's own machine
+# identifier is used, so two boards on one workstation are distinguishable.
+printf '0x1d6b' > idVendor
+printf '0x0104' > idProduct
+printf '0x0100' > bcdDevice
+printf '0x0200' > bcdUSB
+
+mkdir -p strings/0x409
+printf 'Linux Foundation' > strings/0x409/manufacturer
+printf 'Portenta X8 serial console' > strings/0x409/product
+printf '%s' "$(cut -c1-16 /etc/machine-id 2>/dev/null || echo 000000000000)" \
+  > strings/0x409/serialnumber
+
+mkdir -p functions/acm.usb0
+mkdir -p configs/c.1
+mkdir -p configs/c.1/strings/0x409
+printf 'Serial console' > configs/c.1/strings/0x409/configuration
+printf '120' > configs/c.1/MaxPower
+
+ln -sf functions/acm.usb0 configs/c.1/ 2>/dev/null
+
+printf '%s' "$UDC_WANT" > UDC 2>/dev/null || {
+  log "could not bind to $UDC_WANT"
+  exit 1
+}
+
+log "bound to $(cat UDC 2>/dev/null), state $(cat /sys/class/udc/$UDC_WANT/state 2>/dev/null)"
+
+# The port appears only once the gadget is bound, so the getty is started
+# after rather than ordered before it.
+if [ -e /dev/ttyGS0 ]; then
+  log "/dev/ttyGS0 present"
+  systemctl start serial-getty@ttyGS0.service 2>/dev/null \
+    && log "login prompt started on it" \
+    || log "could not start the login prompt"
+else
+  log "bound, but /dev/ttyGS0 did not appear"
+fi
+exit 0
