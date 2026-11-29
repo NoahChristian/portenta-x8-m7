@@ -81,6 +81,99 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the repinned driver exchanges two phases on the wire, and the coprocessor is silent
+
+The image built from the repinned recipe is running from bank 2. The host
+side of the link is fixed and the fault that remains is a different one.
+
+### The wire, with the repinned driver running
+
+```
+x8h7_pkt_send:
+TX: len = 4, data = [ 04 00 51 55 ]
+RX: len = 4, data = [ 00 00 00 00 ]
+TX: len = 4, data = [ 09 10 00 00 ]
+RX: len = 4, data = [ 00 00 00 00 ]
+
+TX: len = 4   2 occurrences      RX: len = 4   2 occurrences
+```
+
+Two transfers of four bytes: a header phase and then a payload phase. The
+same read against the old driver produced one fixed transfer of 256 bytes.
+**The pin did what it was for**, and this is the first time this board has
+been seen performing the exchange the protocol document describes.
+
+The payload phase is four bytes rather than 1020 because its length is
+`max(hdr->size, x8h7_txl)` and the coprocessor declared `hdr->size = 0`.
+
+### What is actually silent
+
+```
+47:  0  0  0  0  gpio-mxc  9  Edge  x8h7
+```
+
+**The coprocessor's interrupt line has fired zero times since boot.** It is
+the line the coprocessor raises to ask for a transfer - `PC_1` on the STM32,
+`GPIO 9` on the i.MX, from the official pinout - and nothing has ever come up
+that path. Every exchange in the log was started by the host.
+
+The returned headers are all zero rather than all ones, which is also a
+change: against the old driver the coprocessor's bytes read `00 00 FF FF FF
+FF`, the pattern of a line left idle. Zeros are what a slave that is clocked
+but not driving produces here.
+
+So the host now frames correctly and the far end does not answer, which is a
+statement about the coprocessor rather than about the driver. The attribute
+read reflects it:
+
+```
+cat: /sys/kernel/x8h7_firmware/version: Connection timed out   after 156 ms
+```
+
+156 ms, where the old driver took about 275. A different exchange failing,
+not the same one.
+
+**This was the predicted meaning of a continued timeout** and it is worth
+holding to: with the repinned driver loaded, a silent link is information
+about the firmware or the wiring. The next question is whether the Cortex-M7
+is running at all - the reflash hold is in this image, so it carries whatever
+was last written to it, and `docs/OTA.md` records that as vendor 0.0.5.
+
+### Bank 2 boots, and reporting that it did not was a defect in my tooling
+
+**The board booted bank 2 on both attempts.** It was reported as a failed boot
+twice, and a power cycle was requested on the strength of that, because the
+connection helper could not tell a refused host key from an absent board:
+
+```
+192.0.2.87: BadHostKeyException
+portenta-x8.local: BadHostKeyException
+```
+
+A bank is a whole root filesystem and carries its own secure-shell host keys,
+so **changing banks changes the board's identity** and `sshtrust` refuses the
+new key exactly as it was designed to. The helper caught that exception
+alongside every other, retried until its deadline, and printed "THE BOARD DID
+NOT COME BACK".
+
+Three things follow:
+
+- **A refusal is not an absence.** The helper now has to distinguish them; a
+  changed key means something answered.
+- **The wait was also too short.** The board appeared after the five-minute
+  window, so even without the key problem the first attempt would have been
+  reported wrongly.
+- **A two-bank board should keep one identity across its banks.** The host
+  keys belong in the state bundle and should be restored into a new bank, or
+  every update will present as a different machine to everything that has
+  ever connected to it. That is a design consequence of banking the whole
+  root filesystem and it was not anticipated.
+
+The bank 3 key is kept beside `tools/known_hosts` in a dated copy rather than
+discarded, because it is still the identity of the other bank.
+
+---
+
 ## 2026-11-29 — unloading the bridge driver oopses this kernel, and the pin was blamed for it twice
 
 The repinned module could not be tested by swapping it on the running board.

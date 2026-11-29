@@ -44,6 +44,13 @@ api_token.h
 # knows nothing about this one.
 tools/known_hosts
 
+# AND ANY DATED COPY OF IT. A bank is a whole root filesystem and carries its
+# own secure-shell host keys, so changing banks changes the board's identity
+# and the old key gets set aside rather than discarded. Those copies carry a
+# bench host key just as the live file does, and the live file was ignored
+# while they were not.
+tools/known_hosts.*
+
 # Bench captures land here before they are curated into docs/.
 captures/
 *.raw.txt

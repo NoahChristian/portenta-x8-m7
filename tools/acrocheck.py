@@ -121,6 +121,13 @@ NOT_ACRONYMS = {
     # the official pinout's own label for three lines between the two
     # microcontrollers: "SPARE (free for user code)".
     'SPARE',
+    # a hexadecimal byte inside captured packet data - "00 00 FF FF FF FF" is
+    # what the coprocessor returned, not an abbreviation.
+    'FF',
+    # quoting a tool's own uppercase message back: "THE BOARD DID NOT COME
+    # BACK". The words are ordinary and only capitalized because the message
+    # is.
+    'COME', 'BACK',
     # 'NEW FILE' is git's own phrase for a created path, written in caps for
     # emphasis.  'NEW' was already listed; 'FILE' was not, so the pair fired.
     'FILE', 'FILES', 'HUNK', 'HUNKS',
