@@ -81,6 +81,113 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — our coprocessor firmware compiles and links, and the environment that does it had to be rebuilt from nothing
+
+**Host-side only. Nothing was flashed and no hardware was involved.** Built
+against the exchange size held at 256 so that the step which replaces the
+vendor firmware changes one thing.
+
+```
+Memory region         Used Size  Region Size  %age Used
+           FLASH:       28328 B         1 MB      2.70%
+             RAM:       22084 B       512 KB      4.21%
+            ITCM:          0 GB        64 KB      0.00%
+            DTCM:          0 GB       128 KB      0.00%
+          EXTMEM:          0 GB       256 MB      0.00%
+           SRAM0:          0 GB       512 KB      0.00%
+   text    data     bss     dec     hex filename
+  28176     152   21888   50216    c428 zephyr.elf
+```
+
+Links `x8h7_xchg.c`, the single-phase exchange, confirmed out of the build's
+own command list rather than assumed from the source list.
+
+### The build environment recorded in this file did not exist on this machine
+
+The 2026-11-23 entry below reports both targets configuring, compiling and
+linking against **Zephyr 4.5.99 with software development kit 1.0.1**. That
+workspace is not on this machine: no west, no Zephyr tree, no kit, in either
+of the two Linux environments here. So the entry is a record of a build that
+cannot currently be reproduced where it was written down, which is worth
+knowing about every "it builds" claim in this file.
+
+What had to be true before a single line compiled, none of it about the code:
+
+| | |
+|---|---|
+| Zephyr **4.5.0**, not 3.7.0 | the board definition's `board.yml` carries `full_name`, which the older schema does not define, so the board was refused **by name** before anything was configured |
+| **cmake 4.4.5** from pip | the distribution ships 3.22 and Zephyr 4.5 requires 3.28 |
+| **Python 3.13** standalone, in a virtual environment | the distribution ships 3.10 and Zephyr 4.5 requires 3.12, stated by its own cmake as `Required is at least version "3.12"` |
+
+Two wrong turns worth keeping, because both looked like progress:
+
+- **3.7.0 was pinned for being old and stable**, which is not the same as
+  being the version the code targets. "Pinned, not floating" is only a virtue
+  when the pin matches; a 4.5 gigabyte fetch bought a tree that refused the
+  board.
+- **The first virtual environment failed** because the system Python has no
+  `ensurepip` - that is a separate distribution package needing root. The
+  standalone interpreter carries its own, which is why the second attempt
+  worked without root.
+
+### The toolchain warning, checked rather than assumed
+
+Every unit including the kernel headers emits:
+
+```
+include/zephyr/arch/arm/bit_rev.h:38:9: warning: implicit declaration of function '__rbit'
+```
+
+The compiler is the distribution's `arm-none-eabi-gcc 10.3.1`, not Zephyr's
+own `arm-zephyr-eabi`, and an implicit declaration is a prototype the compiler
+invented for something it could not see. Whether that matters depends on
+whether the call survives:
+
+```
+  1500 symbols read
+  rbit:     absent from the symbol table
+  undefined symbols in the linked image: none - fully resolved
+  no object file references __rbit (1095 objects checked)
+```
+
+So it is an inline function nothing calls in this configuration: no code was
+emitted and no reference survived. **The image is sound on this evidence, and
+the evidence is a symbol table rather than a successful link.**
+
+The first version of that check reported all three lines clean while its path
+variable was empty, so `nm` ran on no file and each `||` fallback printed a
+reassuring sentence about a command that had not executed. Written to a file
+and re-run, it reads a symbol count first so an unrun check cannot look like
+a clean one.
+
+### A 13.5 gigabyte accident, recorded because the command looked right
+
+`west sdk install -t arm-zephyr-eabi --install-dir /home/builder` **ignored
+both arguments**. It installed every architecture, not the one named, and
+placed them in the Windows home rather than the directory given - then failed
+looking for `setup.sh`, because what it had fetched was the **Windows** kit:
+`.exe` compilers and `setup.cmd`, useless to a build running in Linux.
+
+```
+total:       13.48 GB in 184,391 files
+gnu:         10.33 GB
+llvm:         2.41 GB
+hosttools:    0.74 GB
+```
+
+The toolchain inside is `arm-zephyr-eabi-gcc 14.3.0`, so the download is a
+real kit and not corrupt - just the wrong operating system, in the wrong
+place, at nine times the intended size.
+
+**A flag that is accepted and then ignored spends the operator's disk without
+telling them.** The command printed progress and `installed` lines throughout,
+so there was nothing to read as a refusal and no reason to check where the
+files were going until it failed on a missing file at the end. Check what an
+install actually wrote, against the arguments it was given, rather than
+reading its exit status.
+
+---
+
 ## 2026-11-29 — the 216 us is per TRANSFER, not per byte, so streaming is bounded by the frame size
 
 The goal is faster streaming; the converter is one load, not the target. So
