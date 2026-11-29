@@ -78,8 +78,40 @@ extern "C" {
 
 /* The document's ceiling. */
 #define X8H7_DOC_MAX        2048u
-/* What the other end actually accepts. This is the one to respect. */
-#define X8H7_MAX_SUPERFRAME 1024u
+
+/*
+ * THE EXCHANGE SIZE, AND WHY BOTH VALUES STAY HERE.
+ *
+ * BOTH SIDES ARM THE SAME LENGTH. The coprocessor sets its transfer size to
+ * exactly this and the driver clocks exactly this, so a disagreement leaves
+ * the slave stalled mid-transfer with bytes outstanding and nothing crossing
+ * in either direction. Changing one side alone produces a link that is
+ * silent in both directions with no error reported anywhere, so the two named
+ * values below exist to make which one is selected a visible line rather than
+ * a number someone edited.
+ *
+ * 256 is what the stock driver uses: `X8H7_BUF_SIZE (256)`, one fixed
+ * transfer. Its `X8H7_PKT_SIZE` is 248, which is 256 less the four-byte frame
+ * header and a four-byte subframe header - so 256 here agrees with the driver
+ * exactly and needs no driver change.
+ *
+ * 1024 is what this firmware is for: one application frame per exchange,
+ * which 248 bytes of payload cannot hold. It requires the driver's
+ * `X8H7_BUF_SIZE` raised to match, which is driver patch 0008.
+ *
+ * Selected: 256, for bring-up. Our firmware replaces the vendor's with the
+ * exchange size held constant, so "whose firmware is running" is the only
+ * thing that changed and a dead link has one candidate cause instead of two.
+ * Raise to X8H7_SUPERFRAME_ONE_FRAME and apply patch 0008 together.
+ *
+ * The 2048 above is the document's number and is not a candidate: with our
+ * own firmware and a single-phase exchange the size is ours to choose, and
+ * nothing makes 2048 special.
+ */
+#define X8H7_SUPERFRAME_DRIVER_STOCK  256u
+#define X8H7_SUPERFRAME_ONE_FRAME    1024u
+
+#define X8H7_MAX_SUPERFRAME X8H7_SUPERFRAME_DRIVER_STOCK
 
 #define X8H7_CHECK_XOR      0x5555u
 
