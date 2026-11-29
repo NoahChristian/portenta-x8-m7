@@ -111,8 +111,8 @@ static uint8_t verb_block(void *ctx, const uint8_t *args, uint16_t args_len,
  * transport is the only other file in this image, and a header for two
  * accessors would be ceremony.
  */
-#include "x8h7_phase.h"
-const struct x8h7p_stats *x8h7_phase_stats(void);
+#include "x8h7_xchg.h"
+const struct x8h7x_stats *x8h7_xchg_stats(void);
 uint32_t x8h7_arm_failures(void);
 
 static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
@@ -174,7 +174,7 @@ static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
 static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
                          uint8_t *out, size_t out_cap, size_t *out_len)
 {
-	const struct x8h7p_stats *p = x8h7_phase_stats();
+	const struct x8h7x_stats *p = x8h7_xchg_stats();
 	int n;
 
 	ARG_UNUSED(ctx);
@@ -184,14 +184,21 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 		return LINKV_S_BAD_ARGS;
 	}
 
+	/*
+	 * The field names follow the single-phase machine. `resyncs`,
+	 * `short_header` and `short_payload` were reported here while the
+	 * exchange had two phases; with one there is one way to come up
+	 * short, and reporting three counters that could only ever move
+	 * together would be three chances to read a link fault as three
+	 * faults.
+	 */
 	n = snprintk((char *)out, out_cap,
-	             "exchanges %u\nresyncs %u\nshort_header %u\n"
-	             "short_payload %u\noverruns %u\narm_failures %u\n"
-	             "payload_bytes %u\n",
-	             (unsigned)p->exchanges, (unsigned)p->resyncs,
-	             (unsigned)p->short_header, (unsigned)p->short_payload,
+	             "exchanges %u\nshort_exchanges %u\noverruns %u\n"
+	             "arm_failures %u\nexchange_bytes %u\npayload_bytes %u\n",
+	             (unsigned)p->exchanges, (unsigned)p->short_exchanges,
 	             (unsigned)p->overruns, (unsigned)x8h7_arm_failures(),
-	             (unsigned)X8H7P_PAYLOAD_BYTES);
+	             (unsigned)X8H7X_EXCHANGE_BYTES,
+	             (unsigned)X8H7X_PAYLOAD_BYTES);
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}

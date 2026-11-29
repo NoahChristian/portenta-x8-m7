@@ -36,7 +36,7 @@
  *   away from the peripheral.
  *
  * WHAT THE INTERRUPT DOES, AND WHAT IT REFUSES TO DO. It asks the phase state
- * machine in shared/x8h7_phase.c what to arm next, then arms it. It does not
+ * machine in shared/x8h7_xchg.c what to arm next, then arms it. It does not
  * parse, does not build, does not take a lock and does not touch the protocol
  * layers. All of that happens on the thread, against the buffer set that is
  * not being clocked - which is why there are two of each.
@@ -62,7 +62,7 @@
 #include <stm32_ll_spi.h>
 
 #include "x8h7.h"
-#include "x8h7_phase.h"
+#include "x8h7_xchg.h"
 
 /* Provided by main.c, which owns the protocol layers above this one. */
 size_t x8h7_build_outgoing(uint8_t *buf, size_t cap);
@@ -111,10 +111,10 @@ PINCTRL_DT_DEFINE(BUS_NODE);
  * Two sets, so the thread never writes the bytes being clocked. Uncached for
  * the reason in the file header.
  */
-static uint8_t tx_buf[2][X8H7P_EXCHANGE_BYTES] __nocache __aligned(4);
-static uint8_t rx_buf[2][X8H7P_EXCHANGE_BYTES] __nocache __aligned(4);
+static uint8_t tx_buf[2][X8H7X_EXCHANGE_BYTES] __nocache __aligned(4);
+static uint8_t rx_buf[2][X8H7X_EXCHANGE_BYTES] __nocache __aligned(4);
 
-static struct x8h7p phase;
+static struct x8h7x xchg;
 static struct x8h7_stats bus_stats;
 static uint32_t arm_failures;
 
@@ -186,7 +186,7 @@ static struct dma_config rx_cfg;
  * at all - there is a window in which the queue can be filled and no clock
  * can steal from it.
  */
-static void arm_phase(const struct x8h7p_arm *a)
+static void arm_phase(const struct x8h7x_arm *a)
 {
 	SPI_TypeDef *spi = SPI_REG;
 	const uint8_t *src = &tx_buf[a->buf][a->offset];
@@ -263,7 +263,7 @@ static void nss_rising(const struct device *port, struct gpio_callback *cb,
 		       gpio_port_pins_t pins)
 {
 	SPI_TypeDef *spi = SPI_REG;
-	struct x8h7p_arm next;
+	struct x8h7x_arm next;
 	uint16_t armed;
 	uint16_t remaining;
 	uint16_t moved;
@@ -277,9 +277,9 @@ static void nss_rising(const struct device *port, struct gpio_callback *cb,
 	remaining = (uint16_t)LL_SPI_GetRemainingDataFrames(spi);
 	moved = (remaining > armed) ? 0u : (uint16_t)(armed - remaining);
 
-	finished_buf = phase.active;
+	finished_buf = xchg.active;
 
-	if (x8h7p_phase_done(&phase, moved, &next)) {
+	if (x8h7x_exchange_done(&xchg, moved, &next)) {
 		completed_buf = finished_buf;
 		/*
 		 * Arm the next header BEFORE waking anyone. The controller may
@@ -339,17 +339,17 @@ static void build_into(uint8_t which)
 	size_t total;
 	uint16_t payload;
 
-	total = x8h7_build_outgoing(tx_buf[which], X8H7P_EXCHANGE_BYTES);
+	total = x8h7_build_outgoing(tx_buf[which], X8H7X_EXCHANGE_BYTES);
 	if (total < X8H7_HDR_BYTES) {
 		total = X8H7_HDR_BYTES;
 	}
 	payload = (uint16_t)(total - X8H7_HDR_BYTES);
 
-	if (payload < X8H7P_PAYLOAD_BYTES) {
+	if (payload < X8H7X_PAYLOAD_BYTES) {
 		memset(&tx_buf[which][X8H7_HDR_BYTES + payload], 0,
-		       X8H7P_PAYLOAD_BYTES - payload);
+		       X8H7X_PAYLOAD_BYTES - payload);
 	}
-	x8h7_write_header(tx_buf[which], X8H7P_PAYLOAD_BYTES);
+	x8h7_write_header(tx_buf[which], X8H7X_PAYLOAD_BYTES);
 }
 
 static void slave_loop(void *a, void *b, void *c)
@@ -371,15 +371,15 @@ static void slave_loop(void *a, void *b, void *c)
 		if (x8h7_parse_header(rx_buf[done], &their_payload,
 				      &bus_stats) == X8H7_OK &&
 		    their_payload > 0u) {
-			uint16_t got = their_payload > X8H7P_PAYLOAD_BYTES
-				     ? X8H7P_PAYLOAD_BYTES : their_payload;
+			uint16_t got = their_payload > X8H7X_PAYLOAD_BYTES
+				     ? X8H7X_PAYLOAD_BYTES : their_payload;
 
 			x8h7_consume_incoming(&rx_buf[done][X8H7_HDR_BYTES], got);
 		}
 
 		/* Fill the set that is not being clocked, then publish it. */
-		build_into(x8h7p_build_target(&phase));
-		x8h7p_buffer_ready(&phase);
+		build_into(x8h7x_build_target(&xchg));
+		x8h7x_buffer_ready(&xchg);
 
 		if (x8h7_bus_pending() != 0) {
 			request_assert();
@@ -501,7 +501,7 @@ static int configure_dma(void)
 
 int x8h7_bus_start(void)
 {
-	struct x8h7p_arm first;
+	struct x8h7x_arm first;
 	int rc;
 
 	rc = configure_peripheral();
@@ -533,7 +533,7 @@ int x8h7_bus_start(void)
 	 * this protocol can detect, since its only checksum covers the length.
 	 */
 	build_into(0);
-	x8h7p_init(&phase, &first);
+	x8h7x_init(&xchg, &first);
 
 	/*
 	 * The edge, configured WITHOUT touching the pin's mode. Note there is
@@ -561,9 +561,9 @@ int x8h7_bus_start(void)
 	return 0;
 }
 
-const struct x8h7p_stats *x8h7_phase_stats(void)
+const struct x8h7x_stats *x8h7_xchg_stats(void)
 {
-	return &phase.stats;
+	return &xchg.stats;
 }
 
 uint32_t x8h7_arm_failures(void)

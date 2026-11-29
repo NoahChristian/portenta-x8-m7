@@ -78,6 +78,18 @@ extern "C" {
  */
 #define X8H7X_EXCHANGE_BYTES X8H7_MAX_SUPERFRAME
 
+/*
+ * The payload region, which is the exchange less its four-byte header.
+ *
+ * THE DECLARED LENGTH IS ALWAYS THIS, never the number of bytes actually
+ * built. A fixed declared length is what makes the arming independent of the
+ * bytes just received - there is nothing to compute between exchanges. The
+ * subframes are self-delimiting, so trailing zeros are simply not subframes
+ * and a short superframe costs nothing but wire time it was going to spend
+ * anyway.
+ */
+#define X8H7X_PAYLOAD_BYTES (X8H7X_EXCHANGE_BYTES - X8H7_HDR_BYTES)
+
 /* What the transport should arm next. The offset is into the active buffers
  * and is always zero for a single-phase exchange; it is kept so the transport
  * does not have to care which state machine it is driving. */
