@@ -440,13 +440,39 @@ static int configure_peripheral(void)
 	LL_SPI_DisableCRC(spi);
 
 	/*
-	 * HARDWARE SLAVE-SELECT. The peripheral frames each exchange itself,
-	 * so its frame counter restarts on every falling edge. A short
-	 * exchange therefore costs that one exchange: the next falling edge
-	 * starts counting from zero again, and this side stays in step with
-	 * the controller without being told what went wrong.
+	 * ==================================================================
+	 * SOFTWARE SLAVE-SELECT, WHICH IS WHAT THE VENDOR'S FIRMWARE USES.
+	 * ==================================================================
+	 *
+	 * `SPI_NSS_SOFT` in `MX_SPI3_Init` of the vendor's own coprocessor
+	 * firmware, which runs on this board, on these pins, against this
+	 * controller driver - re-proved on 2026-11-29 by reverting to it and
+	 * watching the link answer immediately.
+	 *
+	 * WHAT IT CHANGES. With software management the peripheral does not
+	 * gate shifting on its slave-select input at all: it shifts on the
+	 * clock, and the exchange is bounded by the transfer size. With
+	 * hardware management - which is what this line used to select - the
+	 * peripheral requires its own slave-select input to be asserted
+	 * before it will shift, and on this board it never shifted.
+	 *
+	 * MEASURED 2026-11-29. With hardware slave-select: the peripheral
+	 * enabled, pins muxed, queue full, 24 slave-select edges counted, and
+	 * both engines still at their full counts with the receive buffer all
+	 * zeros. Not one frame moved in either direction. See
+	 * docs/MEASURED.md.
+	 *
+	 * THE EDGE INTERRUPT IS UNAFFECTED. It comes from the external
+	 * interrupt controller, which watches the pin independently of which
+	 * peripheral owns it - that was proved by the same measurement, where
+	 * edges were counted while the data path was dead. So this side still
+	 * learns when an exchange ended and still re-arms on it.
+	 *
+	 * The vendor also leaves PA15 as a plain input rather than handing it
+	 * to this peripheral. That is consistent with software management
+	 * ignoring the pin, and is not required for the bus to work.
 	 */
-	LL_SPI_SetNSSMode(spi, LL_SPI_NSS_HARD_INPUT);
+	LL_SPI_SetNSSMode(spi, LL_SPI_NSS_SOFT);
 
 	LL_SPI_EnableDMAReq_TX(spi);
 	LL_SPI_EnableDMAReq_RX(spi);
