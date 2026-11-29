@@ -1,0 +1,28 @@
+[Unit]
+# Reset the coprocessor once at boot, if the link is not already answering.
+#
+# The coprocessor has its own reset line, so rebooting the application
+# processor does not reset it and a desynchronized serial transfer survives
+# every reboot. Measured on 2026-11-29: the link stayed dead across two root
+# filesystems and several reboots with a correct driver loaded, and one reset
+# brought it up. Nothing on the application processor can tell the difference
+# without using the link, so this runs unconditionally and checks afterwards.
+#
+# After the vendor's programming unit, because that is what loads the bridge
+# modules, and the script needs the driver's attribute to exist before it can
+# test anything.
+Description=Reset the coprocessor if the inter-chip link is not answering
+After=stm32h7-program.service
+Wants=stm32h7-program.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+# Long enough for two resets with their settling time and two ten-second
+# attribute reads, so a silent coprocessor is reported rather than killed
+# part way through being tested.
+TimeoutStartSec=90
+ExecStart=/usr/local/sbin/x8h7-resync
+
+[Install]
+WantedBy=multi-user.target

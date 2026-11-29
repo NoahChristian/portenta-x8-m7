@@ -126,6 +126,27 @@ ITEMS = [
                   "systemctl start avahi-iface.service"],
     },
     {
+        "key": "resync",
+        "path": "/usr/local/sbin/x8h7-resync",
+        "mode": 0o755,
+        "why": "the coprocessor has its own reset line, so rebooting this "
+               "processor leaves a desynchronized link desynchronized - it "
+               "stayed dead across two root filesystems and several reboots "
+               "until the coprocessor was reset",
+        "repo": "tools/x8h7-resync",
+    },
+    {
+        "key": "resyncunit",
+        "path": "/etc/systemd/system/x8h7-resync.service",
+        "mode": 0o644,
+        "why": "runs the reset at boot, where the condition it repairs is "
+               "invisible: testing whether the coprocessor is in step means "
+               "using the link that is broken",
+        "repo": "tools/x8h7-resync.service",
+        "after": ["systemctl daemon-reload",
+                  "systemctl enable x8h7-resync.service"],
+    },
+    {
         "key": "wifi",
         "path": "/etc/NetworkManager/system-connections/x8-wifi.nmconnection",
         "mode": 0o600,
