@@ -81,6 +81,83 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — flash 4: aborting properly moves the transfer state for the first time, and stops being predictable
+
+Added the rest of what the silicon vendor's `SPI_AbortTransfer` does and our
+arming path never did: gate BOTH engine request lines closed, clear every
+status flag through the flag-clear register, then start each engine and open
+its own request line after it. The request lines used to be opened once at
+initialization and left open for the life of the firmware.
+
+### The first change in the transfer state across four images
+
+```
+flash 1, 2, 3:   SR = 0x00010000   CTSIZE = 1
+flash 4:         SR = 0x00ea0000   CTSIZE = 234
+```
+
+`CR2.TSIZE` is 256 throughout. So the count moved by 22 where it had been
+stuck at 1 regardless of ordering, slave-select mode or priming. **The abort
+reaches state that clearing the enable bit does not**, which is what it was
+predicted to do.
+
+### And it still does not carry data
+
+```
+  transmit engine   240 of 256 remaining   -> 16 moved, one queue's worth
+  receive engine    256 of 256 remaining   -> nothing moved
+  rx_buf                                   -> all zeros
+  SR low 16 bits    0x0000                 -> no error flag, RXP clear
+```
+
+### What cannot be reconciled, stated rather than explained away
+
+`CTSIZE` decremented by 22 while only 16 bytes ever entered the transmit
+queue, the receive engine moved nothing, and `RXP` is clear. On a full-duplex
+bus 22 frames cannot be sent without 22 being received. So at least one of
+those readings does not mean what its name says in this state, and **that is
+the same trap as the retracted "255 of 256"** - a count that looked like
+motion when nothing moved.
+
+**No further conclusion is drawn from it.** The honest position is that the
+peripheral's state is now being changed by our arming and the data path still
+never runs, and the reference manual has not been read on what `CTSIZE` does
+before a transfer begins.
+
+### Four flashes is where predicting stopped
+
+Flashes 2 and 3 were predicted and the predictions held: the queue filled by
+exactly one queue's worth when the ordering was fixed, and the slave-select
+mode bit appeared in CFG2. Flash 4's outcome was NOT predicted - a third
+result, neither success nor unchanged.
+
+**That is the point to stop.** A flash whose outcome is not predicted is a
+guess, and the next one would be the fifth today.
+
+### What is left, and it is structural rather than a bit
+
+Every change so far has patched the arming path while keeping our event
+model: re-arm on the slave-select edge, with no peripheral interrupt enabled
+at all - `IER` has read `0x00000000` in all four images. The vendor's model is
+the other way round:
+
+- the peripheral interrupt is enabled and serviced
+- completion drives the cycle, through the transfer-complete callback
+- the slave-select edge is NOT the re-arm trigger
+
+Ours aborts and re-arms on a pin edge, which may be aborting transfers that
+were about to complete. Moving the re-arm onto completion changes the event
+source of `shared/x8h7_xchg.c`, so it is a design change to be decided rather
+than the next thing to try.
+
+**One property of ours is worth keeping through that change.** The edge count
+detects a SHORT exchange explicitly; the vendor's completion callback fires
+only on completion and sends everything else to an undifferentiated error
+path. `short_exchanges` is what distinguished "edges arrive, nothing shifts"
+from "nothing happens at all" through this whole diagnosis.
+
+---
+
 ## 2026-11-29 — the prime is confirmed unnecessary, and the remaining fault is the re-arm model rather than any single bit
 
 Three images flashed, each carrying one decided change, each probed over the
