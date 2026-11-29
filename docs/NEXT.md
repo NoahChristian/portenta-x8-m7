@@ -37,18 +37,40 @@ What is left of the item:
   cost of being wrong is a board hung where nobody can reach the power. Try
   it only with somebody at the bench.
 
-### Coprocessor firmware instrumentation
+### The firmware's clock set path, which is now the only thing left wrong
 
-The clock fault is narrowed to a stale payload being acted on, and where the
-substitution happens is not established. The instrument is a memory buffer
-the handler writes and the debug port reads - `printf` goes to a serial port
-this carrier does not bring out, and sending it over the inter-chip link would
-mean diagnosing the link over the link.
+**Narrowed to one function on 2026-11-29, and the stale-payload theory it
+replaces is retracted.** There is no substitution anywhere: the driver's
+request is correct on the wire, the firmware's struct and opcode match it, the
+read path reports the hardware faithfully, and the hardware takes a set
+first time when written over the debug port. What has never worked is the
+firmware applying a `SET_DATE` it receives.
 
-- **Ready:** the toolchain is installed, the firmware builds, the flash path
-  needs no downtime, and the vendor image is on the board to return to.
-- **Checked:** the current source still does one fixed 256-byte exchange, so
-  flashing it will not break the pairing that makes the link work.
+Everything a set needs was already in place, read off the part: oscillator on,
+ready and selected; peripheral clocked; backup domain writable; prescalers as
+the firmware configures them; and `INITS` clear, meaning no set had ever
+landed. Measurements in `MEASURED.md`.
+
+- **The clock is correct now**, set through `tools/x8rtc_swd_board.sh`, and it
+  holds across a reboot - so this is no longer blocking anything, and it is
+  worth fixing only to make `hwclock -w` work.
+- **Where to look:** `rtc_set_date` in the firmware calls `HAL_RTC_SetTime`
+  and `HAL_RTC_SetDate` and reports failure through `Error_Handler`, which
+  goes to a serial port this carrier does not bring out. Init mode demonstrably
+  works from outside, so the candidates are the handle's state after
+  initialization and whether `Error_Handler` is being reached at all.
+- **The running firmware has not been matched to the source.** The part
+  reports `0.0.5-next-53df799` and nothing has shown the local tree is that
+  revision - so the correct source read so far may not be the code running.
+  **Settle that before instrumenting anything.**
+- **Ready when it is wanted:** the toolchain is installed, the firmware
+  builds, the flash path needs no Linux downtime, and the vendor image is on
+  the board to return to. The current source still does one fixed 256-byte
+  exchange, so flashing it will not break the pairing that makes the link
+  work.
+- **The instrument, if it comes to that,** is a memory buffer the handler
+  writes and the debug port reads. Reading registers over the debug port has
+  now answered two questions without it, so try that first.
 
 ## Stage 1, which is the project's own first milestone
 

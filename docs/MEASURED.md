@@ -81,6 +81,129 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the coprocessor's clock is set and correct, and there was never a stale payload
+
+`rtc1` now reads the right time and keeps it across a reboot. The route is the
+debug port, not the bridge, and the reason is the useful part.
+
+```
+before   coprocessor clock: 2000-01-15 15:16:22   (advancing one second per second)
+after    coprocessor clock: 2026-11-29 13:49:01
+         system clock:      2026-11-29 13:49:03
+
+across a reboot
+         coprocessor clock: 2026-11-29 13:50:21
+         system clock:      2026-11-29 13:50:25   uptime 19 s
+```
+
+### RETRACTION: the clock was not storing a stale payload
+
+The entry of 2026-11-29 below says the coprocessor's clock "faithfully stored
+a stale payload" and that the arithmetic from the registers identified which
+payload. **That was wrong, and the reasoning that produced it was reading
+binary values as if they were a corruption pattern.**
+
+The packet dump that patch 0005 made switchable - used here for the first
+time for what it was kept for - shows the reply is always:
+
+```
+to the coprocessor    opcode  1  size  7  22 16 0B 04 02 1A 03
+from the coprocessor  opcode  2  size  7  11 0F 0F 0F 00 00 00
+```
+
+Three consecutive `0F` bytes look like a fill pattern. They are not. `0x0F` is
+15, and the fields are {sec, min, hour, mday, mon, year, wday}, so the reply
+says 15 minutes, 15 hours, day 15 - which is exactly what the hardware holds,
+confirmed independently over the debug port:
+
+```
+TR  0x00151622   hours 15 min 16 sec 22, packed decimal
+DR  0x00000115   year 00, weekday 0, month 01, date 15
+```
+
+**So the read path is correct and the bridge reports the hardware faithfully.**
+There is no substitution anywhere, and the firmware instrumentation that
+`NEXT.md` wanted in order to find the substitution point was for a defect that
+does not exist.
+
+### What the registers actually said, and it is the whole diagnosis
+
+```
+ISR      0x00000027   bit 4 INITS CLEAR - the calendar has NEVER been initialized
+BDCR     0x00008107   LSEON 1, LSERDY 1, LSEBYP 1, RTCSEL = LSE, RTCEN 1
+PWR_CR1  0xf000c100   DBP 1 - the backup domain is writable
+PRER     0x007f00ff   the prescalers the firmware configures
+CR       0x00000000   24-hour format, outputs disabled
+```
+
+Every precondition for a set was already satisfied - oscillator on, ready and
+selected, peripheral clocked, backup domain unlocked, prescalers right - and
+`INITS` clear says no set had ever landed. The calendar was simply counting
+from its own reset state, which is why it read 2000-01-15: about fifteen and a
+half days of elapsed time since the part was first powered, in a domain a
+reboot does not clear.
+
+### The request is correct on the wire, and the firmware source is correct
+
+Both checked rather than assumed, because the fault had to be somewhere:
+
+- **The wire.** `SET_DATE` is `0x01` in the driver and `0x01` in the
+  firmware's `opcodes.h`, and the handler dispatches `0x01` to the setter. The
+  payload sent for 2026-03-04 11:22:33 was `22 16 0B 04 02 1A 03` - seconds
+  34, minutes 22, hour 11, day 4, month 2 counting from zero, year 26, weekday
+  3. Every field in range, including the weekday patch 0004 fixed.
+- **The firmware.** Its `struct rtc_time` is seven `uint8_t` in the order
+  {sec, min, hour, mday, mon, year, wday} - byte for byte what the driver
+  sends - and `rtc_set_date` converts the month to the library's 1-to-12 base
+  correctly.
+- **Two different values were sent and neither landed.** The calendar did not
+  move for either.
+
+### Writing the registers directly works first time
+
+```
+--- before: TR DR CR ISR ---
+0x58004000: 00151815 00000115 00000000 00000027
+--- ISR in init mode, bit 6 INITF must be set ---
+0x5800400c: 000000c7
+--- after: TR DR CR ISR ---
+0x58004000: 00134901 0026f129 00000000 00000037
+```
+
+`INITF` sets, so **init mode can be entered**; the registers take the value;
+and `ISR` goes from `0x27` to `0x37`, which is `INITS` set - the calendar is
+initialized for the first time in its life. The bridge then reported
+2026-11-29 13:49:01 against a system clock of 13:49:03.
+
+**So the hardware, the driver and the wire format are all willing.** The fault
+is in the firmware's own set path and nowhere else, which is a far smaller
+place to look than "somewhere between Linux and the chip".
+
+### What this is and is not
+
+- **It is a clock that is right.** The calendar lives in the backup domain, so
+  the value survived a reboot and would survive a coprocessor reset. Verified
+  across a reboot above.
+- **It is not a fixed firmware.** `hwclock -w` still will not take. Anything
+  that re-sets the clock has to go through the debug port until the firmware
+  is fixed.
+- **About a second or two of error** is the debug port's latency - the time is
+  read before the sequence starts and lands a moment later. For a calendar
+  that is immaterial.
+- **Nothing was flashed** and the firmware kept running throughout: the link
+  answered the version attribute and the analog channel read 5736 immediately
+  afterwards.
+
+### Command
+
+`tools/x8rtc_swd_board.sh`, run on the board as root - `set` to write the
+calendar from the board's own clock, no argument to read the registers. It is
+tracked because it is the only way that works, and because the register
+addresses and the unlock sequence are the kind of thing that gets re-derived
+wrongly.
+
+---
+
 ## 2026-11-29 — a memory-backed persistent store cannot work on this part: a reset does not keep DRAM
 
 **The answer is no, and it is a useful no.** `pstore` with a `ramoops` region
