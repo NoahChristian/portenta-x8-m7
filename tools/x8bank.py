@@ -126,7 +126,14 @@ def layout():
                  "note": "FAT: bootloader, environment, fallback kernel"})
     start = BANK_START
     for i, part in enumerate(BANKS):
-        rows.append({"n": part, "name": "bank %d" % part, "start": start,
+        # NAMED p2 AND p3 RATHER THAN "bank 2" AND "bank 3". The number is the
+        # PARTITION number - it is what the loader stores in rootpart and what
+        # the kernel mounts - so it cannot be renumbered from 1 without
+        # putting a translation between what a person says and what is
+        # stored. Calling it a bank number instead invents a bank 1, which
+        # does not exist: partition 1 is the shared boot partition. Writing
+        # p2 keeps the number meaningful and stops the question.
+        rows.append({"n": part, "name": "p%d" % part, "start": start,
                      "sectors": BANK_SECTORS, "type": "83", "boot": False,
                      "note": "root filesystem, slot %s" % "AB"[i]})
         start += BANK_SECTORS
@@ -1058,7 +1065,7 @@ def require_two_banks(board):
                          ", ".join("p%d" % n for n in sorted(parts))))
     for p in BANKS:
         if parts[p]["sectors"] < BANK_SECTORS:
-            return None, ("bank %d is %d sectors and the layout calls for "
+            return None, ("p%d is %d sectors and the layout calls for "
                           "%d. A bank too small for an image is a write that "
                           "fails part way through."
                           % (p, parts[p]["sectors"], BANK_SECTORS))
@@ -1396,7 +1403,7 @@ def cmd_install_env(args):
         print("")
         print("The chain is now live and takes effect at the next restart.")
         print("With no bank selection stored, bootcmd_bankguard defaults to")
-        print("bank 2 on this device and the loads come from the FAT")
+        print("p2 on this device and the loads come from the FAT")
         print("partition, which is how the board boots today.")
         print("")
         print("The way back: fw_setenv each name in")

@@ -81,6 +81,122 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — a full image carrying the patches, written into p2, and the card is doing nothing
+
+### The image
+
+```
+lmp-base-console-image, 5826 tasks, all succeeded
+...-20261129062404.rootfs.wic.gz   211814464 bytes   sha256 c342f1811d7386f5
+```
+
+The modules inside it were read out of its own root filesystem rather than
+taken from the manifest - a package name says what was installed, not what
+bytes are in the filesystem. Extracted with `debugfs`, which needs no mount
+and cannot modify the image:
+
+```
+x8h7_h7.ko   2cbfc2363e240e9c  (24136 bytes)
+x8h7_drv.ko  c9728c69b80651eb  (22792 bytes)
+"stale reply" 1    "carries no data" 2    "wake source" 1
+```
+
+Identical to what is running. **The revert trap is closed**: a bank written
+from this image behaves like the hand-installed modules.
+
+Also confirmed present, because a rebuild is exactly the event that could
+drop it: the coprocessor reflash hold, with its `ExecStart=` override intact.
+Without it a freshly written bank would reprogram the coprocessor unattended
+on first boot.
+
+### A check of mine that answered "present" for everything
+
+The first version of the absence check used `debugfs -R "stat <path>"` and
+tested the exit status. **debugfs exits 0 whether or not the path exists**, so
+it reported all ten state-bundle files as present in the image - including
+four that were installed by hand on a running bank and cannot be in any
+image.
+
+Rewritten to parse the output, and made to prove itself in both directions on
+every run:
+
+```
+present  /etc/os-release
+ABSENT   /this-path-does-not-exist-anywhere
+```
+
+after which the ten bundle files all read ABSENT, correctly, and the hold, the
+patched module and the vendor scripts read present.
+
+### p2 written and grown
+
+```
+running from p3, so the target is p2
+200.2 MB compressed -> 1022.9 MB into p2
+p2 written and verified, sha256 dce56c1021e297a8eed3613e907785c9...
+```
+
+`write` copies and verifies bytes and does nothing else, so the 975 MiB
+filesystem had to be grown into the 4 GiB partition separately:
+
+```
+Resizing the filesystem on /dev/mmcblk2p2 to 1048576 (4k) blocks.
+df: 3.9G total, 3.1G free
+```
+
+And what landed:
+
+```
+PRETTY_NAME="Linux-microPlatform Base (no ostree) 4.0.22"
+patched module:  2cbfc2363e240e9c
+reflash hold:    present
+our configuration: absent, as intended - the bundle restores it
+machine id:      EMPTY
+```
+
+**The empty machine identifier is worth noting before p2 is booted.** A fresh
+image carries none, so the first boot generates one - and generates new
+secure-shell host keys with it. That is the identity change that was reported
+as a board which had not booted, twice, earlier the same day.
+
+### Why the banks are numbered from 2
+
+Asked whether starting at 2 is necessary. The number is, and the word in
+front of it is not.
+
+```
+tools/x8bank.py:  BANKS = (2, 3)
+loader:           rootpart=3   ->   root=/dev/mmcblk2p3
+```
+
+**It is the partition number** - what the loader stores and what the kernel
+mounts. Renumbering the banks from 1 would put a translation between what a
+person says and what is stored, and three separate off-by-one faults were
+found in one day: a loader variable read as unset, a month field that is zero
+based, and input numbers that are global in one listing and per-controller in
+another.
+
+What invents a missing bank 1 is calling the number a *bank* number, since
+partition 1 is the shared boot partition. The live output says `p2` and `p3`
+now. Historical entries in this file are left as they were written.
+
+### The card is in the slot and nothing uses it
+
+```
+mmcblk1   29.0G  SD  SD32G     p1 200M, p2 28.8G - neither mounted
+mounts naming a card:  0       fstab references:  0
+loader: rootdev 2, devnum 2, mmcdev 2, devtype mmc
+root:   /dev/mmcblk2p3
+```
+
+It was needed once, to boot from while the internal storage was being
+repartitioned - a running system cannot repartition the device it runs from.
+Nothing references it now, and the loader addresses the internal device
+throughout. It can be removed, which is what the intent recorded after the
+carve said and this measures.
+
+---
+
 ## 2026-11-29 — both attributes answer, and the half of the fix that worked is not the half that was predicted
 
 The corrected patch is built, installed and soaked. The defect is gone, and
