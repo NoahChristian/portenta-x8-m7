@@ -81,6 +81,107 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — RETRACTION: the coprocessor's clock is not a stub. It faithfully stored a stale payload.
+
+Two earlier conclusions of mine were wrong, and the registers settle it
+arithmetically rather than by argument.
+
+### What was claimed, and what is true
+
+Claimed on 2026-11-29: "the coprocessor's clock is not implemented in this
+firmware: it accepts a set, keeps none of it, and answers a date request with
+a constant plus a running seconds counter."
+
+**Every part of that is wrong.** The firmware implements it properly - the
+source calls `HAL_RTC_GetTime` and `HAL_RTC_GetDate` and fills the structure
+the host expects - and the hardware is healthy:
+
+```
+RTC_TR  0x00181237 -> 18:12:37     six seconds later 0x00181243 -> 18:12:43
+RTC_DR  0x00000115 -> 2000-01-15
+BDCR    0x00008107 -> oscillator on and ready, source LSE, clock enabled
+PWR_CR1 0xf000c100 -> backup domain writable
+```
+
+It runs, it is clocked correctly, and the value the bridge reports matches the
+register to within the time taken to ask. **The read path is correct.**
+
+### The set wrote exactly the wrong payload, and the arithmetic proves which
+
+The host demonstrably sent the right bytes - its own log and the packet dump
+agree:
+
+```
+x8h7_rtc_set_time:07:25:20 126/10/29
+PKT peripheral: 6 RTC, opcode: 1, size: 7 data: 14 19 07 1D 0A 1A 00
+   = sec 20, min 25, hour 7, mday 29, mon 10, year 26, weekday 0
+```
+
+Afterwards the registers read `TR 0x00151519`, `DR 0x00000115`. Working
+backwards through what the library writes for a binary-format set:
+
+```
+if the payload received were  0F 0F 0F 0F 00 00 00
+  = sec 15, min 15, hour 15, mday 15, mon 0, year 0, weekday 0
+
+TR = (Bcd(15)<<16)|(Bcd(15)<<8)|Bcd(15) = 0x00151515
+     observed 0x00151519, four seconds later      -> matches
+DR = (Bcd(0)<<16)|(Bcd(0+1)<<8)|Bcd(15)  = 0x00000115
+     observed 0x00000115                          -> exact
+```
+
+`0F 0F 0F 0F 00 00 00` is the payload of an **earlier reply**, seen repeatedly
+in the dumps. So the firmware wrote a stale payload, bit for bit, and the date
+register was not "unchanged" - it was written from that payload, which is why
+it kept reading 2000-01-15 whatever was sent.
+
+### What that rules out, each checked rather than assumed
+
+- **A missing backup-domain unlock.** The library's clock-configuration call
+  does it itself: `SET_BIT(PWR->CR1, PWR_CR1_DBP)` inside the branch the
+  firmware takes. And the register confirms it: DBP set.
+- **A structure or opcode mismatch.** The firmware's structure is seven
+  `uint8_t` in the host's exact order, and `SET_DATE = 0x01`,
+  `GET_DATE = 0x02` on both sides.
+- **An initialization that overwrites the calendar.** The library's
+  initialization assigns neither `TR` nor `DR`, so resetting the coprocessor -
+  which the resync unit does every boot - cannot be what moved it.
+- **A rejected argument.** `USE_FULL_ASSERT` is commented out, so
+  `assert_param` expands to nothing and no field is range-checked or returns
+  early. The weekday the host sends is 0, which this chip does not define
+  (its range is 1 to 7) - a real defect, and not this one.
+- **A silent failure.** `Error_Handler_Func` ends in `__disable_irq();
+  while (1) { }`. The coprocessor kept answering, so neither set call failed.
+
+### Why the first conclusion was reached, which matters more than the bug
+
+**The clock was tested through a link that was not working.** That test ran at
+kernel timestamp 1537; the link's first successful exchange was at 1682. A
+conclusion drawn through a broken transport is a statement about the
+transport.
+
+The second attempt had the link working and still produced a wrong answer, and
+that is the one that was worth chasing - because the staleness is in the link
+path, not in the clock.
+
+### What this leaves, stated as a question rather than an answer
+
+The host enqueues the correct bytes and the coprocessor acts on an earlier
+payload. That is the same shape as the reply latency already recorded - a
+reply arriving one request late, 346 ms behind - and the two are probably one
+fault seen from both ends.
+
+**Where the stale payload is substituted is NOT established**, and nothing
+here says whether it is the host's transmit buffer, the wire, or the
+coprocessor's receive buffer. Settling it needs the firmware rebuilt with its
+debug output reaching somewhere readable, and the toolchain for that is not
+installed on the build host - `arm-none-eabi-gcc` and `cmake` are both absent.
+
+So the clock is not implemented wrongly and does not need implementing. It
+needs the link to deliver the payload that was sent.
+
+---
+
 ## 2026-11-29 — p3 booted and verified, and the revert threshold is not what a one-line summary of it said
 
 p3 had never been booted: a freshly written bank with an empty machine
