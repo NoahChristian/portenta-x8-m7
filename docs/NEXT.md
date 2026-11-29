@@ -45,20 +45,48 @@ mean diagnosing the link over the link.
 
 ## Stage 1, which is the project's own first milestone
 
-### The link measurement
+### Turn off the per-transfer log dump and re-measure
 
-Latency distribution and sustained bytes per second through the byte pipe, at
-payload sizes up to 1024. **This is the measurement the whole design defers
-to** - it decides where the reduction boundary sits - and it only became
-possible when the link started working.
+**The most valuable item in this file, and it should be quick.** The link
+sustained **2380 round trips a second** on 2026-11-23 and sustains **3** on
+our stack - about a thousandfold regression that we introduced.
 
-Two things already known constrain it and should be stated in the result
-rather than discovered again:
+The driver is dumping both 256-byte buffers to the kernel log on every single
+exchange: 512 formatting calls and two log lines of some 800 characters, per
+transfer. That is the leading explanation and it fits the tight single-mode
+distribution, the absence of any timer in the driver, and the reply collected
+one cycle late.
 
-- the coprocessor can only **request** a transfer, not send one, so block
-  latency includes however long the host takes to notice
-- a reply arrives about **346 ms** after its request, which is the cadence any
-  throughput figure will be a multiple of
+- **What to find first:** where the flag enabling that dump is set. It is not
+  in the recipe, the module's Makefile, any of the four patches, or the module
+  class, and the compile log that would settle it is deleted by `rm_work`.
+  Build with `rm_work` disabled for this recipe, or print the flags from the
+  Makefile, and the answer falls out.
+- **Then:** rebuild without it and run `tools/linkbench.py` again. If the
+  cadence returns to thousands per second, the regression is closed and Stage
+  1 has a number that can be designed against.
+- **Keep the dump available.** Every link diagnosis this week was read out of
+  it, so the aim is to make it switchable rather than to delete it.
+- **Already ruled out:** host-side timers, and processor throttling - the die
+  went 73 to 74 C and did not throttle at any sample point.
+
+### Reproduce the fast figure on a build we can rebuild
+
+The 2380-per-second measurement was taken on the vendor image over the debug
+bridge, which is not an image this project can reproduce. **A number measured
+once, on something nobody can rebuild, is not a foundation** - so it needs
+reproducing on our own image before the acquisition design leans on it.
+
+### The throughput half of the measurement
+
+The cadence is measured; bytes per second at payload sizes up to 1024 is not.
+It needs something that echoes on the byte pipe, which means an application on
+the coprocessor's second core - and that core's flash bank reads erased, so
+there is none.
+
+Worth doing only after the pacing question above, because a throughput figure
+taken at three exchanges a second measures the pace again rather than the
+payload.
 
 ### The second converter board
 
@@ -67,35 +95,17 @@ against a synthetic source behind the acquisition seam.
 
 ## Defects located and not fixed
 
-### The stale-reply pattern in the other peripherals
+### The pulse and analog peripherals' wait
 
-`rtc`, `gpio`, `pwm` and `adc` each wait for "a packet arrived" and then check
-whether it was theirs, which is the shape that was fixed in the coprocessor's
-own peripheral. Each has its own reply slot, so they cannot contaminate each
-other - but each can contaminate itself across its own opcodes, and the clock
-has more than one.
+`pwm` and `adc` share the wait-then-check shape that was fixed in the clock,
+the input expander and the coprocessor's own peripheral. They are left alone
+on purpose: **neither checks an opcode at all**, so there is nothing to
+discriminate and a stale reply carries the same kind of answer, one sample old
+at worst.
 
-None is known to misbehave. The shape is there.
-
-### A read that reports success after an invalid response
-
-```c
-  } else {
-    DBG_ERROR("Invalid response\n");
-  }
-  return 0;
-```
-
-`x8h7_rtc_read_time` returns success after an invalid response, leaving the
-caller's time structure untouched - so whatever that structure held is
-reported as the time. It turns a link failure into a plausible wrong answer,
-which is the worst available outcome for a clock.
-
-### The weekday the host sends is out of range
-
-The host sends the weekday as Linux numbers it, where Sunday is 0. This chip
-defines 1 through 7 and nothing checks the range, because `USE_FULL_ASSERT`
-is commented out. Every Sunday the date write carries an undefined weekday.
+Recorded so the shape is not rediscovered and mistaken for an oversight. If
+either ever grows a second request type, it acquires the defect at that
+moment.
 
 ### Tidying on the board
 

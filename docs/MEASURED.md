@@ -81,6 +81,199 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — Stage 1's measurement, and a thousandfold regression we introduced
+
+The measurement the whole design defers to, run for the first time against a
+working link. `tools/linkbench.py` existed from an earlier session and had
+never had a link to measure.
+
+```
+single channel, 2000 samples over 653.68 s
+  round trip   min 166776.8 us   p50 326507.5 us   p90 326578.4 us
+               p99 345917.3 us   max 486892.7 us   mean 326790.7 us
+               sd 11723.3 us
+  CADENCE      3 round trips per second sustained
+
+  98.2% of samples (1965 of 2000) in ONE bucket, 323524.8 - 334721.1 us
+  1.0% beyond p99
+
+all 8 channels in sequence, 200 sweeps over 523.95 s
+  per sweep p50 2612619.8 us     per channel 326577.5 us
+  CADENCE   3 channel reads per second sustained
+
+die 73.0 C -> 74.0 C, and it did not throttle at any sample point,
+so the timing is the link's and not the processor's
+```
+
+### This is a regression, not the link's speed
+
+The same tool was run on 2026-11-23, and its captures were still on disk.
+They are NOT in the repository -  is ignored by design, and the
+capture files say so themselves, in a header line calling each one a raw
+capture and directing that it be curated into this document. So the numbers
+below are the surviving record of that run,
+and the raw file behind them exists on one machine only:
+
+```
+2026-11-23   2000 samples over   0.84 s   p50    302.5 us   2380 round trips/s
+today        2000 samples over 653.68 s   p50 326507.5 us      3 round trips/s
+```
+
+**About one thousand and eighty times slower.** The 11-23 run was taken over
+the debug bridge on the vendor image, before any of our builds, with the die
+at 59 C against 73 C today.
+
+So the link sustains **2380 round trips a second**, which at 1024 bytes a
+frame is around 2.4 MB/s - the arithmetic ceiling, near enough. Against the
+project's needs:
+
+```
+four channels, 4 kSPS, 4 bytes a sample   =  64 kB/s
+the converter's top rate, same width      = 512 kB/s
+the link, as measured on 2026-11-23       = about 2.4 MB/s
+```
+
+**The link can carry the acquisition load with room to spare.** The
+reduction-boundary question is not answered by a slow link; it is answered by
+a fast one, and the three-per-second figure is something we introduced.
+
+### What our stack is doing on every single exchange
+
+Observed in the kernel log, not inferred - the context field `------` is
+built only by the debug variant of the logging macro:
+
+```
+x8h7:------:x8h7_spi_trx: TX: len = 256, data = [ 04 00 51 55 ... ]
+x8h7:------:x8h7_spi_trx: RX: len = 256, data = [ 00 00 55 55 ... ]
+```
+
+The code behind that, per exchange:
+
+```c
+char data_str[1024] = {0};
+for (i = 0; (i < len) && (l < sizeof(data_str)); i++)
+  l += snprintf(data_str + l, sizeof(data_str) - l, " %02X", *(data_ptr + i));
+DBG_PRINT(" TX: len = %d, data = [%s ]\n", len, data_str);
+   ...and the same again for the received buffer
+```
+
+**512 formatting calls and two log lines of some 800 characters, per
+transfer.** That is the leading explanation of the pace, and it fits
+everything: the tight single-mode distribution, the absence of any timer in
+the driver, and a reply collected one cycle after its request.
+
+**Where the flag that enables it is set has NOT been found.** It is not in the
+recipe, not in the module's Makefile, not in any of the four patches, and not
+in the module class - and the per-recipe compile log that would settle it was
+deleted by `rm_work`. So the dump is established by observation and its origin
+is not.
+
+### The honest status of Stage 1
+
+The cadence measurement works and has now been run twice, five days apart,
+with a thousandfold difference between them. **The number that belongs in a
+design decision is the 11-23 one**, and it should be reproduced on a build
+with the dump disabled before being relied on - a figure measured once, on an
+image nobody can rebuild, is not yet a foundation.
+
+### The distribution says this is a pace, not a limit
+
+A wire limit, contention, or load would spread the samples. This does not
+spread: 98.2 percent sit inside a single 11-millisecond bucket, and the
+eight-channel sweep gives the same 326.6 ms per channel independently.
+
+Latency is also concentrated AT one period rather than spread uniformly
+across it, which is what requests arriving at random phase against a periodic
+service would produce. That is the signature of a request going out on one
+cycle and its answer being collected on the next - which is exactly the
+"reply arrives one request late" already recorded from the coprocessor's own
+peripheral, at a consistent 346 ms.
+
+### Where the pace does NOT come from
+
+Read from the driver rather than guessed:
+
+```
+periodic machinery in the driver:  none
+  no msleep, usleep_range, schedule_timeout, mod_timer or delayed_work
+  the only constant is X8H7_RX_TIMEOUT (HZ/10)
+
+CONFIG_HZ=250, so that wait is 25 jiffies = 100 ms   (measured, after being
+                                                      asserted unchecked once)
+
+x8h7_pkt_send_sync: enqueues and transmits immediately, under the mutex
+the only other trigger: the coprocessor's own interrupt
+```
+
+So the host does not pace anything - it sends on demand. **Where the 326 ms
+comes from is not established**, and it is the single most valuable thing to
+chase next, because three orders of magnitude is the difference between a
+platform that can stream acquisition and one that cannot.
+
+Worth noting and not over-reading: 326 ms is about 3.26 times the 100 ms
+receive wait. That is suggestive and it is not evidence.
+
+---
+
+## 2026-11-29 — the clock and the input expander stop reporting stale or missing data as a reading
+
+Patch 0004, built, installed and verified. Three defects of the same family,
+each of which turned a link failure into a plausible wrong answer.
+
+```
+x8h7_rtc.ko   c58f0433ffc2afe0 -> 9ca3f0457bac0311
+x8h7_gpio.ko  f460742df135f259 -> 9cbff2c0443bce3c
+every other module unchanged, which is the signature of the intended scope
+```
+
+- **A read that reported success after rejecting the response.**
+  `x8h7_rtc_read_time` returned 0 after an invalid reply, leaving the caller's
+  structure untouched, so whatever it held was reported as the time. The alarm
+  reader had the same shape. Both report `EIO` now and check the size for what
+  it must be rather than for being at least one byte.
+- **An input read that returned a stale cached bit.** `x8h7_gpio_get` fell
+  through on a non-matching reply and returned a bit out of its own previous
+  value, with no error - a caller polling an input would be handed the old
+  answer indefinitely.
+- **Replies belonging to an earlier request**, the same fault fixed on the
+  coprocessor's peripheral: flush before sending, then wait against a
+  deadline.
+- **A weekday the chip does not define.** Confirmed on the wire, today being
+  a Sunday:
+
+```
+before: ... 00      Linux numbers Sunday 0
+now:    32 0F 08 1D 0A 1A 07      the chip's range is 1 to 7
+```
+
+### Deliberately not touched, and why
+
+The pulse and analog peripherals share the same wait-then-check shape and are
+left alone: **neither checks an opcode at all** - measured, zero occurrences
+in both - so there is nothing to discriminate and a stale reply there carries
+the same kind of answer, one sample old at worst. They work, and changing a
+working path for a fault that cannot manifest in it is the wrong trade. After
+the change they still work: analog input reads, both network interfaces
+present.
+
+### The install was reported wrong once, and a hash caught it
+
+The first install of this patch put the PREVIOUS build on the board, because
+the step that copies the built modules into the staging directory was skipped.
+Everything else succeeded and the verification passed - because it was
+verifying the older patch, which also passes those checks.
+
+```
+on disk after the first install:  x8h7_rtc.ko c58f0433ffc2afe0   (the old one)
+after the second:                 x8h7_rtc.ko 9ca3f0457bac0311
+```
+
+**Hashing what landed is what distinguished them.** Reporting "installed and
+verified" on the strength of the install step returning success would have
+been wrong and would have looked right.
+
+---
+
 ## 2026-11-29 — the coprocessor firmware builds here, and the clock fault is narrowed but NOT solved
 
 The toolchain is installed and the firmware builds, which makes the remaining

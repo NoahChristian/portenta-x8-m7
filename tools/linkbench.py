@@ -110,13 +110,32 @@ def run_over_ssh(host, user, password):
                 fh.write(BOARD_SCRIPT.read_bytes())
         finally:
             sftp.close()
-        stdin, stdout, _ = client.exec_command("python3 %s 2>&1" % REMOTE, timeout=300)
+        # THE LIMIT HAS TO EXCEED THE MEASUREMENT, and the first run over this
+        # route proved it did not. The board takes one round trip per sample
+        # and the link's cadence turned out to be hundreds of milliseconds,
+        # not the sub-millisecond this was written for - so 2000 samples needs
+        # minutes, and a 300-second limit expired mid-run and raised a pipe
+        # timeout deep inside the transport. That reads as a broken board
+        # rather than as a limit set too low.
+        stdin, stdout, _ = client.exec_command("python3 -u %s 2>&1" % REMOTE,
+                                               timeout=2400)
         stdin.close()
         lines = []
-        for raw in stdout:
-            line = raw.rstrip("\r\n")
-            print(line, flush=True)
-            lines.append(line)
+        try:
+            for raw in stdout:
+                line = raw.rstrip("\r\n")
+                print(line, flush=True)
+                lines.append(line)
+        except Exception as exc:
+            # Say which side ran out of patience. The board may well still be
+            # measuring; what expired is the wait for its next line.
+            raise probe.ProbeError(
+                "stopped reading from the board after %d line(s): %s: %s\n"
+                "  The board was still running when the channel gave up, so "
+                "this is a limit\n  on the wait rather than a failure of the "
+                "measurement. Raise the timeout\n  in run_over_ssh, or reduce "
+                "SAMPLES in linkbench_board.py."
+                % (len(lines), type(exc).__name__, exc))
         code = stdout.channel.recv_exit_status()
         if code != 0:
             raise probe.ProbeError("the measurement exited %d on the board; output "
