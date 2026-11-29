@@ -35,6 +35,40 @@ BUSSTATS=${BUSSTATS:-0x24000f24}
 # registers read as zeros, reported as though they were the bus being brought
 # up. Take the number from `zephyr.dts`, not from memory.
 SPI=${SPI:-0x40003c00}
+
+# The two engine streams serving that bus, and the buffers they move into.
+#
+# WHICH STREAM IS WHICH, derived rather than assumed: the overlay asks for
+# `<&dmamux1 0 62 ...>` for transmit and `<&dmamux1 1 61 ...>` for receive.
+# Multiplexer channels 0 to 7 are controller 1's streams 0 to 7, so transmit
+# is stream 0 and receive is stream 1. A stream's registers begin at
+# base + 0x10 + 0x18 * stream, so stream 0 is at 0x40020010 and stream 1 at
+# 0x40020028.
+#
+# NDTR IS THE NUMBER THAT SETTLES THE QUESTION. It counts items still to
+# move, so it says what each engine actually did rather than what it was
+# asked to do.
+DMATX=${DMATX:-0x40020010}
+DMARX=${DMARX:-0x40020028}
+
+# The buffers themselves, from the image's symbol table. Two sets of 256
+# bytes each, back to back.
+RXBUF=${RXBUF:-0x24000000}
+TXBUF=${TXBUF:-0x24000200}
+
+# The two input/output ports carrying this bus. The protocol document and the
+# board's pin control put slave-select on PA15 and clock, host-in and host-out
+# on PC10, PC11 and PC12.
+#
+# WHY READ THESE AT ALL. The peripheral can be enabled, armed and released
+# while its pins are still plain inputs, and then no clock ever reaches it. In
+# that state the slave-select interrupt still fires, because the external
+# interrupt controller watches the pin independently of which peripheral owns
+# it - so edges get counted while nothing is ever transferred. Mode 2 is
+# alternate function, and the function number has to be 6 for this bus.
+GPIOA=${GPIOA:-0x58020000}
+GPIOC=${GPIOC:-0x58020800}
+
 CFG=/tmp/x8m7probe.cfg
 
 : > "$CFG"
@@ -51,7 +85,7 @@ printf '%s\n' 'transport select swd' >> "$CFG"
 printf '%s\n' 'source [find target/stm32h7x_dual_bank.cfg]' >> "$CFG"
 printf '%s\n' 'init' >> "$CFG"
 
-echo "addresses read (override with XCHG= ARMFAIL= BUSSTATS=)"
+echo "addresses read (override with XCHG= ARMFAIL= BUSSTATS= SPI= DMATX= DMARX= RXBUF= TXBUF=)"
 echo "  xchg         $XCHG   active, ready, then exchanges/short/overruns at +4"
 echo "  arm_failures $ARMFAIL"
 echo "  bus_stats    $BUSSTATS"
@@ -75,6 +109,24 @@ timeout 180 openocd -f "$CFG" \
   -c "mdw $BUSSTATS 6" \
   -c 'echo "--- SPI3: CR1 CR2 CFG1 CFG2 IER SR IFCR, in that register order ---"' \
   -c "mdw $SPI 7" \
+  -c 'echo "--- TX engine, DMA1 stream 0: CR NDTR PAR M0AR ---"' \
+  -c "mdw $DMATX 4" \
+  -c 'echo "--- RX engine, DMA1 stream 1: CR NDTR PAR M0AR ---"' \
+  -c "mdw $DMARX 4" \
+  -c 'echo "--- rx_buf set 0, first 16 bytes: what the controller actually sent ---"' \
+  -c "mdb $RXBUF 16" \
+  -c 'echo "--- rx_buf set 1, first 16 bytes ---"' \
+  -c "mdb $((RXBUF + 256)) 16" \
+  -c 'echo "--- tx_buf set 0, first 16 bytes: what we were sending ---"' \
+  -c "mdb $TXBUF 16" \
+  -c 'echo "--- GPIOA MODER OTYPER OSPEEDR PUPDR IDR: PA15 is slave-select ---"' \
+  -c "mdw $GPIOA 5" \
+  -c 'echo "--- GPIOA AFRL AFRH: PA15 nibble is AFRH bits 31:28, wants 6 ---"' \
+  -c "mdw $((GPIOA + 0x20)) 2" \
+  -c 'echo "--- GPIOC MODER OTYPER OSPEEDR PUPDR IDR: PC10 clk PC11 miso PC12 mosi ---"' \
+  -c "mdw $GPIOC 5" \
+  -c 'echo "--- GPIOC AFRL AFRH: PC10/11/12 nibbles in AFRH, each wants 6 ---"' \
+  -c "mdw $((GPIOC + 0x20)) 2" \
   -c 'resume' \
   -c 'exit' 2>&1 | grep -E '^---|^0x|^pc |^sp |Error|error|halted|xPSR' | sed 's/^/  /'
 

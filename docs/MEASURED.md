@@ -81,6 +81,132 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — RETRACTION: nothing crosses the wire at all, and the prime is a patch for a problem the ordering creates
+
+**Retracts the "255 of 256 bytes move" entry below.** That number came from one
+register and was wrong. The engines settle it.
+
+### What the engines say, which is the measurement that matters
+
+```
+  --- TX engine, DMA1 stream 0: CR NDTR PAR M0AR ---
+  0x40020010: 00000455 000000ff 40003c20 24000201
+  --- RX engine, DMA1 stream 1: CR NDTR PAR M0AR ---
+  0x40020028: 00000415 00000100 40003c30 24000000
+  --- rx_buf set 0, first 16 bytes ---
+  0x24000000: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+```
+
+`NDTR` counts items **still to move**. Transmit shows **255 of 255** and
+receive **256 of 256**, both with their enable bit set. **Neither engine has
+moved a single byte**, and the receive buffer is entirely zero. Their
+addresses are right: transmit points at `0x40003c20`, which is this
+peripheral's transmit data register, and reads from `tx_buf + 1` because the
+first byte is primed by hand; receive points at `0x40003c30` and writes to
+`rx_buf`.
+
+Our outgoing header is correct, so the build side is not in question:
+
+```
+  --- tx_buf set 0, first 16 bytes ---
+  0x24000200: fc 00 a9 55 ...
+```
+
+Size 252 with checksum `0x55A9`, and 252 XOR 0x5555 is 0x55A9.
+
+### Why the earlier reading was wrong
+
+The handler computes `moved = GetTransferSize() - GetRemainingDataFrames()`.
+Checked against the vendor's own definitions rather than assumed:
+
+| accessor | field | value here |
+|---|---|---|
+| `LL_SPI_GetTransferSize` | `CR2.TSIZE`, bits 15:0 | 256 |
+| `LL_SPI_GetRemainingDataFrames` | `SR.CTSIZE`, bits 31:16 | 1 |
+
+So the handler computes 255 and reports a short exchange, and the previous
+entry repeated that as "255 bytes moved". **Zero bytes moved.** `CTSIZE` holds
+1 in a configuration where it never became a meaningful count, and taking a
+difference of two registers produced a number that looked like a measurement.
+
+Two readings in the same capture had already contradicted it and were noted
+without being followed: `UDR` clear, so no transmit underrun, and `TXP` clear,
+so the transmit queue was full. A path that had moved 255 bytes and starved on
+the last one would show the opposite of both.
+
+**The lesson is the arithmetic, not the register.** `armed - remaining` is a
+derived quantity, and it reported motion that no engine, buffer or error flag
+agreed with. The engines count what they did; prefer the thing that counts.
+
+### The pins are correct, so that is eliminated
+
+| pin | role | mode | function |
+|---|---|---|---|
+| PA15 | slave-select | 2, alternate | 6 |
+| PC10 | clock | 2, alternate | 6 |
+| PC11 | host-in | 2, alternate | 6 |
+| PC12 | host-out | 2, alternate | 6 |
+
+Slave-select reads high and the clock reads low, which is the idle state for
+this mode. Pin control is applied at `m7/src/x8h7_slave.c:427` and the
+hardware agrees with it.
+
+Slave-select edges **are** arriving: `short_exchanges` went from 8 to 24
+between two readings. The external interrupt controller watches the pin
+independently of which peripheral owns it, so counting edges while nothing
+transfers is exactly the shape of a bus whose data path never runs.
+
+### Three deviations from the vendor's own peripheral-mode sequence
+
+Read out of `stm32h7xx_hal_spi.c` in the tree the firmware is built against.
+`HAL_SPI_TransmitReceive_DMA` does, in order:
+
+1. start the receive engine, **then** set its request enable
+2. start the transmit engine
+3. set `TSIZE`
+4. set the transmit request enable
+5. **enable the peripheral last**
+6. set `CSTART` **only** `if (hspi->Init.Mode == SPI_MODE_MASTER)`
+
+Ours enables the peripheral first, writes one byte to the data register by
+hand, starts the engines, then sets `CSTART` unconditionally.
+
+- **`CSTART` is master-only.** All three places the vendor's driver sets it
+  are guarded by that mode test, and the reference header documents it as
+  "Start effective transfer on wire **for Master configuration**". Our
+  `arm_exchange` calls `LL_SPI_StartMasterTransfer` on a peripheral-mode
+  device, and the comment above it asserts the opposite - that in slave mode
+  it is a gate the peripheral needs before it will look at the clock. That
+  assertion has no support in the vendor's code, which never sets it for a
+  slave, and slaves work.
+- **The peripheral is enabled last there and first here.**
+- **The vendor never writes the data register by hand.** There is no priming
+  anywhere in that driver.
+
+### What the prime is actually for, and why the ordering removes the need
+
+The prime was added because of a real measurement recorded in
+`m7/src/x8h7_slave.c`: starting the engines before enabling the peripheral
+left the transmit queue empty at the first clock, and 35 exchanges arrived
+with a complete header and a short payload.
+
+**The vendor's driver avoids that by ordering rather than by priming.** With
+the engine already started and its request enabled, enabling the peripheral
+lets the engine fill the queue immediately - before any clock can arrive,
+because the controller has not asserted slave-select yet. Enabling the
+peripheral first, as ours does, is what creates the empty-queue window that
+the prime then patches.
+
+So the prime accounting question answers itself by disappearing: adopt the
+vendor's order and there is no hand-written byte to account for, no
+`len - 1` engine length, and no dependence on whether a register write counts
+against `TSIZE`.
+
+**This is a source and reference conclusion, and it has not been tested on
+hardware.** It names the change the next flash should carry.
+
+---
+
 ## 2026-11-29 — our firmware runs on the coprocessor, and the link is one byte short of working
 
 **First hardware run of this firmware.** Flashed with `tools/m7load.py`, image
