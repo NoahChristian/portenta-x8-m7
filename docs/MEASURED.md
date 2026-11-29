@@ -81,6 +81,132 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the coprocessor firmware builds here, and the clock fault is narrowed but NOT solved
+
+The toolchain is installed and the firmware builds, which makes the remaining
+question answerable. It is not answered yet, and this entry says exactly how
+far it got so the next attempt does not re-walk it.
+
+### The build works
+
+```
+arm-none-eabi-gcc 10.3.1, cmake 3.22.1, ninja 1.10.1   (installed today)
+BUILDDIR=... make -j8   ->  returned 0
+text 264831  data 7488  bss 20352       binary 272328 bytes
+initial stack pointer 24080000, same as the vendor image
+```
+
+The vendor file on the board is 272208 bytes, so the sizes are close and the
+reset vector differs - a different revision of the same thing, as expected.
+
+**No CMake project is shipped**, despite the habit of assuming one: the README
+says `BUILDDIR=my-build-dir make -j8`, and configuring a CMake build failed
+for the honest reason that there is no `CMakeLists.txt`.
+
+**The artifact is named after the build machine**, taking the host's own name
+as the file's base name. Harmless in a scratch tree and a leak if it ever
+reaches a committed file or a release - so a build intended for release has to
+override that name. (Writing the actual name here would have been the same
+mistake this paragraph is about; it was caught by grepping the entry for it
+before committing.)
+
+### Flashing this build would be safe, which was checked rather than assumed
+
+The board runs a March 2025 firmware and the installed driver does one fixed
+256-byte exchange. If the current source had moved to the two-phase header
+exchange, flashing it would break the link that took days to get working.
+
+```
+git log --since=2025-03-14 -- src/spi.c include/spi.h      ->  nothing
+git log --since=2025-03-14 -- src/system.c include/system.h ->  nothing
+#define SPI_DMA_BUFFER_SIZE 256
+```
+
+And the pathspec was verified to exist first, because `git log -- <path>`
+returns nothing both when a file is unchanged and when the path is wrong -
+which is the filtered-sweep trap in a new costume.
+
+### Where the debug output goes, which rules out the obvious instrument
+
+```
+#define dbg_printf(...) printf(__VA_ARGS__)      (when DEBUG is defined)
+src/uart.c:72  int _write(...)  ->  HAL_UART_Transmit_IT(&huart2, ...)
+```
+
+`printf` goes to a physical serial port this carrier does not bring out, so
+adding print statements produces nothing readable. Sending the output over the
+inter-chip link instead would mean diagnosing the link over the link.
+
+**The instrument that avoids both is a memory buffer read over the debug
+port**, and the symbols for it are at fixed addresses - see below.
+
+### The receive buffers are readable in the *running* firmware, with no re-flash
+
+The buffers are declared in a dedicated linker section at fixed alignment, and
+the file declaring them has not changed since the board's firmware was built,
+so a local build's addresses are the running image's addresses:
+
+```
+TX_Buffer_1 0x24000800   TX_Buffer_2         0x24001000
+RX_Buffer   0x24001800   RX_Buffer_userspace 0x24002000   each 256 bytes
+```
+
+Read while a set was in flight:
+
+```
+TX_Buffer_1: 00 00 55 55 | 06 02 07 00 | 1c 0f 0f 0f 00 00 00
+TX_Buffer_2: 00 00 55 55 | 06 02 07 00 | 1b 0f 0f 0f 00 00 00
+             frame size 0, checksum 0x5555, then peripheral 6, opcode 2,
+             size 7, and a date of 15:15:28 / 15:15:27 on 2000-01-15
+```
+
+**The firmware composes faithful replies from its own calendar** and the
+seconds advance between the two buffers. The frame size reads 0 because the
+completion callback clears the transmit header after every exchange, leaving
+the payload behind it.
+
+### A false conclusion avoided, and it was close
+
+`RX_Buffer` read as 256 zero bytes in all five samples, which reads as "the
+coprocessor receives nothing from the host" - a dramatic claim that would
+reframe the whole link.
+
+**It is not supported.** The host's idle poll IS all zeros - the driver's own
+dump shows `TX: len = 256, data = [ 00 00 00 ... ]` when it has nothing to
+send - so an all-zero receive buffer only says the last frame was an idle
+poll. The five reads were seconds apart and the set occupies one transfer
+among many. The interrupt counter settles the direction independently: idle
+adds nothing, one request adds exactly one, so requests do arrive.
+
+### What is actually established, and what is still open
+
+Established:
+
+- the clock hardware, its oscillator, its clock enable and the backup-domain
+  write permission are all correct
+- the firmware's read path is faithful to its own calendar
+- the firmware's structure, opcodes and dispatch match the host exactly
+- the calendar now reads `0x00151515`, *lower* than the `0x00151519` read
+  twelve minutes earlier, so something rewrites it rather than it merely
+  running
+
+Open, and not to be guessed at:
+
+- **where the stale payload is substituted.** The leading candidate from
+  reading the source is that `is_rx_buf_userspace_processed` is cleared on
+  every completion whether or not anything was received, which would let the
+  previous frame be parsed again - and re-applying a stale SET_DATE forever
+  would explain a calendar pinned near 15:15:15. That is a hypothesis from
+  reading code, with no measurement behind it yet, and it is written here as
+  one.
+
+The next step is the memory-buffer instrument described above: record what the
+clock handler receives into a global, flash it, and read the global over the
+debug port. The build works, the flash path is proved to need no downtime, and
+the vendor image is on the board to go back to.
+
+---
+
 ## 2026-11-29 — RETRACTION: the coprocessor's clock is not a stub. It faithfully stored a stale payload.
 
 Two earlier conclusions of mine were wrong, and the registers settle it
