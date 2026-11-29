@@ -128,7 +128,7 @@ gadgets present:   x8serial
 bound to:          ci_hdrc.0
 vendor/product:    0x1d6b / 0x0104
 product string:    Portenta X8 serial console
-serial number:     31184fba1cb648eb      (the machine identifier)
+serial number:     31184fbaXXXXXXXX      (the machine identifier, truncated)
 controller state:  configured            (so a host enumerated it)
 /dev/ttyGS0        crw-rw---- root dialout 509, 0
 login prompt:      active
@@ -137,8 +137,8 @@ login prompt:      active
 On the workstation, where there had been nothing:
 
 ```
-USB Serial Device (COM29)   VID_1D6B&PID_0104&MI_00
-USB Composite Device        VID_1D6B&PID_0104\31184FBA1CB648EB
+USB Serial Device (COMn)    VID_1D6B&PID_0104&MI_00
+USB Composite Device        VID_1D6B&PID_0104\31184FBAXXXXXXXX
 ```
 
 and opening it:
