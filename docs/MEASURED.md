@@ -81,6 +81,126 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — tracing built into the kernel, and the bank revert earns its keep on a kernel that will not boot
+
+### The metric was wrong, and the correction matters more than the measurement
+
+Put plainly by the hardware owner: **the bridged analog read is a latency
+probe, not the acquisition workload.** It is a request and a reply - two
+transfers of 256 bytes - carrying a two-byte sample. Streaming is a different
+shape: the coprocessor pushes a full 248-byte payload, one transfer, no
+request.
+
+So the fixed 256-byte transfer is not a cost to attack. It is what makes
+streaming efficient, and "512 bytes to carry two" was measuring a test
+pattern. **The streaming figures are cost per transfer and transfers per
+second back to back**, and `linkbench.py` measures neither. That is what the
+tracepoints are for, and the earlier advice to "attack bytes per read" is
+withdrawn.
+
+### Tracing is in the kernel now
+
+`CONFIG_FTRACE` was not set and cannot be turned on at runtime, so it had to
+be built in. The mechanism is a config fragment named in `SRC_URI`, beside
+the vendor's own:
+
+```
+SRC_URI:append:portenta-x8 = " \
+  file://portenta-x8-xeno4.scc \
+  file://portenta-x8.cfg \
+  file://portenta-x8-tracing.cfg \
+  ...
+```
+
+The fragment is tracked at `kernel/tracing/portenta-x8-tracing.cfg`, so what
+this project turned on is one file and one line.
+
+### The first kernel does not boot, and the boot trail says so exactly
+
+It carried function and function-graph tracing as well as the tracepoints.
+29196800 bytes, deployed, staged on the running bank as `/boot/Image-trace`
+with only `k_path` changed. It came back on the OLD kernel.
+
+The loader's console is on a pin this carrier does not bring out, so the
+loader was made to write its own environment instead - the same channel this
+project used once before, when a token appended to a stored value reached
+`/proc/cmdline`. Three instruments, each narrowing:
+
+```
+kloaded = 15ce200        the load that preceded the successful boot read
+                         22864384 bytes - the OLD kernel, so k_path had
+                         already been put back before the kernel was loaded
+
+dbg_bc  = 3:3:1          bc_count saw bootcount 3 against a limit of 3 on a
+dbg_rev = yes            boot armed with 0, so bc_revert fired correctly
+
+dbg_trail = ,0@1bd8200,1@1bd8200,2@1bd8200,3@15ce200
+```
+
+The trail is the answer. Each entry is the boot count on entry and the size
+the load then reported:
+
+| attempt | count | loaded | outcome |
+|---|---|---|---|
+| 1 | 0 | 0x1bd8200 = 29196800 | the trial kernel, `booti` did not take |
+| 2 | 1 | 29196800 | again |
+| 3 | 2 | 29196800 | again |
+| 4 | 3 | 0x15ce200 = 22864384 | count exceeded the limit, reverted, booted |
+
+**So the kernel loads in full, three times, and does not start.** Not a
+missing file, not a size limit, not the bank logic.
+
+### The bank revert worked, on a real bad kernel, for the first time
+
+Worth its own heading because it is the property the whole staging plan rests
+on and it had only ever been exercised with kernels that worked:
+
+- **Four attempts inside ONE power-on.** The loader retries `bootcmd` by
+  itself, so the count reached the limit and the fallback happened without
+  anybody touching the board.
+- **No bench visit, no cable, no switch.** The board was answering again 35
+  seconds after the reboot command.
+- **Only `k_path` had been changed**, because the board already boots a
+  per-bank kernel and `k_path_good` already pointed at the working one. An
+  earlier draft of the staging script set `k_path_good` to empty to fall back
+  to the shared partition's kernel, which would have replaced a known-good
+  fallback with a less-tested one for no reason.
+
+### Why it does not boot, and the trade that caused it
+
+Function tracing instruments every function, including the interrupt pipeline
+that a co-kernel replaces - and this kernel carries one. That risk was named
+in the fragment's own comment before the build and the options were included
+anyway, to avoid needing a second kernel build. It caused one.
+
+The fragment is now tracepoints only, which is all the measurement needs:
+
+```
+CONFIG_FTRACE=y
+CONFIG_ENABLE_DEFAULT_TRACERS=y
+```
+
+The removed options are recorded in the fragment with this evidence beside
+them, so the next person to want function-level detail knows it is a separate
+experiment with its own trial boot rather than something to carry along.
+
+### Two self-inflicted faults from this session, both worth not repeating
+
+- **A shell script was edited while it was running.** Bash reads a script
+  incrementally rather than loading it whole, so an in-place edit shifts the
+  byte offsets under the running interpreter: it died complaining of an
+  unexpected end of file while looking for a matching quote. The `bitbake`
+  it had already started
+  survived and finished, so the kernel was built and the failure was only in
+  the reporting - which is luck, not design. Never edit a running script.
+- **A check that could not fail, again.** The build script looked for the
+  merged configuration at a guessed path, printed `build dir: NOT FOUND`, and
+  carried straight on to an hour of compiling. The whole point of the step
+  was to refuse before spending that time. It now finds the file by searching
+  and exits if it cannot.
+
+---
+
 ## 2026-11-29 — the "731 microsecond wait" is mostly not a wait, and today's clock figure was wrong
 
 Asked directly why the gap is there. Three candidate causes were eliminated by
