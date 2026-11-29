@@ -3,6 +3,17 @@
 #   west build -b arduino_portenta_x8/stm32h747xx/m7 -d build/m7 m7 \
 #       -- -DBOARD_ROOT=<this repository>
 #
+# ZEPHYR 4.5 OR NEWER, and this is not a preference. The board definition's
+# `board.yml` uses the `full_name` key, which older schemas do not define, so
+# an older tree refuses the board by name before compiling anything:
+#
+#     Error finding board: arduino_portenta_x8
+#     Key 'full_name' was not defined.  Path: '/board'
+#
+# Recorded because a 3.7.0 workspace was built to run this and got that far
+# and no further. The version that produced the memory-region figures in
+# docs/MEASURED.md is 4.5.99 with software development kit 1.0.1.
+#
 # FLASHING THIS REPLACES THE VENDOR'S BRIDGE FIRMWARE, and Linux loses the
 # bridged analog, general-purpose input/output, controller-area-network, clock
 # and serial devices with it. The way back is the vendor's own flashing

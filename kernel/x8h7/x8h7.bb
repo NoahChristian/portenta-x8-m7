@@ -45,6 +45,19 @@ SRC_URI = " \
     file://0005-make-the-per-transfer-dump-switchable-at-runtime.patch \
     file://0006-stop-reporting-a-failed-read-as-a-reading.patch \
     file://0007-time-the-four-parts-of-a-round-trip.patch \
+#
+# 0008 IS PRESENT AND DELIBERATELY NOT APPLIED. It raises the exchange from
+# 256 to 1024 bytes, and the coprocessor arms the same length, so applying it
+# while the firmware is still built for 256 leaves the slave mid-transfer with
+# bytes outstanding and nothing crossing in either direction. The two change
+# together.
+#
+# The line stays here rather than being left out, so that enabling it is
+# uncommenting one line and the reason it is off is where the switch is. Turn
+# it on in the same change that builds the firmware with its exchange size set
+# to X8H7_SUPERFRAME_ONE_FRAME.
+#
+#   file://0008-raise-the-exchange-to-1024-bytes.patch \
 "
 SRCREV = "c0b3550691d234c043b5cd69b36275154cb19a8f"
 

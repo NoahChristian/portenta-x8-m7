@@ -1,0 +1,52 @@
+diff --git a/x8h7.h b/x8h7.h
+index 52f3450..8584241 100644
+--- a/x8h7.h
++++ b/x8h7.h
+@@ -6,7 +6,46 @@
+ 
+ #define X8H7_RX_TIMEOUT (HZ/10)
+ 
+-#define X8H7_BUF_SIZE   (256)
++/* Raised from 256, which is what the vendor's firmware agrees to.
++ *
++ * WHY: the controller driver on this processor costs about 216 us per
++ * transfer on top of the wire time, and it charges that whatever the length.
++ * At 256 bytes a transfer spends more time being set up than clocking, so
++ * streaming tops out near 732 kB/s against a converter that needs 512 kB/s -
++ * a margin that disappears as soon as anything else shares the bus. 1024
++ * amortizes the same 216 us over four times the data.
++ *
++ * It is also what makes one application frame fit one exchange. At 256 the
++ * payload is 248 bytes, so a 1 KB frame is split across five exchanges and
++ * pays the per-transfer cost five times.
++ *
++ * ========================================================================
++ * BOTH SIDES MUST CHANGE TOGETHER. THIS PATCH ALONE BREAKS THE LINK.
++ * ========================================================================
++ *
++ * The coprocessor arms its transfer for exactly this many bytes. If it is
++ * still built for 256 and this says 1024, the controller clocks 1024 while
++ * the slave's transfer completes after 256 and is not re-armed until its
++ * slave-select rises - so the remaining 768 clocks read whatever the idle
++ * bus floats to, and the slave is left mid-transfer with bytes outstanding.
++ * Nothing crosses in either direction afterwards and no error is reported at
++ * either end.
++ *
++ * This patch therefore applies only together with coprocessor firmware whose
++ * exchange size is 1024. That firmware selects between two named values, so
++ * which one it was built with is a readable line rather than a number.
++ *
++ * WHAT DERIVES FROM THIS, so that nothing else needs editing:
++ *   FIXED_PACKET_LEN  = 1024   the length of the one transfer per exchange
++ *   X8H7_PKT_SIZE     = 1016   the largest payload one subframe can carry,
++ *                              being 1024 less the 4-byte frame header and
++ *                              the 4-byte subframe header
++ *   x8h7_pkt_t.data   = 1016   the per-peripheral packet buffer
++ *
++ * The packet type grows with it, and it is held per peripheral hook, so the
++ * driver's resident memory grows by 768 bytes for each of them.
++ */
++#define X8H7_BUF_SIZE   (1024)
+ #define FIXED_PACKET_LEN  X8H7_BUF_SIZE
+ #define X8H7_PKT_SIZE   (X8H7_BUF_SIZE - 8)
+ 
