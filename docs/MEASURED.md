@@ -81,7 +81,179 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the link carries traffic at last: a Linux reboot does not reset the coprocessor, so the wedge outlived every reboot
+
+The first successful exchange over the inter-chip link on this board, and the
+answer to several days of a dead end. **The originally shipped driver was
+correct all along.** What was missing was resetting the coprocessor.
+
+### What it took
+
+```
+version:  10 of 10 reads answered
+          0.0.5-next-53df799-20250314:072359
+
+Parse: Header size  6 0006, checksum 5553 OK
+Parse: Header size 11 000B, checksum 555E OK
+Send:  Header size  4 0004, checksum 5551 OK
+out-of-sync errors since boot: 0
+
+analog input channel 0:  -110        name: x8h7adc
+real-time clock:         rtc1 = x8h7_rtc
+network interfaces:      can0, can1
+driver in use:           50d2a365e27dd8ea, TX: len = 256
+```
+
+A reading out of the bridged analog input is a value that only exists if the
+coprocessor was asked for it and answered.
+
+### The cause: a reboot resets the application processor and nothing else
+
+Three facts, and the third is the one that hid the other two:
+
+- **The driver must send one fixed 256-byte transfer**, which is what the
+  vendor pinned and what the coprocessor's `TSIZE` register asks for. The
+  repin to the two-phase revision was wrong, as the transfer size already
+  said.
+- **The coprocessor must be cleanly reset** so its transfer is armed and in
+  step with the master's.
+- **Rebooting Linux does not reset the coprocessor.** It is a separate part on
+  a separate reset line, driven by a general-purpose output of the
+  application processor. So once the mismatched driver had desynchronized it,
+  that state survived every reboot and every bank switch, and the link was
+  dead on both banks for reasons that had stopped being the same reason.
+
+That is why reverting the pin looked like it had failed. Bank 3 carries the
+correct driver, booted, and inherited a coprocessor still wedged by bank 2's
+mismatched exchanges. The driver was right and the part was not listening.
+
+**The reset that fixed it arrived as a side effect.** It came from the
+programming run below, which ends in `reset run` - not from a diagnosis of
+the wedge. Worth saying plainly: the fix was found by doing something else.
+
+### What this means for the tooling
+
+A boot-time reset of the coprocessor belongs in the platform, because the
+condition that needs it cannot be detected from the application processor
+without talking over the very link that is broken. `reset.sh` already does
+it with one general-purpose output and the vendor ships it.
+
+### Still not right, and these are the next thread
+
+```
+chip_uid                     Bad address
+x8h7_adc_pkt_get   ERROR:timeout expired
+x8h7_rtc_pkt_get   ERROR:timeout expired
+timeouts since boot:  19          out-of-sync: 0
+expander lines published: 0
+```
+
+The framing is correct and some exchanges still time out, so this is no
+longer a transport fault. `chip_uid` returning a fault address is a defect in
+the attribute rather than on the wire.
+
+---
+
+## 2026-11-29 — the coprocessor can be erased, written and verified with Linux fully up
+
+Asked directly: can the coprocessor be flashed without taking the application
+processor down? **Yes, and nothing about Linux is disturbed.**
+
+### The write path, measured
+
+```
+** Programming Started **
+Info : Device: STM32H74x/75x
+Info : Bank (0) size is 1024 kb, base address is 0x08000000
+Warn : Adding extra erase range, 0x08042760 .. 0x0805ffff
+** Programming Finished **
+** Verify Started **
+** Verified OK **
+took 9 seconds
+```
+
+And the application processor across that same window:
+
+```
+                before   after
+uptime             1673    1682 s      no reboot
+bridge modules        9       9        still loaded
+kernel oopses         0       0
+status service   active  active
+responder        active  active
+wireless path             192.0.2.100/22   session never dropped
+```
+
+The read half was measured first, at no cost in erase cycles: `flash probe`
+found both banks, and `flash verify_image` read all 272224 bytes back and
+matched them against the vendor file.
+
+**The flash written was the one already on the part**, verified byte for byte
+beforehand, so the content afterwards was known before starting and the only
+new information was whether the erase and write path works from here. That is
+the difference between a measurement and a guess.
+
+### Why this is the architecture's biggest advantage, concretely
+
+The debug transport does not depend on the coprocessor running any particular
+image, so a write that fails halfway leaves a part that can be written again
+from the same place, with the file on the board's own filesystem. **No probe,
+no cable, no jumper, and no downtime on the side that would have to
+coordinate a retry.**
+
+Two details for whoever automates it:
+
+- **`flash verify_image` wants the part halted** and says so - `Warn: target
+  not halted`, `Error: error executing cortex_m crc algorithm` - then falls
+  back to reading the flash and comparing. The verification is still real;
+  the fast on-target checksum is what it loses.
+- **The run leaves the part reset and running**, which is the behavior the
+  link needs, and it is the reason this run fixed the link.
+
+---
+
+## 2026-11-29 — the flow control line is read once at probe and never used again
+
+Read from the driver source, because the late reply made the flow control
+line the obvious suspect. It is not involved at all.
+
+`x8h7_drv.c` at `f64ada7`:
+
+```c
+  /* Example: read flow control pin */
+  if (spidev->flow_ctrl_gpio) {
+    value = gpiod_get_value_cansleep(spidev->flow_ctrl_gpio);
+```
+
+That is in `x8h7_probe`, it runs once, and the comment calls itself an
+example. The transfer path never consults it:
+
+```c
+int x8h7_spi_trx(struct spi_device *spi, void *tx_buf, void* rx_buf,
+                 unsigned len)
+{
+  struct spi_transfer   t = {};
+  ...
+  ret = spi_sync(spi, &m);
+```
+
+One transfer, no wait, no handshake. So the line is wired in the device tree
+as `flow-ctrl-gpios`, claimed by the driver, logged at probe as `Flow control
+GPIO value: 0`, and then ignored. **The slave has no way to say "not yet"**,
+and the host has no way to hear it.
+
+This matters for the planned work rather than for the bug that was actually
+found: a protocol built on this transport cannot rely on the slave applying
+back pressure, because nothing reads the line it would use.
+
+---
+
 ## 2026-11-29 — the name was published nowhere, and the original driver fails too
+
+> **Superseded the same day on the second half.** The original driver does
+> work; it needed the coprocessor reset, which a Linux reboot does not do.
+> See the entry at the top of this file. The multicast name findings below
+> stand.
 
 ### The responder followed an event instead of the interfaces
 
