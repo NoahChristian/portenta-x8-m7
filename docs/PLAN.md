@@ -89,63 +89,128 @@ size to sweep.
 Also open and independent: the converter's own pin assignment on the 112-pin
 package, and the second converter board.
 
-### Stage 2 (new) — the transport. A minimal, additive firmware change.
+### Stage 2 (new) — our coprocessor firmware, on hardware for the first time.
 
-The stage that did not exist, and the one everything else waits on.
+The stage that did not exist, and the one everything else waits on. Everything
+in `m7/` and `boards/` exists and has never run; this is getting it running,
+one variable at a time, because a dead link gives the same symptom whatever
+caused it.
 
-1. **Frame size, both sides together.** 256 to 1024 first, which doubles
-   streaming and keeps peripheral-read latency near today's. 4096 later, with
-   negotiation, because on its own it would quadruple the latency of every
-   analog, clock and input read for a further 30%.
-2. **A check field.** Hardware on the coprocessor - its bus peripheral
+1. **Simplify the slave to single-phase.** One transfer per exchange, armed
+   once. Retire the per-phase offset arithmetic and the mid-exchange reload in
+   `m7/src/x8h7_slave.c`; keep `shared/x8h7_phase.{c,h}` and its selftest in
+   the tree, unused, with the cost of two phases recorded beside them.
+2. **Build and flash, at 256 bytes**, so the only variable is whose firmware is
+   running. Verified by the bridged analog channel still reading and `0x09`
+   still answering - the two checks that caught every link fault this month.
+
+   The asymmetry runs the opposite way to expectation:
+   `X8H7_MAX_SUPERFRAME` is **already 1024** and the slave's buffers follow it,
+   so our firmware is built for 1024 while the driver is at 256. It is
+   temporarily lowered to match, and raised back in step 3.
+3. **Raise the frame to 1024 on both sides together.** The firmware's exchange
+   constant back to 1024, and the driver's `X8H7_BUF_SIZE` from 256 to 1024 as
+   driver patch 0008, which also moves `X8H7_PKT_SIZE` from 248 to 1016.
+4. **Re-measure.** Patch 0007's four intervals, unchanged. This is the number
+   Stage 1 is waiting for.
+5. **A check field.** Hardware on the coprocessor - its bus peripheral
    computes a 16-bit check for free, and a bit-serial register with polynomial
    0x1021 and an all-ones start is provably the same function as
    `linkf_crc16`, which has a published test vector. Software on the
    application processor, where the cycles are cheap. Always clocked so the
    length arithmetic stays one number plus a constant; checked by policy, so
    it can be a command or ignored.
-3. **A retry on a bad check field**, not a stall. Corruption is detected and
+6. **A retry on a bad check field**, not a stall. Corruption is detected and
    the exchange is repeated; the error count is the quality measurement.
-4. **The clock, 20 to 25 MHz.** One number in a device tree overlay, and 25
-   lands exactly on 50/2 where 20 is served with 16.67. Worth doing after the
-   check field exists, because that is what can tell a faster link from a
-   corrupt one.
-5. **Negotiation.** The coprocessor already has the one thing that makes it
+7. **The clock, 20 to 25 MHz.** One number in a device tree overlay, and 25
+   lands exactly on 50/2 where 20 is served with 16.67. After the check field,
+   because that is what tells a faster link from a corrupt one.
+8. **Negotiation.** The coprocessor already has the one thing that makes it
    possible - it can ask for an exchange. It requests a size, the host
    confirms, both switch, and either side that then sees nothing valid reverts
    to 256 on a timeout. 256 is the fallback both sides always know, so
    recovery is a timeout rather than a coprocessor reset.
+9. **Decide which bridged peripherals to answer**, and write up what was given
+   up. `0x09` is not optional - the vendor's update script reads it. Note that
+   four of the seven driver patches fix silent-failure defects in the analog,
+   clock and input paths; if the firmware stops answering those peripherals,
+   those patches stay correct and stop mattering, which argues for
+   reimplementing the handlers actually used rather than none.
 
 **Order matters and each step is verified alone**, because a dead link gives
 the same symptom whatever caused it.
 
-**The licensing decision this forces.** The original plan chose Zephyr for the
-Cortex-M7 specifically so the tree could stay MIT, treating a fork of
-Arduino's GPL-3.0 firmware as the fallback. But the transport work is three
-constants and a check field in that firmware, against a clean-room SPI slave,
-direct memory access plumbing and every peripheral handler in Zephyr. **The
-cheap path is the GPL one.** That is a decision to take deliberately rather
-than arrive at: patch the vendor firmware now and keep those patches in their
-own GPL-3.0 directory, or pay for Zephyr first. Nothing is conveyed to anyone
-today, so copyleft binds nothing yet either way.
+**The licensing decision, taken 2026-11-29 in the expensive direction.**
+Zephyr for the coprocessor, so the firmware stays MIT. Patching the vendor's
+GPL-3.0 firmware would have been three constants and a check field; the
+clean-room path is more work and was chosen anyway. The reasoning, in the
+owner's terms: the firmware is the part another project might load onto this
+platform and it is worth more to them permissively licensed, the driver half is
+doing a different job and packages neatly as GPL on its own, and intermingling
+the two is what gets confusing on an acquisition platform. "May I use this?"
+should have one answer per directory.
 
-### Stage 3 (was Stage 2) — protocol, identity and the host client.
+```
+kernel/x8h7/     GPL-2.0-or-later   patches to the vendor's kernel modules
+everything else  MIT                firmware, host tools, shared layers, board
+```
 
-Unchanged in content: vendor `whoami_core`, register an `appid`, the framing
-and verb table on a coprocessor core, the host client, and the acquisition
-seam driven from a synthetic source.
+So `m7-fw/` - the GPL-3.0 quarantine the original scaffolding reserved - is not
+going to exist.
 
-What changed is that it now sits on a transport that carries its 1024-byte
-frames in one exchange rather than five, and that the `0x0A` byte pipe's
-forwarding to the second core has still never been exercised - the second
-core's flash reads erased, so there is no application there yet.
+**And most of the Zephyr work is already done**, which the original plan does
+not record because it was written when the directory was empty:
+
+| | |
+|---|---|
+| `boards/arduino/portenta_x8/` | the board definition, both cores: device trees, defconfigs, `Kconfig`, `board.cmake` |
+| `shared/x8h7.{c,h}` | the vendor wire format, clean-room from its published document, with a selftest |
+| `m7/src/x8h7_slave.c` | 572 lines driving the peripheral at register level, because Zephyr's peripheral-mode API has no slave-select callback and refuses direct memory access outright |
+| `m7/src/main.c` | 443 lines already wiring identity, the verb table, the frame layer and the acquisition seam together |
+
+**None of it has run on hardware.** Every file says so.
+
+**Two further decisions**, both taken on the measurements:
+
+- **Single-phase, fixed-size exchange.** One transfer per exchange rather than
+  the document's header-then-payload pair, because the 216 us is charged *per
+  transfer* and two phases would charge it four times per read instead of
+  twice. It also retires the most delicate code in the tree - the
+  slave-select-edge re-arming inside the window the document calls "before the
+  2nd CS falling edge". `shared/x8h7_phase.{c,h}` is kept unused rather than
+  deleted.
+- **A 1024-byte exchange, 1016 of payload.** One application frame fits one
+  exchange, which it cannot at 248. 4096 waits for negotiation, because alone
+  it would quadruple every peripheral read's latency for a further 43%.
+
+### Stage 3 (was Stage 2) — the application layers, on hardware.
+
+**Mostly written already**, which the original plan could not know:
+`m7/src/main.c` wires the identity core, the verb table, the frame layer, the
+acquisition seam and bus statistics together, and each shared layer has its own
+selftest. What is left is proving them over a working transport - `whoami`
+answering with the right major, an unsupported major returning the preamble and
+stopping, the host client refusing on mismatch, and the acquisition seam driven
+from the synthetic source end to end.
+
+**Its original premise is gone.** Stage 2 put this on the Cortex-M4
+specifically to keep the Cortex-M7 stock; the M7 is ours now, so it runs there,
+and the M4 becomes a later choice for hard real time rather than a
+prerequisite. The `0x0A` byte pipe's forwarding to the second core has still
+never been exercised and that core's flash reads erased.
+
+Register the `appid` before writing `#define WHOAMI_APP`.
 
 ### Stage 4 (was Stage 3) — the converter, streaming, all three cores.
 
-Unchanged, and still the stopping point. The fork is additive, every stock
-peripheral keeps working, the converter moves onto the Cortex-M7, and Linux
-becomes the flashing authority for both cores with the confirm-or-revert
-pattern the bank switch already proves.
+Still the stopping point, and **minus the fork, which has become
+unnecessary**: the firmware is ours from Stage 2 onward, so there is nothing to
+fork and no "keep every stock peripheral working" constraint - that is replaced
+by a deliberate list of which peripherals are answered.
+
+The converter moves onto the Cortex-M7, and Linux becomes the flashing
+authority for both cores with the confirm-or-revert pattern the bank switch
+already proves.
 
 ## What has not changed
 
