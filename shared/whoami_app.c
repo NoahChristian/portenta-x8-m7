@@ -111,6 +111,18 @@ void whoami_app_init(const struct whoami_app_cfg *cfg)
 	 * When THIS translation unit was compiled. Deliberately not a
 	 * timestamp of the core or the toolchain: reporting the second as the
 	 * first is how a November image claims September.
+	 *
+	 * AND NOT THE IMAGE'S BUILD TIME EITHER, which is the reading it
+	 * invites. An incremental build that recompiles only the files that
+	 * changed leaves this file alone, so the field keeps the stamp of the
+	 * last build that happened to touch it: observed 2026-11-29, where a
+	 * freshly flashed image reported a time an hour and ten minutes
+	 * earlier and briefly looked like the previous image still running.
+	 *
+	 * What identifies an image is its content hash, which the flashing
+	 * tool records before the write and verifies by reading flash back
+	 * afterwards. Nothing in this report can substitute for that, and this
+	 * field should not be read as trying to.
 	 */
 	s_info.built = __DATE__ " " __TIME__;
 

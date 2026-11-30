@@ -62,12 +62,14 @@ int x8h7_add(struct x8h7_builder *b, uint8_t peripheral, uint8_t opcode,
 
 	/*
 	 * Checked against what the other end accepts, not against the
-	 * document's larger figure. A superframe sized to the document is
-	 * truncated by the driver on the far side, and the subframe that falls
-	 * off the end is simply never delivered - so the sender has to be the
-	 * one that refuses.
+	 * document's larger figure or against the room in the buffer. The
+	 * driver's header check discards a superframe whose declared length is
+	 * past X8H7_MAX_DECLARED, and it discards the whole thing - so every
+	 * subframe inside a frame four bytes too long goes undelivered. The
+	 * sender has to be the one that refuses.
 	 */
-	if (b->len + need > X8H7_MAX_SUPERFRAME || b->len + need > b->cap) {
+	if (b->len - X8H7_HDR_BYTES + need > X8H7_MAX_DECLARED ||
+	    b->len + need > b->cap) {
 		b->overflowed = 1;
 		return X8H7_E_NO_ROOM;
 	}
@@ -81,6 +83,28 @@ int x8h7_add(struct x8h7_builder *b, uint8_t peripheral, uint8_t opcode,
 		b->len += len;
 	}
 	return X8H7_OK;
+}
+
+size_t x8h7_room(const struct x8h7_builder *b)
+{
+	size_t used;
+	size_t limit;
+
+	if (b == NULL || b->buf == NULL) {
+		return 0u;
+	}
+
+	/* The same two limits add() applies, so a caller that asks and then
+	 * adds that many bytes is never refused. */
+	used = b->len - X8H7_HDR_BYTES;
+	limit = X8H7_MAX_DECLARED;
+	if (b->cap - X8H7_HDR_BYTES < limit) {
+		limit = b->cap - X8H7_HDR_BYTES;
+	}
+	if (used + X8H7_SUBHDR_BYTES >= limit) {
+		return 0u;
+	}
+	return limit - used - X8H7_SUBHDR_BYTES;
 }
 
 int x8h7_finish(struct x8h7_builder *b, size_t *total)

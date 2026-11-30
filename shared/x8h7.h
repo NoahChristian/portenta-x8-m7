@@ -125,6 +125,20 @@ extern "C" {
 
 #define X8H7_MAX_SUPERFRAME X8H7_SUPERFRAME_DRIVER_STOCK
 
+/*
+ * The largest payload length the driver will accept in a header, which is
+ * `X8H7_BUF_SIZE - 8` there. Four bytes tighter than the payload region, for
+ * no reason this side can see, and the gap is not academic: a superframe
+ * declaring the full region is discarded whole by the header check, so the
+ * subframes inside it are never delivered and nothing says why except the
+ * driver's own log.
+ *
+ * Every length this side declares is checked against this rather than against
+ * the region, so a frame that cannot be delivered is refused here, where the
+ * caller can do something about it.
+ */
+#define X8H7_MAX_DECLARED   (X8H7_MAX_SUPERFRAME - 8u)
+
 #define X8H7_CHECK_XOR      0x5555u
 
 /*
@@ -179,6 +193,18 @@ struct x8h7_builder {
 int x8h7_begin(struct x8h7_builder *b, uint8_t *buf, size_t cap);
 int x8h7_add(struct x8h7_builder *b, uint8_t peripheral, uint8_t opcode,
              const void *data, uint16_t len);
+
+/*
+ * How many data bytes one more subframe can still carry. Zero when another
+ * subframe will not fit at all.
+ *
+ * A STREAM LONGER THAN THIS HAS TO BE SPLIT, and the sender is the only one
+ * who can do it: the byte pipe carries no message boundaries of its own, so
+ * the far end reassembles from the inner frames' own lengths and cannot tell
+ * a split from a slow writer. Without this the caller's only options are to
+ * send the whole thing or drop it, and dropping it is silent.
+ */
+size_t x8h7_room(const struct x8h7_builder *b);
 
 /*
  * Write the header and return the total length through *total.

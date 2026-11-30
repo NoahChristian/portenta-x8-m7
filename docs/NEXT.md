@@ -145,9 +145,13 @@ transfers. The 518 kB/s is a **floor**: those 2090 transfers a second were
 achieved with a 731 us wait in the middle of every pair, which streaming does
 not have.
 
-- **What it needs:** something that echoes on the byte pipe, which means an
-  application on the coprocessor's second core - and that core's flash bank
-  reads erased, so there is none. That makes this wait on Stage 1.5.
+- **What it needs:** no longer Stage 1.5. **Updated 2026-11-29: the byte pipe
+  answers.** The verb table on the coprocessor's first core serves it, so the
+  second core and its erased flash bank are not in the way - `whoami` crosses
+  and returns, and `m7load.py gate` passes on it. What the throughput number
+  still wants is a verb that returns a payload of a commanded size, so the
+  sweep has something to vary; `stats` and `whoami` each answer at one fixed
+  length.
 - **What it would decide:** how much margin there is above the converter's top
   rate, and therefore where the reduction boundary goes. The question is no
   longer whether the link can carry it.

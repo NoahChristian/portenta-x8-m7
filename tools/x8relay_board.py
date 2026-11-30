@@ -23,11 +23,52 @@ EXIT CODES
 """
 
 import os
-import select
+import signal
 import sys
+import time
 
 
 DEVICE = "/dev/x8h7_ui"
+
+
+class ReadTimeout(Exception):
+    pass
+
+
+def _alarm(signum, frame):
+    del signum, frame
+    raise ReadTimeout()
+
+
+def bounded_read(fd, size, seconds):
+    """Read with a deadline, by interrupting the kernel rather than polling.
+
+    THE DRIVER IGNORES O_NONBLOCK AND HAS NO POLL HANDLER, and both halves of
+    that matter:
+
+      * `x8h7_ui_read` calls `wait_event_interruptible` unconditionally, so a
+        read with nothing queued does not return however the file was opened.
+      * With no `.poll`, the kernel reports the file permanently ready, so
+        `select` returns at once and says nothing about whether bytes exist.
+
+    So the obvious shape - select, then read - returns immediately from the
+    select and then blocks forever in the read, and the caller's own timeout
+    never runs. That is what made this relay hang: the channel carrying it
+    expired first, which reads as a network fault.
+
+    The wait IS interruptible, so a signal breaks it and the read returns.
+    A handler that raises is what turns that into a timeout here, because
+    Python otherwise retries a read interrupted by a signal.
+    """
+    old = signal.signal(signal.SIGALRM, _alarm)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        return os.read(fd, size)
+    except ReadTimeout:
+        return b""
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
 
 
 def main(argv):
@@ -43,8 +84,11 @@ def main(argv):
         return 2
     timeout = float(argv[2]) if len(argv) > 2 else 3.0
 
+    # Opened blocking, because O_NONBLOCK buys nothing here - see
+    # bounded_read - and asking for it would suggest the reads below are
+    # non-blocking when they are not.
     try:
-        fd = os.open(DEVICE, os.O_RDWR | os.O_NONBLOCK)
+        fd = os.open(DEVICE, os.O_RDWR)
     except OSError as exc:
         print(f"relay: cannot open {DEVICE}: {exc}", file=sys.stderr)
         return 2
@@ -56,28 +100,28 @@ def main(argv):
             print(f"relay: write failed: {exc}", file=sys.stderr)
             return 2
 
-        # Collect for the whole window rather than stopping at the first
-        # chunk: a reply can arrive split across exchanges, and returning
-        # half of it would look like a corrupt frame rather than a slow one.
+        # COLLECT FOR THE WHOLE WINDOW rather than stopping at the first
+        # chunk, because an answer longer than one exchange arrives in
+        # pieces: the superframe payload declares at most 248 bytes and a
+        # subframe of it carries 244, while a whoami answer is 258 framed.
+        # Returning the first piece would look like a corrupt frame rather
+        # than an incomplete one.
         got = bytearray()
-        remaining = timeout
-        while remaining > 0:
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             step = 0.25 if remaining > 0.25 else remaining
-            r, _, _ = select.select([fd], [], [], step)
-            remaining -= step
-            if not r:
-                if got:
-                    break   # it went quiet after sending something
-                continue
             try:
-                chunk = os.read(fd, 4096)
-            except BlockingIOError:
-                continue
+                chunk = bounded_read(fd, 4096, step)
             except OSError as exc:
                 print(f"relay: read failed: {exc}", file=sys.stderr)
                 break
             if chunk:
                 got += chunk
+            elif got:
+                break   # it went quiet after sending something
 
         if not got:
             print(f"relay: nothing within {timeout}s", file=sys.stderr)

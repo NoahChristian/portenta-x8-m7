@@ -79,7 +79,8 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | M4 firmware | builds — layers wired |
 | M7 firmware | builds, flashes, and **runs** — our own Zephyr image, not a fork of the vendor's |
 | The inter-chip transport, our side | **done — every exchange the application processor offers completes, measured at 100% against its own byte counter.** Single-phase, completion-driven, with valid frames received in both buffer sets |
-| Replies to the bridged peripherals | **not yet** — frames cross and are accepted, but this side does not put a response in them, so `0x09` does not answer. The protocol layer above a transport that works |
+| Replies to the bridged peripherals | **done** — `0x09` answers our own version string 10 of 10 and the part's unique identifier, and a framed request round-trips through the `0x0A` byte pipe. Three defects sat above the working transport, all in the queueing: a request line released while a built reply still waited to be clocked, an outbound queue sized to one exchange where an answer is 258 bytes, and an answer that had to be split across exchanges because the driver accepts 248 bytes of declared payload |
+| The health gate | **passes** — `whoami` read off the board reports `appid 'portenta-x8-m7 fw 0.1.0'`, which only our firmware can produce. The gate is the only thing that may mark an image good, and it did not pass until the firmware actually answered |
 | What is still open | `docs/NEXT.md` — the measurements not yet taken and the defects located but not fixed, each with what it is blocked on. A persistent store is the item that unblocks the most: `pstore` is mounted with no backing region, so a reset keeps nothing and the light sleep state destroys its own evidence |
 | Where the two systems live, and why there is no "bank 1" | `p1` is the shared boot partition (kernel, device tree, boot script, loader environment). The two root filesystems are **`p2`** at sector 196608 and **`p3`** at sector 8585216, 4 GiB each, with `p4` a 6.5 GiB shared data partition. They are named after their partition numbers because that number is what the loader stores in `rootpart` and what the kernel mounts — renumbering them from 1 would put a translation between what a person says and what is stored, which is the off-by-one that has cost this project time more than once |
 | The removable card | **present and unused.** It was needed once, to boot from while the internal storage was repartitioned, and nothing references it now: no mount, no `fstab` entry, and the loader points at the internal device throughout (`rootdev 2`, `mmcdev 2`, `devnum 2`). It can be removed |
@@ -100,7 +101,7 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | Name survives dual-homing | done — with both interfaces on one subnet the responder had renamed the board to `portenta-x8-2`, and the old name went on resolving at 6.8 s, 7 times in 10, through a second responder speaking the other protocol. The responder now follows the wired carrier, proved by removing it: the name moved to wireless and came back, 10 of 10 at 21 ms |
 | One name owner, both protocols | done — the earlier fix set `MulticastDNS=no` and left link-local resolution at its default, so `systemd-resolved` kept answering for the hostname on every link with every address. Now off, and the responder no longer offers an IPv6 address no client here can reach: one family, one interface, page load 3.5 s → 1.9 s |
 | Status page generation time | done — 1506 ms to 28 ms. The report and the HTML tables each gathered every section, so a load paid for all of it twice; that duplicate was the larger half. Values are now kept by what they answer, and anything kept longer than the page's refresh prints its own age |
-| Coprocessor loader | done — signed images, per-core magic inside the hash, independent read-back, health gate, boot-time revert; every refusal rehearsed. The gate cannot pass until our own firmware answers the link, and it refuses rather than assuming |
+| Coprocessor loader | done — signed images, per-core magic inside the hash, independent read-back, health gate, boot-time revert; every refusal rehearsed. The gate refused every image until the firmware answered the link, and passed the first one that did |
 | Two-bank layout carved on the eMMC | done — two 4 GiB banks and a 6.5 GB data partition, carved with the root running from a clone on a card; the shrink was verified to fit before the table was written |
 | Two-bank update for the i.MX | done — the chain runs from the loader's stored environment, and every verb has run on hardware: fill, activate, trial boot with the kernel read out of the bank by `ext4load`, automatic revert, and confirm. Bank 3 is the current system and the fallback |
 | Automatic revert proved | done — observed firing, 1 → 2 → 3 → return; it counts boot *attempts*, so a board stopped in the loader needs the power cycled and `bootlimit` sets how many times |
@@ -220,6 +221,9 @@ about how much it has been trusted.
 | `tools/x8link.py` | host client: verbs, identity, major negotiation |
 | `tools/test_x8link.py` | proves the client against the firmware's own output |
 | `tools/linkbench.py` | the link cadence measurement, with die temperature |
+| `tools/x8relay_board.py` | runs on the board: one request and response against the byte pipe, with a bounded read, because the driver's own read ignores a non-blocking open |
+| `tools/x8m7frame_board.sh` | runs on the board: reads the bus, frame, verb and output counters either side of one write, so a request that goes unanswered says which handoff lost it |
+| `tools/x8m7rate_board.sh` | runs on the board: provokes a known number of transfers and reads the completion counter either side, so the completion rate is a measurement |
 | `tools/acrocheck.py` | the abbreviations gate |
 | `tools/x8image.py` | the local image store: fetch, keep, verify and apply as separate verbs, so a specific image can be pinned |
 | `tools/x8state.py` | captures the board's configuration and restores it onto a fresh image; never captures a key, and `verify` re-reads a stored bundle against its own manifest |
@@ -234,6 +238,14 @@ about how much it has been trusted.
 
 ## License
 
-MIT, except `m7-fw/` (GPL-3.0-or-later) and `kernel/x8h7/` (GPL-2.0-or-later)
-— see "Licensing, and where the boundary falls" above and the `LICENSE` file in
-each location.
+MIT, except `kernel/x8h7/` (GPL-2.0-or-later), which holds patches to the
+vendor's Linux kernel modules — a patch to a copyleft work travels under it.
+See "Licensing, and where the boundary falls" above and the `LICENSE` file
+there.
+
+**There is no GPL-3.0 code here.** An earlier version of this line named an
+`m7-fw/` directory for a fork of the vendor's GPL-3.0 firmware. That fork was
+not taken: the coprocessor firmware is ours, written clean-room against the
+published wire format, and the directory has never existed. A license note
+naming a directory that is not in the tree tells a reader to look for a
+boundary they cannot find.

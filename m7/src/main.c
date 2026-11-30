@@ -66,10 +66,24 @@ static struct linkf_rx g_rx;
 static uint8_t g_rx_buf[LINKF_MAX_FRAME];
 static uint8_t g_tx_buf[LINKF_MAX_FRAME];
 
-/* Outbound bytes waiting for the master to collect them. The bus master
- * decides when an exchange happens, so this side can only queue. */
-static uint8_t g_out[X8H7_MAX_SUPERFRAME];
+/*
+ * Outbound bytes waiting for the master to collect them. The bus master
+ * decides when an exchange happens, so this side can only queue.
+ *
+ * SIZED TO A WHOLE FRAME, NOT TO AN EXCHANGE. The frame layer can produce a
+ * frame of LINKF_MAX_FRAME, and the whoami answer alone is 258 bytes framed -
+ * measured 2026-11-29 - so a queue the size of one exchange cannot hold it.
+ * It could not hold it, `queue_out` dropped it with nothing to show for the
+ * drop, and `whoami` therefore got no answer at all while every counter in
+ * the path said the request had been served. g_out_dropped exists so the next
+ * one is visible.
+ *
+ * The queue is drained across as many exchanges as it takes: see
+ * x8h7_build_outgoing.
+ */
+static uint8_t g_out[LINKF_MAX_FRAME];
 static size_t g_out_len;
+static uint32_t g_out_dropped;
 static struct k_spinlock g_out_lock;
 
 /*
@@ -155,7 +169,7 @@ static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
 	             "blocks %u\nrejected %u\ngap_us %llu\nfilled %u\n"
 	             "overwritten %u\nframes %u\ncrc_errors %u\nresyncs %u\n"
 	             "superframes %u\nbus_check_errors %u\nbus_malformed %u\n"
-	             "requests %u\n",
+	             "requests %u\nout_dropped %u\n",
 	             (unsigned)g_acq_stats.blocks,
 	             (unsigned)g_acq_stats.rejected,
 	             (unsigned long long)g_acq_stats.gap_us,
@@ -167,7 +181,8 @@ static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)g_bus_stats.superframes,
 	             (unsigned)g_bus_stats.check_errors,
 	             (unsigned)g_bus_stats.malformed,
-	             (unsigned)g_verb_counters.requests);
+	             (unsigned)g_verb_counters.requests,
+	             (unsigned)g_out_dropped);
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}
@@ -262,6 +277,8 @@ static void queue_out(void *ctx, const uint8_t *data, size_t n)
 	if (g_out_len + n <= sizeof(g_out)) {
 		memcpy(&g_out[g_out_len], data, n);
 		g_out_len += n;
+	} else {
+		g_out_dropped++;
 	}
 	/*
 	 * Dropped when full, and the frame layer at the far end sees a gap it
@@ -423,11 +440,28 @@ size_t x8h7_build_outgoing(uint8_t *buf, size_t cap)
 		}
 	}
 
+	/*
+	 * AS MUCH OF THE STREAM AS FITS, AND THE REST KEEPS.
+	 *
+	 * The byte pipe carries no message boundaries, so a frame longer than
+	 * one exchange is split and the far end reassembles from the inner
+	 * frames' own lengths - it cannot tell a split from a slow writer.
+	 * Sending all or nothing instead meant a 258-byte answer never left,
+	 * because no exchange is that big: 244 bytes of stream is the most one
+	 * subframe can declare at this exchange size.
+	 */
 	n = g_out_len;
 	if (n > 0u) {
-		if (x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, g_out,
-		             (uint16_t)n) == X8H7_OK) {
-			g_out_len = 0;
+		size_t room = x8h7_room(&b);
+		size_t take = n < room ? n : room;
+
+		if (take > 0u &&
+		    x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, g_out,
+		             (uint16_t)take) == X8H7_OK) {
+			g_out_len -= take;
+			if (g_out_len > 0u) {
+				memmove(g_out, &g_out[take], g_out_len);
+			}
 		}
 	}
 	k_spin_unlock(&g_out_lock, key);

@@ -122,9 +122,16 @@ one cost and taught is in `docs/MEASURED.md`.
    | arming failures | 0 |
    | frames received | valid headers in both buffer sets |
 
-   **Still open: `0x09` does not answer.** Frames cross and are accepted; this
-   side is not putting a reply in them. That is the protocol layer, not the
-   transport, and it belongs to Stage 3.
+   **COMPLETE as of 2026-11-29, both peripherals.** `0x09` answers our own
+   version string ten times in ten, and a frame round-trips through `0x0A`:
+   `m7load.py gate` passes, with `whoami` reporting
+   `appid 'portenta-x8-m7 fw 0.1.0'`. Two more defects stood between the
+   transport and that, both in the queueing rather than the wire:
+
+   | | |
+   |---|---|
+   | the request line | released while a built reply was still waiting to be clocked, so a reply left only when other traffic happened to run an exchange: 1 in 3, then 2 in 3, then 10 of 10 once the line was held until the completion interrupt confirmed the set had gone |
+   | the outbound queue | sized to one exchange, 256 bytes, while the identity answer is 258 framed - so it was dropped whole, silently, with a reply already counted. The queue now holds a frame, a drop is counted, and an answer longer than one exchange is split across exchanges |
 3. **Raise the frame to 1024 on both sides together.** The firmware's exchange
    constant to `X8H7_SUPERFRAME_ONE_FRAME`, and the driver's `X8H7_BUF_SIZE`
    from 256 to 1024 as driver patch 0008.
@@ -212,10 +219,12 @@ not record because it was written when the directory was empty:
 **Mostly written already**, which the original plan could not know:
 `m7/src/main.c` wires the identity core, the verb table, the frame layer, the
 acquisition seam and bus statistics together, and each shared layer has its own
-selftest. What is left is proving them over a working transport - `whoami`
-answering with the right major, an unsupported major returning the preamble and
-stopping, the host client refusing on mismatch, and the acquisition seam driven
-from the synthetic source end to end.
+selftest. **`whoami` now answers over hardware**, as of 2026-11-29: the host
+client reads the whole report off the board and `gate` passes on it. What is
+left of this stage is the negotiation and refusal paths, which the selftests
+cover and hardware has not seen - an unsupported major returning the preamble
+and stopping, the host client refusing on mismatch - and the acquisition seam
+driven from the synthetic source end to end.
 
 **Its original premise is gone.** Stage 2 put this on the Cortex-M4
 specifically to keep the Cortex-M7 stock; the M7 is ours now, so it runs there,

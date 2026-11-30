@@ -81,6 +81,176 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — THE GATE PASSES: whoami answers over the byte pipe, and an answer longer than one exchange is split
+
+```
+  gate: PASS
+    whoami answered: appid 'portenta-x8-m7 fw 0.1.0'
+
+  appid      portenta-x8-m7 fw 0.1.0
+  project    Portenta X8 bring-up
+  board      arduino_portenta_x8/stm32h747xx/m7
+  built      Nov 29 2026 14:46:22
+  uptime     0d 00:00:31
+  attest     none
+  link       x8h7 byte pipe, framed
+```
+
+**This is the Stage B step-2 criterion met in full**: the identity peripheral
+answers our version, a frame round-trips through `0x0A`, exchanges climb and
+nothing is short. `confirm` is now the only thing between this image and being
+marked good.
+
+### Four layers, four counters, and the one that told the truth
+
+The request was dispatched and answered on the coprocessor and nothing came
+back, so the question was which of four handoffs lost it. Each layer keeps its
+own counter, so `tools/x8m7frame_board.sh` reads all four either side of one
+write and the answer is positional rather than inferred:
+
+```
+  bus layer      superframes  98 -> 99     the superframe arrived and parsed
+  frame layer    frames        4 -> 5      a complete inner frame came out
+  verb layer     requests      2 -> 3      dispatch ran
+                 replies       2 -> 3      and an answer was produced
+  output queue   g_out_len     0 -> 0      and the queue was empty afterwards
+  transport      completions 148 -> 149    ONE exchange in the whole window
+                 controller bytes +256     which agrees: one 256-byte transfer
+```
+
+Every layer reported success and the answer never left. **`g_out_len` back at
+zero was read as "the reply was collected" and meant "the reply was never
+there"** - the same quantity for both, which is what made it the wrong thing
+to look at.
+
+The single transfer is what settled it. One exchange means the request came in
+and nothing went out, so the reply was built into a buffer that was never
+clocked, or never built at all.
+
+### What was wrong: a 258-byte answer and a 256-byte queue
+
+Measured on the build host rather than guessed, by calling the identity verb
+directly:
+
+```
+  report bytes      249
+  framed reply      258
+  one subframe adds 4
+  driver cap        248 bytes of declared payload
+  exchanges needed  2
+```
+
+`g_out` was `X8H7_MAX_SUPERFRAME`, 256 bytes. The answer is 258. So
+`queue_out` took its `g_out_len + n <= sizeof(g_out)` branch, discarded the
+whole frame, and left `g_out_len` at zero - and `linkv_handle` had already
+counted a reply, because producing one and placing it are different acts.
+
+**The drop was silent, and that is the defect behind the defect.** A counter
+on that branch would have put the cause in the first reading. `g_out_dropped`
+exists now and is in the `stats` verb.
+
+### And a second limit under it, which enlarging the queue alone would not fix
+
+Even with room to hold the answer, 258 bytes cannot cross in one exchange:
+
+- the superframe payload region is the exchange less its 4-byte header, 252
+- the driver accepts a declared length of at most `X8H7_BUF_SIZE - 8`, **248**
+- one subframe spends 4 more on its own header, so **244 bytes of stream**
+
+So the stream has to be split, and the sender is the only side that can split
+it: the byte pipe carries no message boundaries, so the far end takes every
+length from the inner frames themselves and holds a partial one until the
+rest arrives. `x8h7_build_outgoing` now sends as much as fits and keeps the
+rest for the next exchange, and `x8h7_bus_pending` already held the request
+line while bytes remain, so the drain needs nothing else.
+
+`x8h7_room` was added to the wire module for this, returning the data bytes
+one more subframe can carry. A caller that asks and then adds that many is
+never refused, which is the property that makes splitting correct rather than
+approximately correct.
+
+### The 248 cap is now enforced where a frame is built, and the selftest said the wrong number
+
+`x8h7_add` checked its length against `X8H7_MAX_SUPERFRAME`, so it accepted a
+declared payload of 252 - four bytes past what the driver takes. The driver
+discards such a superframe **whole**, so every subframe inside it goes
+undelivered.
+
+The selftest asserted that behavior and called it correct:
+
+```c
+  CHECK(total == X8H7_MAX_SUPERFRAME,
+        "filling it exactly reaches the cap the far end enforces");
+```
+
+That case passed throughout the day every frame this side sent was being
+discarded. A ceiling test naming the wrong ceiling certifies a sender for
+sending what the receiver throws away. `X8H7_MAX_DECLARED` is now a constant,
+`x8h7_add` checks against it, and two cases were added: the region-filling
+declaration must be REFUSED, and an empty builder must offer exactly the cap
+less one subframe header.
+
+**Proved by planting the old value.** With `X8H7_MAX_DECLARED` set back to
+`X8H7_MAX_SUPERFRAME - 4` the selftest reports two failures by name, including
+`MUST REJECT a payload filling the region, which the driver discards whole`.
+Restored, all seven shared selftests pass.
+
+### The relay could not have read an answer either, however good the firmware
+
+`tools/x8relay_board.py` did select-then-read, and both halves were wrong
+against this driver:
+
+- `x8h7_ui_read` calls `wait_event_interruptible` **unconditionally**, so
+  `O_NONBLOCK` buys nothing and a read with nothing queued does not return.
+- the driver registers no `.poll`, so the kernel reports the file permanently
+  ready and `select` returns at once saying nothing about whether bytes exist.
+
+So the relay returned instantly from the select and then blocked forever in
+the read; its own timeout never ran and the secure-shell channel carrying it
+expired first, which reads as a network fault. The 2026-11-28 note in
+`tools/x8link.py` blamed the open or the write, and the read was the one that
+blocks.
+
+The wait IS interruptible, so an interval timer whose handler raises turns it
+into a bounded read. Collection continues until the device goes quiet, which
+is what lets the two pieces of a split answer be reassembled rather than the
+first piece returned as a corrupt frame.
+
+### What a whoami round trip costs
+
+```
+  completions        8 -> 12      4 exchanges
+  controller bytes   +1024        which agrees: 4 x 256
+  g_out_dropped      0
+  unknown_type       0
+  crc_errors         0
+  resyncs            0
+  frames rejected by the header check: 0
+```
+
+**Four exchanges for a 258-byte answer**, and the arithmetic accounts for all
+four: one carries the request in; the next carries whatever was already armed,
+because a buffer built now is armed for the exchange after the one in flight;
+then 244 bytes; then the remaining 14. At the measured 216 us of controller
+overhead per transfer that is about 0.9 ms of overhead per identity exchange,
+which is the cost the 1024-byte frame of step 3 exists to remove.
+
+### A field that cannot be trusted for what it looks like it says
+
+The report above says `built Nov 29 2026 14:46:22` and the image was linked at
+15:56. `__DATE__ " " __TIME__` lives in `shared/whoami_app.c`, which an
+incremental build does not recompile, so the field carries the stamp of the
+last build that happened to touch that file. For a moment the freshly flashed
+image looked like the previous one still running.
+
+Not fixed, and deliberately: regenerating it every build would relink every
+build and make identical sources produce different images. What identifies an
+image is its content hash, which the flashing tool records before the write
+and verifies by reading flash back afterwards - `5e0c0aee` here. The comment
+beside the field now says so, because the field invites the other reading.
+
+---
+
 ## 2026-11-29 — the identity peripheral answers, 10 of 10, and Linux reads our firmware's own version
 
 ```

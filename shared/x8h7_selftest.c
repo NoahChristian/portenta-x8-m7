@@ -163,23 +163,46 @@ int x8h7_selftest(void)
 	CHECK(s.count == 1, "the complete subframe before it was still delivered");
 
 	/* ---- the size ceiling ------------------------------------------ */
+	/*
+	 * THE CEILING IS THE DECLARED-LENGTH CAP, NOT THE PAYLOAD REGION, and
+	 * an earlier version of this case asserted the region: it called a
+	 * 252-byte declaration "the cap the far end enforces" and passed,
+	 * while the driver discarded every such frame on arrival. A ceiling
+	 * test that names the wrong ceiling reports a sender as correct for
+	 * sending what the receiver throws away.
+	 */
 	memset(big, 0xA5, sizeof(big));
 	x8h7_begin(&b, buf, sizeof(buf));
-	/* The largest single subframe that fits: the cap, less both headers. */
+	CHECK(x8h7_room(&b) == X8H7_MAX_DECLARED - X8H7_SUBHDR_BYTES,
+	      "an empty builder offers the cap less one subframe header");
+	/* The largest single subframe that fits: the cap, less the subframe
+	 * header, since the four-byte superframe header is not declared. */
 	rc = x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, big,
-	              (uint16_t)(X8H7_MAX_SUPERFRAME - X8H7_HDR_BYTES
-	                         - X8H7_SUBHDR_BYTES));
+	              (uint16_t)(X8H7_MAX_DECLARED - X8H7_SUBHDR_BYTES));
 	CHECK(rc == X8H7_OK, "the largest subframe that fits is accepted");
+	CHECK(x8h7_room(&b) == 0u, "and then there is room for no other");
 	CHECK(x8h7_finish(&b, &total) == X8H7_OK, "and the superframe finishes");
-	CHECK(total == X8H7_MAX_SUPERFRAME,
-	      "filling it exactly reaches the cap the far end enforces");
+	CHECK(total == X8H7_MAX_DECLARED + X8H7_HDR_BYTES,
+	      "filling it exactly reaches the length the driver accepts");
 
 	/* MUST REJECT: one byte more */
 	x8h7_begin(&b, buf, sizeof(buf));
 	rc = x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, big,
-	              (uint16_t)(X8H7_MAX_SUPERFRAME - X8H7_HDR_BYTES
-	                         - X8H7_SUBHDR_BYTES + 1u));
+	              (uint16_t)(X8H7_MAX_DECLARED - X8H7_SUBHDR_BYTES + 1u));
 	CHECK(rc == X8H7_E_NO_ROOM, "MUST REJECT one byte past the cap");
+
+	/*
+	 * MUST REJECT: a declaration that fills the payload region. Four bytes
+	 * past the cap, room for it in the buffer, and the exact frame that
+	 * was being sent and discarded for a day.
+	 */
+	x8h7_begin(&b, buf, sizeof(buf));
+	rc = x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, big,
+	              (uint16_t)(X8H7_MAX_SUPERFRAME - X8H7_HDR_BYTES
+	                         - X8H7_SUBHDR_BYTES));
+	CHECK(rc == X8H7_E_NO_ROOM,
+	      "MUST REJECT a payload filling the region, which the driver "
+	      "discards whole");
 
 	/*
 	 * MUST REJECT AT FINISH, NOT ONLY AT ADD. A caller that ignores an
