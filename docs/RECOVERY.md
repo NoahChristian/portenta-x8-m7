@@ -173,4 +173,84 @@ into this board when the network is down and no console is wired.
 
 `tools/m7probe.py` connects and reports what answered. `tools/imxpeek.py`
 reads registers and memory, one read per invocation, with a control address
-alongside every target.
+alongside every target, and a block at a time with `--count`.
+
+## Later the same day: the board gets further, and the probe hits its ceiling
+
+### The pre-DRAM failure is gone
+
+After moving to a third carrier and taking a **true** cold start - board power
+off **and the probe unplugged**, because the debug header feeds power in, so
+pulling the supply alone never gives the part a power-on reset:
+
+| | earlier | after |
+|---|---|---|
+| debug reads | about 1 in 6 | 5 to 6 of 6 |
+| DRAM at `0x40000000` | `0x00000000` everywhere | initialized, holding code |
+| boot progress | stopped at or before DRAM initialization | past it, running code |
+| network | nothing | still nothing |
+
+```
+  0x40480000  B100C01F 9A9FC270 9A8AC021 9A8BC042
+  0x40480010  4CCE7055 4CCF7056 4CD07057 4C407058
+  0x40480020  4E020318 17FFFEDF 4CDFA98E 4E284888
+```
+
+Those are 64-bit instructions - vector load and store, conditional select,
+add - with register fields that march, which is loaded code rather than
+trained but unwritten memory. **Which change fixed it is NOT established**:
+the carrier and the cold start moved together, and neither was isolated.
+
+### `TotalIRLen = 4` - the four-wire interface works now
+
+```
+  JTAG chain detection found 1 devices:
+   #0 Id: 0x5BA00477, IRLen: 04, CoreSight JTAG-DP
+```
+
+Reliable at 1000, 200, 100 and 50 kHz. It needed the data-in line wired to the
+probe, which a ten-pin debug cable leaves unconnected. The diagnosis sequence
+is worth keeping because each step named the next: data-out constant **low**
+is that line not connected at all; wiring it gave constant **high**, which is
+the signature of data-in floating or of the two lines swapped; wiring data-in
+gave the chain.
+
+**And the authentication bits cleared on the cold start.** `0x80410314` went
+from `0x000002AB` to `0x00000001` - the operating-system lock and the external
+debug access disable both gone. So the part is not locked against a debugger.
+
+### The core still cannot be halted, and that is the probe software, not the chip
+
+Everything up to the last step succeeds - chain, access-port map, the table
+walk, `Cortex-A53 @ 0x80410000 (detected)`, the debug architecture, the
+breakpoint counts - and then a bare refusal. Supplying the topology by hand
+changed nothing. **The pinned probe software does not support this core**, and
+it says so in a dialog.
+
+**That dialog is the dangerous part**, because it holds the probe: every later
+probe command then blocks inside its open call with no error, no timeout and
+no message, which reads as a dead board. `tools/m7probe.py` refuses the
+request up front rather than raising it.
+
+The ways out are all closed on this bench, and are recorded so they are not
+re-litigated: newer probe software would support the core and **upgrades the
+probe's firmware on open with no way back**; the open-source debugger supports
+this core but needs a driver this probe cannot present here; a different
+adapter would work and is not on the bench.
+
+### Two retractions from this session
+
+**A USB device appearing and vanishing is not a reset signal on this board,
+and a link light is not a connection.** Both were used as evidence and both
+are withdrawn. Every network sweep, with a known-open control port, found no
+host - that is the measurement.
+
+**Isolated non-zero words are not content.** On-chip RAM was read one word at
+a time, came back non-zero, and was reported as holding the loader. A block
+read showed one non-zero word followed by zeros. `--count` exists because of
+this: a sample cannot distinguish loaded code from empty memory, and the
+single-word reads invited exactly the wrong conclusion.
+
+A related trap in the same tool: a share of bytes in the printable range was
+treated as evidence of loaded content. It read 50% for a block of pure vector
+code. The tool now prints the number and draws no verdict from it.
