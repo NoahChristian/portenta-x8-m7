@@ -85,6 +85,13 @@ CSW_WIDTH_FIELD = {8: 0, 16: 1, 32: 2}
 PCSR_LO = 0x804100A0
 PCSR_HI = 0x804100AC
 
+# The core's power and reset status register, and its sticky reset flag. The
+# flag is set by a reset and CLEARED BY BEING READ, so each read reports
+# whether a reset happened since the previous read rather than at some time
+# in the past - which is what makes it usable as a timestamp inside a burst.
+EDPRSR = 0x80410314
+STICKY_RESET = 0x00000008
+
 # Clears every sticky error flag in the debug port.
 ABORT_CLEAR = 0x0000001E
 
@@ -227,8 +234,31 @@ def read_words(exe, ap, addrs, speed, timeout, size=32):
             pass
     text = out.decode("ascii", "replace")
 
-    # The value for each address is the read-buffer read that follows it.
-    values = re.findall(r"Read DP register 3 = (ERROR|0x[0-9A-Fa-f]{8})", text)
+    # The value for each address is the read-buffer read that follows it, and
+    # each read is tied to its address by the target-address write PRECEDING
+    # it in the transcript rather than by its position in the output. Counting
+    # positions breaks on a dropped line: seven missing out of 2600 shifted
+    # every later value onto the wrong address and reported 1297 samples in a
+    # region the core had never entered.
+    seen = []
+    pending = None
+    for m in re.finditer(r"Write AP register 1 = (0x[0-9A-Fa-f]{8})"
+                         r"|Read DP register 3 = (ERROR|0x[0-9A-Fa-f]{8})",
+                         text):
+        if m.group(1) is not None:
+            pending = int(m.group(1), 16)
+        elif pending is not None:
+            seen.append((pending, m.group(2)))
+            pending = None
+
+    values = []
+    j = 0
+    for addr in addrs:
+        if j < len(seen) and seen[j][0] == addr:
+            values.append(seen[j][1])
+            j += 1
+        else:
+            values.append("MISSING")
 
     # A sub-word read arrives in the byte lanes its address selects, so the
     # value has to be taken out of the word rather than used whole.
@@ -236,7 +266,7 @@ def read_words(exe, ap, addrs, speed, timeout, size=32):
         digits = size // 4
         narrowed = []
         for addr, v in zip(addrs, values):
-            if v == "ERROR":
+            if not v.startswith("0x"):
                 narrowed.append(v)
             else:
                 narrowed.append("0x%0*X"
@@ -267,7 +297,7 @@ def dump_block(exe, args):
     if not found_dp:
         print("no debug port answered")
         return 3
-    if not vals or vals[0] == "ERROR":
+    if not vals or not vals[0].startswith("0x"):
         print("the control read failed, so nothing here is about the address")
         return 3
     if powered and powered != "0xF0000000":
@@ -281,7 +311,7 @@ def dump_block(exe, args):
         words = []
         text = ""
         for j, v in enumerate(chunk):
-            if v == "ERROR":
+            if not v.startswith("0x"):
                 words.append("--------")
                 text += "...."
                 continue
@@ -311,6 +341,37 @@ def dump_block(exe, args):
     return 0
 
 
+def region_of(pc):
+    """Name the address space a sampled program counter falls in.
+
+    The regions are what make a reset visible without any extra reads: the
+    counter cannot walk from kernel space down to boot read-only memory, so
+    seeing it there means the core started over.
+    """
+    if pc is None:
+        return "faulted"
+    if pc == 0:
+        # Not the core running at address zero: the sample register reads
+        # zero while there is no valid sample to give, which is what a core
+        # held in reset or powered down looks like. Calling this boot
+        # read-only memory put 721 samples in a region the core never
+        # entered, and the reset window is exactly what the trace is for.
+        return "no sample"
+    if pc >= 0xFFFFFF8000000000:
+        return "kernel"
+    if pc >= 0x0000010000000000:
+        return "unexpected"
+    if pc >= 0x0000004000000000:
+        return "user space"
+    if pc >= 0x40000000:
+        return "main memory"
+    if pc >= 0x00900000:
+        return "on-chip RAM"
+    if pc >= 0x00100000:
+        return "low"
+    return "boot ROM"
+
+
 def sample_pc(exe, args):
     """Take a burst of program-counter samples in ONE invocation, as a trace.
 
@@ -322,13 +383,21 @@ def sample_pc(exe, args):
     and cannot resolve anything inside it. Batching the reads into a single
     invocation runs them back to back at wire speed instead.
 
-    AND WHY THE FAULTS ARE THE MEASUREMENT. One faulted transaction poisons
-    every access-port command after it, so a reset part-way through a burst
-    does not scatter failures - it truncates the burst at the instant the
-    port died. The index of the FIRST fault is therefore the moment of the
-    reset, and the samples immediately before it are the last addresses the
-    core executed. A burst that comes back whole spanned no reset and says
-    only where the core spends its time.
+    HOW THE RESET IS FOUND, AND TWO WAYS THAT DID NOT WORK. Taking the first
+    faulted read as the reset assumed a reset kills the port; **it does not
+    on this board** - reads succeeded eighteen times in twenty while it was
+    resetting every fifteen seconds, and whole bursts came back across resets
+    that were certainly happening. Reading the sticky reset flag alongside
+    each sample was worse: it cost a third read per sample, four reads went
+    missing out of 4500, and because the values are matched to addresses by
+    position, that gap shifted every sample after it and reported most of the
+    burst as zero.
+
+    So nothing is added. The boot cycle itself crosses address spaces - boot
+    read-only memory, then the loader relocated to the top of memory, then
+    kernel addresses - and a reset shows up as the counter dropping out of
+    kernel space back down to the low addresses. The run boundaries ARE the
+    cycle, and the samples before the drop are the last thing the kernel ran.
     """
     pairs = [PCSR_LO, PCSR_HI] * args.sample
     vals, _powered, found_dp, _text = read_words(
@@ -340,25 +409,18 @@ def sample_pc(exe, args):
     pcs = []
     for i in range(0, len(vals) - 1, 2):
         lo, hi = vals[i], vals[i + 1]
-        if lo == "ERROR" or hi == "ERROR":
+        if not lo.startswith("0x") or not hi.startswith("0x"):
             pcs.append(None)
         else:
             pcs.append((int(hi, 16) << 32) | int(lo, 16))
 
-    first_fault = None
-    for i, p in enumerate(pcs):
-        if p is None:
-            first_fault = i
-            break
-
     good = [p for p in pcs if p is not None]
-    print("%d sample(s) asked for, %d returned a value" % (args.sample,
-                                                           len(good)))
-    if first_fault is None:
-        print("the burst came back whole, so it spanned no reset")
-    else:
-        print("first fault at sample %d of %d - the port died there"
-              % (first_fault, len(pcs)))
+    print("%d sample(s) asked for, %d returned a program counter"
+          % (args.sample, len(good)))
+    if len(good) < args.sample:
+        print("%d sample(s) were dropped by the probe and are counted as "
+              "gaps rather than folded into neighbors"
+              % (args.sample - len(good)))
     if not good:
         return 3
 
@@ -367,14 +429,43 @@ def sample_pc(exe, args):
         counts[p] = counts.get(p, 0) + 1
     print("")
     print("  where the core spent the burst")
-    for p, n in sorted(counts.items(), key=lambda kv: -kv[1])[:8]:
-        print("    0x%016X  %d sample(s)" % (p, n))
+    for p, n in sorted(counts.items(), key=lambda kv: -kv[1])[:6]:
+        print("    0x%016X  %-22s %d sample(s)" % (p, region_of(p), n))
 
-    if first_fault is not None:
-        print("")
-        print("  the last samples before the port died, oldest first")
-        for p in [q for q in pcs[max(0, first_fault - 8):first_fault]]:
-            print("    0x%016X" % p)
+    # Samples with no valid value are dropped rather than kept as a region.
+    # They arrive interleaved with running code - 1385 of them in runs of
+    # four or fewer during a normal boot - so keeping them splits every run
+    # into fragments and hides the one transition the trace exists to show.
+    seq = [p for p in pcs if p not in (None, 0)]
+    print("  %d sample(s) carried no valid value and are left out of the "
+          "sequence below" % (len(pcs) - len(seq)))
+
+    runs = []
+    for p in seq:
+        r = region_of(p)
+        if runs and runs[-1][0] == r:
+            runs[-1][1] += 1
+        else:
+            runs.append([r, 1, p])
+    print("")
+    print("  the burst as runs, in order (region, samples)")
+    for r, n, _first in runs[:40]:
+        print("    %-22s %d" % (r, n))
+    if len(runs) > 40:
+        print("    ... %d more run(s)" % (len(runs) - 40))
+
+    ran = ("kernel", "user space")
+    died = ("boot ROM", "low")
+    for i in range(1, len(runs)):
+        if runs[i - 1][0] in ran and runs[i][0] in died:
+            at = sum(n for _r, n, _f in runs[:i])
+            print("")
+            print("  RESET: left %s for '%s' at sample %d. The counter cannot "
+                  "walk there, so the core started over. The last twelve "
+                  "addresses it ran, oldest first:"
+                  % (runs[i - 1][0], runs[i][0], at))
+            for p in seq[max(0, at - 12):at]:
+                print("    0x%016X  %s" % (p, region_of(p)))
     return 0
 
 
@@ -489,11 +580,11 @@ def main():
             return 3
         ctrl = vals[0] if len(vals) > 0 else "missing"
         back = vals[1] if len(vals) > 1 else "missing"
-        if ctrl == "ERROR":
+        if not ctrl.startswith("0x"):
             print("VERDICT: the control read failed, so the check says "
                   "nothing about the write.")
             return 3
-        if back in ("ERROR", "missing"):
+        if not back.startswith("0x"):
             print("VERDICT: the check read faulted, so the write is unproven.")
             return 3
         print("checked by a separate read: %s" % back)
@@ -532,10 +623,10 @@ def main():
             continue
         ctrl = vals[0] if len(vals) > 0 else "missing"
         got = vals[1] if len(vals) > 1 else "missing"
-        if apsel == SYSTEM_AP and ctrl == "ERROR":
+        if apsel == SYSTEM_AP and not ctrl.startswith("0x"):
             note = "control read FAILED, so this fault is the port, not the " \
                    "address"
-        elif got == "ERROR":
+        elif not got.startswith("0x"):
             note = "faulted while the port was working"
             faulted += 1
         else:

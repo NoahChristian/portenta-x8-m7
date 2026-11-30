@@ -81,6 +81,13 @@ three different carriers.
 
 ## What is wrong now, separating measured from inferred
 
+> **The conclusion drawn in this section - that the board stops at or before
+> DRAM initialization - is WITHDRAWN.** It boots through to user space. The
+> readings below are kept because they were taken, but the single-word reads
+> of on-chip RAM do not show what they were said to show, and nothing here
+> should be carried forward without reading the third-pass section at the end
+> of this file first.
+
 Measured 2026-11-30 through the debug header, with no Linux running, each read
 on its own invocation and with a control address alongside:
 
@@ -102,16 +109,25 @@ runs and loads the `SPL` into on-chip RAM, which is what those non-zero words
 are. DRAM is where u-boot proper and the kernel are copied to, and it is never
 written. So the board stops at or before DRAM initialization.
 
-The reset status register is sticky and accumulates causes since power-up. Bit
-0 is the power-on class and **no watchdog bit is set.** The offsets are stated
-because they were read the wrong way round at first: the boot configuration
-word is at `0x58` and the status at `0x5C`, and swapping them turns a boot
-configuration into a reset cause and invites a confident wrong answer.
+The offsets are stated because they were read the wrong way round at first:
+the boot configuration word is at `0x58` and the status at `0x5C`, and
+swapping them turns a boot configuration into a reset cause and invites a
+confident wrong answer.
 
-The core is **powered, out of reset and executing**, with external debug access
-disabled, so it cannot be halted from this bench at all. Debug reads succeeded
-about one try in six while the board was cycling, and ten of ten once the
-boot-select switches were set for serial download.
+**WITHDRAWN: "bit 0 is the power-on class and no watchdog bit is set" was
+used as evidence about the resets, and it is evidence about nothing.** That
+register accumulates causes since power-up and nothing clears it, so after a
+cold start it reads the power-on class forever regardless of what has happened
+since. Clearing it deliberately and reading it again produced values that
+disagreed with each other within seconds. No reset cause is established from
+it, and no later reasoning should lean on it.
+
+The core is **powered, out of reset and executing.** It cannot be halted from
+this bench, but **not because of the authentication bits** - those were read
+clear after a true cold start. The refusal is the pinned probe software, which
+carries no entry for this core. Debug reads succeeded about one try in six
+while the board was cycling, and ten of ten once the boot-select switches were
+set for serial download.
 
 ### Retracted the same day it was claimed
 
@@ -144,6 +160,19 @@ early.
 thing to test once the board boots, not as a finding. Two alternatives are not
 ruled out: the power path, and a thermal condition - the `AP` was reported near
 75 C and the coprocessor near 55 C before the switch experiments began.
+
+**And it is weaker than it reads, found 2026-11-30.** A search of the
+coprocessor firmware, the shared layers, the board definition and the driver
+patches for any watchdog, reset-assertion or reboot path found **none**. There
+is no code of ours on that part that drives a reset line or starts a watchdog,
+so the mechanism this paragraph proposes has nothing to execute it. The
+hypothesis survives only if the vendor code we replaced was doing something
+our image stopped doing, which is a different claim and is not tested.
+
+Holding the coprocessor's reset line low from the debug port was attempted and
+**proved nothing**, because every reset of the application processor returns
+that pin to an input and releases the part, so the hold covered only part of
+each cycle. Reported here so it is not mistaken for a negative result.
 
 ## Rules this leaves
 
@@ -254,3 +283,129 @@ single-word reads invited exactly the wrong conclusion.
 A related trap in the same tool: a share of bytes in the printable range was
 treated as evidence of loaded content. It read 50% for a block of pure vector
 code. The tool now prints the number and draws no verdict from it.
+
+## 2026-11-30, third pass: the recovery route, and a sweep of what was wrong
+
+The board was recovered by rewriting its flash storage from this machine. What
+follows is the route, then every claim from earlier in the day that did not
+survive. The withdrawals are longer than the findings, which is the honest
+shape of the day.
+
+### The downloader was never broken. It was being run where no USB exists.
+
+**This is the single most useful fact in this file.** The vendor recovery path
+had been recorded as never having enumerated this unit, and that conclusion
+came from running the downloader **inside a Linux compatibility layer on this
+Windows machine, which has no USB passthrough at all.** No device of any kind
+appears there unless one is explicitly attached from the host side, so the tool
+saw nothing no matter which port, cable or connector type was tried - and the
+symptom never varied with any of them, which should have been the tell.
+
+Run natively on the host, with the boot-select switches set for serial
+download, the board answered immediately and on the first attempt:
+
+```
+  Path   Chip    Pro   Vid     Pid     BcdVersion
+  1:9    MX8MM   SDP:  0x1FC9  0x0134  0x0101
+```
+
+No driver had to be installed: that device is a vendor-defined input device
+and the operating system binds it itself. Records of earlier enumerations were
+already present on the machine, on more than one port, including the loader's
+own download gadget - so the whole flow had worked here before and nobody had
+looked.
+
+**The rule: before concluding that hardware will not enumerate, confirm the
+tool is running somewhere that can see USB at all.**
+
+### What the recovery actually ran
+
+With both boot-select switches ON, the probe unplugged and the power cycled,
+one invocation of the downloader's whole-image script wrote the stock image
+and then the bootloader, every stage reporting success:
+
+```
+  SDP: boot                        Okay (1.684s)
+  SDPV: write -skipspl / jump      Okay
+  FB: flash -raw2sparse all <wic>  Okay (97.72s)
+  FB: flash bootloader <boot bin>  Okay (0.207s)
+  FB: ucmd mmc partconf            Okay
+```
+
+**It replaces the whole device**, so the two-bank layout is gone and the board
+is back to the factory single-bank table. Redoing the carve needs the
+card-boot procedure again. The confirmed coprocessor image of ours that lived
+only at `/var/lib/x8m7/previous.bin` went with it, which is rule 4 in this
+file collecting its debt.
+
+**And it does not touch the coprocessor.** That part still holds the untested
+1024-byte image until the vendor's own flashing service replaces it, which
+needs the board to stay up long enough to run.
+
+### What the loader can do once it is in memory, with no console
+
+Loading only the bootloader - the downloader's loader-only script - leaves the
+loader running in memory with its download gadget answering, and that is a
+command channel. Arbitrary loader commands run over it. Their text output is
+not returned, which is the one real limitation.
+
+That is enough to read the flash storage without a console and without a
+network: have the loader read sectors into memory, then read that memory out
+through the debug port. Proved on sector 0, which came back with a valid
+signature and a partition table showing the two-bank layout intact. **So the
+flash storage was never corrupt**, and the earlier plan to write an image to
+it one word at a time through the debug port was never needed - a route that
+would have taken weeks at the achievable rate.
+
+### Claims from earlier today that are WITHDRAWN
+
+- **"The board stops at or before DRAM initialization."** It boots through the
+  first-stage loader, the secure firmware, the loader proper and the kernel,
+  and reaches user space. Program-counter sampling shows kernel and user-space
+  execution directly.
+- **"The resets are power-on class, so nothing software did caused them."**
+  Both status registers that say so are sticky from the original power-up and
+  were never cleared, so they describe a cold start that happened before any
+  of this. Clearing one deliberately produced values that contradicted each
+  other within seconds. **No reset cause is established.**
+- **"There is no reset loop; the sticky reset flag was core idle."** Wrong,
+  and wrong in the most expensive direction, because it contradicted what the
+  bench could see directly: the board **is** restarting about every fifteen
+  seconds, with Linux up for about ten of them, observed by eye. The trace that
+  argued otherwise had the reset window **filtered out of it** - samples
+  carrying no valid value were discarded as noise, and the window where the
+  core is in reset is exactly when the sample register reads invalid. Deleting
+  the evidence and then reasoning from its absence.
+- **"Boot code closes the system access port."** Built on two failed reads
+  against a port that independently fails about one read in six. Twenty reads
+  of a control address during a normal boot answered eighteen times.
+- **"Writes work"**, as first reported. The write path's own read-back is an
+  echo: the data register keeps what was written to it, so a write that landed
+  nowhere reads back correct. Writes **are** real - confirmed from separate
+  invocations - but only a read in a fresh invocation can show it.
+- **"The four-wire interface is unusable because the header leaves a pin
+  unconnected."** The pin was wired and the chain is detected. The halt
+  refusal is the probe software, which has no entry for this core.
+- **"Resetting the chip from the debug port works."** The program counter was
+  found in boot read-only memory right afterwards, but the board restarts on
+  its own every fifteen seconds, so that observation is confounded and proves
+  nothing.
+
+### What this cost, and the one habit that caused most of it
+
+Several hours, and a working theory discarded roughly every forty minutes.
+Nearly every wrong turn has the same shape: **a weak reading was promoted to
+a mechanism, and then the next measurement was chosen to extend it rather than
+to test it.** The register reads are intermittent, the sticky bits mean more
+than one thing, and single samples do not distinguish anything - all of which
+was already written in this file before the day started.
+
+Two rules, and they are cheap:
+
+1. **State the prediction and what would falsify it BEFORE running the
+   measurement.** The one time this was done properly - holding the
+   coprocessor's reset line - the result was correctly read as inconclusive
+   instead of as a finding.
+2. **When the bench can see something directly, that outranks an inference
+   from a register.** "I can see it rebooting" is a measurement. A sampling
+   artifact is not.
