@@ -81,6 +81,198 @@ Full derivation, provenance, and the two defects reading it exposed: the
 
 ---
 
+## 2026-11-29 — the 1024-byte exchange is built and flashed, and the board went off the network because the modules were installed in the wrong order
+
+**STATE: the board needs its power cycled by hand.** It stopped answering the
+network part way through the module install and did not come back after two
+and a half minutes of polling by name and by address. Nothing remote reaches
+it: the debug port on this board is driven by its own Linux, so that is gone
+with the network.
+
+```
+  ping portenta-x8.local   ->  could not find host
+  ping <last known address> ->  destination host unreachable
+  port 22                   ->  closed
+  150 s of polling, name and address  ->  no response
+```
+
+### The ordering mistake, which is mine and worth stating plainly
+
+Both sides of the exchange size have to move together, so there is a window
+with a mismatched pair whichever order they go in. I chose firmware first, on
+this reasoning:
+
+> flashing runs over the debug port and does not need the link at all, while
+> the module install is the quick step and the one that brings the link back
+
+The first clause is true and the conclusion does not follow. **The module
+install contains an unload, and the unload needs the link.** The bridged
+peripheral modules talk to the coprocessor on their way out - a network
+interface brought down, a serial port drained, a timer released - and each of
+those sends a request and waits for a reply. With the firmware already armed
+for 1024 bytes against a 256-byte driver there are no replies, so a stop path
+waited in the kernel, where it cannot be killed.
+
+**So the order is modules first, while the link still works, then the
+firmware.** The mismatched window is the same length either way; only one of
+the two orders puts an uninterruptible wait inside it.
+
+`kernel/deploy_x8h7_modules.py` now reads the version attribute before it
+unloads anything and refuses if it does not answer, naming this consequence.
+`--force` is there for a board somebody can reach. A check that only runs when
+remembered is not a check, which is why it is in the script rather than in
+this entry.
+
+### What is on the board right now
+
+Read from the output before contact was lost, so it is what the tools
+reported rather than what the board can currently be asked:
+
+| | |
+|---|---|
+| coprocessor flash | **the 1024-byte firmware**, written and read back equal - OpenOCD reported `** Verified OK **` and reset the part |
+| that image's trial state | on trial. It was never gated, so an unconfirmed boot reverts it |
+| `/lib/modules/<release>/extra/` | still the **256-byte** modules: the install writes after the unload, and the unload is where it stopped |
+| the five stale backup directories | relocated to `/var/lib/x8h7-modbak/`, which is outside the module search path |
+| `modules.dep` | still names `extra.bak-20261129-045026/`, a path that no longer exists |
+
+So after a power cycle Linux boots, the vendor service tries to load the
+bridge modules, and `modprobe` fails because the index points at a directory
+that was moved. That is recoverable and not fatal - the modules are
+blacklisted and loaded by a service, so a failure there does not hold up the
+boot, and `depmod -a` reindexes `extra/` where nine modules are sitting.
+
+**The link will still be dead after that**, because those nine are the
+256-byte set and the flash holds the 1024-byte firmware. Two ways out, and
+the first is cleaner:
+
+- install the 1024-byte modules, which are built and waiting, with the
+  firmware already matching them; the deploy script's own link check has to
+  be passed with `--force` for this one, because the link cannot answer until
+  both sides agree
+- or revert the firmware to the confirmed 256-byte image and come back to it
+
+### The index was pointing at a backup, which is the find underneath all this
+
+Before any of the above, the read-only check turned up something no amount of
+care at the keyboard would have caught:
+
+```
+  modules.dep  ->  extra.bak-20261129-045026/x8h7_drv.ko
+```
+
+**The driver being loaded came out of a BACKUP directory.** Three earlier
+module sets had each been installed by hand, and each had moved the previous
+one aside as `extra.bak-<stamp>` and left it inside
+`/lib/modules/<release>/`, which is the module search path. `depmod` indexes
+every directory under there, so the same nine module names existed in six
+places and which one `modprobe` resolved was settled by directory iteration
+order.
+
+A copy into `extra/` followed by `depmod` and a reload therefore reports
+success at every step and can load the OLD driver, with nothing in `lsmod`,
+`dmesg` or the copy itself saying which came up. That is why the deploy is a
+script now, and why it takes the backups out of the search path and then
+checks that the index points where it just wrote.
+
+**And it verifies by behavior, not by path.** `modinfo -F srcversion` is empty
+for these modules, so there is no build identifier to compare. What tells the
+two drivers apart is the length of the transfer they perform, and the
+controller counts bytes and transfers separately:
+
+```
+  bytes / transfers == the exchange size
+```
+
+`--expect-bytes 1024` makes that a refusal rather than a line to read past.
+Before any of this it read 256, four thousand transfers in.
+
+### Three things that cost time before the board was touched at all
+
+**The recipe would not parse, and the switched-off form is what broke it.**
+Patch 0008's line had been kept in `SRC_URI` as a commented-out entry with the
+reason beside it, which reads as the obvious way to keep a switch and its
+rationale together. Bitbake does not allow a comment between the
+continuations of a multi-line value:
+
+```
+  There is a comment on line 48 ... which is in the middle of a multiline
+  expression. This syntax is invalid, please correct it.
+```
+
+It parsed while the surrounding lines were comments too and stopped the moment
+one of them became real. The commentary is above the assignment now.
+
+**The build environment opened a dialog and waited nineteen minutes.**
+`setup-environment` with no machine set puts up a terminal menu of every
+machine in every layer. The log stayed empty and it looked like a long
+compile; it was a prompt with nobody to answer it. `MACHINE=portenta-x8` and
+`DISTRO=lmp-base` preset, and stdin closed so anything else that tries to ask
+fails at once.
+
+**The built modules are not where a build leaves them.** `do_rm_work` runs as
+part of the build, so searching `tmp/work` for the new `.ko` files finds
+nothing after a successful build - the first version of the flatten step
+reported zero modules and exited. The packages are the durable output, so the
+nine `.ipk` files get opened instead. The deploy root is also not at its
+default: it is set in the build's own site configuration and is read from
+there rather than assumed.
+
+### What was built, and does pass its tests
+
+```
+  exchange            1024 bytes
+  declared cap        1020  (patch 0008, the payload region exactly)
+  firmware RAM        25988 bytes, up 3072 for the larger buffers
+  shared selftests    7 of 7 pass, at BOTH cap selections
+```
+
+The declared cap is now a named choice beside the exchange size, with both
+values written down, because it belongs to whichever driver is running:
+`X8H7_BUF_SIZE - 8` for the stock one and `- 4` once 0008 is applied. A cap
+set for the driver that is not running fails in either direction - too tight
+and our frames are discarded, too loose and we build frames it throws away.
+
+**And a selftest case that only applies under one of them is compiled out
+under the other rather than deleted**, so selecting the stock cap again brings
+its guard back with it. Proved by selecting each in turn and running the whole
+set.
+
+### The check field is written and selected off
+
+`X8H7_CHECK_FIELD` is `NONE` and the scaffolding under it compiles both ways,
+proved by building each. It uses the coprocessor's own register - polynomial
+0x1021, all-ones start, the same function as `linkf_crc16` - and the two bytes
+are always clocked, so the wire length is one number plus a constant and the
+two ends cannot disagree about framing while disagreeing about policy.
+
+Confirmed from the silicon vendor's own driver that the transfer size counts
+data frames only and is never adjusted for the check field, so the engines
+stay programmed for the payload and never see those two bytes.
+
+It stays off until the driver patch that computes the same field is built,
+because the length on the wire moves with it - the same coupling as the
+exchange size, and the same lesson about which order to apply it in.
+
+### And the clock step has a constraint worth knowing before it is tried
+
+The achievable rates are the module clock divided: 50, 25, 16.67, 12.5, 10.
+Asking for 25,000,000 lands exactly, where the present 20,000,000 is served
+with 16.67.
+
+The slave side is the question. Published guidance puts slave-mode input at
+half the peripheral clock, and this coprocessor's kernel clock is 64 MHz, so
+25 MHz is inside that. But a report from the silicon vendor's own forum
+describes corruption above about 22.8 MHz on this family in slave mode with
+memory access, attributed to the lag from clock edge to data out - which is
+the slave-transmit direction, the one the application processor would see.
+
+That is exactly why the check field comes before the clock rather than after:
+raising the rate without it would produce a throughput number with no way to
+tell a faster link from a corrupt one.
+
+---
+
 ## 2026-11-29 — THE GATE PASSES: whoami answers over the byte pipe, and an answer longer than one exchange is split
 
 ```

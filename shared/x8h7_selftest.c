@@ -192,25 +192,62 @@ int x8h7_selftest(void)
 	CHECK(rc == X8H7_E_NO_ROOM, "MUST REJECT one byte past the cap");
 
 	/*
+	 * MUST REJECT AT FINISH, NOT ONLY AT ADD. A caller that ignores an
+	 * add() failure must not get a superframe that looks complete and is
+	 * missing whichever subframe did not fit.
+	 *
+	 * KEPT ADJACENT TO THE REFUSED ADD ABOVE, because it reads the
+	 * builder that refusal left behind. Moved here when the cases below
+	 * were added: those begin a fresh builder, so a finish check after
+	 * them tested an unused builder and reported a pass for a guard it
+	 * had not exercised.
+	 */
+	CHECK(x8h7_finish(&b, &total) == X8H7_E_NO_ROOM,
+	      "MUST REFUSE to finish a superframe that lost a subframe");
+
+	/*
+	 * THE INVARIANT UNDER BOTH CAPS: what this side may declare never
+	 * exceeds the payload region. Violating it builds frames the driver
+	 * discards whole, which is the failure the two cases above exist for,
+	 * and it is checked here rather than only asserted in a comment
+	 * because the cap is selected by hand beside the exchange size.
+	 */
+	CHECK(X8H7_MAX_DECLARED <= X8H7_MAX_SUPERFRAME - X8H7_HDR_BYTES,
+	      "the declared cap must fit inside the payload region");
+
+#if X8H7_MAX_DECLARED < (X8H7_MAX_SUPERFRAME - X8H7_HDR_BYTES)
+	/*
 	 * MUST REJECT: a declaration that fills the payload region. Four bytes
-	 * past the cap, room for it in the buffer, and the exact frame that
-	 * was being sent and discarded for a day.
+	 * past the stock driver's cap, room for it in the buffer, and the
+	 * exact frame that was being sent and discarded for a day.
+	 *
+	 * COMPILED OUT WHEN THE CAP IS THE REGION, which is what patch 0008
+	 * makes it: there the frame is legal and refusing it would be the
+	 * defect. The case is kept rather than deleted so that selecting the
+	 * stock cap again restores the guard with it.
 	 */
 	x8h7_begin(&b, buf, sizeof(buf));
 	rc = x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, big,
 	              (uint16_t)(X8H7_MAX_SUPERFRAME - X8H7_HDR_BYTES
 	                         - X8H7_SUBHDR_BYTES));
 	CHECK(rc == X8H7_E_NO_ROOM,
-	      "MUST REJECT a payload filling the region, which the driver "
-	      "discards whole");
-
+	      "MUST REJECT a payload filling the region, which the stock "
+	      "driver discards whole");
+#else
 	/*
-	 * MUST REJECT AT FINISH, NOT ONLY AT ADD. A caller that ignores an
-	 * add() failure must not get a superframe that looks complete and is
-	 * missing whichever subframe did not fit.
+	 * And under 0008 the same frame is ACCEPTED, which is the whole point
+	 * of the patch: one application frame in one exchange.
 	 */
-	CHECK(x8h7_finish(&b, &total) == X8H7_E_NO_ROOM,
-	      "MUST REFUSE to finish a superframe that lost a subframe");
+	x8h7_begin(&b, buf, sizeof(buf));
+	rc = x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, big,
+	              (uint16_t)(X8H7_MAX_SUPERFRAME - X8H7_HDR_BYTES
+	                         - X8H7_SUBHDR_BYTES));
+	CHECK(rc == X8H7_OK,
+	      "a payload filling the region is accepted once the driver's cap "
+	      "is the region");
+	CHECK(x8h7_finish(&b, &total) == X8H7_OK && total == X8H7_MAX_SUPERFRAME,
+	      "and it fills the exchange exactly");
+#endif
 
 	/* ---- an empty superframe is legal ------------------------------ */
 	/* The bus master initiates every exchange, so this side must be able

@@ -155,6 +155,8 @@ static uint8_t verb_block(void *ctx, const uint8_t *args, uint16_t args_len,
 #include "x8h7_xchg.h"
 const struct x8h7x_stats *x8h7_xchg_stats(void);
 uint32_t x8h7_arm_failures(void);
+void x8h7_check_counts(uint32_t *errors, uint32_t *dropped);
+int x8h7_check_field(void);
 
 static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
                           uint8_t *out, size_t out_cap, size_t *out_len)
@@ -217,6 +219,8 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
                          uint8_t *out, size_t out_cap, size_t *out_len)
 {
 	const struct x8h7x_stats *p = x8h7_xchg_stats();
+	uint32_t check_errors = 0;
+	uint32_t check_dropped = 0;
 	int n;
 
 	ARG_UNUSED(ctx);
@@ -234,13 +238,19 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	 * together would be three chances to read a link fault as three
 	 * faults.
 	 */
+	x8h7_check_counts(&check_errors, &check_dropped);
 	n = snprintk((char *)out, out_cap,
 	             "exchanges %u\nshort_exchanges %u\noverruns %u\n"
-	             "arm_failures %u\nexchange_bytes %u\npayload_bytes %u\n",
+	             "arm_failures %u\nexchange_bytes %u\npayload_bytes %u\n"
+	             "declared_cap %u\ncheck_field %d\ncheck_errors %u\n"
+	             "check_dropped %u\n",
 	             (unsigned)p->exchanges, (unsigned)p->short_exchanges,
 	             (unsigned)p->overruns, (unsigned)x8h7_arm_failures(),
 	             (unsigned)X8H7X_EXCHANGE_BYTES,
-	             (unsigned)X8H7X_PAYLOAD_BYTES);
+	             (unsigned)X8H7X_PAYLOAD_BYTES,
+	             (unsigned)X8H7_MAX_DECLARED,
+	             x8h7_check_field(),
+	             (unsigned)check_errors, (unsigned)check_dropped);
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}

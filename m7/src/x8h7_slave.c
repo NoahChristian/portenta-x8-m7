@@ -152,6 +152,15 @@ static uint32_t eot_n;
 static uint32_t nss_edges_n;
 static uint32_t spi_spurious_n;
 
+/*
+ * Exchanges whose check field disagreed. THE QUALITY MEASUREMENT: a
+ * throughput figure with no error count beside it says nothing about a link
+ * running faster than its vendor configured it, which is what the clock
+ * change this counter precedes is for.
+ */
+static uint32_t check_errors_n;
+static uint32_t check_dropped_n;
+
 /* Raised by the interrupt when an exchange finished; consumed by the thread. */
 static K_SEM_DEFINE(exchange_done, 0, 1);
 
@@ -159,6 +168,10 @@ static K_SEM_DEFINE(exchange_done, 0, 1);
  * Written in the interrupt, read on the thread, one word, so it needs no
  * lock - but it does need to not be cached in a register across the wait. */
 static volatile uint8_t completed_buf;
+
+/* Whether that buffer's check field disagreed, handed over with it so the
+ * thread never has to read a flag belonging to a later transfer. */
+static volatile uint8_t completed_bad;
 
 /*
  * How many payload bytes each buffer set is carrying, and therefore whether
@@ -440,6 +453,7 @@ static void x8h7_spi_isr(const void *arg)
 	uint16_t remaining;
 	uint16_t moved;
 	uint8_t finished_buf;
+	uint8_t check_bad = 0u;
 
 	ARG_UNUSED(arg);
 
@@ -462,6 +476,31 @@ static void x8h7_spi_isr(const void *arg)
 	LL_SPI_ClearFlag_TXTF(spi);
 	eot_n++;
 
+#if X8H7_CHECK_FIELD == X8H7_CHECK_FIELD_CRC16
+	/*
+	 * THE CHECK FIELD DISAGREED, so what arrived is not what was sent.
+	 *
+	 * Read before anything else is decided about this exchange, because
+	 * the flag belongs to the transfer that just ended and the next one
+	 * can start during this handler.
+	 *
+	 * The payload is NOT parsed. Its header would very likely still check
+	 * out - four bytes guarded by one exclusive-or of the length - so
+	 * passing it on would deliver corrupted subframes to peripherals that
+	 * have nothing of their own over them.
+	 *
+	 * NOT A STALL. The exchange is counted and the cycle continues; the
+	 * controller reissues a request whose answer it did not get, and the
+	 * next exchange carries it. Stopping here would turn one corrupted
+	 * transfer into a dead link.
+	 */
+	check_bad = LL_SPI_IsActiveFlag_CRCERR(spi) ? 1u : 0u;
+	if (check_bad) {
+		LL_SPI_ClearFlag_CRCERR(spi);
+		check_errors_n++;
+	}
+#endif
+
 	/* Read what moved rather than assuming the full length: the count is
 	 * what told us, on hardware, that a previous design reported a clean
 	 * exchange of data it had never received. */
@@ -473,6 +512,7 @@ static void x8h7_spi_isr(const void *arg)
 
 	if (x8h7x_exchange_done(&xchg, moved, &next)) {
 		completed_buf = finished_buf;
+		completed_bad = check_bad;
 		/* That set's payload has been clocked out, so it is no longer
 		 * waiting for anything. */
 		tx_payload[finished_buf] = 0u;
@@ -621,13 +661,29 @@ static void slave_loop(void *a, void *b, void *c)
 
 	for (;;) {
 		uint8_t done;
+		uint8_t bad;
 		uint16_t built;
 		uint16_t their_payload = 0;
 
 		k_sem_take(&exchange_done, K_FOREVER);
 		done = completed_buf;
+		bad = completed_bad;
 
 		request_release();
+
+		/*
+		 * A FAILED CHECK FIELD IS COUNTED AND THE PAYLOAD DROPPED.
+		 *
+		 * Dropped before the header is even read: a four-byte header
+		 * guarded by one exclusive-or of its own length will usually
+		 * still check out over corrupted bytes, so parsing it would
+		 * hand damaged subframes to peripherals that have no check of
+		 * their own.
+		 */
+		if (bad) {
+			check_dropped_n++;
+			goto build;
+		}
 
 		/* Parse the header AFTER the fact, off the arming path. */
 		if (x8h7_parse_header(rx_buf[done], &their_payload,
@@ -639,6 +695,7 @@ static void slave_loop(void *a, void *b, void *c)
 			x8h7_consume_incoming(&rx_buf[done][X8H7_HDR_BYTES], got);
 		}
 
+build:
 		/* Fill the set that is not being clocked, then publish it. */
 		built = build_into(x8h7x_build_target(&xchg));
 		x8h7x_buffer_ready(&xchg);
@@ -704,7 +761,28 @@ static int configure_peripheral(void)
 	LL_SPI_SetTransferBitOrder(spi, LL_SPI_MSB_FIRST);
 	LL_SPI_SetDataWidth(spi, LL_SPI_DATAWIDTH_8BIT);
 	LL_SPI_SetTransferDirection(spi, LL_SPI_FULL_DUPLEX);
+
+#if X8H7_CHECK_FIELD == X8H7_CHECK_FIELD_CRC16
+	/*
+	 * THE CHECK FIELD, IN THE PERIPHERAL'S OWN REGISTER.
+	 *
+	 * It costs this core nothing: the shift register computes it as the
+	 * bits go past. Two bytes follow the payload on every exchange and are
+	 * NOT counted in the transfer size - the silicon vendor's own driver
+	 * writes the data count there and never adds for this, so the engines
+	 * stay programmed for the payload alone and never see these bytes.
+	 *
+	 * Written while the peripheral is disabled, which is the only time the
+	 * enable bit may move, and left alone by `arm_exchange` afterwards.
+	 */
+	LL_SPI_SetCRCWidth(spi, LL_SPI_CRC_16BIT);
+	LL_SPI_SetCRCPolynomial(spi, X8H7_CHECK_POLY);
+	LL_SPI_SetTxCRCInitPattern(spi, LL_SPI_TXCRCINIT_ALL_ONES_PATTERN);
+	LL_SPI_SetRxCRCInitPattern(spi, LL_SPI_RXCRCINIT_ALL_ONES_PATTERN);
+	LL_SPI_EnableCRC(spi);
+#else
 	LL_SPI_DisableCRC(spi);
+#endif
 
 	/*
 	 * ==================================================================
@@ -901,4 +979,27 @@ const struct x8h7x_stats *x8h7_xchg_stats(void)
 uint32_t x8h7_arm_failures(void)
 {
 	return arm_failures;
+}
+
+/*
+ * Exchanges the peripheral's check field rejected, and how many payloads were
+ * dropped as a result. The two are reported separately rather than as one
+ * number: they differ when a rejected exchange was also short, and a single
+ * figure would hide which of the two happened.
+ */
+void x8h7_check_counts(uint32_t *errors, uint32_t *dropped)
+{
+	if (errors != NULL) {
+		*errors = check_errors_n;
+	}
+	if (dropped != NULL) {
+		*dropped = check_dropped_n;
+	}
+}
+
+/* Which check field this image was built with, so the report says what it
+ * measured rather than leaving a zero to be read as "no errors". */
+int x8h7_check_field(void)
+{
+	return X8H7_CHECK_FIELD;
 }

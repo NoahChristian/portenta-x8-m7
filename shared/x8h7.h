@@ -111,10 +111,16 @@ extern "C" {
  * the cap, because `X8H7_BUF_SIZE - 8` is four bytes tighter than the payload
  * region and rejects a legitimate maximal frame.
  *
- * Selected: 256, for bring-up. Our firmware replaces the vendor's with the
- * exchange size held constant, so "whose firmware is running" is the only
- * thing that changed and a dead link has one candidate cause instead of two.
- * Raise to X8H7_SUPERFRAME_ONE_FRAME and apply patch 0008 together.
+ * Selected: 1024, since 2026-11-29. Bring-up ran at 256 so that "whose
+ * firmware is running" was the only thing that changed and a dead link had
+ * one candidate cause instead of two; that is done, and the transport carries
+ * every exchange at 256 with the health gate passing on it.
+ *
+ * DRIVER PATCH 0008 IS PART OF THIS VALUE. It raises `X8H7_BUF_SIZE` to match
+ * and widens the cap below. The two are applied in one change, because the
+ * coprocessor arms its transfer for exactly this many bytes: whichever side
+ * is left behind leaves the other mid-transfer with bytes outstanding, and
+ * nothing crosses afterwards in either direction with no error at either end.
  *
  * The 2048 above is the document's number and is not a candidate: with our
  * own firmware and a single-phase exchange the size is ours to choose, and
@@ -123,23 +129,81 @@ extern "C" {
 #define X8H7_SUPERFRAME_DRIVER_STOCK  256u
 #define X8H7_SUPERFRAME_ONE_FRAME    1024u
 
-#define X8H7_MAX_SUPERFRAME X8H7_SUPERFRAME_DRIVER_STOCK
+#define X8H7_MAX_SUPERFRAME X8H7_SUPERFRAME_ONE_FRAME
 
 /*
- * The largest payload length the driver will accept in a header, which is
- * `X8H7_BUF_SIZE - 8` there. Four bytes tighter than the payload region, for
- * no reason this side can see, and the gap is not academic: a superframe
- * declaring the full region is discarded whole by the header check, so the
- * subframes inside it are never delivered and nothing says why except the
- * driver's own log.
+ * The largest payload length the driver will accept in a header.
+ *
+ * It is a property of the driver on the other end rather than of the wire
+ * format, so it moves when the driver does, and it has two values because
+ * patch 0008 corrects it:
+ *
+ *   STOCK  `X8H7_BUF_SIZE - 8`, four bytes tighter than the payload region
+ *          for no reason this side can see. A superframe declaring the full
+ *          region is discarded WHOLE by the header check, so every subframe
+ *          inside it goes undelivered and nothing says why except the
+ *          driver's own log. This cost a day.
+ *
+ *   0008   `X8H7_BUF_SIZE - 4`, which is the region exactly: the receive
+ *          buffer holds X8H7_BUF_SIZE and the payload starts after the
+ *          four-byte header, so a maximal frame becomes legal instead of
+ *          being refused by a bound that was wrong.
+ *
+ * SELECTED WITH THE EXCHANGE SIZE ABOVE, because both come from the same
+ * patch. A cap set for a driver that is not the one running is the same
+ * failure in either direction: too tight and our frames are discarded, too
+ * loose and we build frames it throws away.
  *
  * Every length this side declares is checked against this rather than against
  * the region, so a frame that cannot be delivered is refused here, where the
  * caller can do something about it.
  */
-#define X8H7_MAX_DECLARED   (X8H7_MAX_SUPERFRAME - 8u)
+#define X8H7_DECLARED_CAP_STOCK  (X8H7_MAX_SUPERFRAME - 8u)
+#define X8H7_DECLARED_CAP_0008   (X8H7_MAX_SUPERFRAME - 4u)
+
+#define X8H7_MAX_DECLARED   X8H7_DECLARED_CAP_0008
 
 #define X8H7_CHECK_XOR      0x5555u
+
+/*
+ * THE CHECK FIELD OVER THE WHOLE EXCHANGE.
+ *
+ * The header's own `size ^ 0x5555` guards the length and nothing else, so a
+ * corrupted payload arrives with a header that checks out and is parsed. The
+ * inner frames carry their own check field, but only our own traffic is
+ * framed - a bridged peripheral's subframe has nothing over it at all.
+ *
+ * ALWAYS CLOCKED, CHECKED BY POLICY. The two bytes go out on every exchange
+ * whatever either side intends to do about them, so the wire length is one
+ * number plus a constant and the two ends cannot disagree about the framing
+ * while disagreeing about the policy. What is configurable is the response to
+ * a mismatch, which is the part that is safe to change at runtime.
+ *
+ * WHERE IT IS COMPUTED. The coprocessor's serial peripheral has the register
+ * for it, so that side costs nothing; the application processor's controller
+ * has none and computes it in software. A bit-serial register with this
+ * polynomial and an all-ones start is the same function as `linkf_crc16`,
+ * which has a published test vector - so the two implementations can be
+ * checked against each other rather than against each other's output.
+ *
+ * ON THE WIRE the two bytes follow the payload, high byte first, which is
+ * what the coprocessor's peripheral emits with most-significant-bit-first
+ * transmission selected.
+ */
+#define X8H7_CHECK_POLY     0x1021u
+#define X8H7_CHECK_INIT     0xFFFFu
+#define X8H7_CHECK_BYTES    2u
+
+#define X8H7_CHECK_FIELD_NONE   0
+#define X8H7_CHECK_FIELD_CRC16  1
+
+/*
+ * Selected: none, until the driver patch that computes the same field has
+ * been built and deployed. Both sides change together - the length on the
+ * wire moves with it - so this is flipped in the same change that enables
+ * that patch, exactly as the exchange size above was.
+ */
+#define X8H7_CHECK_FIELD    X8H7_CHECK_FIELD_NONE
 
 /*
  * Peripheral identifiers, from the vendor's Linux driver family. Ours is the

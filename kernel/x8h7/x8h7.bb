@@ -36,6 +36,30 @@ PV = "0.1"
 # parsed with correct checksums, 0 out-of-sync errors, and a real reading out
 # of the bridged analog input.
 
+# ON 0008, WHICH IS APPLIED as of 2026-11-29, together with coprocessor
+# firmware whose `X8H7_MAX_SUPERFRAME` is `X8H7_SUPERFRAME_ONE_FRAME`. It
+# raises the exchange from 256 to 1024 bytes, and the coprocessor arms the
+# same length, so one side alone leaves the other mid-transfer with bytes
+# outstanding and nothing crossing in either direction - with no error at
+# either end, which is the part that makes it expensive to diagnose.
+#
+# It also widens the cap on a declared payload from `X8H7_BUF_SIZE - 8` to
+# `- 4`. The old bound is four bytes tighter than the payload region, so it
+# refused a maximal frame; the firmware tracks the same choice in
+# `X8H7_MAX_DECLARED`, which names both values and selects one.
+#
+# THE COMMENTARY STAYS OUT OF THE ASSIGNMENT BELOW. A `#` line between the
+# continuations of a multi-line value is not a comment to bitbake, it is a
+# parse error:
+#
+#   There is a comment on line 48 ... which is in the middle of a multiline
+#   expression. This syntax is invalid, please correct it.
+#
+# That is how this recipe arrived broken: the switched-off form of the 0008
+# line had been written as a commented line INSIDE the value, which read as
+# the obvious way to keep the reason beside the switch and stopped the recipe
+# parsing the moment the line above it stopped being a comment too.
+
 SRC_URI = " \
     git://github.com/arduino/portentax8-x8h7.git;branch=main;protocol=https \
     file://0001-validate-the-received-header.patch \
@@ -45,19 +69,7 @@ SRC_URI = " \
     file://0005-make-the-per-transfer-dump-switchable-at-runtime.patch \
     file://0006-stop-reporting-a-failed-read-as-a-reading.patch \
     file://0007-time-the-four-parts-of-a-round-trip.patch \
-#
-# 0008 IS PRESENT AND DELIBERATELY NOT APPLIED. It raises the exchange from
-# 256 to 1024 bytes, and the coprocessor arms the same length, so applying it
-# while the firmware is still built for 256 leaves the slave mid-transfer with
-# bytes outstanding and nothing crossing in either direction. The two change
-# together.
-#
-# The line stays here rather than being left out, so that enabling it is
-# uncommenting one line and the reason it is off is where the switch is. Turn
-# it on in the same change that builds the firmware with its exchange size set
-# to X8H7_SUPERFRAME_ONE_FRAME.
-#
-#   file://0008-raise-the-exchange-to-1024-bytes.patch \
+    file://0008-raise-the-exchange-to-1024-bytes.patch \
 "
 SRCREV = "c0b3550691d234c043b5cd69b36275154cb19a8f"
 

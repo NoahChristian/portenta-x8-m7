@@ -102,7 +102,8 @@ NOT_ACRONYMS = {
     # longer emphasis words, all observed in this repository's prose
     'AGAIN', 'ALREADY', 'BIT', 'EMPTIES', 'END', 'LINK', 'NEXT', 'START',
     'THEM', 'WHICH', 'WHOLE',
-    'ABSENT', 'ADDED', 'ADDS', 'ALWAYS', 'ARMED', 'BEFORE', 'BELOW',
+    'ABSENT', 'ADDED', 'ADDS', 'ALWAYS', 'ARMED', 'BACKUP', 'BEFORE',
+    'BELOW',
     'BETTER', 'BLOBS', 'BLOCK', 'BOOT', 'CLEAN', 'CLOSED', 'CODES', 'DEAD',
     'EXACTLY', 'FAILED', 'FIRST', 'GAP', 'GATE', 'HEADER', 'HOLDS', 'LOSES',
     'LUMPED', 'MAX',
@@ -110,7 +111,7 @@ NOT_ACRONYMS = {
     'PARITY', 'PASSES', 'PENDING', 'RANGED', 'RAW', 'READ', 'REFUSED',
     'REPORTED', 'RESULT',
     'RUN', 'RUNS', 'SAFE', 'SHAPE', 'SHOULD', 'SINK', 'SIZE', 'SLOPE',
-    'SHORT', 'STAGE', 'STARTS', 'STATUS', 'STOP', 'SUM', 'TASK',
+    'SHORT', 'STAGE', 'STARTS', 'STATE', 'STATUS', 'STOP', 'SUM', 'TASK',
     'THEREFORE', 'TRUE',
     'USED',
     'VERSION', 'WORKING', 'WORST', 'WOULD', 'WRONG', 'ZERO',
