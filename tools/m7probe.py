@@ -121,6 +121,29 @@ def refuse_if_gui_running():
                  % ", ".join(running))
 
 
+# Profiles the pinned probe software will not connect to. Asking for one of
+# these puts up a modal dialog saying so, and a dialog holds the probe: every
+# later probe command then blocks inside its open call with no error, no
+# timeout and no message, which reads as a dead board rather than as a tool
+# that was never going to work.
+UNSUPPORTED = ("CORTEX-A", "_A53", "_A35", "_A55", "_A7", "_A9", "_A72")
+
+
+def refuse_unsupported_core(args):
+    name = (args.device or "").upper()
+    if any(tag in name for tag in UNSUPPORTED):
+        sys.exit(
+            "this probe software will not connect to %s.\n"
+            "Asking it to raises a modal dialog, and the dialog holds the "
+            "probe, so every later probe command blocks with no output.\n"
+            "The application processor's core cannot be halted from this "
+            "bench. What does work is register and memory access with no "
+            "core connect at all:\n"
+            "    python tools/imxpeek.py --addr <address> [--ap <n>]\n"
+            "which selects no device and so never reaches the device table."
+            % args.device)
+
+
 def run_script(exe, lines, args):
     """Write the command file, run it once, and return what the probe said."""
     device, interface = args.device, args.interface
@@ -325,6 +348,7 @@ def main():
         return 2
 
     refuse_if_gui_running()
+    refuse_unsupported_core(args)
     exe = find_commander(args.jlink)
     print("probe tool: %s" % exe)
 
