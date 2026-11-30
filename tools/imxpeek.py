@@ -169,6 +169,60 @@ def read_words(exe, ap, addrs, speed, timeout):
     return values, (powered.group(1) if powered else None), found_dp, text
 
 
+def write_word(exe, apsel, addr, value, speed, timeout):
+    """Write one word, then read it back and say whether it took.
+
+    **This path has never been executed against hardware.** It was written to
+    hold the coprocessor's reset line low from outside the board and was not
+    used, because the boot code was observed rewriting the same registers
+    every few seconds and a whole-register write would have re-directed other
+    pins in that bank during a boot that cannot be watched. Treat the first
+    run of it as untested.
+
+    A write through the access port reports nothing on success, so a write
+    whose address is wrong, whose pad is muxed elsewhere, or whose register is
+    read-only looks exactly like a write that worked. The read-back is what
+    separates those, and it is part of the write rather than a later step
+    somebody might not run.
+    """
+    lines = ["SWDSelect",
+             "SWDWriteDP 0, 0x%08X" % ABORT_CLEAR,
+             "SWDWriteDP 1, 0x%08X" % PWRUP,
+             "SWDReadDP 1",
+             "SWDWriteDP 2, 0x%08X" % (apsel << 24),
+             "SWDWriteAP 0, 0x%08X" % CSW_32BIT,
+             "SWDWriteAP 1, 0x%08X" % addr,
+             "SWDWriteAP 3, 0x%08X" % value,
+             "SWDWriteDP 0, 0x%08X" % ABORT_CLEAR,
+             "SWDWriteDP 2, 0x%08X" % (apsel << 24),
+             "SWDWriteAP 0, 0x%08X" % CSW_32BIT,
+             "SWDWriteAP 1, 0x%08X" % addr,
+             "SWDReadAP 3",
+             "SWDReadDP 3",
+             "exit"]
+
+    fd, path = tempfile.mkstemp(suffix=".jlink", prefix="imxpoke-")
+    with os.fdopen(fd, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    cmd = [exe, "-if", "SWD", "-speed", str(speed), "-NoGui", "1",
+           "-CommanderScript", path]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT)
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, _ = proc.communicate()
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    text = out.decode("ascii", "replace")
+    back = re.findall(r"Read DP register 3 = (ERROR|0x[0-9A-Fa-f]{8})", text)
+    return (back[-1] if back else "missing"), text
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--jlink")
@@ -178,10 +232,36 @@ def main():
                     help="read this address instead of the default set")
     ap.add_argument("--ap", type=int, default=SYSTEM_AP,
                     help="access port for --addr (default the system bus)")
+    ap.add_argument("--write", type=lambda s: int(s, 0),
+                    help="address to write; needs --value")
+    ap.add_argument("--value", type=lambda s: int(s, 0),
+                    help="word to write at --write")
     args = ap.parse_args()
 
     refuse_if_gui_running()
     exe = find_commander(args.jlink)
+
+    if args.write is not None:
+        if args.value is None:
+            sys.exit("--write needs --value")
+        print("writing 0x%08X to 0x%08X on access port %d"
+              % (args.value, args.write, args.ap))
+        back, _ = write_word(exe, args.ap, args.write, args.value,
+                             args.speed, args.timeout)
+        print("read back: %s" % back)
+        if back == "ERROR":
+            print("VERDICT: the read-back faulted, so the write is unproven.")
+            return 3
+        if back == "missing":
+            print("VERDICT: no read-back value came out; nothing is proven.")
+            return 3
+        got = int(back, 16)
+        if got == args.value:
+            print("VERDICT: the register now holds what was written.")
+            return 0
+        print("VERDICT: the register holds 0x%08X, not 0x%08X. The write did "
+              "not take, or the hardware overrode it." % (got, args.value))
+        return 4
 
     if args.addr:
         reads = [(args.ap, a, "requested") for a in args.addr]
