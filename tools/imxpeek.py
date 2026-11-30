@@ -169,6 +169,65 @@ def read_words(exe, ap, addrs, speed, timeout):
     return values, (powered.group(1) if powered else None), found_dp, text
 
 
+def dump_block(exe, args):
+    """Read a run of words and print them with their text, if any.
+
+    The text column is the reason this exists. Trained but unwritten memory
+    and loaded code both look like arbitrary words one at a time; a block of
+    loaded code carries recognizable strings, and a bootloader's banner is the
+    cheapest proof that a bootloader is resident.
+    """
+    base = args.addr[0]
+    addrs = [base + 4 * i for i in range(args.count)]
+    vals, powered, found_dp, _ = read_words(
+        exe, args.ap, [CONTROL_ADDR] + addrs, args.speed, args.timeout)
+    if not found_dp:
+        print("no debug port answered")
+        return 3
+    if not vals or vals[0] == "ERROR":
+        print("the control read failed, so nothing here is about the address")
+        return 3
+    if powered and powered != "0xF0000000":
+        print("debug port power register reads %s" % powered)
+
+    got = vals[1:]
+    printable = 0
+    text_total = 0
+    for i in range(0, len(got), 4):
+        chunk = got[i:i + 4]
+        words = []
+        text = ""
+        for j, v in enumerate(chunk):
+            if v == "ERROR":
+                words.append("--------")
+                text += "...."
+                continue
+            words.append(v[2:].upper())
+            n = int(v, 16)
+            for shift in (0, 8, 16, 24):          # little-endian byte order
+                b = (n >> shift) & 0xFF
+                if 32 <= b < 127:
+                    text += chr(b)
+                    printable += 1
+                else:
+                    text += "."
+                text_total += 1
+        print("  0x%08X  %-36s |%s|"
+              % (base + 4 * i, " ".join(words), text))
+
+    if text_total:
+        pct = 100.0 * printable / text_total
+        print("")
+        print("  %.0f%% of bytes fall in the printable range" % pct)
+        print("  That share is WEAK evidence either way and no verdict is "
+              "drawn from it: instruction encodings put plenty of bytes in "
+              "the printable range without being text, which read as 50%% "
+              "text for a block of vector code on this board. Read the words "
+              "themselves - code shows opcode families repeating with "
+              "register fields that march, and unwritten memory does not.")
+    return 0
+
+
 def write_word(exe, apsel, addr, value, speed, timeout):
     """Write one word, then read it back and say whether it took.
 
@@ -232,6 +291,11 @@ def main():
                     help="read this address instead of the default set")
     ap.add_argument("--ap", type=int, default=SYSTEM_AP,
                     help="access port for --addr (default the system bus)")
+    ap.add_argument("--count", type=int, default=1,
+                    help="consecutive words to read from --addr, in ONE "
+                         "invocation. One word per invocation is too slow to "
+                         "tell loaded code from unwritten memory, and that "
+                         "distinction needs a block rather than a sample.")
     ap.add_argument("--write", type=lambda s: int(s, 0),
                     help="address to write; needs --value")
     ap.add_argument("--value", type=lambda s: int(s, 0),
@@ -262,6 +326,11 @@ def main():
         print("VERDICT: the register holds 0x%08X, not 0x%08X. The write did "
               "not take, or the hardware overrode it." % (got, args.value))
         return 4
+
+    if args.addr and args.count > 1:
+        if len(args.addr) != 1:
+            sys.exit("--count takes a single --addr")
+        return dump_block(exe, args)
 
     if args.addr:
         reads = [(args.ap, a, "requested") for a in args.addr]
