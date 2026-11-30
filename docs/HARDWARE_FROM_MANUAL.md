@@ -410,9 +410,41 @@ and anything at all about the Android Debug Bridge on this carrier.
 | 9 | `JTAG_TRST` | J1-80 |
 | 10 | `JTAG_RST` | J1-73 |
 
-Note what this reaches: the high-density pins carry the **STM32's** debug port,
-not the application processor's. So `J3` is useful for the microcontroller work
-in this project and is **not** a route into Linux.
+**CORRECTED 2026-11-30, and the correction runs the opposite way.** This file
+said the high-density pins carry the STM32's debug port and that `J3` was
+therefore not a route into Linux. **It reaches the application processor.**
+Measured with an external probe on the carrier's header: the probe's own device
+script for this part ran, and the identity codes came back from the
+application processor's core rather than the coprocessor's.
+
+```
+  J-Link script: iMX8M Mini Cortex-M4 J-Link script
+  Found SW-DP with ID 0x5BA02477
+  [1]Comp[0] @ 0x80410000: Cortex-A53
+  [1]Comp[1] @ 0x80420000: CTI-A53
+  Debug architecture: ARMv8
+```
+
+The wrong claim had been derived from the pin *names* in a pinout rather than
+from anything that answered, which is how it survived: a label contradicts
+nothing.
+Asking the silicon and reading the identity codes back is what settled it.
+
+**What the header can and cannot do**, since both halves matter:
+
+- It **cannot halt** the core. The core reports external debug access disabled,
+  the pinned probe software will not drive a 64-bit core over the two-wire
+  interface, and the four-wire interface finds no chain here because a ten-pin
+  debug cable leaves the data-in pin unconnected.
+- It **can read** registers and memory with no Linux running, because the debug
+  access port needs no core control. That is the only read path into this board
+  when the network is down and no console is wired, and it is what
+  `tools/imxpeek.py` uses.
+
+The coprocessor's own debug port is **not** on this header. It is reached only
+over the application processor's `GPIO`, which is why the vendor bit-bangs
+`SWD` from Linux - and why a coprocessor fault that stops Linux booting is
+recoverable from neither direction. See `docs/RECOVERY.md`.
 
 ### The board's USB identity
 
