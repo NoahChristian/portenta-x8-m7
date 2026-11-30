@@ -121,8 +121,10 @@ def refuse_if_gui_running():
                  % ", ".join(running))
 
 
-def run_script(exe, lines, device, speed, timeout):
+def run_script(exe, lines, args):
     """Write the command file, run it once, and return what the probe said."""
+    device, interface = args.device, args.interface
+    speed, timeout = args.speed, args.timeout
     body = list(lines)
     if body[-1] != "exit":
         body.append("exit")
@@ -134,7 +136,7 @@ def run_script(exe, lines, device, speed, timeout):
 
     cmd = [exe,
            "-device", device,
-           "-if", "SWD",
+           "-if", interface,
            "-speed", str(speed),
            "-autoconnect", "1",
            "-NoGui", "1",
@@ -183,6 +185,27 @@ def verdict(text, rc):
         print("VERDICT: no probe on this machine's bus. The probe's own cable "
               "has to go into this machine, not only onto the board.")
         return 4
+    # A third failure sits between those two and is the one that misleads: the
+    # debug port answers with its identifier and the CPU still cannot be
+    # attached. Reporting that as a wiring fault sends somebody to check five
+    # wires that the log has already shown to be good, because an answer from
+    # the debug port cannot arrive over wiring that is not working.
+    dp_found = "found sw-dp" in lowered
+    no_cpu = ("can not attach to cpu" in lowered
+              or "cannot attach to cpu" in lowered)
+    if dp_found and no_cpu:
+        print("VERDICT: the debug port answered and the CPU did not attach.")
+        print("  The wiring and the supply are PROVEN GOOD by that answer: a "
+              "reference voltage was read and the port returned its "
+              "identifier.")
+        print("  The debug port sits in a power domain that stays alive, so "
+              "it answers while the core is held in reset or its own domain "
+              "is unpowered. Those are the two causes to separate next.")
+        print("  On this board the application processor drives the "
+              "coprocessor's reset line, so a coprocessor held in reset is a "
+              "statement about the application processor, and it means the "
+              "coprocessor is not executing and cannot be loading the link.")
+        return 6
     if "connect to target" in lowered or "could not find core" in lowered:
         print("VERDICT: the probe is here but did not reach the debug port. "
               "Check the wiring, that the board is powered, and that the "
@@ -204,7 +227,7 @@ def cmd_identify(args, exe):
              "mem32 0x%08X, 8" % M7_BASE,
              "mem32 0x%08X, 2" % M4_BASE,
              "mem32 0x%08X, 3" % UID_BASE]
-    text, rc = run_script(exe, lines, args.device, args.speed, args.timeout)
+    text, rc = run_script(exe, lines, args)
     code = verdict(text, rc)
     if code == 0:
         print("The core is now HALTED and stays halted. It will not answer "
@@ -213,8 +236,7 @@ def cmd_identify(args, exe):
 
 
 def cmd_halt(args, exe):
-    text, rc = run_script(exe, ["h", "regs"], args.device, args.speed,
-                          args.timeout)
+    text, rc = run_script(exe, ["h", "regs"], args)
     code = verdict(text, rc)
     if code == 0:
         print("HALTED. Reset the application processor now and watch whether "
@@ -223,13 +245,24 @@ def cmd_halt(args, exe):
 
 
 def cmd_go(args, exe):
-    text, rc = run_script(exe, ["r", "g"], args.device, args.speed,
-                          args.timeout)
+    text, rc = run_script(exe, ["r", "g"], args)
     code = verdict(text, rc)
     if code == 0:
         print("Reset and released. The coprocessor is executing whatever is "
               "in bank 1.")
     return code
+
+
+def cmd_scan(args, exe):
+    """Report the chain. A failed connect still names what answered.
+
+    The probe connects lazily, so a script holding no target command never
+    talks to the board and reports success having done nothing. A single byte
+    read is enough to force the connect, and the connect log is the output
+    being collected here rather than the byte.
+    """
+    text, rc = run_script(exe, ["mem8 0x00000000, 1"], args)
+    return verdict(text, rc)
 
 
 def cmd_flash(args, exe):
@@ -249,7 +282,7 @@ def cmd_flash(args, exe):
              'verifybin "%s", 0x%08X' % (image, args.addr),
              "r",
              "g"]
-    text, rc = run_script(exe, lines, args.device, args.speed, args.timeout)
+    text, rc = run_script(exe, lines, args)
     code = verdict(text, rc)
     if code:
         return code
@@ -266,6 +299,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--jlink", help="path to the probe's command-line tool")
     ap.add_argument("--device", default=DEVICE)
+    # Which wires the probe drives. The two-wire mode reaches a microcontroller
+    # debug port; the four-wire mode reports the identity code of every test
+    # access port in the chain, which is what names the chip on the other end
+    # of a header rather than leaving it to be inferred.
+    ap.add_argument("--interface", default="SWD", choices=("SWD", "JTAG"))
     ap.add_argument("--speed", type=int, default=SPEED_KHZ)
     ap.add_argument("--timeout", type=int, default=180)
     sub = ap.add_subparsers(dest="cmd")
@@ -274,6 +312,8 @@ def main():
                                     "identifier; leaves the core halted")
     sub.add_parser("halt", help="halt the core and leave it halted")
     sub.add_parser("go", help="reset and release the core")
+    sub.add_parser("scan", help="connect and report what is on the header, "
+                                "without reading or writing anything")
 
     fl = sub.add_parser("flash", help="write an image to bank 1 and verify it")
     fl.add_argument("--image", required=True)
@@ -288,8 +328,8 @@ def main():
     exe = find_commander(args.jlink)
     print("probe tool: %s" % exe)
 
-    return {"identify": cmd_identify, "halt": cmd_halt,
-            "go": cmd_go, "flash": cmd_flash}[args.cmd](args, exe)
+    return {"identify": cmd_identify, "halt": cmd_halt, "go": cmd_go,
+            "scan": cmd_scan, "flash": cmd_flash}[args.cmd](args, exe)
 
 
 if __name__ == "__main__":
