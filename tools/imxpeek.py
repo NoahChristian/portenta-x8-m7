@@ -4,19 +4,31 @@
     python tools/imxpeek.py
     python tools/imxpeek.py --addr 0x30390058
     python tools/imxpeek.py --addr 0x80410314 --ap 1
+    python tools/imxpeek.py --addr 0x30280000 --size 16
+    python tools/imxpeek.py --write 0x30280002 --value 0x5555 --size 16
 
-The debug probe cannot halt this application processor: its core is a 64-bit
-profile the pinned probe software will not drive over the two-wire interface,
-and the four-wire interface is not usable because the header leaves the data-in
-pin unconnected. What still works is the debug access port itself, which needs
-no core control at all - so physical memory and peripheral registers can be
-read while the processor keeps running or keeps resetting.
+The debug probe cannot halt this application processor: the pinned probe
+software carries no entry for this core, and asking it for one raises a modal
+dialog that holds the probe until somebody dismisses it, after which every
+later probe command blocks with no error and no output.
+
+CORRECTED 2026-11-30. An earlier version of this paragraph blamed the
+four-wire interface, saying the header leaves the data-in pin unconnected.
+That pin was wired by hand and the chain is now detected - one device,
+TotalIRLen 4 - so the four-wire interface works and the refusal is the
+software, not the wiring. Anyone reading the old sentence would have gone
+looking for a cable fault that is not there.
+
+What still works is the debug access port itself, which needs no core control
+at all - so physical memory and peripheral registers can be read, and written,
+while the processor keeps running or keeps resetting.
 
 That is the only read path into this board when the network is down, the
 console is not wired and the vendor flashing script - which runs on the
 application processor itself - cannot be reached.
 
-Two mechanics that this was built around, both of them learned by hitting them:
+Three mechanics that this was built around, all of them learned by hitting
+them:
 
 - **One faulted transaction poisons every later one.** The probe's command
   shell refuses all further access-port commands after a single fault, so a
@@ -26,9 +38,20 @@ Two mechanics that this was built around, both of them learned by hitting them:
   address comes from the following read of the read-buffer register, not from
   the data-register read that was issued for it. Reading only the data
   register yields the last address's value, labeled with this address.
+- **The data register keeps the value that was written to it**, so reading it
+  back inside the same invocation returns what was written whether or not the
+  memory took it. Measured 2026-11-30: 0xA5A5A5A5 written to 0x50000000, which
+  this board's memory does not back, read back as 0xA5A5A5A5 from inside the
+  write and as 0xFFEFFFFF from a later invocation. A write is therefore proved
+  only by a read in a FRESH invocation.
 
 A control address that must always be readable is read alongside, because a
 fault means nothing until it is known that the port was working at the time.
+
+Sub-word accesses matter on this part: several registers are 16 bits wide and
+sit in pairs inside one 32-bit word, so a 32-bit read of one of them returns
+its neighbor in the other half. The watchdog's control and service registers
+are such a pair, which is why --size exists.
 """
 from __future__ import print_function
 
@@ -49,8 +72,18 @@ SYSTEM_AP = 0
 # The access port that reaches the debug registers of the processor core.
 DEBUG_AP = 1
 
-# 32-bit transfers, no address auto-increment.
-CSW_32BIT = 0x23000052
+# The access-port control word with the transfer width left out, and no
+# address auto-increment. The low three bits carry the width, so the three
+# sizes differ only in that field.
+CSW_NO_SIZE = 0x23000050
+CSW_WIDTH_FIELD = {8: 0, 16: 1, 32: 2}
+
+# The program-counter sample registers in the core's debug block. Reading the
+# low half takes the sample; the high half completes that SAME sample, so the
+# two have to be read in one invocation - read separately, the halves come
+# from different moments and splice into an address the core never held.
+PCSR_LO = 0x804100A0
+PCSR_HI = 0x804100AC
 
 # Clears every sticky error flag in the debug port.
 ABORT_CLEAR = 0x0000001E
@@ -72,6 +105,38 @@ DEFAULT_READS = [
 ]
 
 GUI_TOOLS = ("JLinkConfig", "JMem", "JFlash", "JLink")
+
+
+def csw_for(size):
+    """The control word for a transfer this many bits wide."""
+    return CSW_NO_SIZE | CSW_WIDTH_FIELD[size]
+
+
+def lane_shift(size, addr):
+    """Where in the data register a sub-word transfer sits.
+
+    A 16-bit register at an address ending in 2 rides the upper half of the
+    data register. Taking the lower half as its value returns the register
+    NEXT DOOR under this register's name, and the watchdog's control and
+    service registers are exactly such a pair at 0x30280000 and 0x30280002.
+    """
+    if size == 32:
+        return 0
+    return (addr & 3) * 8
+
+
+def extract(size, addr, word):
+    """Take a sub-word value out of a data-register read."""
+    if size == 32:
+        return word
+    return (word >> lane_shift(size, addr)) & ((1 << size) - 1)
+
+
+def place(size, addr, value):
+    """Put a sub-word value where the data register expects to find it."""
+    if size == 32:
+        return value & 0xFFFFFFFF
+    return (value & ((1 << size) - 1)) << lane_shift(size, addr)
 
 
 def find_commander(explicit):
@@ -128,7 +193,7 @@ def refuse_if_gui_running():
                  "every command here blocks with no output" % ", ".join(busy))
 
 
-def read_words(exe, ap, addrs, speed, timeout):
+def read_words(exe, ap, addrs, speed, timeout, size=32):
     """Read one or more addresses on one access port in a single invocation."""
     lines = ["SWDSelect",
              "SWDWriteDP 0, 0x%08X" % ABORT_CLEAR,
@@ -137,7 +202,7 @@ def read_words(exe, ap, addrs, speed, timeout):
     for addr in addrs:
         lines += ["SWDWriteDP 0, 0x%08X" % ABORT_CLEAR,
                   "SWDWriteDP 2, 0x%08X" % (ap << 24),
-                  "SWDWriteAP 0, 0x%08X" % CSW_32BIT,
+                  "SWDWriteAP 0, 0x%08X" % csw_for(size),
                   "SWDWriteAP 1, 0x%08X" % addr,
                   "SWDReadAP 3",
                   "SWDReadDP 3"]
@@ -164,6 +229,20 @@ def read_words(exe, ap, addrs, speed, timeout):
 
     # The value for each address is the read-buffer read that follows it.
     values = re.findall(r"Read DP register 3 = (ERROR|0x[0-9A-Fa-f]{8})", text)
+
+    # A sub-word read arrives in the byte lanes its address selects, so the
+    # value has to be taken out of the word rather than used whole.
+    if size != 32:
+        digits = size // 4
+        narrowed = []
+        for addr, v in zip(addrs, values):
+            if v == "ERROR":
+                narrowed.append(v)
+            else:
+                narrowed.append("0x%0*X"
+                                % (digits, extract(size, addr, int(v, 16))))
+        values = narrowed
+
     powered = re.search(r"Read DP register 1 = (0x[0-9A-Fa-f]{8})", text)
     found_dp = "Found SWD-DP" in text or "Found SW-DP" in text
     return values, (powered.group(1) if powered else None), found_dp, text
@@ -177,6 +256,10 @@ def dump_block(exe, args):
     loaded code carries recognizable strings, and a bootloader's banner is the
     cheapest proof that a bootloader is resident.
     """
+    if args.size != 32:
+        print("--count walks 32-bit words; --size is for single reads, and "
+              "mixing them would label each value with the wrong address")
+        return 2
     base = args.addr[0]
     addrs = [base + 4 * i for i in range(args.count)]
     vals, powered, found_dp, _ = read_words(
@@ -228,36 +311,99 @@ def dump_block(exe, args):
     return 0
 
 
-def write_word(exe, apsel, addr, value, speed, timeout):
-    """Write one word, then read it back and say whether it took.
+def sample_pc(exe, args):
+    """Take a burst of program-counter samples in ONE invocation, as a trace.
 
-    **This path has never been executed against hardware.** It was written to
-    hold the coprocessor's reset line low from outside the board and was not
-    used, because the boot code was observed rewriting the same registers
-    every few seconds and a whole-register write would have re-directed other
-    pins in that bank during a boot that cannot be watched. Treat the first
-    run of it as untested.
+    This needs no core halt, which is the only reason it is possible here -
+    the probe software refuses to halt this core at all.
 
-    A write through the access port reports nothing on success, so a write
-    whose address is wrong, whose pad is muxed elsewhere, or whose register is
-    read-only looks exactly like a write that worked. The read-back is what
-    separates those, and it is part of the write rather than a later step
-    somebody might not run.
+    WHY A BURST RATHER THAN A LOOP. One sample per invocation costs a second
+    or more, so a loop takes about ten samples across a fifteen-second boot
+    and cannot resolve anything inside it. Batching the reads into a single
+    invocation runs them back to back at wire speed instead.
+
+    AND WHY THE FAULTS ARE THE MEASUREMENT. One faulted transaction poisons
+    every access-port command after it, so a reset part-way through a burst
+    does not scatter failures - it truncates the burst at the instant the
+    port died. The index of the FIRST fault is therefore the moment of the
+    reset, and the samples immediately before it are the last addresses the
+    core executed. A burst that comes back whole spanned no reset and says
+    only where the core spends its time.
+    """
+    pairs = [PCSR_LO, PCSR_HI] * args.sample
+    vals, _powered, found_dp, _text = read_words(
+        exe, DEBUG_AP, pairs, args.speed, args.timeout)
+    if not found_dp:
+        print("no debug port answered")
+        return 3
+
+    pcs = []
+    for i in range(0, len(vals) - 1, 2):
+        lo, hi = vals[i], vals[i + 1]
+        if lo == "ERROR" or hi == "ERROR":
+            pcs.append(None)
+        else:
+            pcs.append((int(hi, 16) << 32) | int(lo, 16))
+
+    first_fault = None
+    for i, p in enumerate(pcs):
+        if p is None:
+            first_fault = i
+            break
+
+    good = [p for p in pcs if p is not None]
+    print("%d sample(s) asked for, %d returned a value" % (args.sample,
+                                                           len(good)))
+    if first_fault is None:
+        print("the burst came back whole, so it spanned no reset")
+    else:
+        print("first fault at sample %d of %d - the port died there"
+              % (first_fault, len(pcs)))
+    if not good:
+        return 3
+
+    counts = {}
+    for p in good:
+        counts[p] = counts.get(p, 0) + 1
+    print("")
+    print("  where the core spent the burst")
+    for p, n in sorted(counts.items(), key=lambda kv: -kv[1])[:8]:
+        print("    0x%016X  %d sample(s)" % (p, n))
+
+    if first_fault is not None:
+        print("")
+        print("  the last samples before the port died, oldest first")
+        for p in [q for q in pcs[max(0, first_fault - 8):first_fault]]:
+            print("    0x%016X" % p)
+    return 0
+
+
+def write_word(exe, apsel, addr, value, speed, timeout, size=32):
+    """Write one value. It does NOT check itself; the caller does that.
+
+    RAN AGAINST HARDWARE 2026-11-30, having been written and left untested.
+    What the first run taught is why there is no read-back in here any more.
+
+    This function used to write and then read the same address back inside
+    one invocation, and report the comparison as a verdict. It said a write
+    had succeeded when the value had landed nowhere at all: the data register
+    holds what was written to it, so reading it afterwards returns that value
+    whatever the memory behind the address did. 0xA5A5A5A5 written to
+    0x50000000 - an address this board's memory does not back - was reported
+    as written, and a separate read of it returned 0xFFEFFFFF.
+
+    So verification is a read in a FRESH invocation, which also re-reads the
+    control address and so reports whether the port was working at the time.
+    Writes were confirmed this way on this board at 0x00187FF0.
     """
     lines = ["SWDSelect",
              "SWDWriteDP 0, 0x%08X" % ABORT_CLEAR,
              "SWDWriteDP 1, 0x%08X" % PWRUP,
              "SWDReadDP 1",
              "SWDWriteDP 2, 0x%08X" % (apsel << 24),
-             "SWDWriteAP 0, 0x%08X" % CSW_32BIT,
+             "SWDWriteAP 0, 0x%08X" % csw_for(size),
              "SWDWriteAP 1, 0x%08X" % addr,
-             "SWDWriteAP 3, 0x%08X" % value,
-             "SWDWriteDP 0, 0x%08X" % ABORT_CLEAR,
-             "SWDWriteDP 2, 0x%08X" % (apsel << 24),
-             "SWDWriteAP 0, 0x%08X" % CSW_32BIT,
-             "SWDWriteAP 1, 0x%08X" % addr,
-             "SWDReadAP 3",
-             "SWDReadDP 3",
+             "SWDWriteAP 3, 0x%08X" % place(size, addr, value),
              "exit"]
 
     fd, path = tempfile.mkstemp(suffix=".jlink", prefix="imxpoke-")
@@ -277,9 +423,7 @@ def write_word(exe, apsel, addr, value, speed, timeout):
             os.unlink(path)
         except OSError:
             pass
-    text = out.decode("ascii", "replace")
-    back = re.findall(r"Read DP register 3 = (ERROR|0x[0-9A-Fa-f]{8})", text)
-    return (back[-1] if back else "missing"), text
+    return out.decode("ascii", "replace")
 
 
 def main():
@@ -296,35 +440,70 @@ def main():
                          "invocation. One word per invocation is too slow to "
                          "tell loaded code from unwritten memory, and that "
                          "distinction needs a block rather than a sample.")
+    ap.add_argument("--sample", type=int,
+                    help="take this many program-counter samples in ONE "
+                         "invocation, as a trace. A reset truncates the "
+                         "burst, so the first fault in it marks the instant "
+                         "the core died and the samples before it are what "
+                         "it ran last.")
+    ap.add_argument("--size", type=int, default=32, choices=(8, 16, 32),
+                    help="transfer width in bits, for --addr and for --write. "
+                         "Several registers on this part are 16 bits wide and "
+                         "sit in pairs inside one word, so a 32-bit access to "
+                         "one of them returns or overwrites its neighbor.")
     ap.add_argument("--write", type=lambda s: int(s, 0),
                     help="address to write; needs --value")
     ap.add_argument("--value", type=lambda s: int(s, 0),
-                    help="word to write at --write")
+                    help="value to write at --write")
     args = ap.parse_args()
 
     refuse_if_gui_running()
     exe = find_commander(args.jlink)
 
+    if args.sample:
+        return sample_pc(exe, args)
+
     if args.write is not None:
         if args.value is None:
             sys.exit("--write needs --value")
-        print("writing 0x%08X to 0x%08X on access port %d"
-              % (args.value, args.write, args.ap))
-        back, _ = write_word(exe, args.ap, args.write, args.value,
-                             args.speed, args.timeout)
-        print("read back: %s" % back)
-        if back == "ERROR":
-            print("VERDICT: the read-back faulted, so the write is unproven.")
+        stride = args.size // 8
+        if args.write % stride:
+            sys.exit("0x%08X is not aligned for a %d-bit access"
+                     % (args.write, args.size))
+        digits = args.size // 4
+        wanted = args.value & ((1 << args.size) - 1)
+        print("writing 0x%0*X to 0x%08X on access port %d, %d bits wide"
+              % (digits, wanted, args.write, args.ap, args.size))
+        write_word(exe, args.ap, args.write, wanted,
+                   args.speed, args.timeout, args.size)
+
+        # A fresh invocation, because the data register would otherwise hand
+        # back the value just written and call a write that landed nowhere a
+        # success. That happened on this board before this was separated.
+        vals, _powered, found_dp, _text = read_words(
+            exe, args.ap, [CONTROL_ADDR, args.write], args.speed,
+            args.timeout, args.size)
+        if not found_dp:
+            print("VERDICT: no debug port answered the check, so the write is "
+                  "unproven.")
             return 3
-        if back == "missing":
-            print("VERDICT: no read-back value came out; nothing is proven.")
+        ctrl = vals[0] if len(vals) > 0 else "missing"
+        back = vals[1] if len(vals) > 1 else "missing"
+        if ctrl == "ERROR":
+            print("VERDICT: the control read failed, so the check says "
+                  "nothing about the write.")
             return 3
-        got = int(back, 16)
-        if got == args.value:
-            print("VERDICT: the register now holds what was written.")
+        if back in ("ERROR", "missing"):
+            print("VERDICT: the check read faulted, so the write is unproven.")
+            return 3
+        print("checked by a separate read: %s" % back)
+        if int(back, 16) == wanted:
+            print("VERDICT: the location now holds what was written.")
             return 0
-        print("VERDICT: the register holds 0x%08X, not 0x%08X. The write did "
-              "not take, or the hardware overrode it." % (got, args.value))
+        print("VERDICT: the location holds %s, not 0x%0*X. Either the write "
+              "did not take, or code on the board has already overwritten it "
+              "- some locations here are rewritten every few seconds."
+              % (back, digits, wanted))
         return 4
 
     if args.addr and args.count > 1:
@@ -344,7 +523,8 @@ def main():
     ok = faulted = 0
     for apsel, addr, what in reads:
         vals, powered, found_dp, text = read_words(
-            exe, apsel, [CONTROL_ADDR, addr], args.speed, args.timeout)
+            exe, apsel, [CONTROL_ADDR, addr], args.speed, args.timeout,
+            args.size)
         if not found_dp:
             print("  0x%08X  ap%d  NO DEBUG PORT -- probe or board not there"
                   % (addr, apsel))
