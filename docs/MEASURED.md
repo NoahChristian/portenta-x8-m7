@@ -290,6 +290,15 @@ about a clock step and deserves to be read for what it is:
 | peripheral-mode input at half the kernel clock | the part's own documentation | yes, in the datasheet |
 | corruption above about 22.8 MHz | **a forum thread, read in an earlier session, whose address was not recorded** | **no** |
 | 25 MHz clean, 50 MHz wholly corrupt | this board, 2026-12-01, counted by the check field | yes, below in this file |
+| **the master's read cycle time is 43 ns, so 23.26 MHz** | **the i.MX datasheet, `IMX8MMIEC` Rev. 2, Table 30** | **yes, and it has now been read** |
+
+**And that last row largely vindicates the 22.8.** The datasheets were read
+on 2026-12-01 - see `docs/HARDWARE_FROM_MANUAL.md` - and the master's
+documented read limit is **23.26 MHz**, within half a megahertz of the forum
+figure this file spent three paragraphs discounting. The discounting was
+correct about the figure's PROVENANCE and wrong to leave the impression that
+the number was therefore doubtful: it was approximately right, for a reason
+printed in a datasheet nobody had opened. Reading the sheet cost one command.
 
 **The 22.8 figure is second-hand and uncited.** It is a user report rather
 than vendor documentation, the thread was not linked when it was written down,
@@ -14056,3 +14065,100 @@ brought.
 `unknown_type` is now reported by the `stats` verb. It was counted in the
 frame layer and reported nowhere, which is how a test earlier in the day came
 to difference it and read zero either way in every case.
+
+---
+
+## 2026-12-01 — both datasheets read: the master is the ceiling, and 25 MHz is already outside it
+
+**The 50 MHz question is answered from primary sources, and it was never the
+coprocessor.** The i.MX's own read timing caps this bus at **23.26 MHz**, the
+STM32's slave full-duplex mode at **31 MHz**, and the link has been running at
+**25**. Every figure below is from the datasheets, extracted locally with
+`pdftotext`; the tables are reproduced in `docs/HARDWARE_FROM_MANUAL.md`.
+
+### The two ceilings
+
+**i.MX 8M Mini**, `IMX8MMIEC` Rev. 2, 11/2022, Table 30, ECSPI **master** mode
+- the role the i.MX has here:
+
+| line | parameter | min |
+|---|---|---:|
+| CS1 | SCLK cycle time **- Read** | **43 ns**, so 23.26 MHz |
+| CS1 | SCLK cycle time - Write | 15 ns, so 66.7 MHz |
+| CS8 | **MISO setup time** `tSmiso` | **18 ns** |
+
+**STM32H747xI/G**, `DS12930` Rev 3, January 2026, Table 110, `fSCK` maximum:
+
+| mode | max |
+|---|---:|
+| slave **receiver** | 100 MHz |
+| **slave transmitter / full duplex**, 2.7-3.6 V | **31 MHz** |
+
+### Three things this explains at once
+
+**Why 50 MHz fails.** 20 ns against a 43 ns minimum. It is past both parts'
+limits, and past the master's by a factor of 2.15.
+
+**Why it fails in only one direction.** The master's read limit is 43 ns and
+its write limit is 15 ns - a factor of nearly three, documented. So at 50 MHz
+the i.MX's writes are comfortably inside spec and its reads are far outside,
+which is exactly what was measured: the check errors counted by the driver
+climbed while the coprocessor's did not. The corruption was in what the i.MX
+read back.
+
+**Why neither experiment moved it.** The coprocessor's core clock went 64 to
+480 MHz and its serial peripheral's kernel clock 64 to 120, and 50 MHz failed
+identically both times. The wall is in the master's input timing. Nothing on
+the coprocessor could ever have reached it.
+
+### And 25 MHz is an exceedance, not a margin
+
+40 ns against the master's 43 ns minimum: **the link runs about 7% outside the
+i.MX's documented read cycle time**, and has from the day the clock was set.
+It works - hundreds of thousands of exchanges with zero check errors, and 2850
+consecutive at the time the clock was chosen - but "works" and "inside spec"
+are now known to be different statements for this board, where before today
+only the first had been established.
+
+16.67 MHz, which is what `spi-max-frequency = 20000000` actually produced and
+what the link ran at before 2026-12-01, is 60 ns and comfortably inside. The
+step to 25 MHz bought about 26% and spent the margin to get it. That is a
+trade someone should get to make deliberately; it was made on measurement
+alone.
+
+### The forum figure this file discounted was right
+
+An earlier entry spends three paragraphs on a second-hand report of
+"corruption above about 22.8 MHz", correctly noting it was uncited and not
+vendor documentation. **The documented master limit is 23.26 MHz** - within
+half a megahertz. The provenance criticism was sound and the implication that
+the number was therefore doubtful was not. Corrected at that entry.
+
+The lesson is cheaper than it looks: the datasheet was two commands away the
+whole time. Both documents resisted being read as text by a fetch, which
+returned their compressed streams, and `pdftotext -layout` on the saved files
+produced the tables immediately.
+
+### Where this leaves the clock
+
+- **The achievable set is 50/n**, so between 16.67 and 25 there is nothing.
+  The choice is 16.67 inside spec or 25 outside it; there is no compliant 20.
+- **50 MHz is not reachable** by any configuration of either part. The column
+  can come out of the sweep as a known-impossible rather than an open
+  question.
+- **31 MHz is the coprocessor's limit**, so if the master were ever not the
+  i.MX, more would be available. That is not this board.
+
+### What was NOT established
+
+Composing the master's 18 ns input setup with the coprocessor's 16 ns output
+valid time into a single per-edge budget. That needs both parts' timing
+diagrams read against each other, including which edge each references, and
+it has not been done. A first attempt at the arithmetic suggested 25 MHz
+should already fail, which it demonstrably does not - so the naive sum is
+wrong somewhere, and the comparable cycle-time and frequency rows above are
+what the conclusions rest on instead.
+
+Also unestablished: whether the two-value deterministic corruption pattern
+captured at 50 MHz is identical at both kernel clocks. The log's rate limiter
+suppressed the values on the second run.

@@ -55,6 +55,57 @@ to ask for one.
 | STM32 pins | PA15 negative slave select (NSS), PC10 serial clock (SCK), PC12 master out slave in (MOSI), PC11 master in slave out (MISO) |
 | i.MX pads | `UART1_RXD` clock, `UART1_TXD` MOSI, `UART2_RXD` MISO, chip select software-driven on `UART2_TXD_GPIO5_IO25` |
 
+### What each part's datasheet allows on this bus
+
+**Read from both datasheets on 2026-12-01, which until then had not been
+done** - every earlier statement about how fast this bus could go was a
+measurement or a forum report. The two documents disagree about the ceiling
+by nearly a factor of two, and the lower one belongs to the master.
+
+**i.MX 8M Mini**, `IMX8MMIEC` Rev. 2, 11/2022, **Table 30, "ECSPI Master mode
+timing parameters"** - the i.MX is the master here, so this is the table that
+applies:
+
+| line | parameter | symbol | min | unit |
+|---|---|---|---:|---|
+| CS1 | ECSPIx_SCLK Cycle Time **- Read** | `tclk` | **43** | ns |
+| CS1 | ECSPIx_SCLK Cycle Time - Write | | 15 | ns |
+| CS2 | ECSPIx_SCLK High or Low Time - Read | `tSW` | 21.5 | ns |
+| CS2 | ECSPIx_SCLK High or Low Time - Write | | 7 | ns |
+| CS7 | ECSPIx_MOSI Propagation Delay (CLOAD 20 pF) | `tPDmosi` | -1 to +1 | ns |
+| CS8 | **ECSPIx_MISO Setup Time** | `tSmiso` | **18** | ns |
+
+**43 ns is 23.26 MHz**, and it is the READ direction - what the master
+samples on MISO. Writing is allowed at 15 ns, which is 66.7 MHz. The
+asymmetry is a factor of nearly three and it is in the direction this link
+cares about, because every exchange is full duplex. Table 31 covers slave
+mode and reverses the two figures, which is the same statement seen from the
+other side.
+
+**STM32H747xI/G**, `DS12930` Rev 3, January 2026, **Table 110, "SPI dynamic
+characteristics"**, `fSCK` maximum:
+
+| mode | conditions | max |
+|---|---|---:|
+| Master, SPI1/2/3 | 2.7 < VDD < 3.6 V | 100 MHz |
+| Master, SPI1/2/3 | 1.62 < VDD < 3.6 V | 80 MHz |
+| Master, SPI4/5/6 | 1.62 < VDD < 3.6 V | 50 MHz |
+| Slave **receiver** | 1.62 < VDD < 3.6 V | 100 MHz |
+| **Slave transmitter / full duplex** | 2.7 < VDD < 3.6 V | **31 MHz** |
+| Slave transmitter / full duplex | 1.62 < VDD < 3.6 V | 29 MHz |
+
+This link is **slave full duplex**, so the figure that applies is **31 MHz** -
+not the 100 MHz that slave receiver mode allows. The same table gives
+`tv(SO)` data output valid time in slave mode as 12.5 ns typical and 16 ns
+maximum at 2.7 to 3.6 V, and `ta(SO)` access time as 9 / 13 / 27 ns.
+
+**So the two ceilings are 23.26 MHz at the master and 31 MHz at the slave,
+and the master is the binding one.** Composing the master's 18 ns input setup
+with the slave's 16 ns output valid into a single per-edge budget would need
+both parts' timing diagrams read against each other, which has NOT been done
+here - the two cycle-time and frequency rows above are directly comparable
+and are what the conclusions in `docs/MEASURED.md` rest on.
+
 ### The clock is a property of the image, not of the board
 
 Two readings, both taken off the hardware, and the heading above used to say

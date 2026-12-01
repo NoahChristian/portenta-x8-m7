@@ -261,10 +261,25 @@
  * it, in exchange for margin that cannot be spent. There is nothing between
  * 25 and 50 MHz to reach.
  *
- * WHAT IS LEFT AS THE CANDIDATE is the wire and the two parts' timing at a
- * 20 nanosecond bit period, or an absolute ceiling on slave-mode clock that
- * this part has independently of its kernel clock. The datasheet's serial
- * peripheral timing table would settle it and has not been read here.
+ * SETTLED THE SAME DAY BY READING BOTH DATASHEETS, and it is neither part's
+ * kernel clock nor this part at all. The MASTER is the limit:
+ *
+ *   i.MX 8M Mini, IMX8MMIEC Rev. 2, Table 30: the controller's serial clock
+ *   cycle time for a READ is at least 43 ns, which is 23.26 MHz. Writing is
+ *   allowed at 15 ns. Every exchange here is full duplex, so the read figure
+ *   governs.
+ *
+ *   STM32H747, DS12930 Rev 3, Table 110: this part in slave transmitter or
+ *   full-duplex mode allows 31 MHz. Slave RECEIVER mode allows 100, which is
+ *   not the mode this link uses.
+ *
+ * So 50 MHz is past both ceilings and nothing on this side could have fixed
+ * it, which is why neither experiment did. It also means the 25 MHz this
+ * link runs at is **outside the master's documented read timing** - 40 ns
+ * against the 43 ns minimum - and works anyway, measured over hundreds of
+ * thousands of exchanges with no check error. That is a known exceedance
+ * rather than a safe margin, and the figures are in
+ * docs/HARDWARE_FROM_MANUAL.md.
  */
 &perck {
 	clocks = <&rcc STM32_SRC_HSI_KER CKPER_SEL(0)>;

@@ -152,6 +152,9 @@ customization point; the checker is not.
 | `RPC` | remote procedure call |
 | `RPMsg` | remote processor messaging |
 | `SCK` | serial clock |
+| `SCLK` | serial clock, as the i.MX datasheet spells it |
+| `VDD` | the supply voltage a datasheet figure is conditioned on |
+| `CLOAD` | the capacitive load a datasheet timing figure assumes |
 
 ## Measurement and signal processing
 
