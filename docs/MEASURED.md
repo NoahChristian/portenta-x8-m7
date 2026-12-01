@@ -10899,3 +10899,177 @@ reflash - which is the first time the tool had ever been asked to do the thing
 it was written for. **A recovery path that has never been exercised is not a
 recovery path**, which this project already wrote down about the coprocessor
 reflash and had not applied to its own configuration bundle.
+
+---
+
+## 2026-12-01 — the check field's software half, and what actually caps the frame
+
+### What had been confirmed about the check field, and what had not
+
+The bench recollection was that hardware and software had been shown to
+produce the same value, with the field then deferred because it only widened
+the payload by two bytes while the work was about payload size. The second
+half of that is exactly right and is why deferring it cost nothing. The first
+half is not what the record says, and the distinction matters because the
+field is about to be switched on.
+
+What **was** confirmed, on 2026-11-29:
+
+- both build configurations compile, proved by building each
+- from the silicon vendor's own driver, that **the transfer size counts data
+  frames only and is never adjusted for the check field**, so the engines stay
+  programmed for the payload and never see those two bytes
+
+That second item is the one that was blocking, because it decides whether the
+field perturbs the transfer size and therefore the exchange-size coupling. It
+does not, and that is a real result.
+
+What was **not** done is any comparison of a hardware value against a software
+one. The equivalence was argued from first principles - a bit-serial register,
+most significant bit first, with polynomial 0x1021 and an all-ones start, is
+CRC-16/CCITT-FALSE - and only the software half had ever been checked against
+anything.
+
+### The arrangement that makes the two agree without comparing them
+
+Pinning each half to the variant's **published** check value is stronger than
+comparing them to each other, because two implementations that agree with each
+other and disagree with the standard pass every end-to-end test. So:
+
+| | |
+|---|---|
+| the coprocessor's peripheral | 16-bit width, polynomial 0x1021, all-ones initial pattern on both directions, most-significant-bit-first, 8-bit data frames - which is the variant by the peripheral's own definition |
+| the coprocessor's software | `shared/linkframe_selftest.c:76` asserts `linkf_crc16("123456789", 9) == 0x29B1`, and `tests/linkframe/vectors.txt` carries `CRC-CHECK 29b1` |
+| the application processor | driver patch 0009 asserts the same value at probe and **refuses to attach** if it disagrees |
+
+Three implementations, one published value, no pair of them ever compared
+against each other.
+
+**A fourth copy was written and deliberately not kept.** A host program that
+held both software implementations side by side confirmed the arithmetic -
+0x29B1 over the vector, the two agreeing on 1024 bytes of real data, one
+flipped bit at offset 512 changing the result, and the byte-swapped value
+printed so that failure mode is recognizable in a log. It served its purpose
+before the patch was committed and was then discarded: a third copy of the
+function in the tree is a thing that drifts, and the checks above already run
+inside the code that matters.
+
+### Driver patch 0009
+
+The software half, because this processor's controller has no register for it
+and the coprocessor's does. Written against `SRCREV c0b3550`, applies on top of
+0001-0008, and **compiled** - `do_patch` and `do_compile` both succeeded in
+the warm build tree, with the result confirmed from the binary rather than
+from the log:
+
+```
+x8h7_drv.ko   32128 bytes   ELF 64-bit LSB relocatable, ARM aarch64
+  present  crc_enable             present  CCITT-FALSE
+  present  crc_checked            present  refusing to attach
+  present  crc_errors             present  123456789
+X8H7_BUF_SIZE (1024)   X8H7_CRC_BYTES (2)   X8H7_XFER_MAX (1026)
+```
+
+Three choices in it worth recording:
+
+- **It is off by default and read-only at 0444.** The field selects a wire
+  format rather than a diagnostic: with it on the transfer is two bytes longer.
+  A write while the link carried traffic would change the length this end
+  clocks without changing the length the coprocessor arms for, which is a
+  one-sided 0008 reached through a sysfs write. So it is set at load time,
+  `insmod x8h7_drv.ko crc_enable=1`, and **this patch alone changes nothing on
+  the wire** - unlike 0008, it is safe to carry unapplied.
+- **The payload cap does not move.** The two bytes sit outside the frame the
+  header describes, so `X8H7_PKT_SIZE` is unchanged and the buffer simply has
+  two bytes of extra room. That follows from the transfer-size confirmation
+  above.
+- **A bad field discards the exchange and counts it; it does not retry.** Retry
+  belongs to whoever asked for the data, and the request-reply matching from
+  patch 0002 is what lets a caller see its reply never arrived. A retry here
+  would hide the error rate, which is the one thing the field is being switched
+  on to measure.
+
+### `crc_errors` is what the clock step needs, and the order follows from that
+
+This link is clocked at 16.67 MHz where the vendor's own tree runs it at
+**10**, so the rate is already 1.67 times what the silicon ships at here, and
+the next rate the divider can produce is 25 - two and a half times the
+vendor's. There is nothing between them: achievable rates are 50/n, so 50/2 is
+25 and 50/3 is 16.67. A published report describes corruption above about
+22.8 MHz on this family in slave mode with memory access, in the
+slave-transmit direction, which is the one this processor reads.
+
+So the clock step is **binary and lands above a reported threshold**, and a
+throughput figure without an error count beside it cannot tell a faster link
+from a corrupt one - both move the same number of bytes per second. Hence the
+order: the field first, the clock second and settled, then frame sizes, so
+every table is taken at the final rate rather than redone after it.
+
+### What caps the frame, which is NOT the 16-bit fields
+
+The protocol's `size` and the coprocessor's transfer size are both 16-bit, so
+the arithmetic ceiling is a 65535-byte exchange. Taking the framing off it:
+
+```
+  transfer on the wire        65537    exchange + 2, the field being outside it
+  exchange                    65535    both 16-bit fields
+  payload region              65531    less the 4-byte superframe header
+  one maximal subframe's data 65527    less the 4-byte subframe header
+  application payload         65519    less 8 for the extended-length frame
+```
+
+**But the vendor's own parse path puts a buffer of that size on the kernel
+stack**, and that is the real ceiling. `pkt_parse` declares `x8h7_pkt_t p;` as
+a local, and that type contains `data[X8H7_PKT_SIZE]`, so the stack frame grows
+with the exchange. Read from the running kernel:
+
+```
+CONFIG_FRAME_WARN=2048      CONFIG_VMAP_STACK=y      CONFIG_ARM64_4K_PAGES=y
+```
+
+4 KB pages put the kernel stack at 16 KB, and virtually-mapped stacks mean an
+overflow hits a guard page and **panics** rather than quietly corrupting
+whatever is next to it.
+
+| exchange | stack frame | what happens |
+|---|---|---|
+| 1024 | ~1 KB | builds clean, no warning - confirmed, the compile log has none |
+| 2048 | ~2 KB | first size over `CONFIG_FRAME_WARN`, so the build warns |
+| 4096 | ~4 KB | a quarter of the stack, on a path that is not the only frame on it |
+| 16384 | ~16 KB | the whole stack: a guard-page panic |
+| 65535 | ~64 KB | four times the stack |
+
+**So 64 KB needs that buffer moved off the stack before anything else** - a
+per-device buffer allocated once beside the existing two, which is small and
+well understood and is the natural patch 0010. Two further costs arrive with
+it: the driver's two buffers become order-5 allocations that can fail under
+fragmentation, and the coprocessor holds four of them, double-buffered in a
+non-cached region, which is about 262 KB of its memory.
+
+### And the gain is gone long before the ceiling
+
+Modeled on the measured 216 us per transfer plus wire time, with the payload
+region as the usable figure:
+
+```
+exchange     at 16.67 MHz    at 25 MHz   % of the 25 MHz wire   one exchange
+     256      741 kB/s        844 kB/s          27%               0.3 ms
+    1024     1440 kB/s       1874 kB/s          60%               0.5 ms
+    2048     1703 kB/s       2344 kB/s          75%               0.9 ms
+    4096     1875 kB/s       2679 kB/s          86%               1.5 ms
+   16384     2027 kB/s       3000 kB/s          96%               5.5 ms
+   65535     2069 kB/s       3093 kB/s          99%              21.2 ms
+  ceiling    2083 kB/s       3125 kB/s
+```
+
+Above about 16 KB there is roughly 3% left to collect, and the cost of
+collecting it is latency that grows linearly - 21 ms for one exchange at the
+ceiling, which every bridged peripheral read would also pay. That is the
+argument for size negotiation rather than for one large frame: streaming takes
+the big exchange, peripheral reads keep a small one.
+
+**The table is a model, not a measurement.** It assumes the 216 us does not
+grow with the frame, which holds for descriptor setup and does not for the
+cache maintenance inside the mapping. It is here to choose which sizes are
+worth measuring, and 16384 is the largest that is - with the stack buffer
+moved first.

@@ -132,36 +132,93 @@ one cost and taught is in `docs/MEASURED.md`.
    |---|---|
    | the request line | released while a built reply was still waiting to be clocked, so a reply left only when other traffic happened to run an exchange: 1 in 3, then 2 in 3, then 10 of 10 once the line was held until the completion interrupt confirmed the set had gone |
    | the outbound queue | sized to one exchange, 256 bytes, while the identity answer is 258 framed - so it was dropped whole, silently, with a reply already counted. The queue now holds a frame, a drop is counted, and an answer longer than one exchange is split across exchanges |
-3. **Raise the frame to 1024 on both sides together.** The firmware's exchange
-   constant to `X8H7_SUPERFRAME_ONE_FRAME`, and the driver's `X8H7_BUF_SIZE`
-   from 256 to 1024 as driver patch 0008.
+   **REORDERED 2026-12-01, by the owner, and the reason is worth keeping.**
+   The check field and the clock now come BEFORE the frame sizes. The frame
+   raise was ready first and the earlier order reflected that; but the clock
+   changes every throughput figure, so measuring frame sizes before settling
+   it means taking every table twice. Settling the rate first makes each table
+   permanent. The frame raise loses nothing by waiting - it is built on both
+   sides and is not blocked, only sequenced.
+
+   **The gate and the table are different things.** After each coupled change,
+   patch 0007's four intervals are re-read: that is a cheap diagnostic that
+   says the change took. The comparable throughput tables are the expensive
+   artifact and are built once, at the settled rate.
+
+3. **The check field.** Hardware on the coprocessor - its bus peripheral
+   computes a 16-bit check for free - and software on the application
+   processor, which has no such register. **Driver patch 0009, written and
+   compiled 2026-12-01.**
+
+   Each half is pinned to the variant's **published** check value, 0x29B1 over
+   "123456789", rather than to the other half: two implementations that agree
+   with each other and disagree with the standard pass every end-to-end test.
+   The coprocessor's software asserts it in `linkframe_selftest.c`, the driver
+   asserts it at probe and refuses to attach if it disagrees, and the
+   coprocessor's hardware computes that variant by its peripheral's own
+   definition.
+
+   **0009 is safe to carry applied, unlike 0008.** The field is off by default
+   and the argument is read-only at 0444, so the module loads with the wire
+   format unchanged and must be given `crc_enable=1` to append the two bytes.
+   The pairing with the firmware's `X8H7_CHECK_FIELD` is therefore made at
+   load time. It is read-only because the field selects a wire format: a write
+   under a running link would change the length this end clocks without
+   changing the length the coprocessor arms for.
+
+   A bad field **discards the exchange and counts it.** Retry belongs to
+   whoever asked for the data - patch 0002's request-reply matching is what
+   lets a caller see its reply never arrived - and a retry here would hide the
+   error rate the field exists to measure.
+4. **The clock, and settle it.** 16.67 MHz now, where the vendor's own tree
+   runs this link at **10**; the next rate the divider can produce is 25,
+   because achievable rates are 50/n and 50/2 is 25 where 50/3 is 16.67.
+
+   **So the step is binary and lands above a reported threshold** - published
+   guidance describes corruption above about 22.8 MHz on this family in slave
+   mode, in the slave-transmit direction, which is the one this processor
+   reads. There is no intermediate rate to back off to. `crc_errors` from step
+   3 is the only instrument that separates a faster link from a corrupt one,
+   which is why it comes first. If 25 does not hold, that is learned here and
+   16.67 becomes permanent, with no table to redo.
+5. **Raise the frame, and take the tables.** The firmware's exchange constant
+   is already `X8H7_SUPERFRAME_ONE_FRAME`, and the driver's `X8H7_BUF_SIZE`
+   moves with it as driver patch 0008, **which is in the recipe's source list
+   as of 2026-11-29** and has been built.
 
    **Patch 0008 also widens the driver's cap on a declared payload** from
    `X8H7_BUF_SIZE - 8` to `- 4`. The old bound is four bytes tighter than the
    payload region, so it rejects a legitimate maximal frame; it discarded 177
-   of ours before the arithmetic was corrected. The patch is written and
-   verified to apply, and is **deliberately not in the recipe's source list**
-   until the firmware moves with it.
-4. **Re-measure.** Patch 0007's four intervals, unchanged. This is the number
-   Stage 1 is waiting for.
-5. **A check field.** Hardware on the coprocessor - its bus peripheral
-   computes a 16-bit check for free, and a bit-serial register with polynomial
-   0x1021 and an all-ones start is provably the same function as
-   `linkf_crc16`, which has a published test vector. Software on the
-   application processor, where the cycles are cheap. Always clocked so the
-   length arithmetic stays one number plus a constant; checked by policy, so
-   it can be a command or ignored.
-6. **A retry on a bad check field**, not a stall. Corruption is detected and
-   the exchange is repeated; the error count is the quality measurement.
-7. **The clock, 20 to 25 MHz.** One number in a device tree overlay, and 25
-   lands exactly on 50/2 where 20 is served with 16.67. After the check field,
-   because that is what tells a faster link from a corrupt one.
-8. **Negotiation.** The coprocessor already has the one thing that makes it
+   of ours before the arithmetic was corrected.
+
+   **1024 is the largest size the vendor's parse path can take as it stands.**
+   `pkt_parse` holds `x8h7_pkt_t p;` on the kernel stack and that type carries
+   `data[X8H7_PKT_SIZE]`, so the frame grows with the exchange against
+   `CONFIG_FRAME_WARN=2048` and a 16 KB stack. 2048 is the first size the
+   build warns about and 16384 is the whole stack - and `CONFIG_VMAP_STACK=y`
+   makes that a guard-page panic rather than quiet corruption. Sizes and
+   consequences are tabulated in `MEASURED.md`.
+6. **Move the parse buffer off the stack**, as patch 0010, which is what any
+   exchange above about 2 KB needs first. A per-device buffer allocated once
+   beside the two that already exist.
+
+   **The arithmetic ceiling is a 65535-byte exchange** - both the protocol's
+   `size` and the coprocessor's transfer size are 16-bit - leaving 65531 of
+   payload region and 65519 of application payload once the superframe,
+   subframe and extended-length framing are taken off. **The gain is gone long
+   before it.** Above about 16 KB there is roughly 3% of the wire left to
+   collect, while latency grows linearly to 21 ms for one exchange, which
+   every bridged peripheral read would also pay. So 16384 is the largest size
+   worth measuring, and the ceiling is an argument for step 7 rather than a
+   target.
+7. **Negotiation.** The coprocessor already has the one thing that makes it
    possible - it can ask for an exchange. It requests a size, the host
    confirms, both switch, and either side that then sees nothing valid reverts
    to 256 on a timeout. 256 is the fallback both sides always know, so
-   recovery is a timeout rather than a coprocessor reset.
-9. **Decide which bridged peripherals to answer**, and write up what was given
+   recovery is a timeout rather than a coprocessor reset. **This is what makes
+   the latency above tolerable**: streaming takes the large exchange while
+   peripheral reads keep a small one.
+8. **Decide which bridged peripherals to answer**, and write up what was given
    up. `0x09` is not optional - the vendor's update script reads it. Note that
    four of the seven driver patches fix silent-failure defects in the analog,
    clock and input paths; if the firmware stops answering those peripherals,

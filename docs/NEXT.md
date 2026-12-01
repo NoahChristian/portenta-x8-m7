@@ -95,6 +95,40 @@ at 16.67 MHz               732 kB/s  1436 kB/s  1873 kB/s
 at 25 MHz                  832 kB/s  1868 kB/s  2677 kB/s
 ```
 
+**That per-transfer cost IS bandwidth, not a separate tax on it.** Stated by
+the owner 2026-12-01 and worth having in the words that make it obvious:
+setup time is what cuts bandwidth at small payloads, which is why 248 bytes
+move 518 kB/s on a wire that carries 2083. There is no sense in which the
+overhead and the throughput are different problems.
+
+**REORDERED 2026-12-01: the check field and the clock come first.** The frame
+raise was ready before either and the old order reflected that, but the clock
+multiplies every figure in the table above, so measuring frame sizes before
+settling the rate means taking every table twice. The gate and the table are
+separate: patch 0007's four intervals are re-read after each change as a cheap
+diagnostic, and the comparable tables are built once at the settled rate.
+Driver patch 0009 - the check field's software half - is written and compiled
+as of 2026-12-01 and is safe to carry applied, because the field is off by
+default.
+
+**And 1024 is as far as the vendor's parse path goes unchanged.** Found
+2026-12-01: `pkt_parse` holds `x8h7_pkt_t p;` on the kernel stack, and that
+type carries `data[X8H7_PKT_SIZE]`, so the stack frame grows with the
+exchange. The running kernel reports `CONFIG_FRAME_WARN=2048`, a 16 KB stack
+from 4 KB pages, and `CONFIG_VMAP_STACK=y` - so 2048 is the first size the
+build warns about, 16384 is the entire stack, and an overflow hits a guard
+page and panics rather than corrupting quietly. **Anything above about 2 KB
+needs that buffer moved off the stack first**, which is small and is the
+natural patch 0010.
+
+The arithmetic ceiling is a 65535-byte exchange, from the two 16-bit fields,
+leaving 65519 bytes of application payload. **The gain is gone well before
+it**: above about 16 KB there is roughly 3% of the wire left while latency
+grows linearly to 21 ms for one exchange, which every bridged peripheral read
+would pay too. So 16384 is the largest size worth measuring, and the ceiling
+is an argument for size negotiation rather than a target. Full table in
+`MEASURED.md`.
+
 - **What it needs:** the coprocessor's buffer and the driver's
   `X8H7_BUF_SIZE` changed **together**. The coprocessor arms its transfer for
   exactly 256 bytes, read off its own register. When the two sides disagreed,
