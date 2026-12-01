@@ -208,7 +208,15 @@ struct x8h7x_arm {
 
 struct x8h7x_stats {
 	uint32_t exchanges;        /* a full-length exchange completed */
-	uint32_t short_exchanges;  /* slave-select rose before the full length */
+	/*
+	 * An exchange completed carrying a length other than the one now in
+	 * force. NOT a slave-select edge: this peripheral does not gate
+	 * shifting on that input, so nothing here can see one. What drives it
+	 * is the armed length and the length in force diverging, which is
+	 * what a size change on one end alone produces - measured at 182,
+	 * alongside 182 check errors, on 2026-12-01.
+	 */
+	uint32_t short_exchanges;
 	uint32_t overruns;         /* completed with no built buffer to swap to */
 	uint32_t sizes_taken;      /* commanded sizes accepted and put in force */
 	uint32_t sizes_refused;    /* commanded sizes outside what this build allows */

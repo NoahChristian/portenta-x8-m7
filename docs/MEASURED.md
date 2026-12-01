@@ -12498,13 +12498,27 @@ chip select bounds each exchange. It does not, and three things follow:
   zero of the receive buffer is then the controller's *genuine header*, every
   cycle, deterministically — so a header check passes on a link that is
   mis-framed, and the detector built on it reports health.
-- **`short_exchanges` can never increment, and has been reporting nothing.**
-  `moved` is computed as `TSIZE − CTSIZE` at end of transfer, when `CTSIZE` is
-  zero by definition, so `moved` always equals the armed length and the short
-  branch is unreachable. Commit `b34c614` answered the overstep question with
-  "no short exchanges in 1825"; that was a true statement about a counter that
-  cannot move, and therefore evidence about nothing. The `arm_failures 0` half
-  of the same claim does still hold.
+- **`short_exchanges` reads zero on a link whose length nobody is changing,
+  which is a narrower fact than it looks.** `moved` is computed as
+  `TSIZE − CTSIZE` at end of transfer, and `CTSIZE` is zero there by
+  definition, so `moved` always equals the length this transfer was **armed**
+  at. Commit `b34c614` answered the overstep question with "no short
+  exchanges in 1825", and what that establishes is only that the armed length
+  was clocked in full — not that the content was framed, which under soft
+  slave-select is a separate question and the one the preceding item is
+  about. The `arm_failures 0` half of the same claim holds unchanged.
+
+  **CORRECTED 2026-12-01, by watching it move.** An earlier revision of this
+  entry said the counter "can never increment" and was "evidence about
+  nothing". That is wrong, and the mistake was reasoning about the
+  comparison's left side without reading its right side. The branch compares
+  `moved` against `x->exchange_bytes` — the length **in force in software** —
+  not against the `TSIZE` it was just read from. The two are equal only while
+  nobody is changing the length. During the dropped-command proof below they
+  diverged, and the counter reached **182**, matching `check_errors` exactly:
+  the same 182 exchanges, seen by both detectors. So it is live, and what it
+  reports is an exchange completing at a length other than the one now in
+  force, which is the mismatch condition itself.
 - **The stall is real but circular, and not where it was looked for.** Armed
   for more frames than the controller goes on to clock, this side waits with
   frames outstanding and no end-of-transfer — so the thread is never woken and
@@ -12693,6 +12707,13 @@ interrupt that notices everything else never fires.
   content it could not parse.
 - The coprocessor counted **182 check errors** during the mismatch and
   delivered none of them.
+- **And `short_exchanges` reached 182 as well**, the same number, which
+  corrects a claim made in the entry above this one: that counter was
+  described there as structurally unable to increment. It can, because it
+  compares what moved against the length in force in software rather than
+  against the length the peripheral was armed at, and the dropped command is
+  exactly what drives those apart. The correction is recorded at that claim
+  rather than only here.
 
 **The coprocessor ran throughout: 283 s of uptime before, 288 s after.** It
 recovered because both ends independently chose the same constant, not
