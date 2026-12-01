@@ -13212,3 +13212,153 @@ against the hardware, 9 of 9 cases as expected:
   the figure tracks the exchange period.
 - The flow-control line, which is the mechanism that would stop the drops.
 - The cells that do not fit the pattern.
+
+---
+
+## 2026-12-01 — the drops are a design fault, not a property of the link, and the odd speeds are not the coprocessor
+
+**A checked transport that silently discards good frames is incoherent, and
+that is what this one does.** The check field and the drop counter describe
+different things and only one of them is honest:
+
+| counter | what happened | does the sender learn? |
+|---|---|---|
+| `check_errors` | the exchange arrived corrupted; the payload was not parsed | the exchange is counted and the request is reissued. Detected, and handled |
+| `rx_dropped` | the exchange arrived **intact and passed its check**, and was then thrown away because the thread was still busy with the previous one | **no.** Nothing tells the application processor, which goes on clocking |
+| `overruns` | the coprocessor had nothing new to send, so the **same buffer was re-armed** | no, and see the race below |
+
+So the check field proves the bytes crossed the wire correctly and says
+nothing about whether anything read them. At a 1024-byte exchange and 25 MHz,
+four exchanges in five were clocked, checked, and dropped.
+
+### The receive buffer is re-armed under the reader, and a passing check does not cover it
+
+Established from the code, not measured. The interrupt captures
+`finished_buf = xchg.active` and hands that index to the thread as
+`completed_buf`. `x8h7x_exchange_done` flips `active` **only when the thread
+has a newly built outgoing buffer ready**; with nothing new to send it counts
+an overrun and leaves `active` alone. `arm_active` then sets
+`arm->buf = x->active`, so the interrupt arms *the same index it just handed
+up*, and the thread goes on to parse `rx_buf[done]` at
+`x8h7_slave.c:1108` and `:1170` while the controller's direct memory access
+writes into it.
+
+`overruns` was **58140 of 92135** exchanges, so this is the common case rather
+than a corner. And the check field cannot see it: the field was verified
+against the contents at completion, and the contents change afterwards. A
+torn superframe can therefore be parsed with a passing check and its
+subframes handed to peripherals.
+
+**That is the concrete sense in which the check field and the drops run
+counter to each other**, and it is a correctness defect rather than a
+performance one.
+
+### Why the coprocessor is consumed: it is the payload, not the exchange
+
+The exchange length and the clock were held fixed - 1024 bytes, 25 MHz, so
+the wire time and everything proportional to the exchange are constant - and
+only the subframe inside it was varied:
+
+| payload bytes | coprocessor us per exchange | exchange period | dropped |
+|---:|---:|---:|---:|
+| 8 | 251 | 937 | 0% |
+| 32 | 272 | 931 | 0% |
+| 128 | 791 | 933 | 0% |
+| 256 | 924 | 933 | 33% |
+| 512 | 929 | 934 | 65% |
+| 1015 | 934 | 936 | 81% |
+
+**The drops begin exactly where the parse cost reaches the exchange period**
+and not before. Below 128 bytes of payload the coprocessor keeps up and
+nothing is dropped; at 256 it is at the limit; past that the measured cost is
+pinned to the period because it cannot exceed it, and the surplus becomes
+drops. This is the whole of the drop mechanism: the wire delivers faster than
+the parse, and nothing applies back pressure.
+
+It also settles what the cost is **not**. It is not the exchange length, not
+the builder's clear of the unused region, and not the wire - all three were
+constant across that table.
+
+### What the parse spends it on
+
+`linkf_rx_feed` in `shared/linkframe.c` is byte-at-a-time: for each received
+byte it appends to the holding buffer and then calls `parse_front`, which
+re-reads the preamble and length from the front. On each complete frame
+`linkf_crc16_update` runs, and it is **bit-serial - eight iterations and a
+branch per byte** - and then `consume` does a `memmove` of everything behind
+the frame it removed. Three costs, each proportional to payload bytes or to
+frames, on a core whose cycle clock reads **64 MHz**.
+
+The jump from 32 to 128 payload bytes is 519 microseconds for 96 bytes, and
+the filler frame is 30 bytes, so the step is about 173 microseconds for each
+additional complete frame delivered - roughly 11000 cycles to receive a
+30-byte frame whose type the far end does not even implement.
+
+### The odd transfer speeds are NOT the coprocessor
+
+Tested rather than assumed, because the two findings looked related. The same
+clocks were swept twice at 512 bytes and at 32768, once with a payload that
+saturates the coprocessor and once with 24 bytes, which leaves it idle:
+
+```
+  512 bytes, saturating          512 bytes, with headroom
+  12.50 MHz   999.6 us  86% drop   12.50 MHz   998.8 us  0% drop
+  16.70 MHz  1346.3 us  69% drop   16.70 MHz  1353.1 us  0% drop
+```
+
+The coprocessor's own per-exchange cost fell from 996 to 823 microseconds and
+its drops went to zero, and **the transfer time did not move**. Same at
+32768: 80815 microseconds saturating, 80689 with headroom. So the anomaly is
+on the application processor's side.
+
+**And it is inside `spi_sync`.** The driver already times that call. At 512
+bytes:
+
+| requested clock | spi_sync | wall | outside spi_sync | wire time |
+|---|---|---|---|---|
+| 10.00 MHz | 993.9 us | 1016.3 | 22.4 | 411 us |
+| 12.50 MHz | 978.3 us | 1000.6 | 22.3 | 329 us |
+| 16.70 MHz | **1331.8 us** | 1354.3 | 22.4 | 246 us |
+| 25.00 MHz | 1043.0 us | 1065.6 | 22.6 | 164 us |
+
+Our driver contributes a flat 22 microseconds outside the call. Everything
+else, including the non-monotonic part, is inside the controller driver or its
+direct memory access. For comparison the same measurement at 1024 bytes is
+well behaved - 1630.8, 1391.9, 1125.8, 899.3 microseconds - with a flat 32
+microseconds outside. **A 514-byte transfer costs more than a 1026-byte one**
+at 25 MHz, which is the shape of a size-dependent fault in that path rather
+than anything about this protocol.
+
+Not diagnosed further. It would mean reading this kernel's `spi-imx` DMA path,
+and the earlier guess at a one-jiffy wait does not survive the 1024-byte row
+running at 899 microseconds, under a millisecond.
+
+### What would fix the drops, in the order the evidence supports
+
+- **Arm the other buffer always.** One line in `x8h7x_exchange_done`: flip
+  `active` whether or not a new outgoing buffer is ready, and re-send the
+  previous contents from the other set. That removes the race outright and
+  turns an overrun back into an honest drop. It is the correctness half and it
+  costs nothing.
+- **Use the flow-control line.** It is wired, claimed by the driver at probe
+  under a comment calling itself an example, and never read. It is the only
+  mechanism that stops the application processor clocking data the
+  coprocessor cannot take, which is what a checked transport needs in order
+  for "no errors" to mean "nothing lost".
+- **Make the parse cheaper**, which is where the headroom is. A table-driven
+  check would remove eight iterations a byte; feeding the framer a buffer
+  rather than a byte at a time would remove a parse attempt per byte; a ring
+  buffer would remove the `memmove` per frame. The measurement says the
+  budget at 1024 bytes and 25 MHz is 933 microseconds and the parse wants 934.
+- **The coprocessor is running at 64 MHz.** `cpu_hz` reads 64000000, and this
+  board runs no phase-locked loop, where the part allows 480. If that is a
+  board configuration rather than a hardware limit it is the largest single
+  lever on every number above, and it is worth settling before optimizing the
+  parse.
+
+### Still open
+
+- The `spi_sync` size anomaly, which is in the controller driver's path.
+- Whether the coprocessor's clock can be raised on this board.
+- Nothing above changes the wire rates already recorded; it changes what
+  fraction of them is delivered.

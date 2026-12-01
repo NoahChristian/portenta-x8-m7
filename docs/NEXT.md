@@ -378,6 +378,54 @@ against a synthetic source behind the acquisition seam.
 
 ## Defects located and not fixed
 
+### The coprocessor re-arms the receive buffer the thread is still reading
+
+**Found 2026-12-01 by reading the buffer logic while explaining the drop
+counter.** The completion handler captures `finished_buf = xchg.active` and
+hands that index up as `completed_buf`. `x8h7x_exchange_done` flips `active`
+only when the thread has a newly built outgoing buffer ready; with nothing new
+to send it counts an **overrun** and leaves `active` where it is. `arm_active`
+then arms `x->active`, which is the index just handed up, so the next
+exchange's direct memory access writes into the buffer the thread goes on to
+parse at `m7/src/x8h7_slave.c:1108` and `:1170`.
+
+`overruns` read **58140 of 92135** exchanges, so this is the ordinary case.
+
+**The check field cannot see it.** The field is verified by the peripheral
+against the contents at completion; the contents change afterwards. So a torn
+superframe can be parsed with a passing check and its subframes delivered.
+That is the sense in which a checked transport with silent drops is
+incoherent, and it is a correctness defect rather than a rate problem.
+
+**The one-line fix has a cost that was deliberately avoided.** Flipping
+`active` unconditionally removes the race, and the header already records why
+it does not: the other set holds the previous superframe, so it would be
+clocked out a second time. Trading a duplicate outgoing frame for the removal
+of a receive race looks right, but it is a protocol decision and the
+duplicate would need a sequence field or an idempotent reader to be safe.
+
+### The received-frame path costs more than an exchange, so good frames are dropped
+
+**Measured 2026-12-01.** With the exchange fixed at 1024 bytes and the clock
+at 25 MHz, the coprocessor's cost per exchange runs 251 microseconds at 8
+payload bytes and 934 at 1015, against a 933-microsecond exchange period - and
+the drops begin exactly where those cross: 0% at or below 128 payload bytes,
+33% at 256, 81% at 1015. Nothing applies back pressure, so the surplus is
+discarded unseen by the sender.
+
+Three costs, all in `shared/linkframe.c`: `linkf_rx_feed` appends one byte at
+a time and calls `parse_front` after each, `linkf_crc16_update` is bit-serial
+at eight iterations a byte, and `consume` does a `memmove` per frame removed.
+About 173 microseconds for each additional 30-byte frame delivered, which is
+roughly 11000 cycles on a core whose cycle clock reads 64 MHz.
+
+Four remedies, cheapest first: flip the buffer (above); read the
+flow-control line, which is wired, claimed at probe and never used; make the
+framer table-driven and bulk-fed; and settle whether the coprocessor can run
+above 64 MHz on this board, since the part allows 480 and this board runs no
+phase-locked loop. The last is the largest lever and is a board question
+rather than a code one.
+
 ### The coprocessor loader's revert writes its state before the flash succeeds
 
 **Found 2026-12-01 by using it.** `m7load revert --yes-flash` reported

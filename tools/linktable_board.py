@@ -249,6 +249,12 @@ def main():
     ap.add_argument("--clocks", required=True,
                     help="comma-separated requested link clocks in Hz")
     ap.add_argument("--seconds", type=float, default=TARGET_SECONDS)
+    ap.add_argument("--payload-bytes", type=int,
+                    help="cap how much each write carries, independently of "
+                         "the exchange length; the exchange still clocks its "
+                         "full length, so this separates work proportional "
+                         "to the payload from work proportional to the "
+                         "exchange")
     ap.add_argument("--payload-hex",
                     help="one well-formed frame, as hex, repeated to fill "
                          "each write; without it the payload is a counting "
@@ -282,6 +288,12 @@ def main():
     clocks.sort()
 
     pay_per = write_len(args.size)
+    if args.payload_bytes is not None:
+        # THE EXCHANGE STILL CLOCKS ITS FULL LENGTH. Only the subframe inside
+        # it shrinks, so the wire time and anything proportional to the
+        # exchange are unchanged while the parsing is not. That is what makes
+        # this a discriminator rather than just a smaller test.
+        pay_per = max(1, min(pay_per, args.payload_bytes))
     wire_per = args.size + 2          # the check field rides on every exchange
 
     # ==================================================================
