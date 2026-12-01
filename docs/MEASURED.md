@@ -12160,3 +12160,74 @@ actually worth checking, cheapest first: whether the version attribute still
 reports our firmware, whether `crc_errors` equals `crc_checked` (which is the
 two sides disagreeing about the check field rather than a dead link), and
 whether the coprocessor needs its reset line pulsed.
+
+---
+
+## 2026-12-01 — the empty slot already gets filled, and three per read was the harness
+
+Asked at the bench: the link is full duplex, so would filling the idle
+outbound slot remove the third transfer. The premise about duplex needed
+correcting - it is already bidirectional, both directions armed to the same
+length in one exchange - but the instinct was right about the slot, and the
+measurement says the filling already happens.
+
+```
+transfers per read against the number of readers in flight:
+   1 concurrent    40 reads    120 transfers  3.00 per read   10.7 ms per read
+   2 concurrent    40 reads    110 transfers  2.75 per read    6.0 ms
+   4 concurrent    40 reads    101 transfers  2.52 per read    4.2 ms
+   8 concurrent    40 reads     71 transfers  1.77 per read    3.5 ms
+  crc_checked 2341  crc_errors 0
+```
+
+**So 3.00 was a property of the test and not of the link.** Every
+transfers-per-read figure taken earlier used sequential processes, one at a
+time, which guarantees a single outstanding request and therefore guarantees
+the empty middle exchange. With eight in flight the figure is 1.77 and the
+wall time per read falls from 10.7 ms to 3.5 ms.
+
+**And there is no driver change to make for it.** The superframe already
+carries many subframes, `x8h7_pkt_enq` already batches whatever is queued into
+the next exchange, and patch 0002 already matches replies to requests by
+sequence - which is the part that makes more than one request in flight safe.
+The capability was built and never exercised.
+
+The check field stayed clean throughout, which matters because concurrency is
+the condition under which a shared buffer would show up as corruption.
+
+### Why it stops at 1.77 rather than 1.00
+
+The vendor's peripheral module for the firmware channel keeps **one reply slot
+per device**:
+
+```
+tdir/x8h7-c0b3550/x8h7_h7.c:56    x8h7_pkt_t          rx_pkt;
+tdir/x8h7-c0b3550/x8h7_h7.c:100   memcpy(&priv->rx_pkt, pkt, sizeof(x8h7_pkt_t));
+```
+
+Every arriving packet overwrites it, so concurrent readers of that peripheral
+contend for one slot and partially serialize. The reading code does check the
+peripheral and opcode of what it finds, so a reply of the wrong kind is
+rejected rather than believed - two concurrent reads of the same attribute get
+the same answer either way, which is why this is a throughput limit here and
+not a wrong answer.
+
+**It is not worth changing, and the reason is which peripherals exist.** Our
+firmware answers two: the firmware channel, which is where this limit is and
+which serves an identity string nobody reads in a loop, and the byte pipe,
+which is the streaming path and is a character device rather than a single
+slot. The limit sits on the one that does not matter.
+
+### What this changes about the earlier entries
+
+The entry above this one explains the third transfer from the arming order,
+and that explanation stands - the completion handler must arm before the
+thread runs, so a reply lands in the buffer after the one already armed. What
+was wrong was treating 3.00 as the cost of a peripheral read. It is the cost
+of a peripheral read **with nothing else in flight**, and the link fills the
+gap as soon as there is anything to put in it.
+
+The pricing of size negotiation is affected the same way: a peripheral read
+costs about 3.4 ms at 1024 bytes when it is alone and about 2.0 ms when eight
+are in flight, against about 1.0 ms at 256 bytes alone. The argument for
+negotiation is weaker than it looked an hour ago, though not gone.
