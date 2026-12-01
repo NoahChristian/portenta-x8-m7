@@ -108,9 +108,17 @@ extern "C" {
  * The standard check value for this variant is 0x29B1 over the nine bytes
  * "123456789", and linkf_selftest() asserts exactly that. A checksum without
  * a published test vector is a guess that agrees with itself.
+ *
+ * COMPUTED FROM A TABLE, one byte at a time, since 2026-12-01.
+ * `linkf_crc16_bitwise` below is the same function taken a bit at a time and
+ * is the DEFINITION the table is checked against - `linkf_selftest` rebuilds
+ * all 256 entries from it and compares, so the table cannot drift from the
+ * polynomial without a selftest failure. It is exported for that reason and
+ * is not meant for ordinary use; it is eight times the work.
  */
 uint16_t linkf_crc16(const uint8_t *data, size_t len);
 uint16_t linkf_crc16_update(uint16_t crc, const uint8_t *data, size_t len);
+uint16_t linkf_crc16_bitwise(uint16_t crc, const uint8_t *data, size_t len);
 
 /* ------------------------------------------------------------------ encode */
 

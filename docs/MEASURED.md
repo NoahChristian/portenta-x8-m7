@@ -13620,3 +13620,108 @@ sweep does.
 - The framer's cost is now 27% of a core rather than 100%, so making it
   table driven is a tidy-up rather than a necessity - but the check value
   should become optional anyway, which is the next piece of work.
+
+---
+
+## 2026-12-01 — the frame checksum from a table, and the receive path is now a tenth of a core
+
+**The coprocessor's received-frame path costs 94 microseconds an exchange
+where it cost 934 this morning.** The clock change took it to 248; the table
+took it to 94. At a 1024-byte exchange and 25 MHz that is **10.1% of the
+core**, against a path that was saturated and dropping four exchanges in five.
+
+### What changed
+
+`linkf_crc16_update` in `shared/linkframe.c` computed the checksum a bit at a
+time - eight iterations and a branch per byte. It now indexes a 256-entry
+table, one lookup per byte. The values are unchanged: same polynomial 0x1021,
+same initial value, same published check value 0x29B1 over "123456789".
+
+**The table is in flash, not built into memory at startup.** Flash went from
+30032 to 30820 bytes, 2.94% of the part; **memory did not move at all**,
+staying at 284100 bytes. That also removes a whole class of problem: there is
+no initialization call, so no user can reach the checksum before the table is
+ready, and no two threads can race to build it.
+
+**The bit-serial version is kept as `linkf_crc16_bitwise` and exported.** It
+is the definition; the table is an optimization of exactly it. Keeping it is
+what makes the table checkable rather than 256 numbers nobody can read.
+
+### Four controls, and one of them was watched failing
+
+| | |
+|---|---|
+| `linkf_selftest` | rebuilds **all 256 entries** from `linkf_crc16_bitwise` and compares, then checks the two agree over a 64-byte run and from a seed that is not the initial value - because a table can be right entry by entry and still be indexed wrongly, which is a different mistake |
+| `tools/crctable.py --check` | derives the table from the polynomial and compares it against the committed C, so a bad table cannot be committed and left for the next person's selftest. All 256 match |
+| `tools/crctable.py --selftest` | the published vector both ways, agreement over a run, a non-initial seed, and a planted wrong entry that must be caught. 5 of 5 |
+| the host build | zero warnings under `-Werror -Wconversion`, and the two implementations agree over **1048576 bytes** |
+
+**And the selftest was proved to fire.** One digit of entry 1 was changed from
+0x1021 to 0x1022 in a copy of the source - never the repository - and the
+selftest refused it by name: `the table disagrees with the polynomial`. A
+comparison that has never been seen to fail is not evidence.
+
+The two checks are the same assertion from inside and outside the build, and
+neither can produce a false clean, because both **derive** the table from the
+polynomial rather than comparing it against another copy of itself.
+
+### Measured
+
+On the host, over a megabyte: **2.3 ms from the table against 9.4 ms a bit at
+a time, 4.1 times**. On the coprocessor at 480 MHz, with the exchange held at
+1024 bytes and the clock at 25 MHz, varying only the payload:
+
+| payload | bit at a time | from the table | ratio |
+|---:|---:|---:|---:|
+| 8 | 13 us | 9 us | 1.4 |
+| 128 | 28 us | 17 us | 1.6 |
+| 256 | 49 us | 27 us | 1.8 |
+| 512 | 94 us | 51 us | 1.8 |
+| 1015 | 248 us | 94 us | 2.6 |
+
+The ratio grows with the payload, which is the expected shape: the checksum
+is the payload-proportional part and the rest of the per-exchange cost is
+not. Per byte of payload the path went from 0.244 to **0.093 microseconds**.
+
+**The cost is now identical at every clock**, which is what work rather than
+wire should look like:
+
+```
+  coprocessor microseconds per exchange serviced
+  size         6.25      8.33      10.0      12.5     16.67      25.0
+  256            22        22        22        22        22        22
+  1024           94        94        94        94        94        94
+  2048          101       101       101       101       101       101
+```
+
+At 480 MHz before the table the same row read 251, 314, 392, 238, 284, 240 -
+the variation was the measurement struggling with a larger cost, not the
+cost varying. **2048 costs only 7 microseconds more than 1024** because the
+byte pipe caps a write at 1024 bytes, so the parse work barely grows; that is
+the same payload-driven behavior seen from the other direction.
+
+### The whole day, on this one path
+
+| | cost at 1024 bytes, 25 MHz | dropped |
+|---|---:|---:|
+| 64 MHz, bit at a time | 934 us, saturated | 81% |
+| 480 MHz, bit at a time | 248 us | 0% |
+| 480 MHz, from a table | **94 us** | 0% |
+
+Transfer times never moved through any of it - 256 bytes still runs 726, 616,
+561, 491, 409 and 326 microseconds across the clocks. None of this bought
+throughput. It bought a core that is 90% idle while serving the link, where
+this morning it had nothing left and was discarding most of what arrived.
+
+### Not done, deliberately
+
+**The checksum is not yet optional.** It should be, and on both sides
+together: the application layer is the only thing that knows whether it wants
+a second check over a transport whose wire is already covered in hardware.
+Making it optional on the coprocessor alone would leave the two ends unable
+to agree about the format, which is the same class of fault as the exchange
+length. That is the next piece of work.
+
+`tools/crctable.py --check` is not wired into the pre-commit hooks. It is a
+one-line addition and the hooks are per-clone and untracked here, so it is
+left as a decision rather than made quietly.

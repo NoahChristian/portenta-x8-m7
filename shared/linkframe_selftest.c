@@ -76,6 +76,48 @@ int linkf_selftest(void)
 	CHECK(linkf_crc16((const uint8_t *)"123456789", 9) == 0x29B1u,
 	      "crc16 standard check value 0x29B1");
 
+	/*
+	 * ---- and the table against the polynomial it stands for --------
+	 *
+	 * THE TABLE IS 256 NUMBERS NOBODY CAN READ. The published vector
+	 * above exercises nine of its entries, so on its own it would let
+	 * most of the table be wrong. This recomputes every entry from
+	 * `linkf_crc16_bitwise`, which is the definition, and compares.
+	 *
+	 * Then the two implementations are compared over multi-byte input as
+	 * well, because a table can be right entry by entry and still be
+	 * indexed wrongly - which is a different mistake and would survive
+	 * the per-entry check.
+	 */
+	for (i = 0; i < 256u; i++) {
+		uint8_t one = (uint8_t)i;
+		uint16_t from_table = linkf_crc16_update(0u, &one, 1);
+		uint16_t from_poly = linkf_crc16_bitwise(0u, &one, 1);
+
+		if (from_table != from_poly) {
+			linkf_selftest_failed_case =
+				"the table disagrees with the polynomial";
+			fails++;
+			break;
+		}
+	}
+	CHECK(linkf_crc16_bitwise(0xFFFFu, (const uint8_t *)"123456789", 9) ==
+	      0x29B1u, "the bitwise definition gives the published value too");
+	{
+		uint8_t run[64];
+		size_t k;
+
+		for (k = 0; k < sizeof(run); k++) {
+			run[k] = (uint8_t)(k * 7u + 1u);
+		}
+		CHECK(linkf_crc16_update(0xFFFFu, run, sizeof(run)) ==
+		      linkf_crc16_bitwise(0xFFFFu, run, sizeof(run)),
+		      "table and polynomial agree over a 64-byte run");
+		CHECK(linkf_crc16_update(0x1234u, run, 17) ==
+		      linkf_crc16_bitwise(0x1234u, run, 17),
+		      "and from a seed that is not the initial value");
+	}
+
 	/* ---- a short frame, round trip --------------------------------- */
 	rc = linkf_encode(0x01u, "hello", 5, frame, sizeof(frame), &n);
 	CHECK(rc == LINKF_OK, "encode short returns ok");
