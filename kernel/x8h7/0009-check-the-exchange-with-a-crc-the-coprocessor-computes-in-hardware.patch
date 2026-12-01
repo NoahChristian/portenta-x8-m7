@@ -1,0 +1,323 @@
+diff --git a/x8h7.h b/x8h7.h
+index 6107b40..c489f3d 100644
+--- a/x8h7.h
++++ b/x8h7.h
+@@ -67,6 +67,60 @@
+  */
+ #define X8H7_PKT_SIZE   (X8H7_BUF_SIZE - 4)
+ 
++/* The check field over the whole exchange, and the room it needs.
++ *
++ * WHY THE PAYLOAD CAP ABOVE DOES NOT MOVE. These two bytes sit OUTSIDE the
++ * frame the header describes: `size` counts payload, the coprocessor's
++ * transfer size counts data frames, and neither is adjusted for the check
++ * field. Confirmed against the silicon vendor's own driver before any of this
++ * was written. So X8H7_PKT_SIZE is unchanged and the two bytes are extra
++ * room at the end of the buffer rather than a smaller payload.
++ *
++ * WHY IT IS NEEDED AT ALL. The header's `size ^ 0x5555` guards the length and
++ * nothing else, so a payload corrupted on the wire arrives behind a header
++ * that checks out and is parsed and dispatched. Our own traffic is framed and
++ * carries its own check field, but a bridged peripheral's subframe has
++ * nothing over it: a flipped bit in an analog reading is delivered as a
++ * reading. That is the gap this closes, and it is the instrument that makes
++ * a clock increase measurable - without it a faster link and a corrupt one
++ * produce the same throughput number.
++ *
++ * WHERE IT IS COMPUTED, WHICH IS WHY THIS PATCH EXISTS. The coprocessor's
++ * serial peripheral has a register for it and spends nothing. This processor's
++ * controller has none, so it is computed in software here, over the same bytes
++ * with the same parameters.
++ */
++#define X8H7_CRC_BYTES  (2)
++
++/* The buffer, which is the exchange plus the check field.
++ *
++ * Allocations and the clearing between exchanges use this rather than
++ * X8H7_BUF_SIZE, so the two trailing bytes exist whether or not the check
++ * field is switched on. The transfer LENGTH still follows the switch - see
++ * `crc_enable` in x8h7_drv.c - because the length on the wire is what the two
++ * ends have to agree about.
++ */
++#define X8H7_XFER_MAX   (X8H7_BUF_SIZE + X8H7_CRC_BYTES)
++
++/* CRC-16/CCITT-FALSE: polynomial 0x1021, initial value 0xFFFF, most
++ * significant bit first, no reflection of input or output and no final XOR.
++ *
++ * THESE ARE THE COPROCESSOR'S HARDWARE SETTINGS, written here so the two can
++ * be compared as text rather than by running them against each other. That
++ * side configures its peripheral with a 16-bit width, this polynomial and an
++ * all-ones initial pattern on both directions, with most-significant-bit-first
++ * transmission - and a bit-serial register in that configuration computes
++ * exactly this variant.
++ *
++ * The variant has a published check value, 0x29B1 over the nine bytes
++ * "123456789", which is asserted at probe. That is what makes "the same
++ * function" a check rather than a claim: both ends are tested against a third
++ * party instead of against each other, so they cannot agree on being wrong.
++ */
++#define X8H7_CRC_POLY   (0x1021)
++#define X8H7_CRC_INIT   (0xFFFF)
++#define X8H7_CRC_CHECK  (0x29B1)
++
+ typedef struct {
+   uint8_t   peripheral;
+   uint8_t   opcode;
+diff --git a/x8h7_drv.c b/x8h7_drv.c
+index 4e5aece..43e0ba8 100644
+--- a/x8h7_drv.c
++++ b/x8h7_drv.c
+@@ -175,6 +175,108 @@ MODULE_PARM_DESC(pkt_debug,
+                  "log every transfer; costs hundreds of milliseconds per "
+                  "exchange while a serial console is enabled");
+ #define X8H7_PKT_DEBUG  (pkt_debug)
++
++/* The check field over the exchange: computed here in software, because this
++ * processor's controller has no register for it and the coprocessor's does.
++ *
++ * READ-ONLY AT 0444, DELIBERATELY, UNLIKE pkt_debug ABOVE. This selects a
++ * WIRE FORMAT, not a diagnostic: with it on, the transfer is two bytes longer.
++ * Writing it while the link is carrying traffic would change the length this
++ * end clocks without changing the length the coprocessor arms for, which
++ * leaves the slave mid-transfer with bytes outstanding and nothing crossing
++ * afterwards in either direction, with no error reported at either end. So it
++ * is set when the module is loaded and cannot be moved underneath a running
++ * link:
++ *
++ *   insmod x8h7_drv.ko crc_enable=1
++ *
++ * IT DEFAULTS OFF, so this module stays loadable against coprocessor firmware
++ * that is not computing the field - including the vendor's, which does not.
++ * The default is the safe half of a pairing that has to match: off against
++ * firmware with the field on loses two bytes at the end of an exchange, and
++ * on against firmware without it reads two bytes of floating bus as a check
++ * value and fails every frame. Neither is silent, and off is the one that
++ * leaves a board reachable.
++ *
++ * MUST MATCH THE FIRMWARE'S X8H7_CHECK_FIELD. That side names its two
++ * settings, so which one it was built with is a readable line rather than a
++ * number to be inferred.
++ */
++static bool crc_enable = false;
++module_param(crc_enable, bool, 0444);
++MODULE_PARM_DESC(crc_enable,
++  "append and verify a CRC-16/CCITT-FALSE over each exchange; set at load "
++  "time only, and must match the coprocessor firmware's check field setting");
++
++/* Counters, read through /sys/module/x8h7_drv/parameters/ as the timing
++ * counters in patch 0007 are.
++ *
++ * `crc_errors` IS THE QUALITY MEASUREMENT, and it is the reason this patch
++ * comes before any increase of the serial clock. This link is clocked at
++ * 16.67 MHz where the vendor's own tree runs it at 10, and the next rate the
++ * divider can produce is 25. A throughput figure read without this counter
++ * beside it cannot distinguish a link running faster from a link running
++ * corrupt, because both move the same number of bytes per second.
++ */
++static unsigned long x8h7_crc_checked;
++static unsigned long x8h7_crc_errors;
++
++module_param_named(crc_checked, x8h7_crc_checked, ulong, 0444);
++module_param_named(crc_errors,  x8h7_crc_errors,  ulong, 0444);
++
++/* Bit-serial, most significant bit first, which is the arrangement the
++ * coprocessor's peripheral implements in hardware. Written out rather than
++ * table-driven: a 512-byte table would be faster per byte, and at 1024 bytes
++ * an exchange this runs twice per transfer against a 216 us per-transfer cost
++ * the table would not touch.
++ */
++static uint16_t x8h7_crc16(const uint8_t *data, unsigned int len)
++{
++  uint16_t crc = X8H7_CRC_INIT;
++  unsigned int i;
++  int b;
++
++  for (i = 0; i < len; i++) {
++    crc ^= (uint16_t)((uint16_t)data[i] << 8);
++    for (b = 0; b < 8; b++) {
++      if (crc & 0x8000) {
++        crc = (uint16_t)((uint16_t)(crc << 1) ^ X8H7_CRC_POLY);
++      } else {
++        crc = (uint16_t)(crc << 1);
++      }
++    }
++  }
++  return crc;
++}
++
++/* Checked against the variant's published value, not against the other end.
++ *
++ * A control that has never been seen to fail has not been tested, and the
++ * failure this guards is the one that cannot be seen from either side alone:
++ * two implementations that agree with each other and disagree with the
++ * standard would pass every end-to-end test and still be wrong. So the
++ * software half is pinned to a third party here, the hardware half is pinned
++ * to it by the peripheral's own definition, and the two therefore agree
++ * without ever having been compared.
++ *
++ * It refuses to bind rather than warning. A driver that computes the wrong
++ * check field would mark every exchange bad once the field is enabled, which
++ * reads as a broken link and is harder to diagnose than a device that did
++ * not attach and said why.
++ */
++static int x8h7_crc_selftest(struct device *dev)
++{
++  static const uint8_t vector[9] = { '1','2','3','4','5','6','7','8','9' };
++  uint16_t got = x8h7_crc16(vector, sizeof(vector));
++
++  if (got != X8H7_CRC_CHECK) {
++    dev_err(dev, "x8h7: CRC-16/CCITT-FALSE selftest failed: got %04X over "
++                 "\"123456789\", expected %04X; refusing to attach\n",
++            got, (unsigned)X8H7_CRC_CHECK);
++    return -EINVAL;
++  }
++  return 0;
++}
+ #else
+ #define X8H7_PKT_DEBUG  (0)
+ #endif
+@@ -488,6 +590,7 @@ static int x8h7_pkt_send(void)
+   struct spidev_data   *spidev = x8h7_spidev;
+   x8h7_pkthdr_t        *hdr;
+   int                   len;
++  bool                  crc_bad = false;
+ 
+   if (X8H7_PKT_DEBUG) {
+     DBG_PRINT("\n");
+@@ -495,6 +598,20 @@ static int x8h7_pkt_send(void)
+ 
+   len = FIXED_PACKET_LEN;
+ 
++  /* The check field goes out high byte first, which is what the coprocessor's
++   * peripheral emits with most-significant-bit-first transmission selected,
++   * and is what it expects to receive. It covers the whole exchange including
++   * the four-byte header, so it is computed last - after every subframe has
++   * been placed in the buffer.
++   */
++  if (crc_enable) {
++    uint16_t txc = x8h7_crc16(spidev->x8h7_txb, FIXED_PACKET_LEN);
++
++    spidev->x8h7_txb[FIXED_PACKET_LEN]     = (uint8_t)(txc >> 8);
++    spidev->x8h7_txb[FIXED_PACKET_LEN + 1] = (uint8_t)(txc & 0xFF);
++    len += X8H7_CRC_BYTES;
++  }
++
+   pkt_dump("Send", spidev->x8h7_txb);
+ 
+   x8h7_spi_trx(spidev->spi,
+@@ -502,6 +619,38 @@ static int x8h7_pkt_send(void)
+                spidev->x8h7_rxb, len);
+ 
+   hdr = (x8h7_pkthdr_t*)spidev->x8h7_rxb;
++
++  /* Checked before the header is looked at, because a corrupted exchange can
++   * carry a header that passes its own `size ^ 0x5555` - that field is two
++   * bytes derived from two others in the same buffer, so a wire fault heavy
++   * enough to change both consistently is not detectable by it.
++   *
++   * THE FRAME IS DISCARDED WHOLE, NOT RETRIED. Retry belongs to whoever asked
++   * for the data and is not implemented here: this function has already
++   * consumed the queued transmit buffer, and the request-reply matching added
++   * in patch 0002 is what lets a caller see that its reply never arrived. So
++   * a bad check field costs one exchange and increments a counter, which is
++   * the behavior wanted while the field is being proved - a retry here would
++   * hide the error rate that is the whole point of having it.
++   */
++  if (crc_enable) {
++    uint16_t want = x8h7_crc16(spidev->x8h7_rxb, FIXED_PACKET_LEN);
++    uint16_t got  = (uint16_t)
++      (((uint16_t)spidev->x8h7_rxb[FIXED_PACKET_LEN] << 8) |
++        (uint16_t)spidev->x8h7_rxb[FIXED_PACKET_LEN + 1]);
++
++    x8h7_crc_checked++;
++    if (want != got) {
++      x8h7_crc_errors++;
++      printk_ratelimited(KERN_WARNING
++        "x8h7: exchange check field %04X does not match %04X computed over "
++        "%u bytes, discarded (%lu bad of %lu)\n",
++        got, want, (unsigned)FIXED_PACKET_LEN,
++        x8h7_crc_errors, x8h7_crc_checked);
++      crc_bad = true;
++    }
++  }
++
+   /* Validate the header before acting on it.
+    *
+    * An unresponsive peer leaves the bus pulled high, so the master clocks
+@@ -514,7 +663,7 @@ static int x8h7_pkt_send(void)
+    * the buffer, because a correct checksum over an absurd length is still
+    * not something this buffer can hold.
+    */
+-  if (hdr->size) {
++  if (hdr->size && !crc_bad) {
+     if ((uint16_t)(hdr->size ^ 0x5555) != hdr->checksum) {
+       spidev->rx_bad_checksum++;
+       printk_ratelimited(KERN_WARNING
+@@ -535,8 +684,11 @@ static int x8h7_pkt_send(void)
+     }
+   }
+ 
+-  memset(spidev->x8h7_txb, 0, X8H7_BUF_SIZE);
+-  memset(spidev->x8h7_rxb, 0, X8H7_BUF_SIZE);
++  /* The whole buffer including the check field, so a stale value from the
++   * previous exchange is never read as this one's.
++   */
++  memset(spidev->x8h7_txb, 0, X8H7_XFER_MAX);
++  memset(spidev->x8h7_rxb, 0, X8H7_XFER_MAX);
+   spidev->x8h7_txl = 0;
+ 
+   return 0;
+@@ -617,6 +769,22 @@ static int x8h7_probe(struct spi_device *spi)
+   int                  status;
+   uint32_t             value;
+ 
++  /* Before anything is allocated, so a wrong check field cannot be the thing
++   * a later failure is blamed on. It runs whether or not the field is enabled:
++   * the cost is nine bytes of arithmetic once, and switching it on later
++   * through a module argument must not be the first time it is tested.
++   */
++  status = x8h7_crc_selftest(&spi->dev);
++  if (status)
++    return status;
++
++  if (crc_enable)
++    dev_info(&spi->dev,
++      "x8h7: exchange check field ON, %u bytes over %u, so the transfer is "
++      "%u bytes; the coprocessor firmware must be built to match\n",
++      (unsigned)X8H7_CRC_BYTES, (unsigned)FIXED_PACKET_LEN,
++      (unsigned)X8H7_XFER_MAX);
++
+   /* Allocate driver data */
+   spidev = kzalloc(sizeof(*spidev), GFP_KERNEL);
+   if (!spidev)
+@@ -639,7 +807,7 @@ static int x8h7_probe(struct spi_device *spi)
+   status = 0;
+ 
+   if (status == 0) {
+-    spidev->x8h7_txb = devm_kzalloc(&spi->dev, X8H7_BUF_SIZE, GFP_KERNEL);
++    spidev->x8h7_txb = devm_kzalloc(&spi->dev, X8H7_XFER_MAX, GFP_KERNEL);
+     if (!spidev->x8h7_txb) {
+       DBG_ERROR("X8H7 Tx buffer memory fail\n");
+       status = -ENOMEM;
+@@ -647,15 +815,18 @@ static int x8h7_probe(struct spi_device *spi)
+   }
+ 
+   if (status == 0) {
+-    spidev->x8h7_rxb = devm_kzalloc(&spi->dev, X8H7_BUF_SIZE, GFP_KERNEL);
++    spidev->x8h7_rxb = devm_kzalloc(&spi->dev, X8H7_XFER_MAX, GFP_KERNEL);
+     if (!spidev->x8h7_rxb) {
+       DBG_ERROR("X8H7 Rx buffer memory fail\n");
+       status = -ENOMEM;
+     }
+   }
+ 
+-  memset(spidev->x8h7_txb, 0, X8H7_BUF_SIZE);
+-  memset(spidev->x8h7_rxb, 0, X8H7_BUF_SIZE);
++  /* The whole buffer including the check field, so a stale value from the
++   * previous exchange is never read as this one's.
++   */
++  memset(spidev->x8h7_txb, 0, X8H7_XFER_MAX);
++  memset(spidev->x8h7_rxb, 0, X8H7_XFER_MAX);
+   spidev->x8h7_txl = 0;
+ 
+   /* Request optional flow control pin, in case it's a list the first */

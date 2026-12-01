@@ -60,6 +60,33 @@ PV = "0.1"
 # the obvious way to keep the reason beside the switch and stopped the recipe
 # parsing the moment the line above it stopped being a comment too.
 
+# ON 0009, WHICH IS SAFE TO APPLY ON ITS OWN, unlike 0008. It adds the
+# software half of the exchange check field, and the field it computes is
+# OFF by default: the module loads with the wire format unchanged and must be
+# given `crc_enable=1` to append the two bytes. So applying this patch alone
+# changes nothing on the wire, and the pairing with the coprocessor's
+# `X8H7_CHECK_FIELD` is made at load time rather than at build time.
+#
+# The argument is read-only at 0444 on purpose. It selects a wire format, so
+# writing it under a running link would change the length this end clocks
+# without changing the length the coprocessor arms for - the same failure as
+# a one-sided 0008, reached from a sysfs write instead of a build.
+#
+# WHY THE SOFTWARE HALF IS NEEDED AT ALL: the coprocessor's serial peripheral
+# has a register for this and spends nothing, and this processor's controller
+# has none. The two were only ever asserted to compute the same function.
+# This pins the software half to the variant's published check value, 0x29B1
+# over "123456789", asserted at probe with the driver refusing to attach if it
+# disagrees - so both ends are tested against a third party rather than
+# against each other, and cannot agree on being wrong.
+#
+# IT IS ALSO THE INSTRUMENT THE CLOCK STEP NEEDS. This link is clocked at
+# 16.67 MHz where the vendor's own tree runs it at 10, and the next rate the
+# divider can produce is 25, which is above a reported corruption threshold
+# for this family in slave mode. `crc_errors` beside a throughput figure is
+# what separates a link running faster from a link running corrupt; the two
+# produce the same bytes per second.
+
 SRC_URI = " \
     git://github.com/arduino/portentax8-x8h7.git;branch=main;protocol=https \
     file://0001-validate-the-received-header.patch \
@@ -70,6 +97,7 @@ SRC_URI = " \
     file://0006-stop-reporting-a-failed-read-as-a-reading.patch \
     file://0007-time-the-four-parts-of-a-round-trip.patch \
     file://0008-raise-the-exchange-to-1024-bytes.patch \
+    file://0009-check-the-exchange-with-a-crc-the-coprocessor-computes-in-hardware.patch \
 "
 SRCREV = "c0b3550691d234c043b5cd69b36275154cb19a8f"
 
