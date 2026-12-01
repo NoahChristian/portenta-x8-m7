@@ -13378,10 +13378,24 @@ text did not say.
 What `crc_enable`, `check_field`, `check_errors` and `check_dropped` all
 refer to. It covers **the whole exchange** - every byte of `exchange_bytes`.
 
-| | |
-|---|---|
-| coprocessor | **hardware.** The serial peripheral's own shift-register check unit |
-| application processor | **software, table driven** |
+| | transmit | receive |
+|---|---|---|
+| coprocessor | **hardware** | **hardware** |
+| application processor | software, table driven | software, table driven |
+
+**BOTH DIRECTIONS ARE HARDWARE ON THE COPROCESSOR**, which is worth saying
+outright because the entry above left it to be inferred and the inference went
+the other way. `LL_SPI_EnableCRC` turns on both engines, which is why the two
+initial patterns are set separately. On receive the peripheral computes over
+the `TSIZE` frames as they shift in and compares against the two bytes the
+controller clocks after them; a mismatch raises `CRCERR`, and that flag is the
+receive check. The coprocessor runs no software check over an exchange in
+either direction.
+
+**And it has been seen to fire.** During the dropped-command proof the
+coprocessor's own `check_errors` went from 0 to **182** while it was being
+clocked at a length it had not armed. The hardware receive check caught every
+one and the thread delivered none of them.
 
 On the coprocessor, `configure_peripheral` writes it once while the
 peripheral is disabled, which is the only time the enable bit may move:
