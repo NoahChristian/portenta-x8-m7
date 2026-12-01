@@ -58,7 +58,15 @@ SIZES = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65532]
 # there is nothing at all between 25 and 50. Each request is a little above
 # the target it means, because the controller rounds a request down and
 # asking for exactly 16666666 can land on 12.5.
-CLOCKS = [6300000, 8400000, 10000000, 12500000, 16700000, 25000000, 50000000]
+#
+# 50 MHz WAS DROPPED FROM THIS LIST ON 2026-12-01, having been measured
+# impossible rather than merely unexplored. Both datasheets cap this bus well
+# below it - see docs/timing.md - and every cell at 50 MHz failed its check
+# field, which then drove both ends to the fallback length and perturbed the
+# cells after it. A column that cannot work and disturbs its neighbors is
+# worth excluding by default; `--clocks` still reaches it for anyone who
+# wants to reproduce the failure.
+CLOCKS = [6300000, 8400000, 10000000, 12500000, 16700000, 25000000]
 
 # What each request should resolve to, for the heading only. The rate that
 # actually ran comes out of the fit at the bottom.

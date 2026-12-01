@@ -133,6 +133,12 @@ because real parts will not both sit at their limits. The direction is firm -
 10 and 12.5 inside, 25 and 50 outside - while the 4 ns by which 16.67 misses
 is inside what this method can resolve.
 
+**The controller's hold requirement on this line is zero** - CS9 `tHmiso`,
+0 ns - so setup is the only edge-related constraint on the read path and the
+only thing a faster clock erodes. `docs/timing.md` carries the full argument,
+including what the board measures against the 18 ns specified and why 50 MHz
+is a violated sequence rather than a thin margin.
+
 ### The clock is a property of the image, not of the board
 
 Two readings, both taken off the hardware, and the heading above used to say

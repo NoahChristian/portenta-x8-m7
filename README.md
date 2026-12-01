@@ -236,6 +236,7 @@ recorded here so that it stays a decision rather than becoming a discovery.
 | `docs/PLAN.md` | the staging, and what the measurements changed about it |
 | `docs/MEASURED.md` | observed here, with the command that produced it |
 | `docs/HARDWARE_FROM_MANUAL.md` | read from a datasheet, never seen on hardware |
+| `docs/timing.md` | what governs the link's clock: both parts' published figures, the single edge-to-edge budget they compose into, what each achievable rate costs, and why the rate in use is outside a published number and works |
 | `docs/PROTOCOL.md` | frame format, verb table, acquisition seam |
 | `docs/OTA.md` | updating both halves of the board, what the image can and cannot do, and the decision the Linux side needs |
 | `notes.md` | the running log — wrong turns, and the order facts arrived in |

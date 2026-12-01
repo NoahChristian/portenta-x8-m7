@@ -14176,6 +14176,24 @@ pessimistic, since real parts will not both sit at their limits. The
 direction is not in doubt - 25 MHz is outside, 10 and 12.5 are inside - but
 the 0.5 ns by which 16.67 misses is well inside what this method can resolve.
 
+**And being outside that budget is a narrower statement than it first reads.
+The full argument is now in `docs/timing.md`;** the part that matters here is
+that `tHmiso`, the controller's hold requirement on this line, is **0 ns**, so
+raising the clock erodes setup margin and nothing else - there is no second
+constraint to collide with and no hold-side cliff at any rate. These are edge
+driven parts: nothing latches on a level, so the period is not a requirement
+in itself, and the 21.5 ns minimum high or low time is exactly half the 43 ns
+cycle time rather than an independent rule.
+
+What 25 MHz actually spends is guardband in a figure specified across the
+whole operating envelope. The board captures correctly with **4 to 7.5 ns of
+setup where 18 is specified**, over 44126 exchanges with no check error in the
+sweep that followed this entry. That puts the real requirement here at or
+below 4 ns, so the published 18 carries something like four and a half times
+margin - which is what a worst-case input specification beside a zero hold
+requirement looks like. It remains unsupported by either vendor at temperature
+or on another part, and that is the real exposure rather than the arithmetic.
+
 ### The forum figure this file discounted was right
 
 An earlier entry spends three paragraphs on a second-hand report of
