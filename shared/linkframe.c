@@ -29,6 +29,50 @@
  * the exchange check field, and the two sides had opposite implementations of
  * the same arithmetic.
  */
+/* ------------------------------------------------- check-field policy */
+
+int linkf_rx_set_crc_policy(struct linkf_rx *rx, enum linkf_crc_policy p)
+{
+	if (rx == NULL) {
+		return 0;
+	}
+	/*
+	 * REFUSED, NOT CLAMPED. A value outside the three would otherwise
+	 * land on whichever policy the clamp chose, and the caller would
+	 * carry on believing it had asked for something else - which for
+	 * this setting means believing frames are being checked when they
+	 * are not.
+	 */
+	if (p != LINKF_CRC_MANDATORY && p != LINKF_CRC_OPTIONAL &&
+	    p != LINKF_CRC_IGNORED) {
+		return 0;
+	}
+	rx->crc_policy = (uint8_t)p;
+	return 1;
+}
+
+enum linkf_crc_policy linkf_rx_crc_policy(const struct linkf_rx *rx)
+{
+	if (rx == NULL) {
+		return LINKF_CRC_MANDATORY;
+	}
+	return (enum linkf_crc_policy)rx->crc_policy;
+}
+
+const char *linkf_crc_policy_name(enum linkf_crc_policy p)
+{
+	switch (p) {
+	case LINKF_CRC_MANDATORY:
+		return "mandatory";
+	case LINKF_CRC_OPTIONAL:
+		return "optional";
+	case LINKF_CRC_IGNORED:
+		return "ignored";
+	default:
+		return "unknown";
+	}
+}
+
 uint16_t linkf_crc16_bitwise(uint16_t crc, const uint8_t *data, size_t len)
 {
 	size_t i;
@@ -206,6 +250,11 @@ int linkf_rx_init(struct linkf_rx *rx, uint8_t *buf, size_t cap,
 		return LINKF_E_NO_ROOM;
 	}
 
+	/* This zero is also what sets the check-field policy to MANDATORY,
+	 * because that value is zero. Nothing below has to say so, and a
+	 * field added later and forgotten here would be strict rather than
+	 * permissive - which is the direction a default should fail in.
+	 */
 	memset(rx, 0, sizeof(*rx));
 	rx->buf = buf;
 	rx->cap = cap;
@@ -291,16 +340,36 @@ static size_t parse_front(struct linkf_rx *rx)
 		return 0;  /* the rest has not arrived yet */
 	}
 
-	want = linkf_crc16(&b[2], hdr - 2u + payload_len);
-	got = (uint16_t)((uint16_t)b[total - 2u] | ((uint16_t)b[total - 1u] << 8));
+	if (rx->crc_policy == (uint8_t)LINKF_CRC_IGNORED) {
+		/*
+		 * Not computed at all, which is the whole saving. Counted, so
+		 * a capture says how many frames crossed unexamined rather
+		 * than looking like a clean run.
+		 */
+		rx->stats.crc_unchecked++;
+	} else {
+		want = linkf_crc16(&b[2], hdr - 2u + payload_len);
+		got = (uint16_t)((uint16_t)b[total - 2u] |
+				 ((uint16_t)b[total - 1u] << 8));
 
-	if (want != got) {
-		/* Shift one, do not flush: these bytes were not a frame, but a
-		 * frame may start one byte further in. */
-		rx->stats.crc_errors++;
-		rx->stats.resyncs++;
-		consume(rx, 1);
-		return (size_t)1u;
+		if (want != got) {
+			rx->stats.crc_errors++;
+			if (rx->crc_policy == (uint8_t)LINKF_CRC_MANDATORY) {
+				/* Shift one, do not flush: these bytes were
+				 * not a frame, but a frame may start one byte
+				 * further in. This is also what rejects a
+				 * false preamble, which is why the other two
+				 * policies give up synchronization as well as
+				 * integrity.
+				 */
+				rx->stats.resyncs++;
+				consume(rx, 1);
+				return (size_t)1u;
+			}
+			/* OPTIONAL: the disagreement is recorded and the
+			 * frame goes up anyway. */
+			rx->stats.crc_accepted_bad++;
+		}
 	}
 
 	rx->stats.frames++;

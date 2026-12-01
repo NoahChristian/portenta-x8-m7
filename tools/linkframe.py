@@ -23,6 +23,27 @@ SYNC1 = 0x5A
 LEN_ESCAPE = 0xFF
 
 MAX_FRAME = 1024
+# What this end does about the check field. Mirrors enum linkf_crc_policy in
+# shared/linkframe.h, value for value, and MANDATORY is zero there for the
+# same reason it is the default here.
+#
+# THE FIELD IS ALWAYS WRITTEN WHEN SENDING, whatever this says. Only the
+# receiving side is settable, so all nine combinations of the two ends'
+# policies interoperate and there is no pairing to get wrong - unlike the
+# exchange length, which both ends must hold identically.
+#
+# AT `IGNORED` THE FRAMER ALSO LOSES RESYNCHRONIZATION. The check field is
+# what rejects a false preamble, so without it any `A5 5A` with a legal
+# length is taken as a frame and its bytes consumed. Reasonable on a
+# transport that hands over whole frames, as the byte pipe here does; unsafe
+# on a byte stream.
+CRC_MANDATORY = 0
+CRC_OPTIONAL = 1
+CRC_IGNORED = 2
+CRC_POLICIES = (CRC_MANDATORY, CRC_OPTIONAL, CRC_IGNORED)
+CRC_POLICY_NAMES = {CRC_MANDATORY: "mandatory", CRC_OPTIONAL: "optional",
+                    CRC_IGNORED: "ignored"}
+
 OVERHEAD_SHORT = 6          # sync(2) type(1) len8(1) crc(2)
 OVERHEAD_EXT = 8            # sync(2) type(1) escape(1) len16(2) crc(2)
 MAX_PAYLOAD = MAX_FRAME - OVERHEAD_EXT      # 1016
@@ -74,7 +95,8 @@ class Stats:
     """Counters mirroring struct linkf_stats, name for name."""
 
     __slots__ = ("frames", "unknown_type", "crc_errors", "resyncs",
-                 "bad_length", "timeouts", "dropped_bytes")
+                 "bad_length", "timeouts", "dropped_bytes",
+                 "crc_accepted_bad", "crc_unchecked")
 
     def __init__(self):
         for name in self.__slots__:
@@ -97,10 +119,28 @@ class Decoder:
     silence is how a version mismatch hides.
     """
 
-    def __init__(self, known_types=None):
+    def __init__(self, known_types=None, crc_policy=None):
         self._buf = bytearray()
         self.stats = Stats()
         self.known_types = set(known_types) if known_types is not None else None
+        # MANDATORY unless told otherwise, matching the C side, where the
+        # value is zero so a zeroed structure is strict.
+        self.crc_policy = (CRC_MANDATORY if crc_policy is None
+                           else crc_policy)
+        if self.crc_policy not in CRC_POLICIES:
+            raise FrameError("not a check-field policy: %r"
+                             % (crc_policy,))
+
+    def set_crc_policy(self, policy):
+        """Refuse an unknown value rather than clamp to one of the three.
+
+        A clamp would leave the caller believing frames are checked when
+        they are not, or the other way about, with nothing said.
+        """
+        if policy not in CRC_POLICIES:
+            return False
+        self.crc_policy = policy
+        return True
 
     def feed(self, data):
         out = []
@@ -171,13 +211,24 @@ class Decoder:
         if n < total:
             return None
 
-        want = crc16(bytes(b[2:hdr + payload_len]))
-        got = b[total - 2] | (b[total - 1] << 8)
-        if want != got:
-            self.stats.crc_errors += 1
-            self.stats.resyncs += 1
-            del b[0]
-            return True
+        if self.crc_policy == CRC_IGNORED:
+            # Not computed at all, which is the saving. Counted, so a
+            # capture says how many frames crossed unexamined rather than
+            # looking like a clean run.
+            self.stats.crc_unchecked += 1
+        else:
+            want = crc16(bytes(b[2:hdr + payload_len]))
+            got = b[total - 2] | (b[total - 1] << 8)
+            if want != got:
+                self.stats.crc_errors += 1
+                if self.crc_policy == CRC_MANDATORY:
+                    # Shift one rather than flush. This is also what
+                    # rejects a false preamble, which is why the other two
+                    # policies give up synchronization as well as integrity.
+                    self.stats.resyncs += 1
+                    del b[0]
+                    return True
+                self.stats.crc_accepted_bad += 1
 
         frame_type = b[2]
         payload = bytes(b[hdr:hdr + payload_len])

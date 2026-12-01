@@ -147,14 +147,79 @@ size_t linkf_encoded_size(size_t payload_len);
 typedef int (*linkf_frame_fn)(void *ctx, uint8_t type,
                               const uint8_t *payload, uint16_t payload_len);
 
+/*
+ * ==========================================================================
+ * WHAT EACH END DOES ABOUT THE CHECK FIELD, chosen per processor.
+ * ==========================================================================
+ *
+ * The field is ALWAYS present on the wire and ALWAYS computed when sending,
+ * whatever this says. Only the receiving end's policy is settable, and that
+ * is deliberate: the cost worth saving is on receive, and a sender that
+ * skipped the field would make every strict receiver reject everything while
+ * saving almost nothing. With the sender fixed, all nine combinations of the
+ * two ends' policies interoperate, and there is no pairing to get wrong.
+ *
+ * MANDATORY IS ZERO so a zeroed structure is the strict behavior. A field
+ * someone forgets to initialize then checks rather than trusts.
+ *
+ * WHAT THIS COSTS AT `IGNORED`, AND IT IS NOT ONLY INTEGRITY. The check field
+ * is also what rejects a false preamble: `A5 5A` followed by a legal length
+ * can occur inside payload data, and under MANDATORY the mismatching check
+ * is what makes the framer shift one byte instead of consuming a frame that
+ * was never sent. With no check, the framer trusts any preamble with a legal
+ * length, delivers a frame assembled from the middle of real data, and
+ * consumes those bytes - so the stream loses synchronization rather than
+ * merely losing its integrity guarantee.
+ *
+ * That makes IGNORED reasonable on a transport that delivers whole frames and
+ * unsafe on a byte stream. On this board the byte pipe carries one subframe
+ * per write and hands it over as a unit, so a reader starts aligned; on a
+ * serial port it would not.
+ */
+enum linkf_crc_policy {
+	/* Verify, and refuse a frame whose field disagrees. */
+	LINKF_CRC_MANDATORY = 0,
+	/* Verify, count the disagreement, and deliver the frame anyway.
+	 * For a transport whose own integrity is already covered - which is
+	 * the case here, where the exchange carries a hardware check - this
+	 * keeps the error count as evidence without discarding data for it.
+	 */
+	LINKF_CRC_OPTIONAL = 1,
+	/* Do not verify. The cheapest, and it gives up resynchronization as
+	 * well as integrity - see above.
+	 */
+	LINKF_CRC_IGNORED = 2,
+};
+
 struct linkf_stats {
-	uint32_t frames;        /* complete frames with a good check field */
+	/* Frames DELIVERED to the callback.
+	 *
+	 * The comment here read "complete frames with a good check field"
+	 * until the policy above existed, and under MANDATORY - the default,
+	 * and the only policy anything used before 2026-12-01 - the two
+	 * readings are the same number. They part company at OPTIONAL, where
+	 * a frame with a disagreeing field is delivered and counted here as
+	 * well as in `crc_accepted_bad`. Said rather than left to be noticed,
+	 * because a counter that quietly changes meaning is how a capture
+	 * stops being comparable with the ones before it.
+	 */
+	uint32_t frames;
 	uint32_t unknown_type;  /* of those, ones the callback did not claim */
 	uint32_t crc_errors;    /* well-formed length, check field disagreed */
 	uint32_t resyncs;       /* one-byte advances after a rejected position */
 	uint32_t bad_length;    /* a length field that cannot be legal */
 	uint32_t timeouts;      /* partial frames abandoned on an idle report */
 	uint32_t dropped_bytes; /* bytes discarded by those timeouts */
+	/* Delivered despite a disagreeing check field, which only OPTIONAL
+	 * can produce. The number to watch when running that way: it is the
+	 * data that would have been refused under MANDATORY.
+	 */
+	uint32_t crc_accepted_bad;
+	/* Delivered without the field being computed at all, which only
+	 * IGNORED can produce. Kept apart from the above so "we chose not to
+	 * look" and "we looked and accepted it anyway" are different numbers.
+	 */
+	uint32_t crc_unchecked;
 };
 
 struct linkf_rx {
@@ -163,6 +228,10 @@ struct linkf_rx {
 	size_t len;
 	linkf_frame_fn cb;
 	void *ctx;
+	/* One of enum linkf_crc_policy. Zero is MANDATORY, so a structure
+	 * that was never told is strict.
+	 */
+	uint8_t crc_policy;
 	struct linkf_stats stats;
 };
 
@@ -177,6 +246,18 @@ int linkf_rx_init(struct linkf_rx *rx, uint8_t *buf, size_t cap,
  * before this returns. Safe to call with any chunking, including one byte at
  * a time: a frame split across calls is reassembled. */
 void linkf_rx_feed(struct linkf_rx *rx, const uint8_t *data, size_t len);
+
+/*
+ * Choose what this end does about the check field. Returns 1 when the policy
+ * was taken and 0 when it was refused, which happens for a value that is not
+ * one of the three - refused rather than clamped, because a clamp would pick
+ * a policy nobody asked for and the caller would never know which.
+ */
+int linkf_rx_set_crc_policy(struct linkf_rx *rx, enum linkf_crc_policy p);
+enum linkf_crc_policy linkf_rx_crc_policy(const struct linkf_rx *rx);
+
+/* For reports: "mandatory", "optional", "ignored", or "unknown". */
+const char *linkf_crc_policy_name(enum linkf_crc_policy p);
 
 /*
  * Tell the parser that the inter-frame idle period has elapsed.

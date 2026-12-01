@@ -13814,3 +13814,136 @@ because it answers "what is the link doing now" - the history, with what
 changed between runs and why, is this file.
 
 `--no-results` suppresses it; `--results PATH` puts it somewhere else.
+
+---
+
+## 2026-12-01 — the application check field became a policy, per processor, and all nine combinations were run
+
+**Three states on each end - mandatory, optional, ignored - with both left at
+mandatory.** All nine combinations carry data, and each state does something
+different to a frame whose field disagrees. Both were tested on hardware.
+
+### The design decision that removes the pairing hazard
+
+**The field is always present and always computed when sending, whatever the
+policy says. Only the receiving side is settable.** That is deliberate: the
+cost worth saving is on receive, and a sender that skipped the field would
+make every strict receiver reject everything while saving almost nothing. With
+the sender fixed, the two ends' policies are **independent** - there is no
+combination that breaks, and nothing to keep paired. The exchange length has
+to match on both ends at every instant; this does not, and that difference is
+the whole point.
+
+`LINKF_CRC_MANDATORY` is **zero**, so a zeroed structure is strict and
+`linkf_rx_init`'s existing `memset` sets it with no new line. A field someone
+forgets to initialize checks rather than trusts.
+
+### What `ignored` gives up, and it is not only integrity
+
+**The check field is also the resynchronization oracle.** `A5 5A` followed by
+a legal length can occur inside payload data, and under `mandatory` it is the
+mismatching field that makes the framer shift one byte rather than consume a
+frame nobody sent. With no check, any preamble with a legal length is taken as
+a frame and its bytes consumed, so the stream loses synchronization rather
+than merely losing its integrity guarantee.
+
+That makes `ignored` reasonable on a transport that hands over whole frames -
+the byte pipe here carries one subframe per write and delivers it as a unit -
+and unsafe on a byte stream. Written down at the enum rather than left for
+someone to find on a serial port.
+
+### Two new counters, because "we chose not to look" and "we looked and
+### accepted it anyway" are different results
+
+| counter | only moves under |
+|---|---|
+| `crc_accepted_bad` | optional: delivered despite a disagreeing field |
+| `crc_unchecked` | ignored: delivered without the field being computed |
+
+`frames` now means "frames delivered", which under `mandatory` - the default,
+and everything before today - is the same number it always was. Said outright
+in the header, because a counter that quietly changes meaning is how a capture
+stops being comparable with the ones before it.
+
+### A frame with a disagreeing field, on hardware
+
+One well-formed frame of a type the coprocessor does not implement, with a
+payload byte flipped:
+
+```
+  policy     crc_errors  accepted_bad  unchecked  verdict
+  mandatory  1           0             0          as expected
+  optional   1           1             0          as expected
+  ignored    0           0             5          as expected
+```
+
+Each row is the policy doing its own thing: refused and counted; accepted and
+counted; not examined. The 5 under `ignored` is correct and is a floor rather
+than a count - every frame goes unchecked there, including the four verb
+frames the counters were read with.
+
+### All nine combinations, with good traffic
+
+```
+  coprocessor  this end     round trips
+  mandatory    mandatory    4 of 4
+  mandatory    optional     4 of 4
+  mandatory    ignored      4 of 4
+  optional     mandatory    4 of 4
+  optional     optional     4 of 4
+  optional     ignored      4 of 4
+  ignored      mandatory    4 of 4
+  ignored      optional     4 of 4
+  ignored      ignored      4 of 4
+```
+
+Nine of nine. That is the claim that the setting is safe to change, and on its
+own it would prove nothing - nine passes are also what you would see if
+nothing were being checked anywhere, which is why the corrupted-frame table
+above comes first.
+
+### Where it is set
+
+| | |
+|---|---|
+| coprocessor | the `crcpol` verb, `0`, `1` or `2` as decimal text, reported back in `wire` as `frame_crc` with both counters |
+| application processor | `tools/x8link.py --crc-policy`, and `linkframe.Decoder(crc_policy=...)` under it |
+
+**The request to change it is checked under the OLD policy**, because the
+frame carrying it was parsed before the verb ran. So a request to stop
+checking is verified and a request to start checking is not. That asymmetry
+is in the safe direction, and it is written at the verb rather than left to be
+discovered.
+
+An unknown value is **refused, not clamped**, on both ends and in both the
+constructor and the setter - a clamp would leave the caller believing frames
+are checked when they are not.
+
+### Tested the same way in both implementations
+
+`shared/linkframe_selftest.c` and `tools/test_linkframe.py` carry the same
+cases one for one - three policies against a good frame and a corrupted one,
+the two counters, and the refusal of an unknown value - so a disagreement
+between the C and the Python shows up as one of them failing rather than as a
+silent difference in behavior on the wire. 78 checks on the Python side, 10 of
+them refusals.
+
+### A correction to my own test, kept because it is the useful part
+
+The first hardware run reported two of three policies as failures. Both were
+the test's expectations. It differenced `unknown_type`, which **the stats verb
+does not report**, so that column read zero either way; and it expected
+`unchecked` to be exactly 1 under `ignored` when every frame goes unchecked
+there. The firmware was correct in all three rows. The discriminators that
+mean something are the three check counters, and the test now uses only those.
+
+**Worth adding at the next flash:** `unknown_type` to the stats verb. It is
+counted in the frame layer and reported nowhere, which is how a test came to
+difference it and get zero.
+
+### Still open
+
+- The checksum is now optional and table driven, and both ends are left
+  **mandatory**, which is where they were.
+- The buffer flip and the flow-control line, from the drop entry, are
+  untouched.

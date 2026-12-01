@@ -60,6 +60,12 @@ static const char fw_version_string[] = "portenta-x8-m7 " FW_VERSION;
 #define V_STATS  0x11u
 #define V_WIRE   0x12u
 #define V_EXCH   0x13u
+/* What this end does about the application frame's check field: 0 mandatory,
+ * 1 optional, 2 ignored. Settable because the field is narrow on this
+ * transport - the exchange beneath it already carries a hardware check - so
+ * whether a second one is worth its cost is the application's decision.
+ */
+#define V_CRCPOL 0x14u
 
 static struct acq_slot g_slot;
 static struct acq_stats g_acq_stats;
@@ -317,7 +323,15 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             "declared_cap %u\ncheck_field %d\ncheck_errors %u\n"
 	             "check_dropped %u\n"
 	             "isr_us %u\nthread_us %u\nuptime_ms %u\ncpu_hz %u\n"
-	             "die_temp_mc %d\n",
+	             "die_temp_mc %d\n"
+	             /* The frame check field's policy on THIS end, with the
+	              * two counters only a relaxed policy can move. Reported
+	              * so the combination in force across the two ends is
+	              * readable rather than assumed from whatever was last
+	              * commanded.
+	              */
+	             "frame_crc %s\nframe_crc_accepted_bad %u\n"
+	             "frame_crc_unchecked %u\n",
 	             (unsigned)p->exchanges, (unsigned)p->short_exchanges,
 	             (unsigned)p->overruns, (unsigned)x8h7_arm_failures(),
 	             /*
@@ -357,7 +371,10 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)isr_us, (unsigned)thread_us,
 	             (unsigned)k_uptime_get(),
 	             (unsigned)sys_clock_hw_cycles_per_sec(),
-	             (int)die_temp_millidegrees());
+	             (int)die_temp_millidegrees(),
+	             linkf_crc_policy_name(linkf_rx_crc_policy(&g_rx)),
+	             (unsigned)g_rx.stats.crc_accepted_bad,
+	             (unsigned)g_rx.stats.crc_unchecked);
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}
@@ -438,12 +455,78 @@ static uint8_t verb_exch(void *ctx, const uint8_t *args, uint16_t args_len,
 	return LINKV_S_OK;
 }
 
+/*
+ * Choose what this end does about the application frame's check field.
+ *
+ * ARGUMENT IS 0, 1 OR 2 - mandatory, optional, ignored - as decimal text,
+ * matching every other verb here so it can be driven from a shell.
+ *
+ * THIS VERB CANNOT TAKE THE LINK DOWN, unlike `exch`. The field is still
+ * written on every frame this end sends whatever the policy is, so the two
+ * ends' policies are independent and all nine combinations carry data. What
+ * changes is only whether THIS end checks what arrives.
+ *
+ * AND THE REQUEST ITSELF IS CHECKED UNDER THE OLD POLICY, because the frame
+ * carrying it was parsed before this ran. A request to stop checking is
+ * therefore verified; a request to start checking is not. That asymmetry is
+ * in the safe direction and is worth knowing rather than discovering.
+ */
+static uint8_t verb_crcpol(void *ctx, const uint8_t *args, uint16_t args_len,
+                           uint8_t *out, size_t out_cap, size_t *out_len)
+{
+	uint32_t want = 0u;
+	uint16_t i;
+	int digits = 0;
+	int ok;
+	int n;
+
+	(void)ctx;
+
+	for (i = 0u; i < args_len; i++) {
+		uint8_t c = args[i];
+
+		if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+			if (digits > 0) {
+				break;
+			}
+			continue;
+		}
+		if (c < '0' || c > '9') {
+			return LINKV_S_BAD_ARGS;
+		}
+		want = want * 10u + (uint32_t)(c - '0');
+		digits++;
+		if (digits > 2 || want > 99u) {
+			return LINKV_S_BAD_ARGS;
+		}
+	}
+
+	if (digits == 0) {
+		return LINKV_S_BAD_ARGS;
+	}
+
+	ok = linkf_rx_set_crc_policy(&g_rx, (enum linkf_crc_policy)want);
+
+	n = snprintk((char *)out, out_cap,
+	             "%s %u\nin_force %s\naccepted_bad %u\nunchecked %u\n",
+	             ok ? "taken" : "refused", (unsigned)want,
+	             linkf_crc_policy_name(linkf_rx_crc_policy(&g_rx)),
+	             (unsigned)g_rx.stats.crc_accepted_bad,
+	             (unsigned)g_rx.stats.crc_unchecked);
+	if (n < 0 || (size_t)n >= out_cap) {
+		return LINKV_S_TOO_BIG;
+	}
+	*out_len = (size_t)n;
+	return LINKV_S_OK;
+}
+
 static const struct linkv_row verb_rows[] = {
 	{ LINKV_V_WHOAMI, LINKV_OPEN, "whoami", whoami_app_verb },
 	{ V_BLOCK,        LINKV_OPEN, "block",  verb_block },
 	{ V_STATS,        LINKV_OPEN, "stats",  verb_stats },
 	{ V_WIRE,         LINKV_OPEN, "wire",   verb_wire },
 	{ V_EXCH,         LINKV_OPEN, "exch",   verb_exch },
+	{ V_CRCPOL,       LINKV_OPEN, "crcpol", verb_crcpol },
 };
 
 static const struct linkv_table verb_table = {

@@ -187,6 +187,77 @@ def test_reject_bad_crc():
           "MUST REJECT: a one-bit payload flip is caught", True)
 
 
+def test_crc_policy():
+    """All three policies, against a good frame and a corrupted one.
+
+    THE GOOD FRAME MUST SURVIVE ALL THREE, which is what says the policies
+    interoperate: the sender always writes the field, so every combination
+    of the two ends' settings carries data. The corrupted frame is what says
+    each policy does something different.
+
+    These mirror the cases in shared/linkframe_selftest.c one for one, so a
+    disagreement between the two implementations shows up as one of them
+    failing rather than as a silent difference in behavior on the wire.
+    """
+    good = lf.encode(0x01, b"payload")
+
+    for policy, delivered, errors in (
+            (lf.CRC_MANDATORY, 0, 1),
+            (lf.CRC_OPTIONAL, 1, 1),
+            (lf.CRC_IGNORED, 1, 0)):
+        name = lf.CRC_POLICY_NAMES[policy]
+
+        dec = lf.Decoder(known_types={0x01}, crc_policy=policy)
+        check(len(dec.feed(good)) == 1,
+              "a good frame is delivered under %s" % name)
+        check(dec.stats.crc_errors == 0,
+              "and counts no error under %s" % name)
+
+        bad = bytearray(good)
+        bad[-3] ^= 0x01            # a payload byte, so the field disagrees
+        dec = lf.Decoder(known_types={0x01}, crc_policy=policy)
+        got = dec.feed(bytes(bad))
+        check(len(got) == delivered,
+              "a corrupted frame is delivered %d time(s) under %s"
+              % (delivered, name), policy == lf.CRC_MANDATORY)
+        check(dec.stats.crc_errors == errors,
+              "the disagreement is counted %d time(s) under %s"
+              % (errors, name))
+
+    # The two counters that say WHY a frame was delivered.
+    bad = bytearray(good)
+    bad[-3] ^= 0x01
+    dec = lf.Decoder(known_types={0x01}, crc_policy=lf.CRC_OPTIONAL)
+    dec.feed(bytes(bad))
+    check(dec.stats.crc_accepted_bad == 1,
+          "optional records what it accepted anyway")
+    check(dec.stats.crc_unchecked == 0,
+          "and does not claim it skipped the check")
+
+    dec = lf.Decoder(known_types={0x01}, crc_policy=lf.CRC_IGNORED)
+    dec.feed(bytes(bad))
+    check(dec.stats.crc_unchecked == 1,
+          "ignored records that it did not look")
+    check(dec.stats.crc_accepted_bad == 0,
+          "and does not claim it accepted a bad one")
+
+    # An unknown value must be refused, in both directions.
+    dec = lf.Decoder(known_types={0x01})
+    check(dec.crc_policy == lf.CRC_MANDATORY,
+          "the default policy is mandatory")
+    check(dec.set_crc_policy(7) is False,
+          "MUST REJECT: an unknown policy is refused by the setter", True)
+    check(dec.crc_policy == lf.CRC_MANDATORY,
+          "and the refusal leaves the old one in force")
+    try:
+        lf.Decoder(crc_policy=7)
+        check(False, "MUST REJECT: an unknown policy is refused at "
+                     "construction", True)
+    except lf.FrameError:
+        check(True, "MUST REJECT: an unknown policy is refused at "
+                    "construction", True)
+
+
 def test_unknown_type_delivered_and_counted():
     dec = lf.Decoder(known_types={0x01})
     got = dec.feed(lf.encode(0x7E, b"xyz"))
@@ -244,6 +315,7 @@ def main():
     for fn in (test_agreement, test_roundtrip, test_byte_at_a_time,
                test_length_boundary, test_max_payload, test_reject_too_long,
                test_reject_truncation, test_reject_bad_crc,
+               test_crc_policy,
                test_unknown_type_delivered_and_counted,
                test_resync_after_garbage, test_frame_nested_in_a_bad_one,
                test_reject_illegal_extended_length, test_back_to_back):

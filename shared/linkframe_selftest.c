@@ -72,6 +72,102 @@ int linkf_selftest(void)
 
 	linkf_selftest_failed_case = NULL;
 
+	/* ---- the check-field policy, all three, both ways -------------- */
+	{
+		static uint8_t pbuf[LINKF_MAX_FRAME];
+		struct linkf_rx prx;
+		uint8_t good[LINKF_MAX_FRAME];
+		uint8_t bad[LINKF_MAX_FRAME];
+		size_t glen;
+		static const struct {
+			enum linkf_crc_policy p;
+			const char *name;
+			uint32_t want_frames_bad;
+			uint32_t want_errors_bad;
+		} cases[] = {
+			/* A corrupted frame: delivered or not, counted or
+			 * not. The good frame must be delivered under all
+			 * three, which is checked separately below. */
+			{ LINKF_CRC_MANDATORY, "mandatory", 0u, 1u },
+			{ LINKF_CRC_OPTIONAL,  "optional",  1u, 1u },
+			{ LINKF_CRC_IGNORED,   "ignored",   1u, 0u },
+		};
+		size_t c;
+
+		CHECK(linkf_encode(0x01u, "payload", 7, good, sizeof(good),
+				   &glen) == LINKF_OK,
+		      "policy: a frame to corrupt encodes");
+
+		CHECK(linkf_crc_policy_name(LINKF_CRC_MANDATORY)[0] == 'm' &&
+		      linkf_crc_policy_name(LINKF_CRC_IGNORED)[0] == 'i',
+		      "policy names come back");
+
+		for (c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+			/* The good frame, under this policy. */
+			CHECK(linkf_rx_init(&prx, pbuf, sizeof(pbuf), NULL,
+					    NULL) == LINKF_OK,
+			      "policy: receive state initializes");
+			CHECK(linkf_rx_crc_policy(&prx) ==
+			      LINKF_CRC_MANDATORY,
+			      "policy: the default is mandatory");
+			CHECK(linkf_rx_set_crc_policy(&prx, cases[c].p) == 1,
+			      "policy: a legal policy is taken");
+			linkf_rx_feed(&prx, good, glen);
+			CHECK(prx.stats.frames == 1u,
+			      "policy: a good frame is delivered under all "
+			      "three");
+			CHECK(prx.stats.crc_errors == 0u,
+			      "policy: and counts no error");
+
+			/* The same frame with one payload byte flipped, so
+			 * the field no longer matches what follows it. */
+			memcpy(bad, good, glen);
+			bad[glen - 3u] ^= 0x01u;
+
+			CHECK(linkf_rx_init(&prx, pbuf, sizeof(pbuf), NULL,
+					    NULL) == LINKF_OK,
+			      "policy: receive state re-initializes");
+			(void)linkf_rx_set_crc_policy(&prx, cases[c].p);
+			linkf_rx_feed(&prx, bad, glen);
+			CHECK(prx.stats.frames == cases[c].want_frames_bad,
+			      "policy: a corrupted frame is delivered only "
+			      "where the policy says so");
+			CHECK(prx.stats.crc_errors ==
+			      cases[c].want_errors_bad,
+			      "policy: and the disagreement is counted only "
+			      "where the field was computed");
+		}
+
+		/* The two counters that say WHY a frame was delivered. */
+		CHECK(linkf_rx_init(&prx, pbuf, sizeof(pbuf), NULL, NULL) ==
+		      LINKF_OK, "policy: state for the counter check");
+		(void)linkf_rx_set_crc_policy(&prx, LINKF_CRC_OPTIONAL);
+		memcpy(bad, good, glen);
+		bad[glen - 3u] ^= 0x01u;
+		linkf_rx_feed(&prx, bad, glen);
+		CHECK(prx.stats.crc_accepted_bad == 1u,
+		      "policy: optional records what it accepted anyway");
+		CHECK(prx.stats.crc_unchecked == 0u,
+		      "policy: and does not claim it skipped the check");
+
+		CHECK(linkf_rx_init(&prx, pbuf, sizeof(pbuf), NULL, NULL) ==
+		      LINKF_OK, "policy: state for the ignored counter");
+		(void)linkf_rx_set_crc_policy(&prx, LINKF_CRC_IGNORED);
+		linkf_rx_feed(&prx, bad, glen);
+		CHECK(prx.stats.crc_unchecked == 1u,
+		      "policy: ignored records that it did not look");
+		CHECK(prx.stats.crc_accepted_bad == 0u,
+		      "policy: and does not claim it accepted a bad one");
+
+		/* A value that is not a policy must be refused, so a caller
+		 * cannot end up strict while believing it is permissive or
+		 * the other way about. */
+		CHECK(linkf_rx_set_crc_policy(&prx, (enum linkf_crc_policy)7)
+		      == 0, "policy: an unknown value is refused");
+		CHECK(linkf_rx_crc_policy(&prx) == LINKF_CRC_IGNORED,
+		      "policy: and the refusal leaves the old one in force");
+	}
+
 	/* ---- the checksum, against its published vector ---------------- */
 	CHECK(linkf_crc16((const uint8_t *)"123456789", 9) == 0x29B1u,
 	      "crc16 standard check value 0x29B1");

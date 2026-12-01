@@ -70,6 +70,12 @@ V_WIRE = 0x12
 # to 256 on their own - which recovers the link, at a length neither asked
 # for. See "Changing the exchange length" in README.md.
 V_EXCH = 0x13
+# The coprocessor's own policy for the frame check field: 0 mandatory, 1
+# optional, 2 ignored. Unlike `exch` this cannot take the link down - the
+# field is written on every frame either end sends whatever the policy is, so
+# the two ends' policies are independent and all nine combinations carry
+# data. What it changes is only whether the far end checks what arrives.
+V_CRCPOL = 0x14
 
 S_OK = 0x00
 S_UNKNOWN = 0x01
@@ -309,10 +315,15 @@ class RelayOverSsh:
 # ------------------------------------------------------------------- client
 
 class Client:
-    def __init__(self, transport, timeout=2.0):
+    def __init__(self, transport, timeout=2.0, crc_policy=None):
         self.transport = transport
         self.timeout = timeout
-        self.decoder = lf.Decoder(known_types={T_REPLY})
+        # MANDATORY unless told otherwise. This end's policy governs only
+        # what it does about replies it receives; the field is written on
+        # every request it sends regardless, so it cannot make the far end
+        # reject anything.
+        self.decoder = lf.Decoder(known_types={T_REPLY},
+                                  crc_policy=crc_policy)
         self._seq = 0
         self.report = None
 
@@ -436,11 +447,22 @@ def selftest():
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Talk to the coprocessor.")
     ap.add_argument("verb", nargs="?", default="whoami",
-                    choices=["whoami", "stats", "wire", "exch"])
+                    choices=["whoami", "stats", "wire", "exch", "crcpol"])
     ap.add_argument("length", nargs="?", type=int,
                     help="for exch: bytes per exchange, a multiple of four "
                          "from 256 to 65532. The host's own module parameter "
-                         "must be written to match, immediately after")
+                         "must be written to match, immediately after. "
+                         "For crcpol: 0 mandatory, 1 optional, 2 ignored - "
+                         "the policy the COPROCESSOR applies to frames it "
+                         "receives. This end's own policy is --crc-policy "
+                         "and the two are independent")
+    ap.add_argument("--crc-policy", choices=["mandatory", "optional",
+                                             "ignored"],
+                    default="mandatory",
+                    help="what THIS end does about the frame check field on "
+                         "what it receives. Independent of the "
+                         "coprocessor's, because the field is always written "
+                         "when sending, so every combination interoperates")
     ap.add_argument("--host", help="reach the board over secure shell")
     ap.add_argument("--adb", action="store_true", help="reach it over the bridge")
     ap.add_argument("--major", type=int, help="ask for a specific major")
@@ -485,16 +507,25 @@ def main(argv=None):
     except LinkError as exc:
         print("could not reach the board: %s" % exc, file=sys.stderr)
         return 2
-    client = Client(transport)
+    policy = {"mandatory": lf.CRC_MANDATORY, "optional": lf.CRC_OPTIONAL,
+              "ignored": lf.CRC_IGNORED}[args.crc_policy]
+    client = Client(transport, crc_policy=policy)
+    if policy != lf.CRC_MANDATORY:
+        # Said out loud, because a relaxed policy on this end makes a clean
+        # run mean less than it looks: under `ignored` nothing was checked,
+        # and a reader of the output would otherwise assume it was.
+        print("this end's frame check field policy: %s"
+              % lf.CRC_POLICY_NAMES[policy], file=sys.stderr)
 
     # The counter verbs emit text, so they are printed as they come rather
     # than parsed. Parsing them here would put a second definition of their
     # field names on this side, and the firmware already owns that list.
-    if args.verb in ("stats", "wire", "exch"):
-        verb = {"stats": V_STATS, "wire": V_WIRE, "exch": V_EXCH}[args.verb]
+    if args.verb in ("stats", "wire", "exch", "crcpol"):
+        verb = {"stats": V_STATS, "wire": V_WIRE, "exch": V_EXCH,
+                "crcpol": V_CRCPOL}[args.verb]
         payload = b""
 
-        if args.verb == "exch":
+        if args.verb in ("exch", "crcpol"):
             payload = str(args.length).encode("ascii")
 
         try:
