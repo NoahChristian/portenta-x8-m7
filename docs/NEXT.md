@@ -251,9 +251,19 @@ the cause at all.
 
 ### Tidying on the board
 
-The superseded modules from two earlier builds are still parked on the running
-bank, and the state bundle has not been re-captured since the configuration
-changed.
+**Closed 2026-12-01 by the reflash, not by tidying.** The superseded modules
+from two earlier builds went with the eMMC, and the state bundle has been
+re-captured from the rebuilt configuration.
+
+What the reflash left in its place is a different item, and it is done: the
+board's configuration is four to thirteen files that live nowhere in the
+image, so every reflash destroys them. `tools/x8state.py` is the way back and
+it could not have been, on two counts fixed the same day - the elevation
+prompt was inside every captured file, and restore skipped exactly the files
+the repository could have supplied. Both are in `MEASURED.md`. **Every bundle
+captured before that date is unusable and the date is the only way to tell**,
+because the hash was computed over the corrupted bytes and `verify` reports
+those bundles intact.
 
 ## Blocked on something outside this project
 
