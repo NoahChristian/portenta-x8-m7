@@ -12341,3 +12341,101 @@ turned a diagnosis into a sequence of guesses.
 Temperature through the sweeps and soaks: **58 to 61 C**, reported at the
 bench and read off the thermal zone. Nothing thermal is involved in any of
 the above, and the clock increase did not move it.
+
+---
+
+## 2026-12-01 — the frame is not a lever, and the plan's founding premise was wrong
+
+### The measurement, at the settled clock
+
+```
+exchange   mean transfer   usable   engine rate   overhead per byte
+   1024        922.3 us     1020    1105.9 kB/s      0.581 us
+   4096       3783.4 us     4092    1081.6 kB/s      0.604 us
+```
+
+Taken twice at 4096 - 3783.0 us and 3783.4 us - so the figure is not noise.
+Both at 25 MHz with the check field on and zero errors.
+
+**The prediction was wrong, and in the interesting direction.** It said about
+1148 kB/s at 4096 against 1110 at 1024, a 3.4% gain for four times the frame.
+The measurement is 1081.6, a 2.2% **loss**, and well outside the agreement
+between the two samples.
+
+### What the two points say
+
+A straight line through them, at 25 MHz:
+
+```
+  slope      0.931 us per byte
+  intercept  -31 us
+```
+
+**There is no fixed per-transfer cost left to amortize.** An intercept of
+roughly zero means the exchange costs what its bytes cost and nothing for
+being an exchange, so making it larger spreads nothing over more data. That is
+why 4096 does not win, and why it slightly loses: a larger buffer costs a
+little more per byte to prepare than a smaller one.
+
+### Which contradicts the premise the whole plan was built on
+
+The plan says the binding constraint is "per-transfer overhead, charged
+whatever the size", and prices it at 216 us. That figure came from patch
+0007's measurement at a 256-byte exchange, and it was read as a fixed cost. It
+is not. Per byte, the same overhead reads:
+
+```
+   256 bytes at 16.67 MHz    216.0 us total    0.844 us per byte
+  1024 bytes at 16.67 MHz    678.3 us          0.662 us per byte
+  1024 bytes at 25 MHz       594.6 us          0.581 us per byte
+  4096 bytes at 25 MHz      2472.7 us          0.604 us per byte
+```
+
+Fitting the two 16.67 MHz points gives about **62 us fixed plus 1.082 us per
+byte**. So the fixed component was never 216 us - it was around 62, and the
+rest was per-byte work misread as setup. By 1024 bytes the 62 us is already
+spread thin enough to be invisible, which is exactly what the 4096 point
+shows.
+
+**The consequence for the plan is large.** "Raise the frame" was Stage B's
+headline and the reason the exchange went from 256 to 1024. That move was
+right - 256 to 1024 did gain, because it amortized the fixed part - and it is
+also the end of the road. 4096, 16384 and the 65535 ceiling are worth nothing
+in throughput, and the projection table that priced them at 1873 and 2677
+kB/s was modeling a fixed cost that is not there.
+
+**The clock is the lever that remains**, and this is why it earned 26%: it cuts
+the wire term, 0.48 us per byte at 16.67 against 0.32 at 25. What is left is
+about **0.60 us per byte of driver and mapping work**, which is twice the wire
+cost at 25 MHz and is now the largest single item on the link. That, not the
+frame size, is where the next throughput comes from.
+
+### And the latency argument reverses too
+
+```
+wall per read   1024 bytes   about 10 ms
+                4096 bytes        18.8 ms
+```
+
+So the larger frame nearly doubles the time to complete a peripheral read
+while giving up throughput. There is no regime in which it is the better
+choice, which also weakens the case for size negotiation: the thing
+negotiation was for - a large exchange for streaming and a small one for
+peripheral reads - has no large exchange worth having.
+
+### The board was put back at 1024
+
+Both sides, check field on, zero errors, verified from the coprocessor's own
+counters: `exchange_bytes 1024`, `short_exchanges 0`, `check_errors 0`.
+
+**And the revert path failed on the way, which is a defect worth its own
+entry.** `m7load revert --yes-flash` reported `** Programming Failed **` and
+left the coprocessor on the 4096 image - but it had already rewritten its own
+state, so `previous.bin` became the 4096 image and the 1024 one it was
+supposed to restore was no longer the revert target. Recovery was to stage and
+flash the 1024 image explicitly, which worked first time and verified.
+
+That is the safety net failing in two ways at once: the flash did not take,
+and the record of what to go back to was overwritten before the flash was
+known to have succeeded. State should be written after a successful program,
+not before.

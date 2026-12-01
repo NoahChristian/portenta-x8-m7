@@ -292,6 +292,31 @@ against a synthetic source behind the acquisition seam.
 
 ## Defects located and not fixed
 
+### The coprocessor loader's revert writes its state before the flash succeeds
+
+**Found 2026-12-01 by using it.** `m7load revert --yes-flash` reported
+`** Programming Failed **`, left the coprocessor on the image it was meant to
+replace, and **had already rewritten `/var/lib/x8m7`** - so `previous.bin`
+became the image that was being reverted away from, and the one it was
+supposed to restore stopped being the revert target.
+
+So the safety net failed twice in one call: the program did not take, and the
+record of where to go back to was destroyed before anyone knew that.
+
+- **The fix is an ordering one**: write `current.json` and `previous.bin` after
+  a successful program and read-back, not before. The read-back already
+  exists and already passes or fails correctly; only the state write is in
+  the wrong place.
+- **Recovery, which worked first time**: stage and flash the wanted image
+  explicitly rather than relying on `revert`. It verified and gated.
+- `failed.json` was untouched and still held the earlier bad image, so the
+  digest refusal is not implicated.
+- Why the program failed at all is NOT established - the same openocd path
+  had flashed four times already that evening and worked immediately
+  afterwards. One `Warn : stm32h7x.cpu0: external resume detected` appeared
+  in the failing run and not in the others, which is a thread to pull before
+  assuming it was transient.
+
 ### The coprocessor's hardware check value does not match ours
 
 **Found 2026-12-01, with both halves of the check field enabled.** The
