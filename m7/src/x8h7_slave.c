@@ -1,5 +1,13 @@
 /*
- * The slave-select edge driven transport. NOT YET RUN ON HARDWARE.
+ * The slave-select edge driven transport.
+ *
+ * RUN ON HARDWARE AT 256 BYTES, and the header used to say it never had. On
+ * 2026-11-29 the health gate passed on it, `whoami` crossed the byte pipe and
+ * returned, and the transport carried every exchange. **It has NOT run at the
+ * 1024 bytes it is now built for**: that needs driver patch 0008 on the other
+ * side in the same change, because this side arms its transfer for exactly
+ * X8H7X_EXCHANGE_BYTES and whichever side is left behind leaves the other
+ * mid-transfer with nothing crossing afterwards and no error at either end.
  *
  * SPDX-License-Identifier: MIT
  *
