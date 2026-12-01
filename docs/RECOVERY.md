@@ -455,11 +455,66 @@ power-on class reset with no watchdog bit, firing once the kernel raises the
 load while leaving the loader untouched through a 97-second write. That is a
 consistent story, not a measured one.
 
-**What would actually settle it**, and neither was done: power the carrier
-from its own supply rather than a host port, with the debug header unplugged,
-and read the console. The boot script warns in plain text that this carrier
-needs its external supply provided, and a host port's current limit is below
-what this combination draws with the kernel up.
+**What would actually settle it**, and neither was done at the time: power
+the carrier from its own supply rather than a host port, with the debug
+header unplugged, and read the console. It was settled a different way the
+same night - see below.
+
+### RESOLVED: it was the cable, and there were two faults
+
+**The restarting was a bad universal serial bus cable.** Established by
+substitution, with one variable moved: a module taken out of the box
+restarted on the same fifteen-second period, and a known-good cable left it
+stable. The module worked on all evening then reached eight minutes of
+uptime, a network address, and a secure shell - after a whole session of
+being unreachable by every route.
+
+**And there were two independent faults, which is why nothing added up.**
+
+| | |
+|---|---|
+| the cable | caused the restarts, on every module plugged into it, including a brand-new one |
+| the coprocessor pairing | killed the link, and is real: reading the firmware version attribute **times out** |
+
+Each produced the other's apparent symptom. The restarts looked like the
+pairing fault, and the dead link looked like a board that had not booted.
+
+**The vendor recommends the other connector type for flashing**, and warns
+the system may not flash properly otherwise - while that same cable may not
+power the board adequately for any operation. So one cable cannot serve both
+roles, and underpowering gets written up as a broken board: the module is
+replaced or reflashed while the cable stays in the setup, and the next
+module fails the same way. Flash with what the vendor asks for, then change
+the cable before booting.
+
+### Two corrections this resolution forces
+
+**The image written during recovery is NOT the vendor factory image.** It was
+called stock repeatedly in this session and it is not: it reports a
+real-time kernel with the interrupt pipeline enabled, a base image with no
+ostree, and a locally built image version. The vendor image on an untouched
+module reports a different name, a different version and a stock kernel. Any
+claim here about "restored to factory" means only "restored to the image we
+had on hand".
+
+**A board with no universal serial bus device is not a board that failed to
+boot.** `tools/probe.py` already says so in its own header - that a board can
+boot perfectly and present no device at all, measured across every cable,
+connector and role - and that was read tonight as evidence of a stuck
+userspace. The board was fully up, with a network address and a shell, the
+whole time that conclusion was being drawn.
+
+### Why the vendor's own reflash did not repair the pairing
+
+The reflash unit is **held by our own policy**, and the hold is recorded in
+`docs/MEASURED.md`. Its start command is blanked and replaced by a message
+saying so, so the unit runs and reports success while flashing nothing.
+Nothing is wrong with it; it was switched off deliberately, and the recovery
+step is to run the script it would have run.
+
+Worth knowing before doing that: **neither of the unit's surrounding scripts
+unloads anything** - both only insert modules. The unkillable unload that
+cost this project a board was in our own deploy path, not the vendor's.
 
 That explains every observation without any of the mechanisms proposed
 earlier. A rail that sags when the application processor raises its load
