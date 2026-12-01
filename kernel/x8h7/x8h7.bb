@@ -110,6 +110,38 @@ PV = "0.1"
 # lands next to the buffer sizing 0009 introduces. Nothing in it depends on
 # the check field, and the order here is the order they were written.
 
+# ON 0011, WHICH IS WHAT 0010 TURNED OUT NOT TO BE. Measured at a 16384-byte
+# exchange, 0010 cleared one oversized stack frame and three remained, so the
+# cause was not any one declaration: `x8h7_pkt_t` was sized from the exchange
+# and is used as a stack local and as a per-device structure member across six
+# modules, which wired the exchange size into all of them.
+#
+# This splits the one constant that was doing two unrelated jobs. The header
+# cap stays tied to the exchange because it is a property of the wire; the
+# data array inside `x8h7_pkt_t` becomes `X8H7_SUBPKT_MAX`, a property of
+# memory. It is 1020, which is exactly what it evaluates to at the committed
+# 1024-byte exchange, so **this patch changes no behavior today** - it stops
+# the value growing when the exchange does.
+#
+# A LARGE EXCHANGE DOES NOT NEED A LARGE SUBFRAME, which is what makes the
+# split free rather than a compromise. The superframe holds many subframes and
+# the measured 216 us is charged per transfer, so sixteen 1020-byte subframes
+# in a 16 KB exchange amortize it exactly as one giant subframe would, for
+# four header bytes each.
+#
+# It also BOUNDS THE PACKET DUMP, which was `sprintf` into a fixed 8192-byte
+# stack buffer over a length taken off the wire. At 1024 the worst case fits,
+# which is why it has never failed; at 16384 it is about 49140 characters into
+# 8192, reachable by writing 1 to the runtime parameter patch 0005 added. So
+# raising the exchange would have armed a stack overflow, and it is fixed here
+# rather than left for the step that would trigger it.
+#
+# AND IT COUNTS A TRUNCATED SUBFRAME, which the original reported only through
+# a macro compiled out of a normal build - so a truncated subframe reached the
+# hook as a short one with nothing said. The count cannot move while the two
+# limits are equal, so a non-zero value means a peripheral and this driver
+# disagree about the subframe limit.
+
 SRC_URI = " \
     git://github.com/arduino/portentax8-x8h7.git;branch=main;protocol=https \
     file://0001-validate-the-received-header.patch \
@@ -122,6 +154,7 @@ SRC_URI = " \
     file://0008-raise-the-exchange-to-1024-bytes.patch \
     file://0009-check-the-exchange-with-a-crc-the-coprocessor-computes-in-hardware.patch \
     file://0010-hold-the-parsed-packet-on-the-device-not-the-kernel-stack.patch \
+    file://0011-size-the-peripheral-subframe-independently-of-the-exchange.patch \
 "
 SRCREV = "c0b3550691d234c043b5cd69b36275154cb19a8f"
 

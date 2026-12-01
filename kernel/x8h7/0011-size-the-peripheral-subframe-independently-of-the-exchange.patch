@@ -1,0 +1,173 @@
+diff --git a/x8h7.h b/x8h7.h
+index c489f3d..b4c3a6b 100644
+--- a/x8h7.h
++++ b/x8h7.h
+@@ -67,6 +67,49 @@
+  */
+ #define X8H7_PKT_SIZE   (X8H7_BUF_SIZE - 4)
+ 
++/* The largest data a SINGLE PERIPHERAL SUBFRAME carries, which is a different
++ * quantity from the one above and was the same constant until now.
++ *
++ * TWO UNRELATED JOBS WERE SHARING ONE NAME:
++ *
++ *   X8H7_PKT_SIZE     a property of the WIRE - the largest payload a received
++ *                     superframe header may declare, which must be the
++ *                     receive buffer less the four-byte header, so it moves
++ *                     with the exchange and has to.
++ *   X8H7_SUBPKT_MAX   a property of MEMORY - the data array inside
++ *                     `x8h7_pkt_t`, the object handed to a peripheral hook.
++ *
++ * MEASURED 2026-12-01, WHICH IS WHY THIS SPLIT EXISTS. `x8h7_pkt_t` is used
++ * as a stack local and as a per-device structure member across six modules,
++ * so sizing it from the exchange wired the exchange size into all of them.
++ * Built at a 16384-byte exchange, three functions carried stack frames over
++ * `CONFIG_FRAME_WARN` - 16416 bytes in the firmware module and the serial
++ * module, 8208 in the packet dump - and four more modules each held 16 KB
++ * resident per device. Moving one object off the stack (patch 0010) cleared
++ * one of those frames and could not clear the rest, because the cause is the
++ * type rather than any one declaration.
++ *
++ * WHY 1020 AND NOT SOMETHING DERIVED. It is exactly what this constant
++ * evaluates to at the committed 1024-byte exchange, so **this patch changes
++ * no behavior today** - it stops the value growing when the exchange does,
++ * which is the whole point. A number here rather than an expression is
++ * deliberate: the reason it does not track the exchange is the reason the
++ * split exists.
++ *
++ * AND A LARGE EXCHANGE DOES NOT NEED A LARGE SUBFRAME. The superframe holds
++ * many subframes - that is what `pkt_parse` loops over - and the measured
++ * 216 us is charged per TRANSFER, not per subframe. So a 16 KB exchange
++ * carrying sixteen 1020-byte subframes amortizes that cost exactly as well as
++ * one giant subframe would, at a cost of four header bytes each: 64 bytes in
++ * 16 KB. The bandwidth lever is the exchange; this constant is not on it.
++ *
++ * What a bridged peripheral actually sends is far below this in any case - a
++ * controller-area-network frame, a pin state, a clock reading. The two
++ * peripherals our own firmware answers keep their own limits,
++ * `X8H7_UI_DATA_MAX` and `X8H7_H7_DATA_MAX`, and both are at or under this.
++ */
++#define X8H7_SUBPKT_MAX (1020)
++
+ /* The check field over the whole exchange, and the room it needs.
+  *
+  * WHY THE PAYLOAD CAP ABOVE DOES NOT MOVE. These two bytes sit OUTSIDE the
+@@ -125,7 +168,11 @@ typedef struct {
+   uint8_t   peripheral;
+   uint8_t   opcode;
+   uint16_t  size;
+-  uint8_t   data[X8H7_PKT_SIZE];
++  /* Sized by the subframe limit, NOT by the exchange. This array is the
++   * reason this type appears in stack frames and per-device structures across
++   * the module family, so tying it to the exchange tied those to it too.
++   */
++  uint8_t   data[X8H7_SUBPKT_MAX];
+ } x8h7_pkt_t;
+ 
+ typedef void (*x8h7_hook_t)(void *priv, x8h7_pkt_t *pkt);
+diff --git a/x8h7_drv.c b/x8h7_drv.c
+index 4600a51..12e63ea 100644
+--- a/x8h7_drv.c
++++ b/x8h7_drv.c
+@@ -77,6 +77,11 @@ struct spidev_data {
+    */
+   unsigned long       rx_bad_checksum;
+   unsigned long       rx_oversize;
++  /* Subframes longer than this driver can hand to a hook, which are
++   * truncated. Zero unless a peripheral and this driver disagree about the
++   * subframe limit; it cannot fire while that limit equals the header cap.
++   */
++  unsigned long       rx_subpkt_truncated;
+   /* Whether the suspend path armed the interrupt as a wake source, so the
+    * resume path drops exactly what was taken. enable_irq_wake is reference
+    * counted and an unbalanced pair leaves the count wrong for every later
+@@ -358,10 +363,30 @@ void pkt_dump(char *title, void *data)
+     pkt = (x8h7_subpkt_t*)ptr;
+     ptr += sizeof(x8h7_subpkt_t);
+ 
++    /* BOUNDED, AND IT WAS NOT. `sprintf` into a fixed 8192-byte stack buffer,
++     * three characters per byte, over a length taken straight off the wire:
++     * `pkt->size` is bounded only by the header cap, which is the exchange
++     * less four. At a 1024-byte exchange the worst case is about 3060
++     * characters and fits, which is why this has never been seen to fail. At
++     * 16384 it is about 49140 characters into 8192 - a stack overflow, on a
++     * virtually-mapped stack, reachable by writing 1 to a module parameter
++     * that patch 0005 deliberately made writable at runtime.
++     *
++     * So raising the exchange would have armed this, which is why it is fixed
++     * in the same patch that removes the other reasons not to raise it.
++     * `scnprintf` returns what it actually wrote rather than what it would
++     * have written, so the running total cannot be advanced past the end.
++     */
+     data_len = 0;
+     data_str[0] = 0;
+     for (i=0; i<pkt->size; i++) {
+-      data_len += sprintf(data_str + data_len, " %02X", ptr[i]);
++      if (data_len + 4 > (int)sizeof(data_str)) {
++        data_len += scnprintf(data_str + data_len,
++                              sizeof(data_str) - data_len, " ...");
++        break;
++      }
++      data_len += scnprintf(data_str + data_len,
++                            sizeof(data_str) - data_len, " %02X", ptr[i]);
+     }
+     if (pkt->peripheral == 0 || pkt->size == 0) {
+       return;
+@@ -541,9 +566,28 @@ static int pkt_parse(struct spidev_data *spidev)
+         p->peripheral = pkt->peripheral;
+         p->opcode     = pkt->opcode;
+         p->size       = pkt->size;
+-        if (p->size > X8H7_PKT_SIZE) {
+-          DBG_ERROR("packet size is %d\n", pkt->size);
+-          p->size = X8H7_PKT_SIZE;
++        /* Clamped against the ARRAY this is about to be copied into, which
++         * since the subframe limit was split from the exchange size is no
++         * longer the same number as the header cap. Bounding it by the header
++         * cap here would be a bound on the wrong object.
++         *
++         * AND IT IS COUNTED, because it was not. The original reported this
++         * through a debug macro compiled out of a normal build, so a
++         * truncated subframe was delivered as a short one with nothing said:
++         * the hook sees a smaller `size` and no indication that bytes were
++         * dropped rather than never sent. At the committed exchange size this
++         * cannot fire - the two values are equal there - so a non-zero count
++         * means a peripheral sent a subframe larger than this driver can hand
++         * over, which is a protocol disagreement rather than a wire fault.
++         */
++        if (p->size > X8H7_SUBPKT_MAX) {
++          spidev->rx_subpkt_truncated++;
++          printk_ratelimited(KERN_WARNING
++            "x8h7: peripheral %u subframe is %u bytes, this driver hands over "
++            "%u, truncated (%lu so far)\n",
++            pkt->peripheral, pkt->size, (unsigned)X8H7_SUBPKT_MAX,
++            spidev->rx_subpkt_truncated);
++          p->size = X8H7_SUBPKT_MAX;
+         }
+         memcpy(p->data, ptr, p->size);
+         x8h7_hook[i](x8h7_hook_priv[i], p);
+diff --git a/x8h7_uart.c b/x8h7_uart.c
+index 3d36d2d..9e1705f 100644
+--- a/x8h7_uart.c
++++ b/x8h7_uart.c
+@@ -601,14 +601,19 @@ static void x8h7_uart_work_func(struct work_struct *work)
+   }
+   if (sport->flags & X8H7_UART_TRANSMIT) {
+     struct circ_buf  *xmit = &sport->port.state->xmit;
+-    uint8_t           txb[X8H7_PKT_SIZE];
++    /* The subframe limit, not the exchange size. This is one subframe's worth
++     * of characters and it is on the stack: sized from the exchange it was a
++     * 16416-byte stack frame at a 16384-byte exchange, measured 2026-12-01
++     * against a 16 KB stack.
++     */
++    uint8_t           txb[X8H7_SUBPKT_MAX];
+     uint16_t          size;
+ 
+     sport->flags &= ~X8H7_UART_TRANSMIT;
+ 
+     while (!uart_circ_empty(xmit)) {
+ 
+-      for (size = 0; size < X8H7_PKT_SIZE && !uart_circ_empty(xmit); size++) {
++      for (size = 0; size < X8H7_SUBPKT_MAX && !uart_circ_empty(xmit); size++) {
+         txb[size] = xmit->buf[xmit->tail];
+ 
+         xmit->tail = (xmit->tail + 1) & (UART_XMIT_SIZE - 1);
