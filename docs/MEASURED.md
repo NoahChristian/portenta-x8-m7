@@ -13032,3 +13032,183 @@ separate 0.154 from 0.416, not good enough to carry a third digit.
   clock-free, which rules out the wire and narrows it to work in the driver or
   the mapping - and the cache-maintenance explanation was already ruled out by
   two orders of magnitude.
+
+---
+
+## 2026-12-01 — processor load on both cores, and the coprocessor turns out to be the binding constraint
+
+**The two cores are nowhere near each other.** Across the whole table Linux
+uses between 0.8% and 23% of one of its four Cortex-A53 cores, while the
+coprocessor's exchange thread is at 99% for most of it. The link does not run
+at the rate the wire can carry; it runs at the rate the Cortex-M7 can service,
+and above that rate the coprocessor **discards most of what arrives**.
+
+Measured with `tools/linktable.py`, which now samples both sides per point.
+The coprocessor's own counters are read from the board, immediately either
+side of the timed run, with a request frame the host builds and passes down as
+hex - so the window they are differenced over is the window the traffic ran
+in.
+
+**The coprocessor needed a flash for this.** It had no load instrumentation
+and no build option was used to add it: `x8h7_slave.c` now accumulates cycles
+inside the completion interrupt and across the thread's service of a
+completed exchange, and `wire` reports both as microseconds alongside
+`uptime_ms` and `cpu_hz`. Totals rather than a percentage, because this side
+cannot know which window the reader cares about.
+
+**That core's cycle clock reads 64 MHz**, which is the figure these
+percentages are against. This board runs no phase-locked loop, so the
+coprocessor is not at the part's maximum.
+
+### Linux, percent of ONE Cortex-A53 core
+
+```
+  size         6.25      8.33      10.0      12.5     16.67      25.0      50.0
+  256          10.7      12.4      13.6      15.4      18.4      23.2      20.8
+  512           6.5       7.4       8.2       8.3       6.2       7.9         -
+  1024          4.7       5.7       6.5       7.5       8.6       9.8         -
+  2048          2.8       3.5       4.0       4.7       5.4       6.1         -
+  4096          1.5       1.8       2.1       2.4       2.9       4.0         -
+  8192          1.4       1.7       1.8       2.1       2.5       3.2         -
+  16384         1.0       1.2       1.4       1.5       1.9       2.5         -
+  32768         1.0       1.1       1.2       1.2       0.9       1.1         -
+  65532         0.8       1.0       1.1       1.3       1.6       2.2         -
+```
+
+Falls with length and rises with clock, both for the same reason: the cost is
+charged per exchange, so it tracks exchanges a second. The worst case in the
+table is a quarter of one core out of four. **Linux has headroom everywhere.**
+
+This is the writing thread's own processor time at nanosecond resolution. The
+transfer is synchronous in that thread, so its time is the link's cost, and
+the wait while the controller's direct memory access runs is sleep rather than
+work - correctly absent.
+
+### The coprocessor's exchange thread, percent of its core
+
+```
+  size         6.25      8.33      10.0      12.5     16.67      25.0      50.0
+  256             -      90.4      87.9      97.0      97.6      98.7         -
+  512          99.4      99.7      99.6      99.7      99.4      99.5         -
+  1024         99.5      99.6      99.7      99.9      99.7      99.8         -
+  2048         99.2      99.4      99.3      99.5      99.6      99.6         -
+  4096         99.2      57.2      90.7      99.4      99.6      99.8         -
+  8192         75.5      69.3      99.0      58.4      99.2      99.5         -
+  16384        76.3      18.3      28.7      91.2      98.7      98.9         -
+  32768        36.7      75.4      87.9      98.2      22.4      36.8         -
+  65532        35.1       8.5      13.2      40.4      61.0      86.3         -
+```
+
+### Its completion interrupt alone, percent of its core
+
+```
+  size         6.25      8.33      10.0      12.5     16.67      25.0      50.0
+  256             -       4.6       5.0       5.7       6.8       8.6         -
+  512           2.0       2.4       2.6       2.7       2.0       2.5         -
+  1024          1.1       1.4       1.6       1.9       2.3       2.8         -
+  2048          0.6       0.7       0.8       1.0       1.2       1.5         -
+  4096          0.3       0.4       0.5       0.4       0.5       0.7         -
+  8192          0.2       0.3       0.2       0.3       0.3       0.4         -
+  16384         0.1       0.1       0.1       0.2       0.1       0.2         -
+  32768         0.1       0.1       0.1       0.0       0.0       0.1         -
+  65532         0.0       0.0       0.0       0.0       0.0       0.1         -
+```
+
+**The interrupt is 26 to 35 microseconds per exchange whatever the length**, so
+as a percentage it falls away as the exchange grows. It is the one figure here
+that is clock-independent and length-independent, which is what a fixed
+per-exchange cost looks like. The two figures are not added: both are elapsed
+time, so an interrupt that preempts the thread is already inside the thread's
+own measurement. Summing them produced 101.8% once, which is how the double
+count announced itself.
+
+### And the column that decides what the rates mean: percent dropped
+
+```
+  size         6.25      8.33      10.0      12.5     16.67      25.0      50.0
+  256             -        21        40        55        60        55         -
+  512            77        83        84        86        68        76         -
+  1024           68        82        74        90        87        81         -
+  2048           67        88        69        55        88        74         -
+  4096           50         0         0        60        71        76         -
+  8192            0         0        61         0        47        31         -
+  16384           0         0         0         0        23        40         -
+  32768           0         0         0        20         0         0         -
+  65532           0         0         0         0         0         0         -
+```
+
+`rx_dropped` counts an exchange that completed while the previous one was
+still unserviced: its receive buffer is overwritten before anything reads it.
+**The bytes were clocked and nothing received them.**
+
+So the throughput table in the entry above measures what the wire carries, and
+at 512 through 2048 only a fifth to a third of it is delivered. **65532 is the
+only length that drops nothing at any clock**, and 32768 nearly so - because
+there the exchange period is long enough that the thread finishes in time.
+
+**The two conclusions pull in opposite directions and both are real.** For
+delivered payload 1024 still wins by an order of magnitude: about 19% of
+1.077 megabytes a second is 0.205, against 0.017 at 65532, where the byte
+pipe's 1024-byte write cap leaves 98% of the wire as padding. For delivering
+*every* exchange, only the longest lengths qualify.
+
+**The remedy is already wired and unused.** `README.md` records that the
+flow-control line is claimed by the driver at probe and never used, and that
+"a protocol here cannot rely on the coprocessor applying back pressure". This
+is the measurement of what that costs: at 1024 bytes and 25 MHz, four
+exchanges in five are clocked into a buffer nobody reads.
+
+### What the thread is doing with that time is NOT established
+
+Where the thread is not saturated the per-exchange cost works out near **0.86
+microseconds a byte**, and at 1024 bytes that is 881 microseconds against a
+933-microsecond exchange at 25 MHz - which is why it saturates there. But the
+measured per-iteration time tracks the exchange period closely wherever drops
+occur, and a fixed amount of work should not scale with the clock. Either the
+thread is waiting on something inside its service path, or its work is being
+stretched by contention with the active transfer: the buffers are `__nocache`,
+so every access the thread makes goes to memory while the controller's direct
+memory access is reading and writing the same region. That is a hypothesis
+with a clear falsifier - time `build_into` on its own - and it needs another
+flash, so it is written down rather than acted on.
+
+**A first attempt blamed the wrong thing and is recorded because the
+correction is the useful part.** The traffic payload was a counting pattern,
+which contains no frame preamble, so the far end's framer shifted one byte and
+retried for every byte of every exchange. That looked like an obvious
+explanation for a 13-millisecond service time. Replacing it with a well-formed
+frame of a type the far end counts as unknown changed the figures by under a
+percent, so the framer was not the cost. The sweep now sends the well-formed
+frame regardless, because feeding a protocol noise is not a measurement of
+carrying it.
+
+### Reproducible cells that do not fit
+
+`16384` at 8.33 MHz reads 18.3%, `65532` at 8.33 reads 8.5%, `32768` at 16.67
+reads 22.4%, and `4096` at 8.33 reads 57.2% where its neighbors are at 99%.
+These reproduced across four runs with windows from 1.5 to 12 seconds, so they
+are not sampling noise, and they sit beside the timing anomalies already
+recorded at 512 and 32768. Something couples the exchange rate to the service
+rate at particular combinations and it is not understood.
+
+### A power of two is not required, and this was checked rather than assumed
+
+The sweep used powers of two as a convenient ladder. Both validators were then
+read - `n & 3u` in the driver and in `x8h7x_set_exchange` - and both say the
+only shape constraint is **a multiple of four from 256 to 65532**. Checked
+against the hardware, 9 of 9 cases as expected:
+
+| commanded | result |
+|---|---|
+| 1500, 1300, 3000, 260 | accepted, armed, and read back on both ends |
+| 65532 | accepted - the ceiling is not a power of two either |
+| 1023, 1026 | refused by both ends, not a multiple of four |
+| 252 | refused, below the fallback, so there would be nowhere to retreat |
+| 65536 | refused, past the ceiling and past a 16-bit length |
+
+### Still open
+
+- What the coprocessor's thread spends 0.86 microseconds a byte on, and why
+  the figure tracks the exchange period.
+- The flow-control line, which is the mechanism that would stop the drops.
+- The cells that do not fit the pattern.

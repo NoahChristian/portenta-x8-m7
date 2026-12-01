@@ -124,6 +124,16 @@ landed. Measurements in `MEASURED.md`.
 > clock-free, not the processor copying bytes, and not cache maintenance. The
 > full table is in docs/MEASURED.md.
 >
+> **And it is not Linux. Measured the same day, both cores.** Linux uses
+> between 0.8% and 23% of one of its four cores across the whole table, so it
+> has headroom everywhere. The coprocessor's exchange thread is at **99%** for
+> most of it, and above the rate it can service it overwrites receive buffers
+> it has not read - **four exchanges in five at 1024 bytes and 25 MHz**. The
+> link runs at the rate that core can service rather than the rate the wire
+> can carry, which makes the coprocessor the binding constraint and the unused
+> flow-control line the lever. Its completion interrupt is a clean 26 to 35
+> microseconds an exchange whatever the length.
+>
 > The exchange length became negotiable on 2026-12-01 so that this can be
 > measured across both axes without a flash per point. Every figure below was
 > taken at a length baked into two images.

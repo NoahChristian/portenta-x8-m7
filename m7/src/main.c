@@ -162,6 +162,7 @@ uint16_t x8h7_exchange_bytes(void);
 int x8h7_command_exchange(uint16_t n);
 void x8h7_rx_counts(uint32_t *oversize, uint32_t *dropped);
 uint32_t x8h7_stalls(void);
+void x8h7_load_us(uint32_t *isr_us, uint32_t *thread_us);
 
 static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
                           uint8_t *out, size_t out_cap, size_t *out_len)
@@ -228,6 +229,8 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	uint32_t check_dropped = 0;
 	uint32_t rx_oversize = 0;
 	uint32_t rx_dropped = 0;
+	uint32_t isr_us = 0;
+	uint32_t thread_us = 0;
 	uint16_t in_force = x8h7_exchange_bytes();
 	int n;
 
@@ -248,6 +251,16 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	 */
 	x8h7_check_counts(&check_errors, &check_dropped);
 	x8h7_rx_counts(&rx_oversize, &rx_dropped);
+	/*
+	 * THE LOAD FIGURES ARE RUNNING TOTALS, NOT A PERCENTAGE, and that is
+	 * deliberate. A percentage needs a window, and this side has no way to
+	 * know which window the reader cares about; totals plus `uptime_ms`
+	 * let the reader difference two reports and get the load over exactly
+	 * the interval they measured. Reporting a percentage computed here
+	 * would be the load since boot, which for a link that has been idle
+	 * most of its life is a number nobody asked for.
+	 */
+	x8h7_load_us(&isr_us, &thread_us);
 	n = snprintk((char *)out, out_cap,
 	             "exchanges %u\nshort_exchanges %u\noverruns %u\n"
 	             "arm_failures %u\nexchange_bytes %u\npayload_bytes %u\n"
@@ -255,7 +268,8 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             "sizes_taken %u\nsizes_refused %u\nsize_reverts %u\n"
 	             "rx_oversize %u\nrx_dropped %u\nstalls %u\n"
 	             "declared_cap %u\ncheck_field %d\ncheck_errors %u\n"
-	             "check_dropped %u\n",
+	             "check_dropped %u\n"
+	             "isr_us %u\nthread_us %u\nuptime_ms %u\ncpu_hz %u\n",
 	             (unsigned)p->exchanges, (unsigned)p->short_exchanges,
 	             (unsigned)p->overruns, (unsigned)x8h7_arm_failures(),
 	             /*
@@ -291,7 +305,10 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	              */
 	             (unsigned)X8H7_MAX_DECLARED,
 	             x8h7_check_field(),
-	             (unsigned)check_errors, (unsigned)check_dropped);
+	             (unsigned)check_errors, (unsigned)check_dropped,
+	             (unsigned)isr_us, (unsigned)thread_us,
+	             (unsigned)k_uptime_get(),
+	             (unsigned)sys_clock_hw_cycles_per_sec());
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}

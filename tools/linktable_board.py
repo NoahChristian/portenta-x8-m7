@@ -43,6 +43,7 @@ fits a line through these rows rather than believing the column heading.
 
 import argparse
 import os
+import signal
 import sys
 import time
 
@@ -94,9 +95,111 @@ def write_param(name, value):
         fh.write("%d" % value)
 
 
+class ReadTimeout(Exception):
+    pass
+
+
+def _alarm(signum, frame):
+    del signum, frame
+    raise ReadTimeout()
+
+
+def ask_coprocessor(frame_hex, seconds=3.0):
+    """Send one prepared frame and return the reply's text, or None.
+
+    THE FRAME IS BUILT BY THE HOST AND PASSED IN AS HEX, the same contract
+    x8relay_board.py has, so there is no second implementation of the frame
+    format down here to drift from the tested one.
+
+    THE REPLY IS SCANNED AS TEXT RATHER THAN DECODED. The verb answers plain
+    key-and-value lines, and this only needs three of them; decoding the
+    frame properly would mean carrying the decoder onto the board. The host
+    reads the same fields through the real decoder, so a disagreement between
+    the two is visible rather than silent.
+
+    THE READ NEEDS A DEADLINE DELIVERED BY A SIGNAL. The byte pipe ignores
+    O_NONBLOCK and has no poll handler, so select returns at once and the
+    read then blocks forever - the failure that made the relay hang.
+    """
+    try:
+        payload = bytes.fromhex(frame_hex)
+    except ValueError:
+        return None
+    try:
+        fd = os.open(PIPE, os.O_RDWR)
+    except OSError:
+        return None
+    old = signal.signal(signal.SIGALRM, _alarm)
+    try:
+        os.write(fd, payload)
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        try:
+            data = os.read(fd, 4096)
+        except ReadTimeout:
+            return None
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        return data.decode("utf-8", "replace")
+    except OSError:
+        return None
+    finally:
+        signal.signal(signal.SIGALRM, old)
+        os.close(fd)
+
+
+def field(text, name):
+    """The integer after `name` in the reply text, or None."""
+    if not text:
+        return None
+    at = text.find(name)
+    while at >= 0:
+        rest = text[at + len(name):].lstrip()
+        digits = ""
+        for ch in rest:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if digits:
+            return int(digits)
+        at = text.find(name, at + 1)
+    return None
+
+
+def proc_stat():
+    """The aggregate processor line, in clock ticks, plus the core count.
+
+    USER_HZ is 100 here, so this is 10 millisecond resolution - coarse, and
+    kept only for the interrupt and whole-chip figures that nothing else
+    reports. The per-process figure below has nanosecond resolution and is
+    the one the load percentage rests on.
+    """
+    user = nice = system = idle = iowait = irq = softirq = 0
+    cpus = 0
+    with open("/proc/stat") as fh:
+        for line in fh:
+            if line.startswith("cpu "):
+                f = [int(x) for x in line.split()[1:9]]
+                user, nice, system, idle, iowait, irq, softirq = f[:7]
+            elif line.startswith("cpu"):
+                cpus += 1
+    busy = user + nice + system + irq + softirq
+    return {"busy_ticks": busy, "irq_ticks": irq + softirq,
+            "idle_ticks": idle + iowait, "cpus": max(1, cpus)}
+
+
 def snapshot():
+    st = proc_stat()
     return {
         "t": time.monotonic(),
+        # Nanosecond resolution, and it counts only time this process was
+        # actually on a core - the wait while the controller's direct memory
+        # access runs is sleep, not work, and must not be counted as load.
+        "cpu_ns": time.process_time_ns(),
+        "busy_ticks": st["busy_ticks"],
+        "irq_ticks": st["irq_ticks"],
+        "idle_ticks": st["idle_ticks"],
+        "cpus": st["cpus"],
         "bytes": read_int("%s/bytes" % STATS),
         "transfers": read_int("%s/transfers" % STATS),
         "errors": read_int("%s/errors" % STATS),
@@ -146,6 +249,15 @@ def main():
     ap.add_argument("--clocks", required=True,
                     help="comma-separated requested link clocks in Hz")
     ap.add_argument("--seconds", type=float, default=TARGET_SECONDS)
+    ap.add_argument("--payload-hex",
+                    help="one well-formed frame, as hex, repeated to fill "
+                         "each write; without it the payload is a counting "
+                         "pattern, which the far end's framer cannot parse "
+                         "and resynchronizes across byte by byte")
+    ap.add_argument("--wire-frame",
+                    help="a prepared request frame, as hex, that makes the "
+                         "coprocessor report its own load counters; sampled "
+                         "immediately either side of the timed run")
     args = ap.parse_args()
 
     if os.geteuid() != 0:
@@ -170,11 +282,42 @@ def main():
     clocks.sort()
 
     pay_per = write_len(args.size)
-    payload = bytes((i & 0xFF) for i in range(pay_per))
     wire_per = args.size + 2          # the check field rides on every exchange
 
-    print("# size %d, wire %d bytes an exchange, one write carries %d"
-          % (args.size, wire_per, pay_per))
+    # ==================================================================
+    # WHAT THE PAYLOAD IS MATTERS, AND THE FIRST VERSION GOT IT WRONG.
+    # ==================================================================
+    #
+    # A counting pattern contains no frame preamble, so the far end's framer
+    # finds nothing, shifts one byte and tries again, for every byte of every
+    # exchange. Measured 2026-12-01: that put the coprocessor's thread at
+    # 13 milliseconds for a 1024-byte exchange, which is 12.7 microseconds a
+    # byte, and made it drop most of what arrived. That is a real cost of
+    # feeding it noise and it is not the cost of carrying a protocol.
+    #
+    # With a well-formed frame of a type the far end does not implement, the
+    # framer does its ordinary work - find the preamble, read the length,
+    # check the field, count the type as unknown, consume it - which is what
+    # a load figure should be measuring.
+    if args.payload_hex:
+        try:
+            one = bytes.fromhex(args.payload_hex)
+        except ValueError:
+            print("linktable: --payload-hex is not hex", file=sys.stderr)
+            return 2
+        if not one:
+            print("linktable: --payload-hex is empty", file=sys.stderr)
+            return 2
+        reps = max(1, pay_per // len(one))
+        payload = one * reps
+        pay_per = len(payload)
+        shape = "%d copies of a %d-byte frame" % (reps, len(one))
+    else:
+        payload = bytes((i & 0xFF) for i in range(pay_per))
+        shape = "a counting pattern, which the far end cannot parse"
+
+    print("# size %d, wire %d bytes an exchange, one write carries %d: %s"
+          % (args.size, wire_per, pay_per, shape))
 
     for hz in clocks:
         write_param("link_hz", hz)
@@ -189,6 +332,14 @@ def main():
             break
 
         n = calibrate(payload, seconds)
+
+        # The coprocessor is asked immediately before and after the timed
+        # run, from here rather than from the host, so the window its
+        # counters are differenced over is the window the traffic ran in. A
+        # read from across the network would put a second of idle link
+        # inside the interval and understate its load by that much.
+        co0 = ask_coprocessor(args.wire_frame) if args.wire_frame else None
+
         before = snapshot()
         try:
             drive(payload, n)
@@ -197,6 +348,8 @@ def main():
             write_param("link_hz", SAFE_HZ)
             break
         after = snapshot()
+
+        co1 = ask_coprocessor(args.wire_frame) if args.wire_frame else None
 
         still = read_int("%s/exchange_bytes" % PARAM)
 
@@ -216,14 +369,54 @@ def main():
             write_param("link_hz", SAFE_HZ)
             break
 
-        # One line per point, every field named, so the host side parses
-        # rather than guesses and nothing is computed twice.
+        # The coprocessor's own busy time over the same window. Reported as
+        # raw deltas, never as a percentage: the reader divides by the window
+        # they care about, and a percentage computed here would hide which
+        # window it came from.
+        # ITS OWN EXCHANGE COUNT IS TAKEN TOO, and it is what makes this
+        # usable at long lengths. The window these counters bracket is wider
+        # than the timed run by the two verb round trips, and at 65532 bytes
+        # one of those costs hundreds of milliseconds - so a percentage over
+        # that window is diluted by a varying amount, which is what made the
+        # long lengths read 7% to 97% with no physical pattern. Dividing the
+        # busy time by the coprocessor's own completed exchanges instead
+        # gives a per-exchange cost that the window cannot distort.
+        # THE DROP COUNT IS TAKEN TOO, and without it the load figure
+        # misleads. `rx_dropped` counts exchanges that completed while the
+        # previous completion was still unserviced, so their receive buffer
+        # was overwritten. Where that happens the thread runs once per
+        # several completions, and busy time divided by completions reads as
+        # a fraction of the real per-iteration cost - which is why some cells
+        # read almost exactly half.
+        co_isr = co_thread = co_ms = co_x = co_drop = co_over = -1
+        if co0 is not None and co1 is not None:
+            a_i, a_t = field(co0, "isr_us"), field(co0, "thread_us")
+            b_i, b_t = field(co1, "isr_us"), field(co1, "thread_us")
+            a_m, b_m = field(co0, "uptime_ms"), field(co1, "uptime_ms")
+            a_x, b_x = field(co0, "exchanges"), field(co1, "exchanges")
+            a_d, b_d = field(co0, "rx_dropped"), field(co1, "rx_dropped")
+            a_o, b_o = field(co0, "overruns"), field(co1, "overruns")
+            if None not in (a_i, a_t, b_i, b_t, a_m, b_m, a_x, b_x,
+                            a_d, b_d, a_o, b_o):
+                co_isr, co_thread, co_ms = b_i - a_i, b_t - a_t, b_m - a_m
+                co_x, co_drop, co_over = b_x - a_x, b_d - a_d, b_o - a_o
+
+        # One line per field, so the host side parses rather than guesses and
+        # nothing is computed twice.
         print("ROW %d %d writes=%d transfers=%d wall_s=%.6f wire_bytes=%d "
               "payload_bytes=%d trx_n=%d trx_ns=%d crc_checked=%d "
               "crc_errors=%d reverts=%d ctl_errors=%d ctl_timeouts=%d "
-              "size_after=%d"
+              "cpu_ns=%d busy_ticks=%d irq_ticks=%d idle_ticks=%d cpus=%d "
+              "co_isr_us=%d co_thread_us=%d co_window_ms=%d "
+              "co_exchanges=%d co_dropped=%d co_overruns=%d size_after=%d"
               % (args.size, hz, n, d_x, d_t, d_b, n * pay_per, d_trxn,
-                 d_trxs, d_chk, d_err, d_rev, d_cerr, d_cto, still))
+                 d_trxs, d_chk, d_err, d_rev, d_cerr, d_cto,
+                 after["cpu_ns"] - before["cpu_ns"],
+                 after["busy_ticks"] - before["busy_ticks"],
+                 after["irq_ticks"] - before["irq_ticks"],
+                 after["idle_ticks"] - before["idle_ticks"],
+                 after["cpus"], co_isr, co_thread, co_ms, co_x,
+                 co_drop, co_over, still))
 
         write_param("link_hz", SAFE_HZ)
 

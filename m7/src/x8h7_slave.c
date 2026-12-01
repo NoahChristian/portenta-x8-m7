@@ -248,6 +248,61 @@ static uint32_t rx_dropped_n;
 static uint32_t rx_oversize_n;
 
 /*
+ * How much of this core's time the link costs: cycles inside the completion
+ * interrupt, and cycles the thread spends servicing a completed exchange.
+ *
+ * WHY THIS IS MEASURED HERE AND NOT WITH ZEPHYR'S THREAD STATISTICS. The
+ * runtime-statistics option reports per-thread usage against the idle thread,
+ * which answers "how busy is this core" - and almost all of that is this
+ * link, so the two would read the same today and diverge silently the moment
+ * anything else runs on the core. These two accumulators attribute the cost
+ * to the link whatever else is added later, and they need no build option, so
+ * a reader cannot turn the measurement off without noticing.
+ *
+ * BOTH HALVES ARE NEEDED AND NEITHER IS THE ANSWER ALONE. The interrupt does
+ * the arming and the check field; the thread does the parsing and the
+ * building. Reporting only the thread would miss the half that runs at
+ * interrupt priority, and that half is what competes with everything else on
+ * the core.
+ *
+ * 64-BIT ACCUMULATORS FED BY 32-BIT DIFFERENCES. `k_cycle_get_32` wraps about
+ * every nine seconds at this core's rate, so the difference across one
+ * section is correct while a running total in 32 bits would not be.
+ */
+static uint64_t isr_cycles;
+static uint64_t thread_cycles;
+
+static inline void cyc_add(uint64_t *acc, uint32_t started)
+{
+	*acc += (uint64_t)(uint32_t)(k_cycle_get_32() - started);
+}
+
+/*
+ * Reported in microseconds rather than cycles, because the reply is text and
+ * a cycle count at this core's rate overflows a 32-bit field in nine seconds.
+ * The conversion is Zephyr's, not an assumed clock rate.
+ *
+ * READ WITH INTERRUPTS OFF: `isr_cycles` is written at interrupt priority and
+ * a 64-bit read on this core is two instructions, so a sample taken across
+ * the completion handler could mix halves from before and after it.
+ */
+void x8h7_load_us(uint32_t *isr_us, uint32_t *thread_us)
+{
+	unsigned int key = irq_lock();
+	uint64_t i = isr_cycles;
+	uint64_t t = thread_cycles;
+
+	irq_unlock(key);
+
+	if (isr_us != NULL) {
+		*isr_us = (uint32_t)k_cyc_to_us_floor64(i);
+	}
+	if (thread_us != NULL) {
+		*thread_us = (uint32_t)k_cyc_to_us_floor64(t);
+	}
+}
+
+/*
  * How many payload bytes each buffer set is carrying, and therefore whether
  * anything is still waiting for a clock.
  *
@@ -529,7 +584,23 @@ static struct gpio_callback nss_cb;
  * by being the sole writer is now ruled out by that confirmation instead. A
  * reader changing either path needs to know about both.
  */
+/*
+ * WRAPPED RATHER THAN INSTRUMENTED AT EACH RETURN. The handler below leaves
+ * by several paths - a spurious interrupt, a short exchange, a completion -
+ * and timing it by adding a line to each one is a change that works until
+ * someone adds the next return. The wrapper cannot miss a path.
+ */
+static void x8h7_spi_isr_body(const void *arg);
+
 static void x8h7_spi_isr(const void *arg)
+{
+	uint32_t started = k_cycle_get_32();
+
+	x8h7_spi_isr_body(arg);
+	cyc_add(&isr_cycles, started);
+}
+
+static void x8h7_spi_isr_body(const void *arg)
 {
 	SPI_TypeDef *spi = SPI_REG;
 	struct x8h7x_arm next;
@@ -927,6 +998,7 @@ static void slave_loop(void *a, void *b, void *c)
 		uint16_t done_len;
 		uint16_t built;
 		uint16_t their_payload = 0;
+		uint32_t work_started;
 
 		/*
 		 * A BOUNDED WAIT, not K_FOREVER, so a link whose exchanges
@@ -992,6 +1064,15 @@ static void slave_loop(void *a, void *b, void *c)
 			continue;
 #endif
 		}
+
+		/*
+		 * From here to the bottom of the loop is the work a completed
+		 * exchange costs this thread. The timeout paths above return
+		 * by `continue` before this point, so a wait that found
+		 * nothing is not counted as work - which is the distinction
+		 * that makes the figure a load rather than an uptime.
+		 */
+		work_started = k_cycle_get_32();
 
 		done = completed_buf;
 		bad = completed_bad;
@@ -1113,6 +1194,8 @@ build:
 		if (built > 0u || tx_waiting() || x8h7_bus_pending() != 0) {
 			request_assert();
 		}
+
+		cyc_add(&thread_cycles, work_started);
 	}
 }
 

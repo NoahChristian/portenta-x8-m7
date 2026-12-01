@@ -93,6 +93,41 @@ def parse_row(line):
     return row
 
 
+# A frame type the coprocessor does not implement. The framer counts it as
+# unknown and consumes it, which is the ordinary path and what the traffic
+# should exercise. T_REQUEST is 0x83 and T_REPLY is 0x04, so this collides
+# with neither.
+FILLER_TYPE = 0x7F
+FILLER_PAYLOAD = 24
+
+
+def filler_frame_hex():
+    """One well-formed frame to repeat as the traffic payload.
+
+    WHY NOT A COUNTING PATTERN, which is what this used at first. A payload
+    with no preamble in it makes the far end's framer shift one byte and
+    retry for every byte it receives, and that cost - 12.7 microseconds a
+    byte, measured - swamped every load figure the sweep produced. The
+    payload has to be something the protocol would actually carry.
+    """
+    import linkframe as lf
+    return lf.encode(FILLER_TYPE, bytes(FILLER_PAYLOAD)).hex()
+
+
+def wire_frame_hex(x8link):
+    """The request frame that makes the coprocessor report its load counters.
+
+    BUILT HERE AND PASSED DOWN AS HEX, because the frame format is already
+    implemented and tested on this side and a second copy on the board would
+    drift from it. The sequence byte is fixed rather than incremented: the
+    board-side use scans the reply as text and does not match sequences, and
+    a frame that changes per call could not be handed over once.
+    """
+    import linkframe as lf
+    return lf.encode(x8link.T_REQUEST,
+                     bytes([x8link.V_WIRE, 0x01])).hex()
+
+
 def derive(row):
     """Add the figures worth reading from the raw deltas.
 
@@ -113,6 +148,58 @@ def derive(row):
         row["trx_us"] = 0.0
     chk = row.get("crc_checked", 0)
     row["err_rate"] = (row.get("crc_errors", 0) / chk) if chk else None
+
+    # THE LINUX FIGURE IS ONE CORE'S WORTH, not the chip's. The transfer runs
+    # synchronously in the writing thread, so that thread's processor time is
+    # the link's cost; the wait while the controller's direct memory access
+    # runs is sleep and is correctly absent from it. Dividing by wall time
+    # gives the fraction of one core the link consumes.
+    if row.get("cpu_ns") is not None and wall:
+        row["lin_pct"] = row["cpu_ns"] / 1e9 / wall * 100.0
+    # The whole-chip figure, from the kernel's own accounting, which is in
+    # ten-millisecond ticks and so is context rather than a headline.
+    if row.get("busy_ticks") is not None and wall and row.get("cpus"):
+        row["chip_pct"] = (row["busy_ticks"] / 100.0 / wall
+                           / row["cpus"] * 100.0)
+        row["irq_pct"] = row["irq_ticks"] / 100.0 / wall * 100.0
+    # The coprocessor's figure, over the window its own counters bracket.
+    #
+    # THE TWO ARE NOT ADDED, and adding them was wrong. Both accumulators are
+    # elapsed-time differences, so an interrupt that preempts the thread is
+    # already inside the thread's own measurement; summing them counted that
+    # part twice and produced 101.8%, which is how the double count announced
+    # itself. The thread figure is the load, and the interrupt figure is a
+    # component of it reported separately - except for interrupts that land
+    # while the thread is blocked, which are in the second and not the first.
+    #
+    # AND IT IS DIVIDED BY ITS OWN EXCHANGE COUNT, NOT BY THE WINDOW. The
+    # window those counters bracket is wider than the timed run by two verb
+    # round trips, which at the long lengths cost hundreds of milliseconds,
+    # so a percentage over it was diluted by a varying amount and the long
+    # lengths read anywhere from 7% to 97% with no physical pattern. Busy
+    # time per exchange cannot be distorted that way, and multiplying by the
+    # exchange rate the timed run measured turns it back into a load.
+    if row.get("co_exchanges", -1) > 0:
+        row["co_us_per_xfer"] = row["co_thread_us"] / row["co_exchanges"]
+        row["co_isr_us_per_xfer"] = row["co_isr_us"] / row["co_exchanges"]
+        if row.get("us_per_xfer"):
+            row["co_pct"] = (row["co_us_per_xfer"] / row["us_per_xfer"]
+                             * 100.0)
+            row["co_isr_pct"] = (row["co_isr_us_per_xfer"]
+                                 / row["us_per_xfer"] * 100.0)
+        # WHAT THE THREAD COSTS PER EXCHANGE IT ACTUALLY SERVICED, which is
+        # the figure that compares across rows. An exchange that completed
+        # while the previous one was still unserviced had its receive buffer
+        # overwritten and cost the thread nothing, so dividing by every
+        # completion understates the per-iteration cost by exactly the drop
+        # fraction - and that is why some cells read almost exactly half.
+        drops = row.get("co_dropped", -1)
+        if drops >= 0:
+            serviced = row["co_exchanges"] - drops
+            row["co_drop_pct"] = drops / row["co_exchanges"] * 100.0
+            if serviced > 0:
+                row["co_us_per_serviced"] = row["co_thread_us"] / serviced
+                row["co_serviced"] = serviced
     return row
 
 
@@ -152,7 +239,10 @@ def selftest():
     line = ("ROW 1024 25000000 writes=100 transfers=200 wall_s=0.200000 "
             "wire_bytes=205200 payload_bytes=102000 trx_n=200 "
             "trx_ns=180000000 crc_checked=200 crc_errors=0 reverts=0 "
-            "ctl_errors=0 ctl_timeouts=0 size_after=1024")
+            "ctl_errors=0 ctl_timeouts=0 cpu_ns=40000000 busy_ticks=16 "
+            "irq_ticks=2 idle_ticks=64 cpus=4 co_isr_us=10000 "
+            "co_thread_us=20000 co_window_ms=200 co_exchanges=200 "
+            "co_dropped=100 co_overruns=0 size_after=1024")
     row = derive(parse_row(line))
     checks = [
         ("size", row["size"] == 1024),
@@ -163,7 +253,35 @@ def selftest():
         ("payload rate", abs(row["payload_mbs"] - 0.51) < 1e-9),
         ("driver transfer time", abs(row["trx_us"] - 900.0) < 1e-6),
         ("error rate", row["err_rate"] == 0.0),
+        # 40 ms of processor time in a 200 ms window is a fifth of one core.
+        ("Linux load on one core", abs(row["lin_pct"] - 20.0) < 1e-9),
+        # 16 ticks is 160 ms, over 200 ms of wall across four cores.
+        ("whole-chip load", abs(row["chip_pct"] - 20.0) < 1e-9),
+        # 20000 us of thread time over 200 exchanges is 100 us each, against
+        # a 1000 us exchange: a tenth of the core. The interrupt's 10000 us
+        # is 50 us each, a component of that rather than an addition to it.
+        ("coprocessor per exchange",
+         abs(row["co_us_per_xfer"] - 100.0) < 1e-9),
+        ("coprocessor load", abs(row["co_pct"] - 10.0) < 1e-9),
+        ("the interrupt share of it", abs(row["co_isr_pct"] - 5.0) < 1e-9),
+        # 100 of 200 completions were dropped, so 100 were serviced and each
+        # cost 200 us - twice what dividing by every completion suggested.
+        ("the drop fraction", abs(row["co_drop_pct"] - 50.0) < 1e-9),
+        ("cost per exchange actually serviced",
+         abs(row["co_us_per_serviced"] - 200.0) < 1e-9),
     ]
+    # A row with no coprocessor sample must leave the figure absent rather
+    # than report zero: an unanswered verb and an idle coprocessor are
+    # different results.
+    nos = derive(parse_row(
+        "ROW 256 25000000 writes=10 transfers=10 wall_s=0.010000 "
+        "wire_bytes=2580 payload_bytes=2470 trx_n=0 trx_ns=0 "
+        "crc_checked=10 crc_errors=0 reverts=0 ctl_errors=0 ctl_timeouts=0 "
+        "cpu_ns=1000000 busy_ticks=0 irq_ticks=0 idle_ticks=4 cpus=4 "
+        "co_isr_us=-1 co_thread_us=-1 co_window_ms=-1 co_exchanges=-1 "
+        "co_dropped=-1 co_overruns=-1 size_after=256"))
+    checks.append(("an unanswered coprocessor leaves the load absent",
+                   nos.get("co_pct") is None))
     aborted = parse_row("ROW 65532 50000000 aborted no_transfers")
     checks.append(("an aborted point parses",
                    aborted.get("aborted") == "no_transfers"))
@@ -344,6 +462,12 @@ def main(argv=None):
             return 2
         board.put(blob, REMOTE, 0o755)
         print("  %s, compiles here before it is sent" % REMOTE)
+        frame_hex = wire_frame_hex(x8link)
+        filler_hex = filler_frame_hex()
+        print("  the coprocessor's load is sampled from the board, with a "
+              "frame built here")
+        print("  the traffic carries a well-formed frame of type 0x%02X, "
+              "which the far end counts as unknown" % FILLER_TYPE)
 
         print("")
         print("=== the clock is left at %d between groups, because that is "
@@ -364,10 +488,11 @@ def main(argv=None):
 
             try:
                 out, rc = sudo(board, "python3 %s --size %d --clocks %s "
-                                      "--seconds %.2f"
+                                      "--seconds %.2f --wire-frame %s "
+                                      "--payload-hex %s"
                                % (REMOTE, size,
                                   ",".join(str(c) for c in clocks),
-                                  args.seconds),
+                                  args.seconds, frame_hex, filler_hex),
                                timeout=900)
             except Exception as exc:                        # noqa: BLE001
                 print("  the board-side run raised %s: %s"
@@ -469,6 +594,47 @@ def report(rows, sizes, clocks):
     print("=== payload megabytes a second through the byte pipe, which")
     print("    clamps a write to 1024 bytes however long the exchange is")
     grid(rows, sizes, clocks, "payload_mbs", "%.3f", 11)
+
+    print("")
+    print("=== processor load, Linux side: percent of ONE Cortex-A53 core")
+    print("    The transfer is synchronous in the writing thread, so that")
+    print("    thread's processor time is the link's cost. The wait while the")
+    print("    controller's direct memory access runs is sleep, and is")
+    print("    correctly not counted.")
+    grid(rows, sizes, clocks, "lin_pct", "%.1f", 11)
+
+    print("")
+    print("=== processor load, coprocessor: percent of the Cortex-M7")
+    print("    Its exchange thread, over the window its own counters")
+    print("    bracket. Elapsed time while servicing a completed exchange,")
+    print("    so it includes any interrupt that preempted it. That core's")
+    print("    cycle clock reads 64 MHz - this board runs no phase-locked")
+    print("    loop - so these are percentages of 64 MHz rather than of the")
+    print("    part's maximum.")
+    grid(rows, sizes, clocks, "co_pct", "%.1f", 11)
+
+    print("")
+    print("=== percent of exchanges the coprocessor DROPPED unserviced")
+    print("    One that completed while the previous was still unserviced")
+    print("    has its receive buffer overwritten. The bytes were clocked;")
+    print("    nothing read them. This is the column that decides whether")
+    print("    the rates above are deliverable or only clocked.")
+    grid(rows, sizes, clocks, "co_drop_pct", "%.1f", 11)
+
+    print("")
+    print("=== coprocessor microseconds per exchange it actually serviced,")
+    print("    which is the cost to compare across rows")
+    grid(rows, sizes, clocks, "co_us_per_serviced", "%.0f", 11)
+
+    print("")
+    print("=== the completion interrupt alone, mostly inside the figure above")
+    grid(rows, sizes, clocks, "co_isr_pct", "%.1f", 11)
+
+    print("")
+    print("=== whole-chip load across all four Cortex-A53 cores, for context")
+    print("    From the kernel's own accounting, in ten-millisecond ticks,")
+    print("    so this is coarse and includes everything else running.")
+    grid(rows, sizes, clocks, "chip_pct", "%.1f", 11)
 
     print("")
     print("=== check errors, as a count of the exchanges checked")
