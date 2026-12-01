@@ -11073,3 +11073,93 @@ grow with the frame, which holds for descriptor setup and does not for the
 cache maintenance inside the mapping. It is here to choose which sizes are
 worth measuring, and 16384 is the largest that is - with the stack buffer
 moved first.
+
+---
+
+## 2026-12-01 — moving one buffer off the stack was not enough, and the real coupling is the packet type
+
+### The prediction, and it was wrong
+
+Stated before testing: moving the parsed packet off the kernel stack removes
+the exchange size's dependence on the stack, so patch 0010 makes any exchange
+size legal. **It does not.** Measured by building at 16384 in both directions,
+which is the only reason this surfaced before a frame-size step was taken on
+the strength of it.
+
+```
+A  exchange 16384, packet held on the device (0010 applied)
+     x8h7_drv.c:376   frame 8208 bytes   larger than 2048
+     x8h7_h7.c:373    frame 16416 bytes  larger than 2048
+     x8h7_uart.c:625  frame 16416 bytes  larger than 2048
+
+B  exchange 16384, the same packet put back on the stack
+     additionally     frame 16400 bytes in pkt_parse itself
+```
+
+**What 0010 does is real and confirmed**: the roughly 16400-byte frame in
+`pkt_parse` is present in B and gone in A, so the patch removes exactly what
+it targets. What was wrong is the claim that this was the only such frame.
+
+### The root cause is the type, not the one local
+
+`x8h7_pkt_t` carries `data[X8H7_PKT_SIZE]`, and `X8H7_PKT_SIZE` is derived from
+the exchange size. That type is then used across the whole driver family, as
+stack locals AND as members of per-device structures:
+
+| | |
+|---|---|
+| `x8h7_h7.c:298` | `x8h7_pkt_t pkt;` a stack local in an ioctl path |
+| `x8h7_uart.c:604` | `uint8_t txb[X8H7_PKT_SIZE];` a stack local in the transmit path |
+| `x8h7_h7.c:56`, `x8h7_uart.c:129`, `x8h7_gpio.c:59`, `x8h7_rtc.c:38` | `x8h7_pkt_t rx_pkt;` as a structure member - resident memory per device rather than stack, and 16 KB each at this size |
+| `x8h7_drv.c` `pkt_dump` | a hex-string buffer that scales with the exchange; present only in a debug build, and this project's build enables debug for the packet dump |
+
+So the exchange size is wired into stack frames and resident memory in six
+modules. **A bridged peripheral's subframe does not need to be exchange-sized**
+- an analog reading, a pin state, a controller-area-network frame are all
+small. The vendor tied them together because at 256 bytes it was free.
+
+### And a second cap nobody had named
+
+```
+x8h7_ui.c:27   #define X8H7_UI_DATA_MAX    (1 * 1024)
+x8h7_h7.c:31   #define X8H7_H7_DATA_MAX    (4096)
+```
+
+The byte pipe has its **own** limit, independent of the exchange size, and our
+streaming traffic goes through the byte pipe. So raising the exchange to 16384
+would carry our own payloads no further than 1 KB until that constant moves
+as well. A frame-size increase taken without it would have measured a larger
+exchange carrying the same payload and reported the per-transfer cost as
+unimproved.
+
+### What shrinks the problem, and it is already decided
+
+Our coprocessor firmware serves only `0x09` and `0x0A`. The modules holding
+most of the sites above - serial, pin, clock, controller-area-network, analog,
+pulse - have nothing to talk to under it and need not be loaded at all, which
+is step 8 of the staging and is already authorized. That leaves three that
+matter: `x8h7_drv` (fixed by 0010, except the dump buffer), `x8h7_h7` for the
+version attribute, and `x8h7_ui` for the byte pipe.
+
+So the practical remainder is `x8h7_h7.c:298`'s stack local, the dump buffer,
+and the byte pipe's own cap.
+
+### The patch this points to, as 0011
+
+**Decouple the per-peripheral packet from the exchange.** Size `x8h7_pkt_t` by
+a subframe limit of its own rather than by `X8H7_PKT_SIZE`, and raise the byte
+pipe's constant separately to whatever streaming wants. Then the exchange size
+becomes a bandwidth lever with no stack or structure consequence anywhere, and
+the one place that needs a large buffer is the one place that reads it.
+
+That is a better shape than moving six objects off six stacks, and it is the
+thing to write before any frame-size table is taken.
+
+### The method note, which is the reusable part
+
+The prediction was stated, the falsifier was named - a frame-size warning at
+16384 with the patch applied - and the test was run in both directions before
+anything was built on the claim. The B case is what makes A meaningful: without
+it, "no warning" would have been consistent with the warning being disabled.
+Here A still warned, which is the opposite of the intended result and was worth
+an hour rather than a frame-size step taken on a false ceiling.

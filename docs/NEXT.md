@@ -117,9 +117,32 @@ type carries `data[X8H7_PKT_SIZE]`, so the stack frame grows with the
 exchange. The running kernel reports `CONFIG_FRAME_WARN=2048`, a 16 KB stack
 from 4 KB pages, and `CONFIG_VMAP_STACK=y` - so 2048 is the first size the
 build warns about, 16384 is the entire stack, and an overflow hits a guard
-page and panics rather than corrupting quietly. **Anything above about 2 KB
-needs that buffer moved off the stack first**, which is small and is the
-natural patch 0010.
+page and panics rather than corrupting quietly.
+
+**Driver patch 0010 moves that buffer off the stack, and measurement showed it
+is not sufficient - the prediction that it removed the ceiling was wrong.**
+Built at 16384 in both directions 2026-12-01: the frame in `pkt_parse` is
+present with the buffer on the stack and gone without it, so 0010 does what it
+targets, and **three other oversized frames remain** - `x8h7_h7.c:373` and
+`x8h7_uart.c:625` at 16416 bytes, and the packet dump's own buffer at 8208.
+
+**The coupling is the type.** `x8h7_pkt_t` carries `data[X8H7_PKT_SIZE]` and is
+used as a stack local and as a per-device structure member across six modules,
+so the exchange size is wired into all of them. A bridged peripheral's
+subframe does not need to be exchange-sized. **So patch 0011 is to size
+`x8h7_pkt_t` by a subframe limit of its own**, which makes the exchange a
+bandwidth lever with no stack consequence anywhere, rather than moving six
+objects off six stacks.
+
+**And a second cap, independent of all of this:** `X8H7_UI_DATA_MAX` is
+`1 * 1024` in `x8h7_ui.c`. Our streaming traffic goes through that byte pipe,
+so a larger exchange carries our own payloads no further until that constant
+moves too - a frame-size step taken without it would have measured a bigger
+exchange carrying the same payload.
+
+What shrinks it: our firmware serves only `0x09` and `0x0A`, so the modules
+holding most of those sites need not be loaded at all. The practical remainder
+is `x8h7_h7.c:298`, the dump buffer, and the byte pipe's cap.
 
 The arithmetic ceiling is a 65535-byte exchange, from the two 16-bit fields,
 leaving 65519 bytes of application payload. **The gain is gone well before
