@@ -11891,3 +11891,103 @@ on the part, so that is one flash taken for a measurement.
 The manual section on that unit is still unread and still the shortest path.
 `HARDWARE_FROM_MANUAL.md` has no entry for it, which is now the fourth time
 that gap has been the blocker.
+
+---
+
+## 2026-12-01 — the check field works, and the answer was in the chip vendor's driver
+
+### Where it was found, which is the point
+
+Put at the bench: both sides are in this repository and the chip vendor's own
+driver is the source of truth for the part, so this is parseable from code.
+Both were right, and the answer took minutes once it was looked for there
+rather than on the wire.
+
+`stm32h7xx_hal_spi.c`, in the vendor's own initialization:
+
+```
+    /* Write CRC polynomial and set MSB bit at 1 in SPI Register */
+    /* Set MSB is mandatory for a correct CRC computation        */
+    crc_poly_msb_mask = (0x1UL << ((crc_length >> SPI_CFG1_CRCSIZE_Pos) + 0x1U));
+    WRITE_REG(hspi->Instance->CRCPOLY, (hspi->Init.CRCPolynomial) | crc_poly_msb_mask);
+```
+
+**The polynomial register does not take the polynomial.** It takes the
+polynomial with its implicit leading term written out. For a 16-bit width the
+encoded size is 15, so the mask is `1 << 16` and the register wants
+**0x11021** where this firmware was writing **0x1021**.
+
+Which branch applies was checked rather than assumed: the vendor's code writes
+the polynomial bare and sets a wide-computation bit instead, but only for a
+16-bit width on a peripheral that is **not** one of the full-featured
+instances, or a 32-bit width on one that is. `stm32h747xx.h` lists the first
+three serial peripherals as the full-featured ones, and this bridge is on the
+third at a 16-bit width, so neither case holds and the mask is what applies.
+The wide-computation bit stays clear, which is its reset state.
+
+**And this explains the sweep's negative result rather than contradicting
+it.** 12544 parameter and span combinations found no standard check producing
+0x0E73, which is what a malformed polynomial looks like: not a different CRC,
+but no CRC. The search was not wasted - it ruled out every explanation that
+would have been cheaper to believe, and left only the register itself.
+
+### Proved in both directions, the negative one first
+
+```
+with the field on here and off on the coprocessor:
+  crc_checked = crc_errors, 8 of 8 in the boot window      (70 of 70 earlier)
+
+with both sides on, the polynomial register corrected:
+  gate: PASS - whoami answered: appid 'portenta-x8-m7 fw 0.1.0'
+  before   checked=18   errors=8
+  after    checked=621  errors=8     603 checked, ZERO new errors
+```
+
+The eight errors are the window between the driver loading with the field on
+and the firmware being flashed, which the ordering has to pass through. They
+are left in the count rather than cleared, because a counter that only ever
+reads zero is one nobody can tell is working.
+
+### What it costs, measured
+
+```
+                      without the field    with it
+mean transfer             1122.9 us        1168.0 us
+floor                     1059.6 us        1056.9 us
+engine rate (mean)         911.9 kB/s       876.7 kB/s
+```
+
+**About 45 us a transfer, roughly 4%.** Two more bytes on the wire account for
+1 us of that. The rest is this processor computing the field in software twice
+per transfer - once to append, once to verify - over 1024 bytes each way,
+which is 16384 bit iterations. The coprocessor spends nothing, because it has
+the register.
+
+**The floor did not move**, which places the cost in the computation rather
+than in the transfer, and is consistent with that reading.
+
+**A comment in patch 0009 is now weaker than when it was written.** It justifies
+a bit-serial implementation over a table by saying the table "would not touch"
+a 216 us per-transfer cost. The per-transfer cost is 630 us rather than 216,
+and the software check is 45 us of it, so a table would recover perhaps 35 us
+- about 3% of throughput. That is no longer negligible, and the comment's
+arithmetic rested on the figure this evening corrected.
+
+### What is on the board now
+
+Both sides at a 1024-byte exchange with the check field on, the coprocessor
+answering `portenta-x8-m7 0.1.0`, 603 exchanges checked clean, and the image
+confirmed so it is the revert target for the next one. `X8H7_CHECK_FIELD` and
+`tools/crc-enable.conf` are both committed in their on form, so neither side
+can move without the other being a deliberate choice.
+
+### Still open, and unchanged by this
+
+**Three transfers per read**, where a 256-byte exchange gave two. Counted
+identically across every run tonight and not explained. At 1168 us each, a
+spurious transfer is the largest single cost on the link.
+
+**The check value belongs inside the exchange rather than after it**, so that
+1024 bytes cross rather than 1026 and "the exchange size" means one number
+everywhere. Recorded earlier today; worth taking with the next firmware
+change rather than on its own.

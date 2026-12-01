@@ -784,7 +784,11 @@ static int configure_peripheral(void)
 	 * enable bit may move, and left alone by `arm_exchange` afterwards.
 	 */
 	LL_SPI_SetCRCWidth(spi, LL_SPI_CRC_16BIT);
-	LL_SPI_SetCRCPolynomial(spi, X8H7_CHECK_POLY);
+	/* The register form, with the leading term written out. Passing the
+	 * bare polynomial here is what made the part append a value no
+	 * standard check could produce - see X8H7_CHECK_POLY_REG.
+	 */
+	LL_SPI_SetCRCPolynomial(spi, X8H7_CHECK_POLY_REG);
 	LL_SPI_SetTxCRCInitPattern(spi, LL_SPI_TXCRCINIT_ALL_ONES_PATTERN);
 	LL_SPI_SetRxCRCInitPattern(spi, LL_SPI_RXCRCINIT_ALL_ONES_PATTERN);
 	LL_SPI_EnableCRC(spi);

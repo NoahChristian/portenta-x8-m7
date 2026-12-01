@@ -194,16 +194,72 @@ extern "C" {
 #define X8H7_CHECK_INIT     0xFFFFu
 #define X8H7_CHECK_BYTES    2u
 
+/*
+ * THE POLYNOMIAL AS THE COPROCESSOR'S REGISTER NEEDS IT, which is not the
+ * polynomial. The implicit leading term has to be written out explicitly.
+ *
+ * FOUND 2026-12-01 IN THE CHIP VENDOR'S OWN DRIVER, which is the authority
+ * for this part. Its serial peripheral setup does, for a check width whose
+ * encoded size is `n`:
+ *
+ *     crc_poly_msb_mask = 0x1UL << ((crc_length >> CRCSIZE_Pos) + 0x1U);
+ *     WRITE_REG(CRCPOLY, Init.CRCPolynomial | crc_poly_msb_mask);
+ *
+ * with the comment "Set MSB is mandatory for a correct CRC computation". For
+ * a 16-bit width the encoded size is 15, so the mask is 1 << 16 and the
+ * register takes 0x11021 rather than 0x1021.
+ *
+ * WHICH BRANCH APPLIES HERE, because the vendor's code has two. It writes the
+ * polynomial bare, and sets a wide-computation bit instead, only for a
+ * 16-bit width on a peripheral that is NOT one of the full-featured
+ * instances, or a 32-bit width on one that is. This board's bridge runs on
+ * the third serial peripheral, which that header lists among the
+ * full-featured ones, at a 16-bit width - so neither case holds and the mask
+ * is what applies. The wide-computation bit is left clear, which is its reset
+ * state, so nothing has to clear it.
+ *
+ * WHAT IT COST TO NOT KNOW THIS. With 0x1021 in the register the part
+ * appended 0x0E73 where this side computed 0x3223, every exchange, and a
+ * sweep of 12544 parameter and span combinations found no standard check that
+ * produced it - which is the signature of a malformed polynomial rather than
+ * a disagreement about parameters. `tools/crcsweep.py` and the entries in
+ * docs/MEASURED.md for this date are that search.
+ */
+#define X8H7_CHECK_POLY_REG (X8H7_CHECK_POLY | (1u << 16))
+
 #define X8H7_CHECK_FIELD_NONE   0
 #define X8H7_CHECK_FIELD_CRC16  1
 
 /*
- * Selected: none, until the driver patch that computes the same field has
- * been built and deployed. Both sides change together - the length on the
- * wire moves with it - so this is flipped in the same change that enables
- * that patch, exactly as the exchange size above was.
+ * Selected: CRC16, since 2026-12-01, and proved in both directions on
+ * hardware before this line moved.
+ *
+ * The condition the previous value waited on is met: driver patch 0009
+ * computes the same field in software, and `tools/crc-enable.conf` turns it
+ * on at module load - both committed, so neither side can be built or loaded
+ * without the other being a deliberate choice.
+ *
+ * WHAT WAS MEASURED, and the negative direction first because it is the one
+ * that proves the field is doing anything:
+ *
+ *   with the field on here and off on the application processor, every
+ *   exchange was refused and counted - `crc_checked` equal to `crc_errors`,
+ *   8 of 8 in the boot window and 70 of 70 in an earlier run
+ *
+ *   with both sides on, 603 consecutive exchanges were checked with ZERO
+ *   errors, and the identity verb answered across them
+ *
+ * IT COSTS ABOUT 45 us A TRANSFER, measured: 1168.0 us against 1122.9 us
+ * without it, about 4%. Two more bytes on the wire is 1 us of that; the rest
+ * is the application processor computing the field in software twice per
+ * transfer, once to append and once to verify. This side spends nothing,
+ * because the peripheral has the register.
+ *
+ * The first attempt at this failed and the reason is in X8H7_CHECK_POLY_REG:
+ * the polynomial register needs its leading term written out, which is a
+ * requirement of the part rather than of the format.
  */
-#define X8H7_CHECK_FIELD    X8H7_CHECK_FIELD_NONE
+#define X8H7_CHECK_FIELD    X8H7_CHECK_FIELD_CRC16
 
 /*
  * Peripheral identifiers, from the vendor's Linux driver family. Ours is the
