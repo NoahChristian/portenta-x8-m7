@@ -487,6 +487,40 @@ replaced or reflashed while the cable stays in the setup, and the next
 module fails the same way. Flash with what the vendor asks for, then change
 the cable before booting.
 
+### The carve procedure's step order is wrong for a freshly flashed board
+
+`x8bank.py carve` says to move the root off the device with
+`fw_setenv rootdev 1`. **That variable belongs to the two-bank chain, and a
+board that has just been flashed does not have it.** The chain is installed
+by `install-env`, which the printed procedure lists as step 10 - after the
+carve - because when the carve was first performed the chain was already
+there and step 10 was a re-install.
+
+Measured 2026-12-01 on a freshly flashed board: the stored environment holds
+the factory chain, in which the device comes from `devnum`, and `devnum` is
+set by the loader *while it runs*, from the device it booted out of. Writing
+`devnum` into the stored environment and rebooting changed nothing - the
+board came back on the internal device with a fresh uptime, so it did reboot
+and did ignore the stored value. The loader sets variables at run time here,
+which the carrier-detection variables already showed.
+
+**So `install-env` comes FIRST on a board in this state**, and that also
+supplies the trial guard the procedure relies on for a failed card boot,
+which the factory chain has no equivalent of.
+
+**And use the tool rather than `fw_setenv` by hand.** Two attempts to set the
+chain's variables through a shell quoted the values wrongly: one value
+swallowed the remainder of the command line, leaving the environment holding
+shell text where a load command belongs. A reboot in that window would not
+have booted. `install-env` exists partly because this tool takes one argument
+per *word* of a value, which its own notes record, and it writes `bootcmd` last
+so that a partial write leaves every other variable inert.
+
+What made that recoverable was having the whole environment off the board
+before touching it: 16 KB, pulled to the host, written back in one piece.
+**Capture the environment as a file, not as a list of variables** - putting
+three values back by hand is the operation that broke it.
+
 ### Two corrections this resolution forces
 
 **The image written during recovery is NOT the vendor factory image.** It was
