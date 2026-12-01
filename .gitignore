@@ -107,10 +107,20 @@ __pycache__/
 # So: every image form is excluded, and the two files that are deliberately
 # tracked are named in full. A new backup is ignored by default and has to be
 # added here on purpose.
+# UNTRACKED SINCE 2026-12-01, and the reason is redistribution rather than
+# size. The coprocessor image is the chip partner's bridge firmware, licensed
+# GPL-3.0-or-later, and the boot partition carries the bootloader. Shipping
+# either as a binary obliges the corresponding source to travel with it, and
+# this tree is MIT - so a reader asking "may I use this?" would get two
+# answers from one directory, which the license boundary in README.md exists
+# to prevent.
+#
+# They are recovery artifacts, not source, on the same grounds the full image
+# already was. Both remain on disk and in `backup/README.md` with the
+# checksums that identify them, so a recovery still has what it needs; they
+# are simply not distributed from here.
 backup/*
 !backup/README.md
-!backup/STM32H747AII6_CM7-lmp-4.0.3-674-88.bin
-!backup/mmcblk2p1-boot-4.0.3-674-88.img.gz
 
 # Captures of one board's loader environment, written by
 # `x8bank install-env` before it changes anything. A committed one would

@@ -9,8 +9,17 @@ kernel 5.10.93-lmp-standard.
 | `mmcblk2p1-boot-4.0.3-674-88.img.gz` | the 85 MB boot partition - `boot.itb` and `uboot.env` | md5 matched the board copy; decompresses with a valid 0x55AA sector |
 | `emmc-full-lmp-4.0.3-674-88.img.gz` | the whole 15,655,239,680-byte device including the partition table | uncompressed length matches the device exactly; contents md5 `cd6e1e8bb92b31c8c6600beccc2dcc53` |
 
-The full image is gitignored - it is a recovery artifact, not source. The two
-small ones are tracked.
+**None of the three is tracked, since 2026-12-01.** The full image never was.
+The two small ones were, and stopped being, for a reason that is about
+redistribution rather than size: the coprocessor image is the chip partner's
+bridge firmware under GPL-3.0-or-later and the boot partition carries the
+bootloader, so distributing either obliges the corresponding source to travel
+with it - and this tree is MIT, where a reader asking "may I use this?"
+should get one answer per directory.
+
+They are all recovery artifacts rather than source. All three remain on disk
+beside this file, and the checksums above are what identifies them, so a
+recovery has what it needs without this repository carrying the bytes.
 
 ## Why the boot partition is worth having separately
 
