@@ -13362,3 +13362,118 @@ running at 899 microseconds, under a millisecond.
 - Whether the coprocessor's clock can be raised on this board.
 - Nothing above changes the wire rates already recorded; it changes what
   fraction of them is delivered.
+
+---
+
+## 2026-12-01 — the two check values, which are at different layers and only one is hardware
+
+**Correcting a conflation in the entry above.** It said the check field costs
+the coprocessor nothing because the peripheral has the register, and then
+attributed the coprocessor's per-byte cost to a bit-serial check. Both are
+true and they are **different check values at different layers**, which the
+text did not say.
+
+### Layer one: the exchange check field
+
+What `crc_enable`, `check_field`, `check_errors` and `check_dropped` all
+refer to. It covers **the whole exchange** - every byte of `exchange_bytes`.
+
+| | |
+|---|---|
+| coprocessor | **hardware.** The serial peripheral's own shift-register check unit |
+| application processor | **software, table driven** |
+
+On the coprocessor, `configure_peripheral` writes it once while the
+peripheral is disabled, which is the only time the enable bit may move:
+
+```c
+LL_SPI_SetCRCWidth(spi, LL_SPI_CRC_16BIT);
+LL_SPI_SetCRCPolynomial(spi, X8H7_CHECK_POLY_REG);
+LL_SPI_SetTxCRCInitPattern(spi, LL_SPI_TXCRCINIT_ALL_ONES_PATTERN);
+LL_SPI_SetRxCRCInitPattern(spi, LL_SPI_RXCRCINIT_ALL_ONES_PATTERN);
+LL_SPI_EnableCRC(spi);
+```
+
+The unit computes as the bits go past, so **this core spends nothing per
+byte**. The two bytes ride on the wire after the payload and are deliberately
+NOT counted in the transfer size, so the engines stay programmed for the
+payload alone. Verification is one flag read in the completion handler,
+`LL_SPI_IsActiveFlag_CRCERR`, taken before anything else is decided about the
+exchange because the next transfer can start inside that handler.
+
+`X8H7_CHECK_POLY_REG` is `0x1021 | (1 << 16)` - the leading term written out,
+which is the part's requirement rather than the format's. Passing the bare
+polynomial is what made it append `0x0E73` where the other end computed
+`0x3223`, and `tools/crcsweep.py` found no standard check producing that
+value over 12544 combinations.
+
+On the application processor there is no check unit in the controller, so
+driver patch 0009 computes the same value in software - and it is already
+**table driven**: a 256-entry table built at attach and validated at init
+against a bit-serial reference (`x8h7_crc16_ref`), so the table cannot be
+wrong without the module saying so. It runs twice per transfer, once to
+append over the transmit buffer and once to verify over the receive buffer.
+Measured cost about **45 microseconds a transfer**, roughly 4%, of which
+1 microsecond is the two extra bytes on the wire.
+
+### Layer two: the link frame check value
+
+A different thing entirely, inside the payload. The application framing that
+rides in the `0x0A` byte pipe is
+
+```
+A5 5A | type | len | payload | CRC16
+```
+
+and that check value is `linkf_crc16` in `shared/linkframe.c`. **Software on
+both sides, and bit-serial on both** - eight iterations and a branch per
+byte. This is the one in the coprocessor's hot receive path and the one the
+cost belongs to.
+
+**So the two sides have made opposite choices about the same arithmetic.**
+The application processor's layer-one check is table driven; the
+coprocessor's layer-two check is bit-serial, on a core at a seventh of the
+clock. The remedy on the coprocessor is the one the driver already took: a
+256-entry table costs 512 bytes of memory and removes seven of every eight
+iterations.
+
+### What each layer does and does not protect
+
+- **Layer one covers the wire.** It is verified against the buffer contents at
+  the instant the transfer completed. It cannot cover what happens to that
+  buffer afterwards, which is why the overrun race recorded above can deliver
+  a torn superframe with a passing check.
+- **Layer two covers a frame end to end** through the pipe, so it would catch
+  the torn case - for traffic that uses the framing. Subframes delivered to
+  the bridged peripherals do not, and they have no check of their own.
+
+### Also corrected: a claim in the board definition
+
+`arduino_portenta_x8_stm32h747xx_m7.dts` justified running this core from the
+internal oscillator at 64 MHz with: "the link to the application processor is
+a slave interface clocked by the other chip and served by direct memory
+access, so the core clock does not gate it."
+
+**The measurement overturns it.** The data path is as described and the core
+clock gates the link anyway, because what the core does between transfers is
+parse what arrived, and at 64 MHz that costs more than an exchange takes. The
+sentence is struck in place with the measurement beside it, and moving to the
+external crystal is reclassified from a tidy-up to the largest single lever on
+the delivered rate.
+
+### Cache was ruled out before being blamed
+
+A uniform memory-access penalty would have explained the gap between the
+framer's visible work and the 173 microseconds a delivered frame costs, so it
+was checked rather than assumed: the resolved configuration has
+`CONFIG_DCACHE=y`, `CONFIG_ICACHE=y` and `CONFIG_CACHE_MANAGEMENT=y`, with
+`CONFIG_NOCACHE_MEMORY=y` carving out only the exchange buffers. Caches are
+on. **The gap is still unaccounted for**: the framer's own work - a parse
+attempt per byte, 208 bit-iterations of check value for a 26-byte frame
+body, and one `memmove` per frame consumed - comes to roughly 2000 cycles,
+against about 11000 measured.
+
+`CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC` reads 64000000, and the coprocessor's
+`uptime_ms` was checked against real time independently - 8452 milliseconds
+across an 8.0 second host wait plus two verb round trips - so the microsecond
+conversions these figures rest on are sound.

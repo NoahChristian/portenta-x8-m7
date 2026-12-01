@@ -108,13 +108,25 @@
  * and cannot be wrong about the board. 64 MHz is slow for this core, and
  * that is an accepted cost for a configuration that is certain to run.
  *
- * It is still fast enough for the job this core has at bring-up: the link to
- * the application processor is a slave interface clocked by the other chip
- * and served by direct memory access, so the core clock does not gate it.
+ * ~~It is still fast enough for the job this core has at bring-up: the link
+ * to the application processor is a slave interface clocked by the other chip
+ * and served by direct memory access, so the core clock does not gate it.~~
+ *
+ * THAT LAST SENTENCE IS WRONG, MEASURED 2026-12-01. The transfer is indeed
+ * clocked by the other chip and moved by direct memory access, and the core
+ * clock still gates the link - because what the core does between transfers
+ * is parse what arrived, and at this clock that costs more than an exchange
+ * takes. At a 1024-byte exchange and 25 MHz the parse wants 934 microseconds
+ * against a 933-microsecond exchange, so the thread never finishes in time
+ * and 81% of received superframes are overwritten before anything reads
+ * them. The reasoning was right about the data path and left out the work at
+ * the end of it.
  *
  * MOVING TO THE EXTERNAL CRYSTAL IS A MEASURED STEP, not a tidy-up. Confirm
  * the part and its frequency, then change this and record the before and
- * after in docs/MEASURED.md.
+ * after in docs/MEASURED.md. It is now the largest single lever on the
+ * link's delivered rate rather than a tidy-up, and the paragraph above is
+ * why it was not treated that way.
  */
 &clk_hsi {
 	hsi-div = <1>;
