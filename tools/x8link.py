@@ -52,6 +52,13 @@ DEVICE = "/dev/x8h7_ui"
 T_REQUEST = 0x83
 T_REPLY = 0x04
 V_WHOAMI = 0x01
+# The coprocessor's own counters. `wire` is the one that answers whether a
+# transfer overstepped its length or clocked a stale buffer again, neither of
+# which this end can see: the driver counts what it asked for, not what
+# happened. Added 2026-12-01, after those numbers had to be read through a
+# throwaway script to settle exactly that question.
+V_STATS = 0x11
+V_WIRE = 0x12
 
 S_OK = 0x00
 S_UNKNOWN = 0x01
@@ -417,7 +424,8 @@ def selftest():
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Talk to the coprocessor.")
-    ap.add_argument("verb", nargs="?", default="whoami", choices=["whoami"])
+    ap.add_argument("verb", nargs="?", default="whoami",
+                    choices=["whoami", "stats", "wire"])
     ap.add_argument("--host", help="reach the board over secure shell")
     ap.add_argument("--adb", action="store_true", help="reach it over the bridge")
     ap.add_argument("--major", type=int, help="ask for a specific major")
@@ -449,6 +457,26 @@ def main(argv=None):
         print("could not reach the board: %s" % exc, file=sys.stderr)
         return 2
     client = Client(transport)
+
+    # The counter verbs emit text, so they are printed as they come rather
+    # than parsed. Parsing them here would put a second definition of their
+    # field names on this side, and the firmware already owns that list.
+    if args.verb in ("stats", "wire"):
+        verb = V_STATS if args.verb == "stats" else V_WIRE
+        try:
+            status, data = client.request(verb)
+        except LinkError as exc:
+            print("no answer from the coprocessor: %s" % exc, file=sys.stderr)
+            return 1
+        finally:
+            transport.close()
+        if status != 0:
+            print("the coprocessor refused the verb, status %d" % status,
+                  file=sys.stderr)
+            return 1
+        sys.stdout.write(data.decode("utf-8", "replace"))
+        return 0
+
     try:
         report = client.whoami(requested_major=args.major)
     except MajorMismatch as exc:
@@ -456,12 +484,22 @@ def main(argv=None):
         return 1
     except LinkError as exc:
         print("no answer from the coprocessor: %s" % exc, file=sys.stderr)
-        print("\n  THE LIKELY CAUSE, measured and recorded in\n"
-              "  docs/MEASURED.md: the kernel's bridge driver does one fixed\n"
-              "  256-byte transfer and every vendor firmware this image\n"
-              "  ships does two, so no vendor firmware answers this kernel.\n"
-              "  An unanswered link is the expected result until our own\n"
-              "  firmware is resident.", file=sys.stderr)
+        # CORRECTED 2026-12-01. This used to name a cause that has since been
+        # fixed: that the kernel's driver did one 256-byte transfer while
+        # every vendor firmware did two, so no vendor firmware could answer.
+        # Both sides now run at 1024 with our own firmware resident and the
+        # link answers, so printing that would send a reader to repair
+        # something that is already right.
+        print("\n  WHAT TO CHECK, in the order that costs least:\n"
+              "    /sys/kernel/x8h7_firmware/version  - our firmware answers\n"
+              "      `portenta-x8-m7`; a vendor version means ours is gone\n"
+              "    /sys/module/x8h7_drv/parameters/crc_errors - a count equal\n"
+              "      to crc_checked is the two sides disagreeing about the\n"
+              "      check field rather than a dead link\n"
+              "    `x8h7-resync` - the coprocessor keeps its state across a\n"
+              "      reboot of this processor, so a link left out of step\n"
+              "      stays that way until its reset line is pulsed",
+              file=sys.stderr)
         return 1
     finally:
         transport.close()

@@ -12086,3 +12086,77 @@ question. The thread would have to abort the armed exchange and re-arm with
 the reply before the controller clocks it, which reintroduces exactly the race
 that arming-in-the-handler exists to avoid. It is not worth taking for
 streaming, where the exchange is not empty.
+
+---
+
+## 2026-12-01 — does a transfer overstep and pull more transfers after it
+
+The question as put at the bench: not secrets escaping, but a transfer running
+past its bounds and initiating further transfers because of the overstep. The
+coprocessor counts exactly that, and the driver cannot - the driver counts what
+it asked for, not what happened on the wire.
+
+```
+$ python tools/x8link.py wire --host <board>
+exchanges 1825
+short_exchanges 0
+overruns 1
+arm_failures 0
+exchange_bytes 1024
+payload_bytes 1020
+declared_cap 1020
+check_field 1
+check_errors 0
+check_dropped 0
+```
+
+**No overstep, over 1825 exchanges.**
+
+- `short_exchanges 0` - the controller never released slave-select before the
+  agreed length, which is the one case completion cannot see and the reason
+  that edge is watched at all
+- `arm_failures 0` - the engine never refused a reload, so no exchange ran
+  against a half-armed peripheral
+- `overruns 1` - one, and the firmware's own comment prices it: "Harmless
+  once, and a sign the thread is starved if it accumulates". One in 1825 is
+  the first exchange, before anything had been built to send
+
+So the third transfer per read is not an overstep spawning another transfer.
+It is the arming order - the completion handler arms the next exchange before
+waking the thread, which it must, so a reply lands in the buffer after the one
+already armed. That was read out of the code and these counters agree with it
+rather than offering a second explanation.
+
+### Two things this confirmed that were not its purpose
+
+**The check field, from the other side.** `check_field 1` with
+`check_errors 0` and `check_dropped 0` is the coprocessor reporting that it is
+computing the field and has found no bad value from this end. That is the
+direction claimed earlier today from `linkframe`'s decoder counter and
+withdrawn when the counter turned out to measure something else. It is now
+established from the counter that actually measures it.
+
+**One exchange in three carries content.** `superframes 666` against
+`exchanges 1803` in the first reading is 37%, which is the three-transfer
+pattern seen from the coprocessor's end: of the request, the already-armed
+empty exchange and the reply, only two carry a superframe and one of those is
+the request arriving. An independent arrival at the same structure, from a
+counter that was not consulted when it was worked out.
+
+### And the counters are reachable now
+
+`tools/x8link.py` offered only `whoami` on its command line, so these had to
+be read through a throwaway script. It now takes `stats` and `wire` as well,
+printing the firmware's text as it comes rather than parsing it - the
+firmware owns that field list, and a second definition of it here is a second
+thing to keep in step.
+
+**A stale diagnosis was removed in the same pass.** The no-answer path printed
+that the kernel's driver did one 256-byte transfer while every vendor firmware
+did two, so no vendor firmware could answer. Both sides now run at 1024 with
+our own firmware resident and the link answers, so that text would have sent a
+reader to repair something already right. It is replaced by the three things
+actually worth checking, cheapest first: whether the version attribute still
+reports our firmware, whether `crc_errors` equals `crc_checked` (which is the
+two sides disagreeing about the check field rather than a dead link), and
+whether the coprocessor needs its reset line pulsed.
