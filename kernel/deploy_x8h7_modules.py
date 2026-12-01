@@ -33,6 +33,23 @@ came up.
 So this script takes the backups OUT of the search path, and then checks that
 the index points where it just wrote.
 
+**EVERY DIRECTORY BESIDE `extra`, not only the ones this script named.** The
+glob was `extra.bak-*` until 2026-12-01, when `--check` found `extra.pre0011`
+on the board - a set put there by hand before this script existed, holding
+the vendor's 2018 driver, with `modules.dep` resolving the bridge modules to
+it. The patched driver was running anyway, because the boot path loads
+`extra/x8h7_drv.ko` by absolute path; the index and the running driver
+disagreed and nothing reported it.
+
+**AND THE RELOAD USES THE ARGUMENTS THE BOOT PATH USES.** `crc_enable` is
+read-only once the module is loaded and `insmod` does not read modprobe.d, so
+those arguments live in a drop-in on the vendor's loader unit. A bare
+`modprobe` here would bring the driver up with the check field off while the
+coprocessor still appends two bytes to every exchange, so this end would clock
+1024 where the coprocessor is armed for 1026. The arguments are read out of
+that drop-in rather than repeated here, so a reload and a boot cannot come up
+with different ones.
+
 AND IT VERIFIES BY BEHAVIOR, NOT BY PATH. `modinfo -F srcversion` is empty for
 these modules, so there is no build identifier to compare. What distinguishes
 the 1024-byte driver from the 256-byte one is the length of the transfer it
@@ -60,11 +77,12 @@ if str(TOOLS) not in sys.path:
 # depmod cannot index them.
 BAKROOT = "/var/lib/x8h7-modbak"
 
-# Load order matters on the way down, not on the way up: x8h7_drv exports the
-# symbols the rest use, so every dependent unloads before it.
+# Load order matters in both directions, for different reasons. x8h7_drv
+# exports the symbols the rest use, so every dependent unloads before it; and
+# on the way up the driver is loaded separately from these, by absolute path
+# and with the boot path's arguments, so this list is the dependents alone.
 DEPENDENTS = ("x8h7_ui", "x8h7_h7", "x8h7_can", "x8h7_gpio", "x8h7_rtc",
               "x8h7_pwm", "x8h7_adc", "x8h7_uart")
-MODULES = ("x8h7_drv",) + DEPENDENTS
 
 
 def sh_release():
@@ -128,17 +146,34 @@ if [ "$n" -ne 9 ]; then
 fi
 
 echo
-echo "--- taking every backup directory OUT of the search path ---"
+echo "--- taking every directory beside extra/ OUT of the search path ---"
+# ==========================================================================
+# EVERY `extra.*`, NOT ONLY `extra.bak-*`.
+# ==========================================================================
+#
+# depmod indexes every directory under /lib/modules/<release>, so any name
+# beside `extra` holding a second copy of these nine modules puts the choice
+# of driver in the hands of directory iteration order.
+#
+# FOUND 2026-12-01 BY RUNNING --check. This board carried `extra.pre0011`,
+# written by hand before this script existed and holding the vendor's 2018
+# driver, and `modules.dep` resolved the bridge modules to it. The glob here
+# matched only `extra.bak-*`, so the relocation above would have left it in
+# place, and the index check below would then have refused - after the
+# unload and the install, with no module loaded and the link down.
+#
+# The boot path loads `extra/x8h7_drv.ko` by absolute path, which is why the
+# patched driver was running while the index pointed at the vendor's.
 mkdir -p "$BAK"
 moved=0
-for d in "$D"/extra.bak-*; do
+for d in "$D"/extra.*; do
   [ -d "$d" ] || continue
   mv "$d" "$BAK/$(basename "$d")" && moved=$((moved + 1))
 done
 printf '  relocated %s stale set(s) to %s\n' "$moved" "$BAK"
-left=$(ls -d "$D"/extra.bak-* 2>/dev/null | wc -l)
+left=$(ls -d "$D"/extra.* 2>/dev/null | wc -l)
 if [ "$left" -ne 0 ]; then
-  echo "  $left BACKUP DIRECTORIES REMAIN IN THE SEARCH PATH" >&2
+  echo "  $left DIRECTORIES REMAIN BESIDE extra/ IN THE SEARCH PATH" >&2
   exit 2
 fi
 
@@ -231,11 +266,56 @@ fi
 printf '  every bridge module resolves under extra/\n'
 
 echo
+echo "--- the load-time arguments the boot path uses ---"
+# ==========================================================================
+# A RELOAD WITHOUT THESE BRINGS UP A DIFFERENT DRIVER THAN THE ONE THAT
+# BOOTS.
+# ==========================================================================
+#
+# `crc_enable` is read-only once the module is loaded, so the check field is
+# on only because whoever loads it says so - and the vendor's loader uses
+# `insmod`, which does not read modprobe.d, so the arguments live in a
+# systemd drop-in instead. A bare `modprobe x8h7_drv` here comes up with the
+# check field off while the coprocessor still appends two bytes to every
+# exchange, so this end clocks 1024 where the coprocessor is armed for 1026
+# and the frames stop lining up.
+#
+# READ OUT OF THAT FILE, NEVER REPEATED HERE, so a reload and a boot cannot
+# come up with different arguments. Only `ExecStartPre` lines are considered:
+# the file explains itself at length and its prose names `x8h7_drv.ko` too.
+DROPIN=/etc/systemd/system/stm32h7-program.service.d/x8h7-params.conf
+ARGS=""
+if [ -f "$DROPIN" ]; then
+  ARGS=$(grep '^ExecStartPre=' "$DROPIN" 2>/dev/null \
+         | grep 'x8h7_drv\.ko' \
+         | sed -e 's/.*x8h7_drv\.ko[[:space:]]*//' -e "s/'.*$//" \
+         | head -1)
+fi
+printf '  %s\n' "$DROPIN"
+printf '  arguments: %s\n' "${ARGS:-NONE FOUND}"
+if [ -z "$ARGS" ] && [ "@FORCE@" -eq 0 ]; then
+  echo "  REFUSING: with no arguments this reload would load the module" >&2
+  echo "  with its own defaults, which leave the check field off. Against" >&2
+  echo "  firmware that appends one, every exchange is two bytes short of" >&2
+  echo "  the length the coprocessor armed. Pass --force to load anyway." >&2
+  exit 2
+fi
+
+echo
 echo "--- loading ---"
-for m in @MODULES@; do
+# The driver by absolute path with those arguments, which is exactly what the
+# boot path does; the dependents by name, which resolves under extra/ because
+# the index check above refused anything else.
+insmod "$D/extra/x8h7_drv.ko" $ARGS 2>&1 | sed 's/^/  x8h7_drv: /'
+for m in @DEPENDENTS@; do
   modprobe "$m" 2>&1 | sed "s/^/  $m: /"
 done
 printf '  loaded: %s of 9\n' "$(lsmod | grep -c '^x8h7' || true)"
+echo "--- the arguments as the loaded module reports them ---"
+for f in crc_enable link_hz exchange_bytes; do
+  printf '  %s=' "$f"
+  cat "/sys/module/x8h7_drv/parameters/$f" 2>/dev/null || echo "ABSENT"
+done
 
 echo
 echo "--- provoking traffic so there is something to measure ---"
@@ -254,9 +334,21 @@ if [ "$t" -le 0 ]; then
   exit 3
 fi
 per=$((b / t))
+# THE CHECK FIELD IS TWO BYTES ON TOP OF THE EXCHANGE. `--expect-bytes` is
+# the exchange length - the number both ends are set to, the one that appears
+# in the module parameter and in the firmware's own counters. The controller
+# counts what was clocked, which is that plus the check field when the check
+# field is on. Deriving the difference here keeps the argument the number
+# everything else calls the exchange length.
+want=@EXPECT@
+crc=$(cat /sys/module/x8h7_drv/parameters/crc_enable 2>/dev/null || echo N)
+if [ "$want" -ne 0 ] && [ "$crc" = "Y" ]; then
+  want=$((want + 2))
+  printf '  the check field is on, so the wire carries %s\n' "$want"
+fi
 printf '  transfers %s  bytes %s  -> %s bytes per transfer\n' "$t" "$b" "$per"
-if [ "@EXPECT@" -ne 0 ] && [ "$per" -ne @EXPECT@ ]; then
-  echo "  EXPECTED @EXPECT@ BYTES PER TRANSFER, GOT $per" >&2
+if [ "$want" -ne 0 ] && [ "$per" -ne "$want" ]; then
+  echo "  EXPECTED $want BYTES PER TRANSFER, GOT $per" >&2
   echo "  The counters are cumulative across the driver's life, so a" >&2
   echo "  reload resets them and this average is of the reloaded driver" >&2
   echo "  alone. A wrong value here means the wrong module came up." >&2
@@ -267,13 +359,12 @@ echo "  which is the expected exchange size"
     for token, value in (
             ("@BAKROOT@", BAKROOT),
             ("@DEPENDENTS@", " ".join(DEPENDENTS)),
-            ("@MODULES@", " ".join(MODULES)),
             ("@FILES@", " ".join(names)),
             ("@EXPECT@", str(int(expect_bytes))),
             ("@FORCE@", "1" if force else "0"),
     ):
         body = body.replace(token, value)
-    left = [t for t in ("@BAKROOT@", "@DEPENDENTS@", "@MODULES@", "@FILES@",
+    left = [t for t in ("@BAKROOT@", "@DEPENDENTS@", "@FILES@",
                         "@EXPECT@", "@FORCE@") if t in body]
     if left:
         raise RuntimeError("unsubstituted token(s): %s" % ", ".join(left))
