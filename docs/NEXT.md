@@ -292,6 +292,44 @@ against a synthetic source behind the acquisition seam.
 
 ## Defects located and not fixed
 
+### The coprocessor's hardware check value does not match ours
+
+**Found 2026-12-01, with both halves of the check field enabled.** The
+instrument works: with the field on this side and off the coprocessor, every
+exchange was refused and counted, `crc_checked` equal to `crc_errors` exactly,
+which is a wire-format disagreement rather than corruption. With the field on
+**both** sides the link does not carry at all - transfers complete and all 70
+of them were refused:
+
+```
+exchange check field 0E73 does not match 3223 computed over 1024 bytes
+```
+
+- **the coprocessor reports no error of its own**, so the value we send is
+  accepted and the failure is coprocessor-to-host only
+- **not a byte order swap** - 0x3223 swapped is 0x2332
+- three resets changed nothing, so it is not the desynchronization
+  `x8h7-resync` repairs
+
+**What it is blocked on: the reference manual.** The host computes
+CRC-16/CCITT-FALSE over all 1024 exchange bytes and is pinned to the published
+check value at probe, so this side is not in question. What the peripheral
+actually computes over, with 8-bit data frames and a 16-bit check field, was
+never read out of the manual - `HARDWARE_FROM_MANUAL.md` has no entry for that
+unit. Candidates: the initial pattern not taking, a different span (payload
+without the header, or including the two check bytes), or the register
+resetting per transfer rather than per exchange.
+
+- **The next move is a read, not a flash.** Turn the per-transfer dump on,
+  capture one received exchange, and recompute the value under each candidate;
+  whichever yields 0x0E73 names the difference. The dump is runtime switchable
+  and its buffer was bounded in patch 0011. Reading the peripheral's own
+  registers over the debug port is the other read available.
+- **Three candidates and an erase cycle each is the wrong way round**, which is
+  why nothing was reflashed to find out.
+- `tools/crc-enable.conf` holds the driver half, flipped to its off form with
+  the reason beside it rather than removed.
+
 ### The pulse and analog peripherals' opcode check
 
 `pwm` and `adc` share the wait-then-check shape that was fixed in the clock,

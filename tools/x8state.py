@@ -166,6 +166,22 @@ ITEMS = [
                   "systemctl start x8-usb-serial.service"],
     },
     {
+        "key": "crcopt",
+        "path": "/etc/systemd/system/stm32h7-program.service.d/crc-enable.conf",
+        "mode": 0o644,
+        "why": "the exchange check field is a load-time module argument, "
+               "because it selects a wire format and writing it under a "
+               "running link would change the length this end clocks without "
+               "changing the length the coprocessor arms for. The vendor's "
+               "loader uses insmod, which ignores modprobe.d, so this drop-in "
+               "is the only place the argument can be set - and it resets the "
+               "command list so it runs before the vendor's script rather "
+               "than after it, which a reflash would silently undo",
+        "repo": "tools/crc-enable.conf",
+        "from_repo": True,
+        "after": ["systemctl daemon-reload"],
+    },
+    {
         "key": "m7revert",
         "path": "/usr/local/sbin/x8m7revert",
         "mode": 0o755,

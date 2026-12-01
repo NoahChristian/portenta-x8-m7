@@ -11508,3 +11508,134 @@ in that loop spawns a process, and that is charged to the figure. The transfer
 mean above is taken inside the kernel by patch 0007 and is the number to
 compare against the 256-byte era; the wall-clock figure is only there to show
 the window was long enough for the counters to be meaningful.
+
+---
+
+## 2026-12-01 — step C: the check field works as an instrument and fails as a check
+
+### The warm measurement first, because it was raised before this
+
+Asked at the bench: the first read is always slow, so a mean from a cold
+window carries setup the link would not pay sustained. Tested with 100 reads
+discarded and a 500-read window, and the **floor** reported beside the mean -
+`t_trx_min` is monotonic since boot, so after a long run it is the fastest
+transfer the hardware has ever managed:
+
+```
+warmed mean          1122.9 us      cold runs gave 1121.5 and 1123.9
+floor                1059.6 us      and it did move down during the window
+ceiling              1653.1 us
+wire at 16.67 MHz     491.5 us
+overhead at the mean   631.4 us
+overhead at the FLOOR  568.1 us
+engine rate            911.9 kB/s mean, 966.4 kB/s at the floor
+```
+
+**The effect is real and small.** Warming moved the best case from 1078 to
+1059.6 us, about 5%, and left the mean unchanged. But the fastest transfer the
+part has ever done still carries **568 us of overhead over the wire time**, so
+the cost is structural rather than setup, and the projection's 216 us remains
+wrong by a factor of 2.6 even read as generously as the data allows.
+
+### The negative direction, which is the half that passed
+
+Driver with the check field on, firmware still without it - the state the
+ordering has to pass through anyway - and the instrument fired on every
+exchange:
+
+```
+crc_enable  Y
+before   crc_checked=9    crc_errors=9
+after    crc_checked=47   crc_errors=47      30 reads driven in between
+```
+
+**`crc_checked` equals `crc_errors` exactly**, which is the signature of a
+wire-format disagreement rather than sporadic corruption: the firmware appends
+nothing, so the two bytes the driver reads are never a valid check value. A
+check field that fired on some frames and not others would have meant
+something else entirely. So the counting, the refusal and the reporting all
+work, which is what step C set out to establish about the instrument.
+
+### The positive direction, which failed
+
+With the check field built into the firmware as well, the gate did not pass:
+
+```
+gate: FAIL
+  the coprocessor did not answer whoami: no reply to verb 0x01 within 2.0s
+  (crc_errors=0, resyncs=0)
+```
+
+Transfers were completing - `t_trx_n` climbing - and **every one was refused by
+the host's check**. Three resets of the coprocessor changed nothing, so this
+is not the intermittent desynchronization `x8h7-resync` exists for.
+
+The values, from the message patch 0009 logs for exactly this purpose, over 70
+exchanges and identical every time:
+
+```
+exchange check field 0E73 does not match 3223 computed over 1024 bytes
+```
+
+Three things that narrow it:
+
+- **The coprocessor reports no error of its own.** So the check value this end
+  appends is accepted there, and the failure is in the
+  coprocessor-to-host direction alone.
+- **It is not a byte order swap.** 0x3223 byte-swapped is 0x2332, not 0x0E73.
+  That was the first hypothesis and it is eliminated.
+- **Both values are constant across all 70 exchanges**, which is consistent
+  with identical frames and therefore discriminates nothing on its own. Worth
+  stating so it is not read as evidence.
+
+### What this says, and the gap it lands in
+
+The host computes CRC-16/CCITT-FALSE over all 1024 exchange bytes. The
+coprocessor's peripheral is configured with a 16-bit width, polynomial
+0x1021 and an all-ones initial pattern on both directions. Those agree on
+paper, and the software half is pinned to the published check value at probe,
+so the arithmetic on this side is not in question.
+
+**So the difference is in what the hardware actually does, and that is the one
+thing never read out of the reference manual.** `HARDWARE_FROM_MANUAL.md` has
+no entry for the serial peripheral's check unit at all - its only mention of a
+check field is that the vendor protocol has none. The specific question flagged
+before any of this was tried and still unanswered: with 8-bit data frames and
+a 16-bit check field, what span does the peripheral compute over and how does
+it transfer the result.
+
+Candidates, none of them tested:
+
+- **the initial pattern not taking**, leaving the register at all zeros
+- **a different span** - the payload without the four-byte header, or the
+  exchange including the two check bytes themselves
+- **the register resetting per transfer rather than per exchange**
+
+### The next step is a read, not another flash
+
+The cheapest discriminating move needs no flash at all: turn the per-transfer
+dump on, capture one received exchange, and recompute the check value over it
+under each candidate - a different initial pattern, a different span. Whichever
+yields 0x0E73 names the difference. The dump is runtime switchable from patch
+0005 and its buffer was bounded in patch 0011, so it is safe to use at this
+exchange size.
+
+Reading the peripheral's own registers over the debug port - polynomial, size,
+initial patterns, enable - is the other read available, and it answers what the
+part has rather than what the configuring calls intended.
+
+**Flashing a changed firmware to see what happens is the move not to make
+here.** Each attempt costs an erase cycle and a trial, and there are at least
+three candidates; the captured bytes settle it arithmetically instead.
+
+### The board was left working, and the loader did its job
+
+`revert --yes-flash` put the previous image back, and the failed image's digest
+was recorded so `stage` refuses it again - which is the narrower substitute for
+rollback protection the loader documents instead of a version field, seen
+working for the first time.
+
+The driver parameter was flipped to its off form rather than removed, so the
+mechanism and its reasoning stay in the tree. Final state: 1024 on both sides,
+check field off on both, `crc_errors` 0, the coprocessor answering
+`portenta-x8-m7 0.1.0`.
