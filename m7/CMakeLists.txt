@@ -35,8 +35,13 @@ target_sources(app PRIVATE
 	src/x8h7_slave.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/x8h7.c
 	# x8h7_xchg.c replaced x8h7_phase.c on 2026-11-29: one transfer per
-	# exchange rather than two, because the application processor's bus
-	# controller charges about 216 us per transfer whatever its length.
+	# exchange rather than two. The reason given at the time - that the
+	# application processor's bus controller charges about 216 us per
+	# transfer "whatever its length" - did not survive measurement: the
+	# cost is about 0.93 us per BYTE with a fixed part near 62 us, not 216
+	# (docs/MEASURED.md, 2026-12-01). One transfer is still right, because
+	# two need the peripheral re-armed inside the inter-phase gap and that
+	# is what caught three of four header bytes on hardware.
 	# x8h7_phase.c is still in shared/ and still compiles - the build-host
 	# harness checks that - but nothing links it, so it is not listed here.
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/x8h7_xchg.c

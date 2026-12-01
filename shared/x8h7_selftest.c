@@ -62,10 +62,22 @@ static int on_sub(void *ctx, uint8_t periph, uint8_t opcode,
 		}                                              \
 	} while (0)
 
+/*
+ * The exchange size these cases build against.
+ *
+ * NOT X8H7_MAX_SUPERFRAME, which became the build's absolute CEILING when the
+ * length was made negotiable, and is not a length the link ever runs at.
+ * Sizing these buffers from it put about 131 KB of statics into a test binary
+ * that runs on a simulated Cortex-M, to exercise arithmetic that is identical
+ * at every length. The default is a length the link does use, so a failure
+ * here is a failure at a real size.
+ */
+#define SELFTEST_FRAME ((uint16_t)X8H7_DEFAULT_SUPERFRAME)
+
 int x8h7_selftest(void)
 {
-	static uint8_t buf[X8H7_MAX_SUPERFRAME + 64u];
-	static uint8_t big[X8H7_MAX_SUPERFRAME];
+	static uint8_t buf[SELFTEST_FRAME + 64u];
+	static uint8_t big[SELFTEST_FRAME];
 	struct x8h7_builder b;
 	struct x8h7_stats stats;
 	uint16_t size;
@@ -226,9 +238,9 @@ int x8h7_selftest(void)
 	 * defect. The case is kept rather than deleted so that selecting the
 	 * stock cap again restores the guard with it.
 	 */
-	x8h7_begin(&b, buf, sizeof(buf));
+	x8h7_begin(&b, buf, SELFTEST_FRAME);
 	rc = x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, big,
-	              (uint16_t)(X8H7_MAX_SUPERFRAME - X8H7_HDR_BYTES
+	              (uint16_t)(SELFTEST_FRAME - X8H7_HDR_BYTES
 	                         - X8H7_SUBHDR_BYTES));
 	CHECK(rc == X8H7_E_NO_ROOM,
 	      "MUST REJECT a payload filling the region, which the stock "
@@ -238,14 +250,14 @@ int x8h7_selftest(void)
 	 * And under 0008 the same frame is ACCEPTED, which is the whole point
 	 * of the patch: one application frame in one exchange.
 	 */
-	x8h7_begin(&b, buf, sizeof(buf));
+	x8h7_begin(&b, buf, SELFTEST_FRAME);
 	rc = x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, big,
-	              (uint16_t)(X8H7_MAX_SUPERFRAME - X8H7_HDR_BYTES
+	              (uint16_t)(SELFTEST_FRAME - X8H7_HDR_BYTES
 	                         - X8H7_SUBHDR_BYTES));
 	CHECK(rc == X8H7_OK,
 	      "a payload filling the region is accepted once the driver's cap "
 	      "is the region");
-	CHECK(x8h7_finish(&b, &total) == X8H7_OK && total == X8H7_MAX_SUPERFRAME,
+	CHECK(x8h7_finish(&b, &total) == X8H7_OK && total == SELFTEST_FRAME,
 	      "and it fills the exchange exactly");
 #endif
 

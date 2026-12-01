@@ -1,0 +1,542 @@
+--- a/x8h7.h
++++ b/x8h7.h
+@@ -36,15 +36,38 @@
+  * which one it was built with is a readable line rather than a number.
+  *
+  * WHAT DERIVES FROM THIS, so that nothing else needs editing:
+- *   FIXED_PACKET_LEN  = 1024   the length of the one transfer per exchange
+- *   X8H7_PKT_SIZE     = 1020   the largest payload a frame may DECLARE, and
+- *                              the data field of x8h7_pkt_t
++ *   X8H7_XFER_MAX    = 65534   the allocation, this plus the check field
++ *   X8H7_PKT_SIZE    = 65528   the absolute ceiling on a declared payload
++ *
++ * THE LENGTH ACTUALLY CLOCKED IS NOT HERE ANY MORE. It is the
++ * `exchange_bytes` parameter in x8h7_drv.c, read once per exchange, and the
++ * payload region is that less X8H7_HDR_BYTES. The two constants above bound
++ * what can be commanded; they no longer say what is running.
+  *
+  * The packet type grows with it, and it is held per peripheral hook, so the
+  * driver's resident memory grows for each of them.
+  */
+-#define X8H7_BUF_SIZE   (1024)
+-#define FIXED_PACKET_LEN  X8H7_BUF_SIZE
++/* THIS IS NOW THE CEILING, NOT THE LENGTH IN USE, because the length is
++ * negotiated at runtime by the `exchange_bytes` parameter in x8h7_drv.c.
++ *
++ * What it still decides is the size of the two transfer buffers, and those
++ * cannot be resized while the link is running - so they are allocated for the
++ * largest length that can ever be commanded. That is about 128 KB of resident
++ * memory for the pair, against 2 KB before.
++ *
++ * 65532 rather than 65535 because a length must be a whole number of words:
++ * the frame header is four bytes and the payload region is what remains, so a
++ * length that is not a multiple of four leaves a partial word at the end that
++ * neither side has a field for. 65535 is the largest value the protocol's
++ * `size` field can express; 65532 is the largest that is also a legal length.
++ *
++ * FIXED_PACKET_LEN IS GONE RATHER THAN REDEFINED. Every use of it was the
++ * length of the transfer about to happen, which is exactly the quantity that
++ * is no longer fixed; leaving the name in place would have each of those
++ * sites still reading as a constant while meaning something else. The name
++ * is not reused for the ceiling for the same reason.
++ */
++#define X8H7_BUF_SIZE   (65532)
+ 
+ /* Widened from `X8H7_BUF_SIZE - 8`, which was four bytes too tight.
+  *
+@@ -65,7 +88,20 @@
+  * this is corrected so that a maximal frame is legal rather than relying on
+  * nobody sending one.
+  */
+-#define X8H7_PKT_SIZE   (X8H7_BUF_SIZE - 4)
++/* The frame header: size, then checksum, two bytes each. Named because the
++ * payload region is the exchange less this, and that subtraction is now made
++ * at runtime against the length in force rather than once against a
++ * constant. */
++#define X8H7_HDR_BYTES  (4)
++
++/* NOW THE CEILING ON A DECLARED PAYLOAD, not the bound actually enforced.
++ * With the exchange length negotiated, a received header is checked against
++ * `exchange_bytes - X8H7_HDR_BYTES` - the region THIS exchange carried -
++ * because the buffers are allocated for the ceiling and a header declaring
++ * more than was clocked would otherwise be parsed out of bytes left over
++ * from an earlier, longer exchange. This remains as the absolute bound and
++ * as the size the allocation has to cover. */
++#define X8H7_PKT_SIZE   (X8H7_BUF_SIZE - X8H7_HDR_BYTES)
+ 
+ /* The largest data a SINGLE PERIPHERAL SUBFRAME carries, which is a different
+  * quantity from the one above and was the same constant until now.
+--- a/x8h7_drv.c
++++ b/x8h7_drv.c
+@@ -254,6 +254,178 @@
+   "link clock in Hz, overriding spi-max-frequency; takes effect on the next "
+   "transfer; 0 uses the device tree");
+ 
++/*
++ * The exchange length, writable while running. The other end has to be
++ * clocking the same number or nothing crosses.
++ *
++ * WHY THIS IS WRITABLE AT ALL, when `crc_enable` beside it is not. The check
++ * field is two bytes that either are or are not on the wire, and a build that
++ * disagrees with the coprocessor about them can only be fixed by reloading.
++ * The length is different: it is recoverable without a reload, because both
++ * ends count exchanges that carry nothing valid and both fall back to
++ * X8H7_EXCHANGE_FALLBACK on their own. That is what makes commanding it from
++ * a running system safe enough to be useful.
++ *
++ * A COMMAND IS NOT AN AGREEMENT, and this is the part worth understanding
++ * before using it. There is no handshake available: the peripheral must be
++ * armed at exactly the length this end will clock, and it cannot know whether
++ * its acknowledgment arrived, so no message either side sends can make the
++ * switch atomic. What recovers a disagreement is that both ends, having lost
++ * each other, choose the SAME fallback and so meet again. The correct order
++ * is therefore to command the coprocessor first - over the byte pipe, from
++ * userspace - and write this immediately after. A few exchanges fail in
++ * between, which is expected and is why the idle limit is above that number.
++ *
++ * REFUSED RATHER THAN CLAMPED. A length outside what the buffers hold, or not
++ * a whole number of words, is a disagreement about the protocol rather than a
++ * number to round: clamping would leave this end clocking something the
++ * caller did not ask for and the other end was never told.
++ */
++#define X8H7_EXCHANGE_FALLBACK  256u
++
++/* Consecutive exchanges carrying nothing valid before this end gives up on
++ * the length in force. ABOVE THE SWITCH WINDOW: a successful change still
++ * costs a few mismatched exchanges while the two ends arm at different
++ * lengths, and a limit at or below that run would revert every change that
++ * was working. */
++#define X8H7_IDLE_LIMIT  8u
++
++/* Declared ahead of the setter below, which clears it: a commanded length
++ * starts its own run rather than inheriting the failures of the previous
++ * one. The counter it pairs with and the functions that move it are further
++ * down, beside the fallback they serve. */
++static unsigned long x8h7_idle_run;
++
++/*
++ * THE BOOT DEFAULT, and it has to equal the coprocessor's.
++ *
++ * X8H7_DEFAULT_SUPERFRAME in the firmware's shared/x8h7.h is the other half.
++ * Nothing checks that these agree - two trees, no shared header - and a
++ * disagreement here is the one state the fallback cannot rescue, because at
++ * boot neither end has anything to fall back from.
++ */
++static unsigned int exchange_bytes = 1024;
++
++static int x8h7_set_exchange_bytes(const char *val,
++                                   const struct kernel_param *kp)
++{
++  unsigned int n;
++  int ret = kstrtouint(val, 0, &n);
++
++  if (ret) {
++    return ret;
++  }
++  if (n < X8H7_EXCHANGE_FALLBACK || n > X8H7_BUF_SIZE || (n & 3u)) {
++    printk(KERN_WARNING
++      "x8h7: refusing exchange_bytes %u: must be a multiple of four between "
++      "%u and %u\n", n, (unsigned)X8H7_EXCHANGE_FALLBACK,
++      (unsigned)X8H7_BUF_SIZE);
++    return -EINVAL;
++  }
++
++  /*
++   * ASK THE CONTROLLER WHAT IT CAN ACTUALLY MOVE, rather than only what the
++   * buffers hold.
++   *
++   * Fitting the allocation is necessary and not sufficient: the controller
++   * driver has its own per-transfer ceiling, and a length past it makes every
++   * exchange fail at spi_sync. Refused here, that is a message; accepted, it
++   * is a link that cannot clock at a length nothing will back out of, because
++   * a transfer that never ran produces no evidence to back out on.
++   *
++   * Checked only when a device is attached - this can be set at module load,
++   * before probe, where there is nothing to ask and the bound is checked on
++   * first use instead.
++   */
++  if (x8h7_spidev && x8h7_spidev->spi) {
++    size_t cap = spi_max_transfer_size(x8h7_spidev->spi);
++
++    if (cap && (size_t)(n + X8H7_CRC_BYTES) > cap) {
++      printk(KERN_WARNING
++        "x8h7: refusing exchange_bytes %u: with the check field it needs %u "
++        "bytes per transfer and this controller accepts %zu\n",
++        n, n + (unsigned)X8H7_CRC_BYTES, cap);
++      return -EINVAL;
++    }
++  }
++
++  *(unsigned int *)kp->arg = n;
++
++  /*
++   * THE IDLE RUN STARTS AGAIN, and leaving it alone was a defect.
++   *
++   * The documented procedure is to command the coprocessor first and write
++   * this immediately after, so every exchange between those two steps is a
++   * mismatch and counts toward the limit. Arriving here with the run at 7,
++   * the first imperfect exchange at the NEW length would revert to the
++   * fallback - abandoning a change that had just succeeded, for failures that
++   * belonged to the previous length. The coprocessor clears its run for the
++   * same reason when a staged length comes into force.
++   */
++  x8h7_idle_run = 0;
++
++  printk(KERN_INFO "x8h7: exchange_bytes now %u\n", n);
++  return 0;
++}
++
++static const struct kernel_param_ops x8h7_exchange_ops = {
++  .set = x8h7_set_exchange_bytes,
++  .get = param_get_uint,
++};
++
++module_param_cb(exchange_bytes, &x8h7_exchange_ops, &exchange_bytes, 0644);
++MODULE_PARM_DESC(exchange_bytes,
++  "bytes per exchange; must match the coprocessor, which is commanded "
++  "separately over the byte pipe; a multiple of four, 256 to 65532");
++
++/*
++ * How many consecutive exchanges have carried nothing valid, and how many
++ * times that drove this end back to the fallback.
++ *
++ * THE REVERT COUNT IS THE ONE THAT MATTERS, and it is kept apart from the
++ * check-field error count because the two are different faults. A check error
++ * says one exchange was corrupted; a revert says this end concluded the other
++ * is no longer clocking the length it was told to. A link that reverts
++ * repeatedly is negotiating and failing, which wants a different answer from
++ * one that is merely noisy.
++ */
++static unsigned long x8h7_size_reverts;
++module_param_named(size_reverts, x8h7_size_reverts, ulong, 0444);
++MODULE_PARM_DESC(size_reverts,
++  "times a run of invalid exchanges drove the length back to the fallback");
++
++/* An exchange carried something this end could act on, so the run that was
++ * counting toward a fallback starts again. */
++static inline void x8h7_note_valid(void)
++{
++  x8h7_idle_run = 0;
++}
++
++/* An exchange carried nothing valid. Past the limit the length in force is
++ * abandoned for the one both ends always know. */
++static void x8h7_note_invalid(void)
++{
++  if (++x8h7_idle_run < X8H7_IDLE_LIMIT) {
++    return;
++  }
++  x8h7_idle_run = 0;
++
++  /* Already at the fallback and still seeing nothing: the length is not the
++   * problem, so reverting again would do nothing and would count a revert for
++   * every further run. The count says how often a size change failed, not how
++   * long the link has been down. */
++  if (exchange_bytes == X8H7_EXCHANGE_FALLBACK) {
++    return;
++  }
++
++  printk(KERN_WARNING
++    "x8h7: %u exchanges carried nothing valid at %u bytes, falling back "
++    "to %u (%lu so far)\n", (unsigned)X8H7_IDLE_LIMIT, exchange_bytes,
++    (unsigned)X8H7_EXCHANGE_FALLBACK, x8h7_size_reverts + 1);
++  exchange_bytes = X8H7_EXCHANGE_FALLBACK;
++  x8h7_size_reverts++;
++}
++
+ static bool crc_enable = false;
+ module_param(crc_enable, bool, 0444);
+ MODULE_PARM_DESC(crc_enable,
+@@ -543,7 +715,22 @@
+   ptr = spidev->x8h7_txb;
+   hdr = (x8h7_pkthdr_t*)ptr;
+ 
+-  if ((hdr->size + sizeof(x8h7_subpkt_t) + size) < X8H7_BUF_SIZE) {
++  /*
++   * BOUNDED BY THE LENGTH IN FORCE, NOT BY THE ALLOCATION, and this is the
++   * one place where the difference would do real damage rather than waste
++   * memory.
++   *
++   * The buffer is allocated for the ceiling, so against X8H7_BUF_SIZE this
++   * accepts subframes until 65532 bytes are packed into it while only
++   * `exchange_bytes` of them are ever clocked. Nothing overruns the
++   * allocation - so no fault, no warning - but `hdr->size` then declares
++   * more than the exchange carries, and the far end discards a frame whose
++   * header exceeds the region WHOLE. Every subframe in it goes undelivered,
++   * including the ones that did fit, and the only symptom is the other end's
++   * oversize counter climbing.
++   */
++  if ((hdr->size + sizeof(x8h7_subpkt_t) + size) <
++      exchange_bytes - X8H7_HDR_BYTES) {
+     ptr += sizeof(x8h7_pkthdr_t) + hdr->size;
+     pkt = (x8h7_subpkt_t*)ptr;
+     pkt->peripheral = peripheral;
+@@ -811,14 +998,27 @@
+ {
+   struct spidev_data   *spidev = x8h7_spidev;
+   x8h7_pkthdr_t        *hdr;
++  x8h7_pkthdr_t        *txhdr;
+   int                   len;
++  int                   ret;
+   bool                  crc_bad = false;
++  /*
++   * READ ONCE, INTO A LOCAL, and used for the rest of this exchange.
++   *
++   * The parameter is writable at 0644, so a write can land between the
++   * transmit check field being computed and the received one being verified.
++   * Reading it twice would then compute the outgoing field over one length
++   * and verify the incoming one over another, and report a check error for an
++   * exchange that was intact - counted as wire corruption and, past the idle
++   * limit, reverting a link that had just been commanded correctly.
++   */
++  const unsigned int    exch = exchange_bytes;
+ 
+   if (X8H7_PKT_DEBUG) {
+     DBG_PRINT("\n");
+   }
+ 
+-  len = FIXED_PACKET_LEN;
++  len = exch;
+ 
+   /* The check field goes out high byte first, which is what the coprocessor's
+    * peripheral emits with most-significant-bit-first transmission selected,
+@@ -827,18 +1027,67 @@
+    * been placed in the buffer.
+    */
+   if (crc_enable) {
+-    uint16_t txc = x8h7_crc16(spidev->x8h7_txb, FIXED_PACKET_LEN);
++    uint16_t txc = x8h7_crc16(spidev->x8h7_txb, exch);
+ 
+-    spidev->x8h7_txb[FIXED_PACKET_LEN]     = (uint8_t)(txc >> 8);
+-    spidev->x8h7_txb[FIXED_PACKET_LEN + 1] = (uint8_t)(txc & 0xFF);
++    spidev->x8h7_txb[exch]     = (uint8_t)(txc >> 8);
++    spidev->x8h7_txb[exch + 1] = (uint8_t)(txc & 0xFF);
+     len += X8H7_CRC_BYTES;
+   }
+ 
++  /*
++   * THE OUTGOING HEADER MUST FIT THE LENGTH ABOUT TO BE CLOCKED, checked
++   * here because the two were decided at different moments.
++   *
++   * x8h7_pkt_enq bounds its packing against `exchange_bytes` read live,
++   * while this function read `exch` once at entry. Between the two the length
++   * can fall - a sysfs write, or x8h7_note_invalid reverting to the fallback
++   * inside an earlier exchange - and x8h7_pkt_send_defer releases the mutex
++   * between enqueue and send, so the window is ordinary rather than rare.
++   *
++   * Clocking it anyway sends a header declaring more than the exchange
++   * carries. The coprocessor then counts an oversize header, discards the
++   * whole superframe, and every subframe in it is lost including the ones
++   * that fit. Refusing here costs one superframe and says why.
++   */
++  txhdr = (x8h7_pkthdr_t*)spidev->x8h7_txb;
++  if (txhdr->size > exch - X8H7_HDR_BYTES) {
++    printk_ratelimited(KERN_WARNING
++      "x8h7: built %u bytes for an exchange that now carries %u, dropped;"
++      " the length changed between enqueue and send\n",
++      txhdr->size, exch - X8H7_HDR_BYTES);
++    memset(spidev->x8h7_txb, 0, exch + X8H7_CRC_BYTES);
++    spidev->x8h7_txl = 0;
++    return -EMSGSIZE;
++  }
++
+   pkt_dump("Send", spidev->x8h7_txb);
+ 
+-  x8h7_spi_trx(spidev->spi,
+-               spidev->x8h7_txb,
+-               spidev->x8h7_rxb, len);
++  /*
++   * THE RETURN IS CHECKED, and ignoring it was reachable in a new way.
++   *
++   * The validator accepts any multiple of four up to X8H7_BUF_SIZE without
++   * consulting what the controller can actually transfer in one go, so a
++   * refused transfer is commandable. A refusal leaves the receive buffer
++   * holding whatever the previous clear left - and that clear covered only
++   * the OLD length, so after an increase the tail still holds bytes from
++   * when that longer length was last in force, which can include a header
++   * that passes its own checksum. Falling through would then call
++   * x8h7_note_valid for a transfer that never happened, and nothing would
++   * ever back out of a length that cannot be clocked.
++   */
++  ret = x8h7_spi_trx(spidev->spi,
++                     spidev->x8h7_txb,
++                     spidev->x8h7_rxb, len);
++  if (ret) {
++    printk_ratelimited(KERN_WARNING
++      "x8h7: transfer of %u bytes failed with %d, so this exchange carried"
++      " nothing; counting it against the length in force\n", len, ret);
++    x8h7_note_invalid();
++    memset(spidev->x8h7_txb, 0, exch + X8H7_CRC_BYTES);
++    memset(spidev->x8h7_rxb, 0, exch + X8H7_CRC_BYTES);
++    spidev->x8h7_txl = 0;
++    return ret;
++  }
+ 
+   hdr = (x8h7_pkthdr_t*)spidev->x8h7_rxb;
+ 
+@@ -856,10 +1105,10 @@
+    * hide the error rate that is the whole point of having it.
+    */
+   if (crc_enable) {
+-    uint16_t want = x8h7_crc16(spidev->x8h7_rxb, FIXED_PACKET_LEN);
++    uint16_t want = x8h7_crc16(spidev->x8h7_rxb, exch);
+     uint16_t got  = (uint16_t)
+-      (((uint16_t)spidev->x8h7_rxb[FIXED_PACKET_LEN] << 8) |
+-        (uint16_t)spidev->x8h7_rxb[FIXED_PACKET_LEN + 1]);
++      (((uint16_t)spidev->x8h7_rxb[exch] << 8) |
++        (uint16_t)spidev->x8h7_rxb[exch + 1]);
+ 
+     x8h7_crc_checked++;
+     if (want != got) {
+@@ -867,9 +1116,18 @@
+       printk_ratelimited(KERN_WARNING
+         "x8h7: exchange check field %04X does not match %04X computed over "
+         "%u bytes, discarded (%lu bad of %lu)\n",
+-        got, want, (unsigned)FIXED_PACKET_LEN,
++        got, want, exch,
+         x8h7_crc_errors, x8h7_crc_checked);
+       crc_bad = true;
++      /*
++       * A failed check is what a length mismatch looks like from here. The
++       * exchange completed at the length this end clocked, so nothing is
++       * short; the bytes are nonsense because the other end was clocking a
++       * different number of them. This is the signal the fallback runs on.
++       */
++      x8h7_note_invalid();
++    } else {
++      x8h7_note_valid();
+     }
+   }
+ 
+@@ -885,32 +1143,108 @@
+    * the buffer, because a correct checksum over an absurd length is still
+    * not something this buffer can hold.
+    */
+-  if (hdr->size && !crc_bad) {
+-    if ((uint16_t)(hdr->size ^ 0x5555) != hdr->checksum) {
++  if (!crc_bad) {
++    if (!hdr->size) {
++      /*
++       * A ZERO SIZE IS NOT AUTOMATICALLY SILENCE, and treating it as such
++       * left a length mismatch undetectable.
++       *
++       * The protocol defines checksum = size XOR 0x5555, so a legitimately
++       * empty superframe carries size 0 and checksum 0x5555. An all-zeros
++       * buffer carries size 0 and checksum 0, which is not an empty
++       * superframe - it is the absence of one, and it is what this end reads
++       * when the coprocessor supplied fewer bytes than were clocked.
++       *
++       * This branch previously did not exist: the test was `hdr->size &&
++       * !crc_bad`, so a zero size took NEITHER path and called neither
++       * x8h7_note_valid nor x8h7_note_invalid. With the check field off and
++       * the coprocessor armed longer than this end clocks, three exchanges in
++       * four read all zeros and produced no signal whatsoever, so the idle
++       * run never advanced and the fallback could never fire on either end.
++       */
++      if (hdr->checksum != (uint16_t)0x5555) {
++        spidev->rx_bad_checksum++;
++        printk_ratelimited(KERN_WARNING
++          "x8h7: header is size 0 with checksum %04X rather than 5555, so "
++          "nothing was framed by the peer, discarded (%lu so far)\n",
++          hdr->checksum, spidev->rx_bad_checksum);
++        x8h7_note_invalid();
++      } else {
++        /* A real empty superframe: the peer had nothing to say, which is
++         * evidence that it is there and agrees on the length. */
++        x8h7_note_valid();
++      }
++    } else if ((uint16_t)(hdr->size ^ 0x5555) != hdr->checksum) {
+       spidev->rx_bad_checksum++;
+       printk_ratelimited(KERN_WARNING
+         "x8h7: header checksum %04X does not match size %u (expected %04X)"
+         ", discarded (%lu so far)\n",
+         hdr->checksum, hdr->size, (uint16_t)(hdr->size ^ 0x5555),
+         spidev->rx_bad_checksum);
+-    } else if (hdr->size > X8H7_PKT_SIZE) {
++      x8h7_note_invalid();
++    } else if (hdr->size > exch - X8H7_HDR_BYTES) {
++      /*
++       * BOUNDED BY THE LENGTH IN FORCE, not by the buffer. The buffers are
++       * allocated for the ceiling, so a header declaring more than this
++       * exchange carried would otherwise be accepted and the parse would
++       * walk bytes that were never clocked - left over from an earlier,
++       * longer exchange - and hand whatever they decode to a peripheral as
++       * a subframe.
++       */
+       spidev->rx_oversize++;
+       printk_ratelimited(KERN_WARNING
+-        "x8h7: header claims %u bytes, buffer holds %u, discarded"
++        "x8h7: header claims %u bytes, this exchange carried %u, discarded"
+         " (%lu so far)\n",
+-        hdr->size, (unsigned)X8H7_PKT_SIZE, spidev->rx_oversize);
+-    } else if (x8h7_dbg) {
+-      x8h7_dbg(x8h7_dbg_priv, spidev->x8h7_rxb, hdr->size);
++        hdr->size, exch - X8H7_HDR_BYTES, spidev->rx_oversize);
++      x8h7_note_invalid();
+     } else {
+-      pkt_parse(spidev);
++      /*
++       * A header that passes its own field and fits the exchange is the
++       * evidence that both ends agree on the length - which, when the check
++       * field is off, is the only such evidence there is. It has to be
++       * recorded for both of the branches below rather than one, or the run
++       * would keep counting on a working link in whichever mode was not
++       * covered, and the fallback would fire on nothing.
++       */
++      x8h7_note_valid();
++
++      if (x8h7_dbg) {
++        x8h7_dbg(x8h7_dbg_priv, spidev->x8h7_rxb, hdr->size);
++      } else {
++        pkt_parse(spidev);
++      }
+     }
+   }
+ 
+-  /* The whole buffer including the check field, so a stale value from the
+-   * previous exchange is never read as this one's.
++  /*
++   * This exchange's bytes including the check field, so a stale value from
++   * the previous exchange is never read as this one's.
++   *
++   * BOUNDED BY THE LENGTH IN FORCE, NOT BY THE ALLOCATION. The buffers are
++   * allocated for the ceiling, so clearing them whole would write 128 KB
++   * after every exchange whatever its length - at 1024 bytes that is more
++   * memory traffic to clear the buffers than to move the data, charged on
++   * every exchange, to clear bytes that are never clocked.
++   *
++   * Bytes past the length in force cannot reach the other side, so their
++   * contents do not matter while it holds.
++   *
++   * CLEARED TO WHICHEVER LENGTH IS LARGER, this exchange's or the next
++   * one's, because otherwise the clear lags a length increase by exactly one
++   * exchange. Clearing only `exch` leaves the range between the old length
++   * and a newly commanded one holding whatever was there when that range was
++   * last live - stale payload from an earlier, longer exchange - and the
++   * first exchange at the new length clocks it out. An earlier comment here
++   * claimed the clear "covers them from its first exchange onward"; it
++   * covered them from the second.
+    */
+-  memset(spidev->x8h7_txb, 0, X8H7_XFER_MAX);
+-  memset(spidev->x8h7_rxb, 0, X8H7_XFER_MAX);
++  {
++    unsigned int next = exchange_bytes;
++    unsigned int wipe = (next > exch) ? next : exch;
++
++    memset(spidev->x8h7_txb, 0, wipe + X8H7_CRC_BYTES);
++    memset(spidev->x8h7_rxb, 0, wipe + X8H7_CRC_BYTES);
++  }
+   spidev->x8h7_txl = 0;
+ 
+   return 0;
+@@ -1009,8 +1343,8 @@
+     dev_info(&spi->dev,
+       "x8h7: exchange check field ON, %u bytes over %u, so the transfer is "
+       "%u bytes; the coprocessor firmware must be built to match\n",
+-      (unsigned)X8H7_CRC_BYTES, (unsigned)FIXED_PACKET_LEN,
+-      (unsigned)X8H7_XFER_MAX);
++      (unsigned)X8H7_CRC_BYTES, exchange_bytes,
++      exchange_bytes + (unsigned)X8H7_CRC_BYTES);
+ 
+   /* Allocate driver data */
+   spidev = kzalloc(sizeof(*spidev), GFP_KERNEL);

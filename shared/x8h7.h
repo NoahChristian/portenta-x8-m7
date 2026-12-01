@@ -129,7 +129,38 @@ extern "C" {
 #define X8H7_SUPERFRAME_DRIVER_STOCK  256u
 #define X8H7_SUPERFRAME_ONE_FRAME    1024u
 
-#define X8H7_MAX_SUPERFRAME X8H7_SUPERFRAME_ONE_FRAME
+/*
+ * The 16-bit ceiling, rounded down to a whole number of words.
+ *
+ * 65532 rather than 65535 because the length must be a multiple of four: the
+ * header is four bytes and the payload region is what remains, so a length
+ * that is not a whole number of words leaves a partial one at the end that
+ * neither side has a field for. 65535 is the largest value the protocol's
+ * `size` field and the coprocessor's frame counter can express; 65532 is the
+ * largest that is also a legal length.
+ */
+#define X8H7_SUPERFRAME_CEILING     65532u
+
+/*
+ * ONE CONSTANT WAS DOING TWO JOBS, and separating them is what lets the
+ * length be negotiated at runtime.
+ *
+ * `X8H7_MAX_SUPERFRAME` is the ABSOLUTE bound: what the buffers are sized
+ * for and the largest length the parser will entertain. It is a property of
+ * the build.
+ *
+ * `X8H7_DEFAULT_SUPERFRAME` is the length IN FORCE at boot, before either
+ * side has asked for anything else. It is a property of the moment.
+ *
+ * While they were the same symbol, every length derived from it - the
+ * declared cap below, the builder's limits, the buffer sizes - described
+ * whichever of the two the reader happened to have in mind. The builder
+ * already takes its capacity as an argument, so passing the length in force
+ * there makes its two limits resolve to that length without any change to
+ * how it works; see the minimum taken in `x8h7_room`.
+ */
+#define X8H7_MAX_SUPERFRAME     X8H7_SUPERFRAME_CEILING
+#define X8H7_DEFAULT_SUPERFRAME X8H7_SUPERFRAME_ONE_FRAME
 
 /*
  * The largest payload length the driver will accept in a header.
@@ -149,14 +180,22 @@ extern "C" {
  *          four-byte header, so a maximal frame becomes legal instead of
  *          being refused by a bound that was wrong.
  *
- * SELECTED WITH THE EXCHANGE SIZE ABOVE, because both come from the same
- * patch. A cap set for a driver that is not the one running is the same
- * failure in either direction: too tight and our frames are discarded, too
- * loose and we build frames it throws away.
+ * NOW THE ABSOLUTE CEILING, NOT THE REGION, and the two paragraphs above
+ * describe what it meant before the exchange length became negotiable.
  *
- * Every length this side declares is checked against this rather than against
- * the region, so a frame that cannot be delivered is refused here, where the
- * caller can do something about it.
+ * It derives from X8H7_MAX_SUPERFRAME, which is the build's maximum rather
+ * than any length the link runs at - so it is 65528, looser than the region
+ * at every negotiable length and therefore never the binding limit. What
+ * actually refuses an undeliverable frame is the CAPACITY handed to
+ * `x8h7_build_outgoing`, which is the length in force: both of the builder's
+ * limits resolve to it, by the minimum taken in `x8h7_room`. This constant
+ * remains as the bound the parser applies to a declared length and as the
+ * size the allocation must cover.
+ *
+ * It is still REPORTED separately from the payload region by the `wire` verb,
+ * and that matters: the two once disagreed, every frame this side sent was
+ * discarded for it, and a report that shows them equal by construction
+ * retires the only way to see that happen again.
  */
 #define X8H7_DECLARED_CAP_STOCK  (X8H7_MAX_SUPERFRAME - 8u)
 #define X8H7_DECLARED_CAP_0008   (X8H7_MAX_SUPERFRAME - 4u)

@@ -6,12 +6,19 @@
  * UNREFERENCED SINCE 2026-11-29, AND KEPT ON PURPOSE. The transport now uses
  * x8h7_xchg.{c,h}, which does one transfer per exchange instead of two.
  *
- * Why the change: the application processor's bus controller costs about
- * 216 us per transfer on top of the wire time, charged per TRANSFER whatever
- * its length. Two phases pay it twice an exchange - four times per
- * request-and-reply read instead of twice. Measured; see docs/MEASURED.md,
- * 2026-11-29. The Linux driver that works on this board also does one fixed
- * transfer, so one phase is what the other end speaks.
+ * Why the change: two phases need the peripheral re-armed inside the gap
+ * between them, and getting that wrong caught three of four header bytes on
+ * hardware and then waited forever. One phase needs one arming per exchange
+ * with a whole slave-select assertion of margin. The Linux driver that works
+ * on this board also does one transfer per exchange, so one phase is what the
+ * other end speaks.
+ *
+ * THE REASON FIRST GIVEN HERE IS WITHDRAWN. It was that the application
+ * processor's bus controller costs about 216 us per transfer "charged per
+ * TRANSFER whatever its length", so two phases would pay it four times per
+ * read. The cost is per BYTE - about 0.93 us at 25 MHz, with a fixed part
+ * near 62 us rather than 216 - so two phases are dearer by about 62 us an
+ * exchange, not by 216. See docs/MEASURED.md, 2026-12-01.
  *
  * Why it is still here: two phases are what the published protocol document
  * specifies, so a future driver revision could require them, and rebuilding
@@ -75,10 +82,21 @@ extern "C" {
 #endif
 
 /* The payload phase is always this many bytes - see note 2 above. */
-#define X8H7P_PAYLOAD_BYTES (X8H7_MAX_SUPERFRAME - X8H7_HDR_BYTES)
+/*
+ * TRACKS THE DEFAULT, NOT THE CEILING, and the distinction arrived after this
+ * module was retired.
+ *
+ * X8H7_MAX_SUPERFRAME became the build's absolute maximum when the exchange
+ * length was made negotiable, so deriving from it sized this unused module's
+ * exchange at 65528 bytes and put its selftest's static buffers there too.
+ * Nothing arms either, because nothing links x8h7_phase.c into the firmware -
+ * but the test harness does compile it, and a retired module should not be
+ * the largest allocation in the binary that tests the live one.
+ */
+#define X8H7P_PAYLOAD_BYTES (X8H7_DEFAULT_SUPERFRAME - X8H7_HDR_BYTES)
 
 /* Total an exchange moves, header phase plus payload phase. */
-#define X8H7P_EXCHANGE_BYTES X8H7_MAX_SUPERFRAME
+#define X8H7P_EXCHANGE_BYTES X8H7_DEFAULT_SUPERFRAME
 
 enum x8h7p_phase {
 	X8H7P_HEADER = 0,

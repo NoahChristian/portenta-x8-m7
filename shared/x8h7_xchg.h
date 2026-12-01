@@ -7,16 +7,25 @@
  * document's two-phase exchange - four header bytes clocked under one
  * slave-select assertion, then the payload under a second - and re-arms the
  * peripheral in the window between them. This one implements what the Linux
- * driver on this board actually does: ONE transfer of a fixed length per
- * exchange.
+ * driver on this board actually does: ONE transfer per exchange, of a length
+ * both ends agree on and can renegotiate.
  *
- * The reason is measured, not aesthetic. The application processor's bus
- * controller costs about 216 us per transfer on top of the wire time, and
- * that is charged per TRANSFER regardless of its length. Two phases would
- * charge it twice per exchange - four times per request-and-reply read
- * instead of twice. See docs/MEASURED.md, 2026-11-29.
+ * WHY ONE PHASE, AND THE REASON IS NOT THE ONE THIS COMMENT USED TO GIVE.
  *
- * It also retires the most delicate code in the tree. Two phases need the
+ * It said the application processor's bus controller costs about 216 us per
+ * transfer "charged per TRANSFER regardless of its length", so two phases
+ * would charge it twice per exchange. That premise was measured at a 256-byte
+ * exchange and read as a fixed cost. Fitting three later points says it is
+ * not: the cost is about 0.93 us per BYTE at 25 MHz with an intercept near
+ * zero, and the fixed part was never 216 - it is around 62. See
+ * docs/MEASURED.md, 2026-12-01.
+ *
+ * One phase is still right, and the surviving reason is the paragraph below
+ * rather than the arithmetic above: it retires the most delicate code in the
+ * tree. The residual per-transfer cost of ~62 us does still make two phases
+ * dearer, by that much per exchange rather than by 216.
+ *
+ * Two phases need the
  * peripheral re-armed inside the gap the document describes as "before the
  * 2nd CS falling edge", and getting that wrong is what caught three of four
  * header bytes on hardware - TSIZE 4, CTSIZE 1 - and then waited forever.
@@ -32,9 +41,11 @@
  *
  *     CS falls -> N bytes, full duplex -> CS rises
  *
- * with N fixed and agreed by both sides in advance. This side must have the
- * peripheral armed before each falling edge, which it cannot predict, so the
- * arming happens as soon as the previous exchange finishes.
+ * with N agreed by both sides in advance - NEGOTIABLE AT RUNTIME, not fixed
+ * at build time, which is what the length-in-force machinery below is for.
+ * This side must have the peripheral armed before each falling edge, which it
+ * cannot predict, so the arming happens as soon as the previous exchange
+ * finishes.
  *
  * WHAT TELLS IT AN EXCHANGE FINISHED: the peripheral's own end-of-transfer
  * interrupt, raised once it has moved the frames it was armed for. NOT the
@@ -78,25 +89,113 @@ extern "C" {
 #endif
 
 /*
- * How many bytes one exchange moves. Both sides must agree: the coprocessor
- * arms its transfer for exactly this many and the driver clocks exactly this
- * many, so a disagreement leaves the slave stalled mid-transfer with bytes
- * outstanding and nothing crossing in either direction. That failure has
- * already cost this project a day.
+ * THE LENGTH IN FORCE AT BOOT, and only at boot.
+ *
+ * It is no longer what anything arms. `arm_active` uses the runtime
+ * `exchange_bytes` below, so this is the value that is in force until
+ * something commands another - which makes it the one constant that must
+ * equal the driver's own default, because at boot neither end has anything
+ * to fall back FROM. tools/linkpair.py asserts that pairing; nothing else
+ * does, the two living in different trees.
+ *
+ * Both sides must still agree at every instant: this side arms a transfer for
+ * exactly the length in force and the driver clocks exactly the length in
+ * force, and a disagreement moves bytes that mean nothing in both directions.
+ * That failure has already cost this project a day.
  */
-#define X8H7X_EXCHANGE_BYTES X8H7_MAX_SUPERFRAME
+#define X8H7X_EXCHANGE_BYTES X8H7_DEFAULT_SUPERFRAME
 
 /*
- * The payload region, which is the exchange less its four-byte header.
+ * THE LARGEST EXCHANGE THIS BUILD CAN BE ASKED FOR, and therefore the size of
+ * the buffers. Four are reserved - two each direction - so this costs four
+ * times itself in non-cached memory, permanently, whatever size is in force.
  *
- * THE DECLARED LENGTH IS ALWAYS THIS, never the number of bytes actually
- * built. A fixed declared length is what makes the arming independent of the
- * bytes just received - there is nothing to compute between exchanges. The
- * subframes are self-delimiting, so trailing zeros are simply not subframes
- * and a short superframe costs nothing but wire time it was going to spend
- * anyway.
+ * Taken from the wire format's own ceiling rather than restated here, so the
+ * buffers cannot be sized for one bound while the parser enforces another.
+ *
+ * On this coprocessor that reserves about 256 KB of the 512 KB the core has,
+ * against roughly 22 KB used by everything else. Lowering it is one line and
+ * costs only the top of the range - and the bound check in
+ * `x8h7x_set_exchange` becomes REACHABLE when it does. At the present value
+ * that check is compiled, because 65532 is below what a 16-bit argument can
+ * hold, but it can never fire: the only larger values are 65533, 65534 and
+ * 65535, and each fails the multiple-of-four test before the bound is
+ * reached.
  */
-#define X8H7X_PAYLOAD_BYTES (X8H7X_EXCHANGE_BYTES - X8H7_HDR_BYTES)
+#define X8H7X_EXCHANGE_MAX   X8H7_MAX_SUPERFRAME
+
+/*
+ * WHERE BOTH SIDES GO WHEN THEY LOSE EACH OTHER, and why it is a constant
+ * rather than the last agreed value.
+ *
+ * A size change cannot be handshaked. The peripheral must be armed at exactly
+ * the length the controller will clock, and it cannot know whether its
+ * acknowledgment arrived - so there is no message either side can wait for
+ * that makes the switch safe. What makes it safe is that both sides, having
+ * lost each other, independently choose the SAME fallback and so meet again.
+ * A fallback of "the previous size" would have each side choosing from its own
+ * history, which after a lost command is not the same history.
+ *
+ * 256 is the value every build of both sides has always known.
+ */
+#define X8H7X_EXCHANGE_FALLBACK 256u
+
+/*
+ * How many consecutive exchanges may carry nothing valid before this side
+ * gives up on the size in force.
+ *
+ * IT HAS TO EXCEED THE SWITCH WINDOW. A commanded size takes effect here two
+ * armings after the thread sees the command, and on the other side when it
+ * chooses, so even a successful change costs a short run of mismatched
+ * exchanges. A threshold at or below that run would revert every successful
+ * negotiation back to the fallback, so every size this side was told to use
+ * would last a few exchanges and then be abandoned, and the counters would
+ * report a working link that never changes size.
+ *
+ * WHAT THIS COUNTER CANNOT SEE, and why a second mechanism exists beside it.
+ *
+ * This peripheral is configured for SOFTWARE slave-select management, so it
+ * does not gate shifting on its slave-select input: it shifts on the clock
+ * and the exchange ends when the armed frame count has moved. It is a clock
+ * counter, not a framer, and it does not resynchronize on a chip-select edge.
+ *
+ * Two consequences follow, and both were got wrong before they were traced:
+ *
+ *   A LENGTH MISMATCH DOES NOT NECESSARILY BREAK FRAMING. Armed at four times
+ *   what the controller clocks per transfer, this side simply accumulates
+ *   four of the controller's transfers into one exchange and completes. Byte
+ *   zero of the buffer is then the controller's genuine header, every cycle,
+ *   so a header check passes and this counter is reset by a link that is
+ *   mis-framed. Only the check field spans the whole exchange and therefore
+ *   notices. NEGOTIATION IS SAFE ONLY WITH THE CHECK FIELD ON.
+ *
+ *   AND THE COUNTER ONLY COUNTS EXCHANGES THAT COMPLETE. When the armed count
+ *   is never reached - because the controller stopped clocking - no
+ *   completion arrives, the thread is never woken, and nothing here is
+ *   called at all. A run of zero is not a healthy link; it can equally be a
+ *   link that has stopped. Distinguishing those needs a timeout on the
+ *   thread, sampling the peripheral's own remaining-frame count, which is a
+ *   separate mechanism and not redundant with this one.
+ */
+#define X8H7X_IDLE_LIMIT 8u
+
+/*
+ * THERE IS NO PAYLOAD-REGION CONSTANT, deliberately, and this note is here so
+ * one does not come back.
+ *
+ * `X8H7X_PAYLOAD_BYTES` used to live here as the exchange less its four-byte
+ * header, with a comment saying "THE DECLARED LENGTH IS ALWAYS THIS, never
+ * the number of bytes actually built". Both halves stopped being true: the
+ * firmware now declares what it built rather than the whole region, and the
+ * region itself follows the length in force rather than a constant. It had no
+ * users left when it was removed.
+ *
+ * The region is `x8h7x_exchange_size(x) - X8H7_HDR_BYTES`, computed where it
+ * is needed - and, in the receive path, from the length the completed exchange
+ * was ARMED at rather than the length now in force. Those differ on every
+ * size increase, which is precisely the bug a convenient constant would have
+ * hidden.
+ */
 
 /* What the transport should arm next. The offset is into the active buffers
  * and is always zero for a single-phase exchange; it is kept so the transport
@@ -111,11 +210,44 @@ struct x8h7x_stats {
 	uint32_t exchanges;        /* a full-length exchange completed */
 	uint32_t short_exchanges;  /* slave-select rose before the full length */
 	uint32_t overruns;         /* completed with no built buffer to swap to */
+	uint32_t sizes_taken;      /* commanded sizes accepted and put in force */
+	uint32_t sizes_refused;    /* commanded sizes outside what this build allows */
+	uint32_t reverts;          /* times the idle run drove us to the fallback */
 };
 
 struct x8h7x {
 	uint8_t active;            /* buffer set currently armed */
 	uint8_t ready;             /* 1 if the other set holds a built superframe */
+	/*
+	 * The length in force, and a length commanded but not yet armed.
+	 *
+	 * TWO FIELDS RATHER THAN ONE, because a command arrives on the thread
+	 * while the interrupt has already armed the next exchange at the old
+	 * length. Writing the new length straight into `exchange_bytes` would
+	 * change what the completion handler compares `moved` against while a
+	 * transfer of the old length is still in flight, so that transfer
+	 * would complete and be counted short. Staging it means the change
+	 * lands at an arming boundary, where it is the only thing that moves.
+	 */
+	uint16_t exchange_bytes;
+	uint16_t pending_bytes;    /* 0 when nothing is staged */
+	/*
+	 * Armings still to pass before a staged length comes into force.
+	 *
+	 * WHY THE APPLY IS DELAYED AND NOT IMMEDIATE. The reply to the command
+	 * that staged the length is built on the thread, into the buffer that
+	 * is not being clocked, and it goes out on the exchange AFTER the one
+	 * that carried the command. The arming that swaps to that reply buffer
+	 * is the same arming that would otherwise apply the new length - so the
+	 * reply would be clocked at the new length, to a controller that is by
+	 * the documented procedure still using the old one, and the operator
+	 * would never receive the acceptance they were told to wait for.
+	 *
+	 * One arming of delay puts the reply out at the length the controller
+	 * is still clocking, and the change takes effect behind it.
+	 */
+	uint8_t pending_delay;
+	uint16_t idle_run;         /* consecutive exchanges carrying nothing valid */
 	struct x8h7x_stats stats;
 };
 
@@ -156,6 +288,74 @@ void x8h7x_buffer_ready(struct x8h7x *x);
 
 /* Which buffer set the protocol layer should build into. */
 uint8_t x8h7x_build_target(const struct x8h7x *x);
+
+/*
+ * Command a new exchange length. Returns 1 if it was staged, 0 if refused.
+ *
+ * REFUSED RATHER THAN CLAMPED. A length this build cannot carry is a
+ * disagreement about the protocol, not a number to round into range: clamping
+ * would leave the other side clocking what it asked for while this side armed
+ * something else, which is the stall both sides exist to avoid. A refusal
+ * leaves the length in force untouched, so the link keeps working and the
+ * refusal is counted where it can be read.
+ *
+ * The new length is staged, not applied - see `pending_bytes`. It comes into
+ * force at the next arming.
+ */
+int x8h7x_set_exchange(struct x8h7x *x, uint16_t n);
+
+/* The length in force now, which is what the other side has to be clocking. */
+uint16_t x8h7x_exchange_size(const struct x8h7x *x);
+
+/*
+ * Told by the layer above whether an exchange that COMPLETED carried
+ * something this side could act on.
+ *
+ * IT SEES ONLY COMPLETED EXCHANGES, which is the limit worth stating here
+ * rather than leaving to be discovered. An earlier version of this comment
+ * called it "the only thing that can distinguish a working link from a
+ * stalled one"; that is false, because a stalled link produces no completion
+ * and so never calls either of these. See the note beside X8H7X_IDLE_LIMIT
+ * for what covers that case.
+ *
+ * WHY VALIDITY IS NOT DECIDED HERE. It means a header that checks out and,
+ * when the check field is on, a check that passes - neither visible to this
+ * file, which sees only how many bytes moved. Under software slave-select
+ * management a mismatched length still moves exactly the armed count, so
+ * `moved` is always the armed length and can never report a mismatch.
+ *
+ * `x8h7x_note_invalid` returns 1 if this was the exchange that drove the
+ * length back to the fallback, so the caller can record it once rather than
+ * polling for a change.
+ */
+void x8h7x_note_valid(struct x8h7x *x);
+int x8h7x_note_invalid(struct x8h7x *x);
+
+/*
+ * Go to the fallback now, without waiting for a run of invalid exchanges to
+ * accumulate. Returns 1 if that changed anything.
+ *
+ * FOR THE CASE THE RUN CANNOT COUNT. The run only advances when an exchange
+ * completes, so a link whose exchanges have stopped never reaches the limit -
+ * see the note beside X8H7X_IDLE_LIMIT. A caller that has confirmed the
+ * peripheral is armed and not progressing has better evidence than the run
+ * will ever collect, and calls this instead of waiting for it.
+ */
+int x8h7x_fallback(struct x8h7x *x);
+
+/*
+ * Apply any staged length and fill `*arm`, without an exchange having
+ * completed.
+ *
+ * FOR THE STALL PATH ONLY. Every other arming comes from
+ * `x8h7x_exchange_done`, which runs after the last clock of an exchange and
+ * therefore cannot tear down a transfer that is still moving. This one has no
+ * such guarantee: the caller is asserting that it has confirmed the
+ * peripheral is not progressing. Calling it while frames are still moving
+ * reintroduces the defect that caught three of four header bytes on hardware
+ * and then waited forever.
+ */
+void x8h7x_rearm(struct x8h7x *x, struct x8h7x_arm *arm);
 
 int x8h7x_selftest(void);
 extern const char *x8h7x_selftest_failed_case;

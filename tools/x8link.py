@@ -60,6 +60,17 @@ V_WHOAMI = 0x01
 V_STATS = 0x11
 V_WIRE = 0x12
 
+# Command the exchange length. The argument is decimal text, matching the text
+# every other verb here replies in.
+#
+# THIS IS THE ONE VERB THAT CAN TAKE THE LINK DOWN. The coprocessor arms the
+# new length and this end keeps clocking the old one until the module
+# parameter is written too, so the two are mismatched in between and a few
+# exchanges fail. If the parameter write does not follow, both ends fall back
+# to 256 on their own - which recovers the link, at a length neither asked
+# for. See "Changing the exchange length" in README.md.
+V_EXCH = 0x13
+
 S_OK = 0x00
 S_UNKNOWN = 0x01
 S_DENIED = 0x02
@@ -425,7 +436,11 @@ def selftest():
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Talk to the coprocessor.")
     ap.add_argument("verb", nargs="?", default="whoami",
-                    choices=["whoami", "stats", "wire"])
+                    choices=["whoami", "stats", "wire", "exch"])
+    ap.add_argument("length", nargs="?", type=int,
+                    help="for exch: bytes per exchange, a multiple of four "
+                         "from 256 to 65532. The host's own module parameter "
+                         "must be written to match, immediately after")
     ap.add_argument("--host", help="reach the board over secure shell")
     ap.add_argument("--adb", action="store_true", help="reach it over the bridge")
     ap.add_argument("--major", type=int, help="ask for a specific major")
@@ -434,6 +449,20 @@ def main(argv=None):
 
     if args.selftest:
         return selftest()
+
+    # Checked BEFORE a transport is opened, so a mistyped length costs no
+    # connection and no exchanges. The coprocessor refuses it too and counts
+    # the refusal; this is only the earlier and cheaper of the two.
+    if args.verb == "exch":
+        if args.length is None:
+            print("exch needs a length: a multiple of four from 256 to 65532",
+                  file=sys.stderr)
+            return 2
+        if (args.length < 256 or args.length > 65532
+                or args.length % 4 != 0):
+            print("refusing %d: the length must be a multiple of four from "
+                  "256 to 65532" % args.length, file=sys.stderr)
+            return 2
 
     if not (args.host or args.adb):
         print("name a transport: --host <address> or --adb", file=sys.stderr)
@@ -461,10 +490,15 @@ def main(argv=None):
     # The counter verbs emit text, so they are printed as they come rather
     # than parsed. Parsing them here would put a second definition of their
     # field names on this side, and the firmware already owns that list.
-    if args.verb in ("stats", "wire"):
-        verb = V_STATS if args.verb == "stats" else V_WIRE
+    if args.verb in ("stats", "wire", "exch"):
+        verb = {"stats": V_STATS, "wire": V_WIRE, "exch": V_EXCH}[args.verb]
+        payload = b""
+
+        if args.verb == "exch":
+            payload = str(args.length).encode("ascii")
+
         try:
-            status, data = client.request(verb)
+            status, data = client.request(verb, payload)
         except LinkError as exc:
             print("no answer from the coprocessor: %s" % exc, file=sys.stderr)
             return 1
@@ -475,6 +509,14 @@ def main(argv=None):
                   file=sys.stderr)
             return 1
         sys.stdout.write(data.decode("utf-8", "replace"))
+
+        if args.verb == "exch":
+            # Said on every success, because the half that is easy to forget
+            # is the half that leaves the link mismatched.
+            print("\nNOW WRITE THE HOST TO MATCH, immediately:\n"
+                  "  echo %d | sudo tee "
+                  "/sys/module/x8h7_drv/parameters/exchange_bytes"
+                  % args.length)
         return 0
 
     try:

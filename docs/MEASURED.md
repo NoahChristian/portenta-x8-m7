@@ -72,6 +72,20 @@ shows no symptom, because nothing refuses a frame for being too small. Using
 **Ours, therefore:** `X8H7_MAX_SUPERFRAME` is 252, and the per-subframe
 payload cap is 248.
 
+> **Superseded, 2026-12-01, and this paragraph is a standing reference rather
+> than a dated observation, so the correction belongs here rather than only in
+> a later entry.** Those two numbers were right against the vendor driver at
+> `c0b3550` and have been wrong since driver patch 0008 raised the exchange to
+> 1024. They are now wrong in kind as well as degree: `X8H7_MAX_SUPERFRAME` is
+> no longer the length anything uses. It is the build's **absolute ceiling**,
+> 65532, after the one constant doing two jobs was split — the length in force
+> at boot is `X8H7_DEFAULT_SUPERFRAME`, 1024, and the length actually running
+> is negotiated and readable from the `wire` verb's `exchange_bytes`. The
+> per-subframe cap is a separate quantity again, `X8H7_SUBPKT_MAX`, 1020,
+> which patch 0011 made independent of the exchange. The vendor figures quoted
+> above this line stay, because they are the provenance for revision
+> `c0b3550`.
+
 `X8H7_UI_DATA_MAX` in that driver is 1024. It describes the character
 device's interface and not what the link can carry, and it is where this
 project's 1020-byte declaration came from.
@@ -12439,3 +12453,161 @@ That is the safety net failing in two ways at once: the flash did not take,
 and the record of what to go back to was overwritten before the flash was
 known to have succeeded. State should be written after a successful program,
 not before.
+
+## 2026-12-01 — the exchange length became negotiable, and two audits found the design wrong at its root
+
+**Built, not yet proved on hardware.** Everything below compiles, the state
+machine's selftest passes on a host, and the coprocessor image links with
+54.18% of its RAM used. Nothing in this entry has been clocked over a wire
+yet, and the entry says so rather than reading as a result.
+
+### Why build this at all, when the entry above argues against it
+
+The frame-size measurement concluded that "the thing negotiation was for — a
+large exchange for streaming while peripheral reads keep a small one — has no
+large exchange worth having." That stands. Negotiation was built anyway, for
+three reasons that survive it:
+
+- **Measuring the link needs the length to be a variable.** Every figure in
+  this file above was taken at a length baked into two images, so each point
+  cost a flash of both sides. A length that moves at runtime makes the
+  packet-size axis and the clock axis one script instead of nine flashes, and
+  the conclusion that frame size is not a lever was itself drawn from two
+  points taken that expensively.
+- **A mismatch currently needs a reflash to recover.** The two ends must agree
+  at every instant, and before this the only way back from a disagreement was
+  to flash one of them. That is the recovery path, not an optimization.
+- **The measurement that weakened it was taken on an implementation these
+  audits then showed to be broken.** Lowering the ceiling to 4096 on the
+  strength of it was proposed and rejected for exactly that reason: it would
+  shrink the range before the range had been measured with working code.
+
+### The root error: this peripheral is a clock counter, not a framer
+
+`m7/src/x8h7_slave.c` sets `LL_SPI_NSS_SOFT`, and its own comment has said all
+along what that means — "the peripheral does not gate shifting on its
+slave-select input at all: it shifts on the clock, and the exchange is bounded
+by the transfer size."
+
+The negotiation fallback was designed against the opposite assumption, that
+chip select bounds each exchange. It does not, and three things follow:
+
+- **A length mismatch does not necessarily break framing.** Armed for four
+  times what the controller clocks per transfer, this side accumulates four of
+  the controller's transfers into one exchange and completes normally. Byte
+  zero of the receive buffer is then the controller's *genuine header*, every
+  cycle, deterministically — so a header check passes on a link that is
+  mis-framed, and the detector built on it reports health.
+- **`short_exchanges` can never increment, and has been reporting nothing.**
+  `moved` is computed as `TSIZE − CTSIZE` at end of transfer, when `CTSIZE` is
+  zero by definition, so `moved` always equals the armed length and the short
+  branch is unreachable. Commit `b34c614` answered the overstep question with
+  "no short exchanges in 1825"; that was a true statement about a counter that
+  cannot move, and therefore evidence about nothing. The `arm_failures 0` half
+  of the same claim does still hold.
+- **The stall is real but circular, and not where it was looked for.** Armed
+  for more frames than the controller goes on to clock, this side waits with
+  frames outstanding and no end-of-transfer — so the thread is never woken and
+  every detector that counts *completed* exchanges counts zero. It cannot ask
+  for the clocks it needs either, because the request line is asserted from
+  the thread that is blocked.
+
+### What that means for detection: two mechanisms, neither redundant
+
+| mismatch | what it looks like | what sees it |
+|---|---|---|
+| armed shorter than the controller clocks | exchanges complete on schedule carrying garbage, with a plausible header at offset zero | the check field, and a header declaring more than the exchange carried |
+| armed longer | exchanges stop; nothing completes | a timeout sampling the outstanding-frame count |
+
+A run-of-invalid counter cannot see the second, because nothing calls it. A
+timeout cannot see the first, because nothing has stopped. Both are built.
+
+**Negotiation is only safe with the check field on**, and that is now stated
+where it can be read rather than left to be discovered. With the field off,
+the only validity evidence is a header that a mis-framed link still supplies.
+
+### The bugs the audits found, each fixed
+
+- **The coprocessor marked a header valid that declared more than its exchange
+  carried**, clamping silently instead of refusing. The strongest available
+  evidence of a disagreement was being read as proof of agreement, so the
+  fallback could never fire. The controller end had always refused this case;
+  this side now does too, and counts it as `rx_oversize`.
+- **The receive clamp used the length now in force rather than the length the
+  completed exchange was armed at.** Those differ on *every* size increase,
+  because the completion handler applies a staged length and only then releases
+  the semaphore — so a 256-byte buffer was bounded by 1020 and the parser
+  walked 768 bytes that were never clocked, handing fabricated subframes to
+  peripherals. The armed length is now passed over with the buffer, read off
+  the peripheral's own register.
+- **A zero-size header produced no signal at all on the host.** The test was
+  `if (hdr->size && !crc_bad)`, so an all-zeros receive buffer took neither
+  branch. With the coprocessor armed longer, three exchanges in four read all
+  zeros and nothing counted them, which is what made one mismatched pair
+  undetectable by *either* end. A legal empty superframe carries checksum
+  `0x5555`; all-zeros does not, and is now counted invalid.
+- **The host packed subframes against the buffer rather than the length in
+  force.** With the ceiling raised 64-fold this would have packed up to 65532
+  bytes into a 1024-byte exchange. Nothing overruns, so no fault and no
+  warning — but the declared size exceeds what is clocked and the far end
+  discards the whole superframe, losing every subframe in it including the ones
+  that fit.
+- **The per-exchange clear covered the whole allocation**, 128 KB of memset per
+  exchange whatever its length — more memory traffic than moving the data.
+  Bounded to the length in force, and to the larger of this length and the next
+  so an increase is not one exchange late.
+- **The host never reset its idle run when a length was adopted**, so the
+  mismatch window left it at up to 7 and the first imperfect exchange at a
+  newly commanded length reverted to the fallback.
+- **The reply to the `exch` verb was clocked at the NEW length**, while both
+  files documented the opposite and the procedure has the controller still at
+  the old one — so the acceptance the operator was told to wait for could never
+  arrive. A staged length now waits one extra arming, which is the one that
+  swaps to the reply buffer.
+- **Thread and interrupt both mutate the staged length and the idle run.** A
+  completion landing inside `note_invalid` could discard the fallback while
+  still counting the revert — the one recovery the scheme depends on, lost,
+  with the counter claiming it happened. The thread's calls now hold interrupts
+  off.
+- **An ignored transfer return.** With the ceiling raised, a length the
+  controller refuses is commandable; a refused transfer left the previous
+  buffer in place, and because the clear covered only the old length the tail
+  could still hold a header that passes its own checksum — so a transfer that
+  never happened could be counted valid.
+- **Completed exchanges the thread never sampled were silent.** The semaphore
+  saturates at one, so a second completion overwrote the handoff and the first
+  buffer was never parsed. Counted now as `rx_dropped`, because "eight
+  consecutive invalid" meant eight consecutive *of those sampled*.
+
+### The invariant nothing checked
+
+The fallback, the idle limit, the boot default and the ceiling exist twice —
+once in the firmware, once inside a kernel patch, in different trees under
+different licenses with no shared header. The scheme's safety rests entirely on
+the fallback matching, and the boot default matters more still, because at boot
+neither end has anything to fall back *from*.
+
+`tools/linkpair.py` now asserts all four pairs, prints one line per pair
+including the agreements, and has a `--selftest` that plants a disagreement in
+each and checks it is refused — because a text-matching check is evidence only
+about what it was given.
+
+### What this costs
+
+- **256 KB of the coprocessor's 512 KB**, permanently, for four buffers at the
+  ceiling. Measured from the linker, not estimated: RAM 284036 of 524288,
+  54.18%. The memory-protection-unit alignment concern was speculative and did
+  not materialize.
+- **About 128 KB resident on the Linux side** for the pair of transfer
+  buffers, against 2 KB before.
+
+### Still open
+
+- **None of it has been clocked over a wire.** The two-direction proof — a
+  size change commanded and used, then a command deliberately dropped and both
+  ends observed to reach 256 on their own with no reset — is the next step and
+  has not been run.
+- **There is no console on the coprocessor** (`CONFIG_CONSOLE=n`), and the only
+  path to the `exch` verb is the link it changes. Any state the fallback cannot
+  recover is a power cycle or a reflash.
+- The packet-size and clock-rate measurement this was built to enable.

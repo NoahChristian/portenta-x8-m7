@@ -50,7 +50,7 @@ sample-block frames can be added later and an older host simply skips them.
 | Check value | `0x29B1` over `123456789` — asserted by both selftests |
 | Check coverage | the type byte, the length field **exactly as transmitted** (one byte or three), and the payload. **Not** the synchronization bytes, which are fixed and carry nothing to protect |
 | Byte order | little-endian, for both the extended length and the check field |
-| Largest frame | 1024 bytes — the transport's own per-exchange ceiling |
+| Largest frame | 1024 bytes — **this frame layer's own cap, no longer the transport's.** The transport's exchange length is negotiated at runtime between 256 and 65532, so an inner frame is capped here rather than by what one exchange can carry |
 | Largest payload | 1016 bytes = 1024 − 8 bytes of extended-form overhead |
 | Short form | payload 0 to 254 bytes; `0xFF` is the escape, so 254 is the most |
 

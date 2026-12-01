@@ -57,6 +57,7 @@ static const char fw_version_string[] = "portenta-x8-m7 " FW_VERSION;
 #define V_BLOCK  0x10u
 #define V_STATS  0x11u
 #define V_WIRE   0x12u
+#define V_EXCH   0x13u
 
 static struct acq_slot g_slot;
 static struct acq_stats g_acq_stats;
@@ -157,6 +158,10 @@ const struct x8h7x_stats *x8h7_xchg_stats(void);
 uint32_t x8h7_arm_failures(void);
 void x8h7_check_counts(uint32_t *errors, uint32_t *dropped);
 int x8h7_check_field(void);
+uint16_t x8h7_exchange_bytes(void);
+int x8h7_command_exchange(uint16_t n);
+void x8h7_rx_counts(uint32_t *oversize, uint32_t *dropped);
+uint32_t x8h7_stalls(void);
 
 static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
                           uint8_t *out, size_t out_cap, size_t *out_len)
@@ -221,6 +226,9 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	const struct x8h7x_stats *p = x8h7_xchg_stats();
 	uint32_t check_errors = 0;
 	uint32_t check_dropped = 0;
+	uint32_t rx_oversize = 0;
+	uint32_t rx_dropped = 0;
+	uint16_t in_force = x8h7_exchange_bytes();
 	int n;
 
 	ARG_UNUSED(ctx);
@@ -239,18 +247,124 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	 * faults.
 	 */
 	x8h7_check_counts(&check_errors, &check_dropped);
+	x8h7_rx_counts(&rx_oversize, &rx_dropped);
 	n = snprintk((char *)out, out_cap,
 	             "exchanges %u\nshort_exchanges %u\noverruns %u\n"
 	             "arm_failures %u\nexchange_bytes %u\npayload_bytes %u\n"
+	             "exchange_max %u\nexchange_fallback %u\n"
+	             "sizes_taken %u\nsizes_refused %u\nsize_reverts %u\n"
+	             "rx_oversize %u\nrx_dropped %u\nstalls %u\n"
 	             "declared_cap %u\ncheck_field %d\ncheck_errors %u\n"
 	             "check_dropped %u\n",
 	             (unsigned)p->exchanges, (unsigned)p->short_exchanges,
 	             (unsigned)p->overruns, (unsigned)x8h7_arm_failures(),
-	             (unsigned)X8H7X_EXCHANGE_BYTES,
-	             (unsigned)X8H7X_PAYLOAD_BYTES,
+	             /*
+	              * THE LENGTH IN FORCE, read from the transport rather
+	              * than from the constant it booted with, and read ONCE
+	              * into `in_force` above.
+	              *
+	              * Reading it per field let the completion handler change
+	              * it between two lines of the same report, so a single
+	              * capture could disagree with itself about the one number
+	              * it exists to pin down - and every rate a reader derives
+	              * from it would be wrong by that ratio.
+	              */
+	             (unsigned)in_force,
+	             (unsigned)(in_force - X8H7_HDR_BYTES),
+	             (unsigned)X8H7X_EXCHANGE_MAX,
+	             (unsigned)X8H7X_EXCHANGE_FALLBACK,
+	             (unsigned)p->sizes_taken, (unsigned)p->sizes_refused,
+	             (unsigned)p->reverts,
+	             (unsigned)rx_oversize, (unsigned)rx_dropped,
+	             (unsigned)x8h7_stalls(),
+	             /*
+	              * THE BUILD'S ABSOLUTE CAP, not the payload region.
+	              *
+	              * This briefly printed the region instead, which made it
+	              * a duplicate of `payload_bytes` and identical at 1024 to
+	              * every capture taken before - so the change of meaning
+	              * was invisible and the two could no longer be compared.
+	              * The field exists because the cap and the region once
+	              * disagreed and every frame this side sent was discarded
+	              * for it; reporting them as equal by construction retires
+	              * the only way to see that again.
+	              */
 	             (unsigned)X8H7_MAX_DECLARED,
 	             x8h7_check_field(),
 	             (unsigned)check_errors, (unsigned)check_dropped);
+	if (n < 0 || (size_t)n >= out_cap) {
+		return LINKV_S_TOO_BIG;
+	}
+	*out_len = (size_t)n;
+	return LINKV_S_OK;
+}
+
+/*
+ * Command the exchange length. The argument is decimal text, matching the
+ * text every other verb here replies in, so it can be driven from a shell
+ * without a client that knows a binary layout.
+ *
+ * THE REPLY IS CLOCKED AT THE OLD LENGTH. The new one is staged and comes
+ * into force at the next arming, so the exchange carrying this reply is the
+ * one that was already armed when the command arrived. A caller that changes
+ * its own length before reading the reply will not receive it.
+ *
+ * AND THE REPLY IS NOT AN AGREEMENT. It says this side accepted the number
+ * and will arm it next; it cannot say the controller is clocking the same
+ * number, because nothing that crosses this link can - a reply can be lost
+ * after being sent. What recovers a disagreement is the idle run on both
+ * sides and the fallback they both know, not this message.
+ */
+static uint8_t verb_exch(void *ctx, const uint8_t *args, uint16_t args_len,
+                         uint8_t *out, size_t out_cap, size_t *out_len)
+{
+	uint32_t want = 0u;
+	uint16_t i;
+	int digits = 0;
+	int ok;
+	int n;
+
+	(void)ctx;
+
+	for (i = 0u; i < args_len; i++) {
+		uint8_t c = args[i];
+
+		if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+			/* Trailing space is ordinary from a shell; a space
+			 * between digits is not, and ends the number. */
+			if (digits > 0) {
+				break;
+			}
+			continue;
+		}
+		if (c < '0' || c > '9') {
+			return LINKV_S_BAD_ARGS;
+		}
+		want = want * 10u + (uint32_t)(c - '0');
+		digits++;
+		/*
+		 * Bounded while parsing rather than after. A length is at most
+		 * five digits, and accumulating an unbounded run of them would
+		 * wrap the accumulator and turn a refusal into an accepted
+		 * number that is not the one sent.
+		 */
+		if (digits > 5 || want > 0xFFFFu) {
+			return LINKV_S_BAD_ARGS;
+		}
+	}
+
+	if (digits == 0) {
+		return LINKV_S_BAD_ARGS;
+	}
+
+	ok = x8h7_command_exchange((uint16_t)want);
+
+	n = snprintk((char *)out, out_cap,
+	             "%s %u\nin_force %u\nmax %u\nfallback %u\n",
+	             ok ? "staged" : "refused", (unsigned)want,
+	             (unsigned)x8h7_exchange_bytes(),
+	             (unsigned)X8H7X_EXCHANGE_MAX,
+	             (unsigned)X8H7X_EXCHANGE_FALLBACK);
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}
@@ -263,6 +377,7 @@ static const struct linkv_row verb_rows[] = {
 	{ V_BLOCK,        LINKV_OPEN, "block",  verb_block },
 	{ V_STATS,        LINKV_OPEN, "stats",  verb_stats },
 	{ V_WIRE,         LINKV_OPEN, "wire",   verb_wire },
+	{ V_EXCH,         LINKV_OPEN, "exch",   verb_exch },
 };
 
 static const struct linkv_table verb_table = {

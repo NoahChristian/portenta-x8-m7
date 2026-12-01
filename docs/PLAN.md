@@ -43,17 +43,33 @@ speed.
 reduction boundary is not forced by bandwidth at either rate. That is the
 question Stage 1 existed to answer, and the answer is the permissive one.
 
-**The binding constraint is per-transfer overhead, not bandwidth.** The plan
-predicted exactly that - "bandwidth is probably not the binding constraint,
-cadence is" - and it is now quantified: 216 us is charged per transfer
-regardless of size, so it is amortized by a bigger frame and by nothing else.
+**~~The binding constraint is per-transfer overhead, not bandwidth.~~
+WITHDRAWN 2026-12-01 — the premise was wrong and the table below it was
+fiction.** It read: "216 us is charged per transfer regardless of size, so it
+is amortized by a bigger frame and by nothing else", and projected
 
 ```
-frame     payload   at 16.67 MHz   at 25 MHz
+frame     payload   at 16.67 MHz   at 25 MHz     <- WITHDRAWN, see below
   256         248       732 kB/s     832 kB/s
  1024        1016      1436 kB/s    1868 kB/s
  4096        4088      1873 kB/s    2677 kB/s
 ```
+
+The 216 us was measured once, at a 256-byte exchange, and read as a fixed
+cost. Fitting later points says the cost is about **0.93 us per *byte* at
+25 MHz with an intercept near zero**, and that the fixed part was never 216 —
+it is around 62. Measured at 25 MHz: 1024 gives 1105.9 kB/s and 4096 gives
+**1081.6**, a loss where the table promised 2677. So the 256-to-1024 move was
+right, because it amortized the ~62 us that is really there, and it was also
+the end of that road.
+
+**And both figures were taken at a length baked into two images, one flash per
+point.** That is why the exchange length was made negotiable on 2026-12-01:
+not to chase a large frame, but so the packet-size and clock-rate axes can be
+swept properly before any conclusion is drawn about either. Treat the numbers
+above this line as provisional until that sweep runs on a link whose own
+defects have been fixed — the audits of 2026-12-01 found several, including a
+counter cited in a commit message that cannot increment.
 
 ## Why the stages had to move
 
@@ -211,13 +227,45 @@ one cost and taught is in `docs/MEASURED.md`.
    every bridged peripheral read would also pay. So 16384 is the largest size
    worth measuring, and the ceiling is an argument for step 7 rather than a
    target.
-7. **Negotiation.** The coprocessor already has the one thing that makes it
-   possible - it can ask for an exchange. It requests a size, the host
-   confirms, both switch, and either side that then sees nothing valid reverts
-   to 256 on a timeout. 256 is the fallback both sides always know, so
-   recovery is a timeout rather than a coprocessor reset. **This is what makes
-   the latency above tolerable**: streaming takes the large exchange while
-   peripheral reads keep a small one.
+7. **Negotiation — built 2026-12-01, and not yet run on hardware**, and it was
+   built differently from the description this item used to carry. That
+   description is kept below, because four of its details turned out to be
+   wrong in ways worth recording.
+
+   **What was built:** the host commands a length over the byte pipe with the
+   `exch` verb and then writes its own `exchange_bytes` module parameter; the
+   coprocessor stages the new length and applies it one arming later, so the
+   reply still goes out at the length the host is clocking. Recovery is two
+   mechanisms rather than one, because the two mismatch directions look
+   nothing alike: a run of 8 invalid exchanges catches the direction where
+   exchanges still complete, and a 50 ms timeout sampling the peripheral's
+   outstanding-frame count catches the direction where they stop. Both end at
+   256. `tools/linkpair.py` asserts the two ends' constants agree, which
+   nothing previously did.
+
+   **Where the old description was wrong:**
+   - *"The coprocessor requests a size, the host confirms."* The host
+     commands; there is no confirmation step, because none is possible. The
+     peripheral must be armed at exactly the length the controller will clock
+     and cannot know its acknowledgment arrived, so no message makes the
+     switch atomic. Convergence comes from both ends choosing the same
+     constant, not from agreement.
+   - *"reverts to 256 on a timeout"* — correct, and incomplete. A timeout
+     alone cannot see a mismatch where exchanges keep completing with garbage,
+     which is what happens when this side is armed shorter than the host
+     clocks. That needed the second mechanism.
+   - *"recovery is a timeout rather than a coprocessor reset"* — true now, and
+     it was not true when written: the recovery it names did not exist, and
+     `x8h7_slave.c` recorded the gap as "Not built".
+   - *"This is what makes the latency above tolerable: streaming takes the
+     large exchange while peripheral reads keep a small one."* Superseded. The
+     frame-size measurement found no large exchange worth having, so the
+     reason to have negotiation is now measurement and mismatch recovery
+     rather than streaming throughput. See `docs/MEASURED.md`, 2026-12-01.
+
+   **Still to do:** the two-direction proof — a size change commanded and
+   used, then a command deliberately dropped and both ends observed to reach
+   256 on their own with no reset.
 8. **Decide which bridged peripherals to answer**, and write up what was given
    up. `0x09` is not optional - the vendor's update script reads it. Note that
    four of the seven driver patches fix silent-failure defects in the analog,
@@ -256,20 +304,30 @@ not record because it was written when the directory was empty:
 | `m7/src/x8h7_slave.c` | 572 lines driving the peripheral at register level, because Zephyr's peripheral-mode API has no slave-select callback and refuses direct memory access outright |
 | `m7/src/main.c` | 443 lines already wiring identity, the verb table, the frame layer and the acquisition seam together |
 
-**None of it has run on hardware.** Every file says so.
+**~~None of it has run on hardware.~~ Out of date since 2026-11-29**, when
+the health gate passed on our own firmware; it has since run at 256, 1024 and
+4096.
 
 **Two further decisions**, both taken on the measurements:
 
-- **Single-phase, fixed-size exchange.** One transfer per exchange rather than
-  the document's header-then-payload pair, because the 216 us is charged *per
-  transfer* and two phases would charge it four times per read instead of
-  twice. It also retires the most delicate code in the tree - the
-  slave-select-edge re-arming inside the window the document calls "before the
-  2nd CS falling edge". `shared/x8h7_phase.{c,h}` is kept unused rather than
-  deleted.
-- **A 1024-byte exchange, 1016 of payload.** One application frame fits one
-  exchange, which it cannot at 248. 4096 waits for negotiation, because alone
-  it would quadruple every peripheral read's latency for a further 43%.
+- **Single-phase exchange**, not *fixed-size* — the length is negotiated at
+  runtime as of 2026-12-01. One transfer per exchange rather than the
+  document's header-then-payload pair. **The reason originally given here is
+  withdrawn**: it said the 216 us is charged per transfer so two phases would
+  charge it four times per read, and that premise did not survive measurement
+  (the cost is per byte, with a fixed part near 62 us). The decision stands on
+  the other half of its own rationale — it retires the most delicate code in
+  the tree, the slave-select-edge re-arming inside the window the document
+  calls "before the 2nd CS falling edge" — and two phases do still cost one
+  more ~62 us setup per exchange. `shared/x8h7_phase.{c,h}` is kept unused
+  rather than deleted.
+- **A 1024-byte exchange as the boot default**, 1020 of payload. One
+  application frame fits one exchange, which it cannot at 248. The claim that
+  "4096 waits for negotiation, because alone it would quadruple every
+  peripheral read's latency for a further 43%" is **withdrawn**: 4096 was
+  measured 2.2% *worse* than 1024, so there was no further 43% to buy. 4096 is
+  now reachable without a flash, which makes it a measurement rather than a
+  commitment.
 
 ### Stage 3 (was Stage 2) — the application layers, on hardware.
 

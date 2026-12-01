@@ -1,6 +1,17 @@
 /*
  * The slave-select edge driven transport.
  *
+ * SUPERSEDED, 2026-12-01: THE EXCHANGE LENGTH IS NEGOTIATED AT RUNTIME, so
+ * the paragraph below is history rather than instruction. It has run on
+ * hardware at 256, at 1024 and at 4096; driver patch 0008 is applied; and
+ * this side no longer arms X8H7X_EXCHANGE_BYTES - it arms the length in
+ * force, which either end can change without a flash. The requirement that
+ * the two sides move "in the same change" is exactly what patch 0014 and the
+ * `exch` verb remove. What has NOT changed is that they must agree at every
+ * instant; what changed is that recovering from a disagreement no longer
+ * needs a reflash. Kept because the measurement it records is still the
+ * provenance for this transport working at all.
+ *
  * RUN ON HARDWARE AT 256 BYTES, and the header used to say it never had. On
  * 2026-11-29 the health gate passed on it, `whoami` crossed the byte pipe and
  * returned, and the transport carried every exchange. **It has NOT run at the
@@ -137,8 +148,20 @@ PINCTRL_DT_DEFINE(BUS_NODE);
  * Two sets, so the thread never writes the bytes being clocked. Uncached for
  * the reason in the file header.
  */
-static uint8_t tx_buf[2][X8H7X_EXCHANGE_BYTES] __nocache __aligned(4);
-static uint8_t rx_buf[2][X8H7X_EXCHANGE_BYTES] __nocache __aligned(4);
+/*
+ * SIZED FOR THE MAXIMUM, NOT FOR THE LENGTH IN FORCE, because the length is
+ * negotiated at runtime and a buffer cannot be resized while the controller
+ * may begin an exchange at any moment. Four of them at the maximum is the
+ * standing cost of being able to change the length at all.
+ *
+ * Non-cached because the memory-access engine and this core's data cache
+ * would otherwise disagree about what is in them: a write sitting in the
+ * cache is clocked out as whatever the memory underneath still held. The
+ * controller at the other end does its own cache maintenance per transfer
+ * instead, which is a per-byte cost it pays and this side does not.
+ */
+static uint8_t tx_buf[2][X8H7X_EXCHANGE_MAX] __nocache __aligned(4);
+static uint8_t rx_buf[2][X8H7X_EXCHANGE_MAX] __nocache __aligned(4);
 
 static struct x8h7x xchg;
 static struct x8h7_stats bus_stats;
@@ -180,6 +203,49 @@ static volatile uint8_t completed_buf;
 /* Whether that buffer's check field disagreed, handed over with it so the
  * thread never has to read a flag belonging to a later transfer. */
 static volatile uint8_t completed_bad;
+
+/*
+ * How many bytes that buffer was armed for, handed over for the same reason
+ * as the flag above and for a sharper one.
+ *
+ * THE LENGTH IN FORCE IS NOT THIS LENGTH once a size change is staged. The
+ * completion handler applies a staged length and then releases the
+ * semaphore, so by the time the thread looks, `x8h7x_exchange_size` reports
+ * the length the NEXT exchange will use. A thread that bounds the buffer it
+ * is holding by that number bounds it by the wrong one, in the unsafe
+ * direction on every increase. Read from the peripheral's own transfer-size
+ * register so it is what the hardware was told to move.
+ */
+static volatile uint16_t completed_len;
+
+/*
+ * Set when a completed exchange is waiting for the thread, cleared once the
+ * thread has taken it.
+ *
+ * WHAT IT IS FOR: counting what the semaphore hides. `exchange_done` has a
+ * limit of one, so when two exchanges complete before the thread runs the
+ * second `k_sem_give` is absorbed - but the handoff variables are overwritten,
+ * so the first buffer is never parsed and, before this, nothing said so. The
+ * run-of-invalid detector counts exchanges the thread SAMPLED rather than
+ * exchanges that happened, so a dropped buffer silently widens the window the
+ * fallback is measuring over.
+ *
+ * It is diagnostic and approximate: the clear on the thread races the set in
+ * the interrupt, so a drop at that instant may be missed. It is read to find
+ * out whether drops happen at all, which it answers, rather than to account
+ * for every one.
+ */
+static volatile uint8_t completed_pending;
+static uint32_t rx_dropped_n;
+
+/*
+ * Received headers declaring more than the exchange actually carried.
+ *
+ * THE MISMATCH COUNTER. With the check field off this is the only sign that
+ * the two ends disagree about the length, so it is the one to read when a
+ * link is up and delivering nothing usable.
+ */
+static uint32_t rx_oversize_n;
 
 /*
  * How many payload bytes each buffer set is carrying, and therefore whether
@@ -409,12 +475,14 @@ static struct gpio_callback nss_cb;
  * completion alone cannot see it. The edge handler counts those. It does not
  * abort and does not re-arm, because that is exactly what destroyed the link.
  *
- * KNOWN GAP, written down rather than guessed at: a genuinely short exchange
- * leaves the peripheral armed and waiting with no completion coming, so the
- * link stalls until something re-arms it. Recovery belongs on the thread with
- * a timeout, where it can act on a stall it has confirmed rather than on an
- * edge it has misread. Not built; the counter is what will show whether it is
- * ever needed.
+ * THAT GAP IS NOW CLOSED, and the note it replaces was right about where the
+ * fix belonged and wrong about what would trigger it. It said recovery
+ * "belongs on the thread with a timeout, where it can act on a stall it has
+ * confirmed rather than on an edge it has misread" - correct, and the edge
+ * count turned out to be unusable for a second reason: in a genuine stall no
+ * edges arrive either, because nothing is clocking, so the count reads the
+ * same as for a quiet link. What discriminates is the peripheral's own
+ * outstanding-frame count sampled twice. See THE STALL PATH below.
  */
 
 /*
@@ -449,9 +517,17 @@ static struct gpio_callback nss_cb;
 /*
  * End of transfer: the peripheral has moved every frame it was armed for.
  *
- * THIS IS THE ONLY PLACE THAT RE-ARMS. It runs after the last clock of an
+ * THIS RE-ARMS EVERY EXCHANGE THAT COMPLETES, and for a long time it was the
+ * only place that re-armed at all. It runs after the last clock of an
  * exchange, so it cannot tear down a transfer that is still going - which is
  * the whole reason the cycle moved here off the pin edge.
+ *
+ * ONE OTHER PLACE RE-ARMS NOW: the thread's stall path, for exchanges that
+ * stop part way and therefore never reach here. It holds interrupts off while
+ * it does, and only after sampling the outstanding-frame count twice to
+ * confirm nothing is moving - because the hazard this comment used to rule out
+ * by being the sole writer is now ruled out by that confirmation instead. A
+ * reader changing either path needs to know about both.
  */
 static void x8h7_spi_isr(const void *arg)
 {
@@ -519,8 +595,17 @@ static void x8h7_spi_isr(const void *arg)
 	finished_buf = xchg.active;
 
 	if (x8h7x_exchange_done(&xchg, moved, &next)) {
+		/* The thread has not taken the previous one, so overwriting
+		 * the handoff below discards it. Counted rather than silent. */
+		if (completed_pending) {
+			rx_dropped_n++;
+		}
 		completed_buf = finished_buf;
 		completed_bad = check_bad;
+		/* Taken from the peripheral, before the arming below can
+		 * change what it reports. */
+		completed_len = armed;
+		completed_pending = 1u;
 		/* That set's payload has been clocked out, so it is no longer
 		 * waiting for anything. */
 		tx_payload[finished_buf] = 0u;
@@ -607,18 +692,37 @@ static uint16_t build_into(uint8_t which)
 {
 	size_t total;
 	uint16_t payload;
+	uint16_t in_force = x8h7x_exchange_size(&xchg);
+	uint16_t region = (uint16_t)(in_force - X8H7_HDR_BYTES);
 
-	total = x8h7_build_outgoing(tx_buf[which], X8H7X_EXCHANGE_BYTES);
+	/*
+	 * THE CAPACITY IS THE LENGTH IN FORCE, and passing it here is what
+	 * makes the whole builder follow a negotiated length without any
+	 * change of its own. Both limits it applies - the declared cap and
+	 * the room in the buffer - resolve to this number, because the
+	 * declared cap is now the build's ceiling and is therefore the looser
+	 * of the two. See the minimum taken in x8h7_room.
+	 */
+	total = x8h7_build_outgoing(tx_buf[which], in_force);
 	if (total < X8H7_HDR_BYTES) {
 		total = X8H7_HDR_BYTES;
 	}
 	payload = (uint16_t)(total - X8H7_HDR_BYTES);
 
-	/* Clear the rest of the region so no previous exchange's bytes are
-	 * clocked out behind this one's subframes. */
-	if (payload < X8H7X_PAYLOAD_BYTES) {
+	/*
+	 * Clear the rest of the region so no previous exchange's bytes are
+	 * clocked out behind this one's subframes.
+	 *
+	 * BOUNDED BY THE LENGTH IN FORCE, not by the buffer. The buffers are
+	 * sized for the maximum, so clearing to their end would write up to
+	 * 64 KB after every exchange - work proportional to the largest length
+	 * the build allows rather than to the one being clocked. Bytes past
+	 * the length in force are never clocked, so their contents cannot
+	 * reach the other side.
+	 */
+	if (payload < region) {
 		memset(&tx_buf[which][X8H7_HDR_BYTES + payload], 0,
-		       X8H7X_PAYLOAD_BYTES - payload);
+		       (size_t)(region - payload));
 	}
 
 	/*
@@ -661,6 +765,156 @@ static inline int tx_waiting(void)
 	return (tx_payload[0] != 0u) || (tx_payload[1] != 0u);
 }
 
+/*
+ * The thread's way into the exchange state machine, with interrupts held off.
+ *
+ * WHY A LOCK IS NEEDED WHERE THE HEADER SAYS NONE IS. `x8h7x_exchange_done`
+ * is documented as interrupt-safe because it takes no lock and touches only
+ * its own struct. That is true and it is not sufficient: the THREAD touches
+ * the same struct, and the fields overlap exactly. `pending_bytes` and
+ * `pending_delay` are written here and cleared in the completion handler;
+ * `idle_run` is a read-modify-write here and a plain store there.
+ *
+ * WHAT GOES WRONG WITHOUT IT is not corruption, it is a dropped recovery. A
+ * completion landing in the middle of `note_invalid` can clear the fallback
+ * this side just staged while the revert stays counted - so the counter
+ * reports a return to the fallback that never happened, which is the one
+ * mechanism the whole scheme depends on and the one number that would say it
+ * failed. An increment of `idle_run` can be lost the same way, delaying the
+ * recovery instead of dropping it.
+ *
+ * These are short - a handful of stores - so holding interrupts off across
+ * them costs less than one byte's wire time at any clock this link runs.
+ */
+static void xchg_note_valid(void)
+{
+	unsigned int key = irq_lock();
+
+	x8h7x_note_valid(&xchg);
+	irq_unlock(key);
+}
+
+static void xchg_note_invalid(void)
+{
+	unsigned int key = irq_lock();
+
+	(void)x8h7x_note_invalid(&xchg);
+	irq_unlock(key);
+}
+
+static int xchg_set_exchange(uint16_t n)
+{
+	unsigned int key = irq_lock();
+	int rc = x8h7x_set_exchange(&xchg, n);
+
+	irq_unlock(key);
+	return rc;
+}
+
+/*
+ * ==========================================================================
+ * THE STALL PATH, which is the only thing that can recover a link whose
+ * exchanges have stopped rather than gone wrong.
+ * ==========================================================================
+ *
+ * WHAT STALLS, AND WHY NOTHING ELSE SEES IT. This peripheral is configured
+ * for software slave-select management, so it shifts on the clock and the
+ * exchange ends when the armed frame count has moved - it does not
+ * resynchronize on a chip-select edge. Armed for more frames than the
+ * controller goes on to clock, it simply waits, with frames outstanding and
+ * no end-of-transfer. The completion handler never runs, so the thread is
+ * never woken, so every detector that counts completed exchanges counts
+ * nothing. A run of zero invalid exchanges is not a healthy link here; it is
+ * equally a link that has stopped.
+ *
+ * AND THE WAIT IS CIRCULAR, which is why it cannot clear itself. The
+ * controller clocks an exchange when this side asks for one, and this side
+ * asks from the thread - which is blocked. So a stalled peripheral needs
+ * clocks it has no way to request.
+ *
+ * WHY THE SLAVE-SELECT EDGE COUNT IS NOT THE TRIGGER. It was the obvious
+ * one and it cannot work. Edges advancing says the controller finished some
+ * transfer; it says nothing about whether one is running right now, and the
+ * edge handler's own note records that the next transfer is usually already
+ * under way by the time it runs - 217 of 336, measured. Re-arming on that
+ * would tear down live transfers, which is the defect this file was
+ * restructured to remove. Worse, in the genuine stall NO edges arrive
+ * either, because nothing is clocking - so the edge count reads identically
+ * for a stall and for a quiet link, which are the two states that must be
+ * told apart.
+ *
+ * WHAT DOES DISCRIMINATE: the peripheral's own outstanding-frame count,
+ * sampled twice. It is the same register the completion handler reads.
+ *
+ *   remaining == armed, twice      nothing has been clocked into this
+ *                                  exchange. A quiet link. Leave it alone.
+ *   remaining falling              frames are moving. Leave it alone; this
+ *                                  is the case that must never be touched.
+ *   remaining < armed, unchanged   part of an exchange arrived and then the
+ *                                  clock stopped. Confirmed stall.
+ */
+#define X8H7_STALL_MS      50
+#define X8H7_STALL_SETTLE_US 200
+
+static uint32_t stalls_n;
+
+/*
+ * Why the thread has been woken by its timeout rather than by a completion.
+ *
+ * TWO FAULTS NEED RECOVERING AND THEY LOOK NOTHING ALIKE. One is an exchange
+ * that began and stopped; the other is a peripheral that was never armed,
+ * which is what an arming that failed leaves behind - and an arming can fail
+ * precisely when a length has just changed, because that is when it is
+ * reprogrammed. In that state `sizes_taken` has already counted the new
+ * length as adopted while nothing is armed to use it, so the counters report
+ * a successful change and the link is silent forever.
+ */
+enum stall_reason {
+	STALL_NONE = 0,   /* quiet, or frames still moving: leave it alone */
+	STALL_STOPPED,    /* part of an exchange arrived, then the clock stopped */
+	STALL_UNARMED,    /* nothing is armed at all; an arming failed */
+};
+
+static enum stall_reason stall_reason(void)
+{
+	SPI_TypeDef *spi = SPI_REG;
+	uint16_t armed = (uint16_t)LL_SPI_GetTransferSize(spi);
+	uint16_t first;
+	uint16_t second;
+
+	/*
+	 * Nothing armed, and the thread has not been woken for the whole
+	 * timeout. In normal running a transfer size is always programmed,
+	 * because the completion handler arms the next exchange before it
+	 * wakes anyone - so zero here, with no completions arriving, is an
+	 * arming that did not finish.
+	 */
+	if (armed == 0u) {
+		return STALL_UNARMED;
+	}
+
+	first = (uint16_t)LL_SPI_GetRemainingDataFrames(spi);
+
+	if (first == 0u || first >= armed) {
+		/*
+		 * Already finished, or nothing clocked into this exchange
+		 * yet. The second is an idle link - the controller has not
+		 * asked for anything - which is not a fault and must not be
+		 * driven to the fallback.
+		 */
+		return STALL_NONE;
+	}
+
+	k_busy_wait(X8H7_STALL_SETTLE_US);
+	second = (uint16_t)LL_SPI_GetRemainingDataFrames(spi);
+
+	/* Still falling means frames are moving, and that is the one state
+	 * this must never touch. At the slowest clock this link runs, 200
+	 * microseconds is several frames, so an unchanged count is a stopped
+	 * one rather than a slow one. */
+	return (second == first) ? STALL_STOPPED : STALL_NONE;
+}
+
 static void slave_loop(void *a, void *b, void *c)
 {
 	ARG_UNUSED(a);
@@ -670,12 +924,79 @@ static void slave_loop(void *a, void *b, void *c)
 	for (;;) {
 		uint8_t done;
 		uint8_t bad;
+		uint16_t done_len;
 		uint16_t built;
 		uint16_t their_payload = 0;
 
-		k_sem_take(&exchange_done, K_FOREVER);
+		/*
+		 * A BOUNDED WAIT, not K_FOREVER, so a link whose exchanges
+		 * have stopped is something this thread can notice. See the
+		 * stall path above for why no counter of completed exchanges
+		 * can see it.
+		 */
+		if (k_sem_take(&exchange_done, K_MSEC(X8H7_STALL_MS)) != 0) {
+			unsigned int key;
+			struct x8h7x_arm again;
+			enum stall_reason why = stall_reason();
+
+			if (why == STALL_NONE) {
+				/* Quiet, or still moving. Both are fine, and
+				 * both must be left alone. */
+				continue;
+			}
+
+#if X8H7_ARM_ONCE
+			/*
+			 * The measurement mode arms once and touches nothing
+			 * afterwards. Recovering here would make it measure
+			 * this code instead of the peripheral, which is the
+			 * one question it exists to answer.
+			 */
+			stalls_n++;
+			continue;
+#else
+			stalls_n++;
+
+			/*
+			 * Interrupts held off across the whole recovery. A
+			 * completion arriving midway would arm the next
+			 * exchange from the handler while this is arming it
+			 * here, and two armings of the same peripheral is the
+			 * failure that cost this project a day.
+			 */
+			key = irq_lock();
+			/*
+			 * A STOPPED EXCHANGE MEANS THE LENGTH IS WRONG, so go
+			 * to the fallback. A peripheral that was never armed
+			 * says nothing about the length - the arming itself
+			 * failed - so re-arm at the length in force and leave
+			 * it alone. Falling back there would abandon a length
+			 * that may be perfectly correct for a fault that was
+			 * on this side.
+			 */
+			if (why == STALL_STOPPED) {
+				(void)x8h7x_fallback(&xchg);
+			}
+			x8h7x_rearm(&xchg, &again);
+			arm_exchange(&again);
+			irq_unlock(key);
+
+			/*
+			 * ASK FOR A CLOCK, because the stall is circular: the
+			 * controller clocks when this side requests, and this
+			 * side could not request while it was blocked. Re-arming
+			 * without asking leaves the peripheral ready and the
+			 * link still silent.
+			 */
+			request_assert();
+			continue;
+#endif
+		}
+
 		done = completed_buf;
 		bad = completed_bad;
+		done_len = completed_len;
+		completed_pending = 0u;
 
 		request_release();
 
@@ -690,17 +1011,86 @@ static void slave_loop(void *a, void *b, void *c)
 		 */
 		if (bad) {
 			check_dropped_n++;
+			/*
+			 * A failed check is the signal the fallback runs on.
+			 * It is what a length mismatch looks like from here:
+			 * the exchange completed at the length this side
+			 * armed, so nothing is short, and the bytes are
+			 * nonsense because the other side was clocking a
+			 * different number of them.
+			 */
+			xchg_note_invalid();
 			goto build;
 		}
 
 		/* Parse the header AFTER the fact, off the arming path. */
 		if (x8h7_parse_header(rx_buf[done], &their_payload,
-				      &bus_stats) == X8H7_OK &&
-		    their_payload > 0u) {
-			uint16_t got = their_payload > X8H7X_PAYLOAD_BYTES
-				     ? X8H7X_PAYLOAD_BYTES : their_payload;
+				      &bus_stats) == X8H7_OK) {
+			/*
+			 * THE LENGTH THIS EXCHANGE WAS ARMED AT, handed over
+			 * with the buffer, NOT the length now in force.
+			 *
+			 * They differ, and on every size increase. The
+			 * interrupt applies a staged length and then releases
+			 * the semaphore, so this thread always wakes with the
+			 * NEW length in force while holding a buffer clocked
+			 * at the OLD one. Asking for the current length here
+			 * computed a region of 1020 for a buffer that carried
+			 * 256 bytes, and the parser then walked 768 bytes that
+			 * were never clocked in this exchange - stale content
+			 * of a buffer sized for the maximum - and handed
+			 * whatever they decoded to a peripheral as subframes.
+			 *
+			 * It is read off the peripheral's own transfer-size
+			 * register in the completion handler, so it is what
+			 * the hardware was told to move rather than what any
+			 * software copy believes.
+			 */
+			uint16_t carried = done_len;
+			uint16_t region = (uint16_t)(carried - X8H7_HDR_BYTES);
 
-			x8h7_consume_incoming(&rx_buf[done][X8H7_HDR_BYTES], got);
+			if (their_payload > region) {
+				/*
+				 * REFUSED, NOT CLAMPED, and this is the one
+				 * piece of evidence that a length disagreement
+				 * exists at all when the check field is off.
+				 *
+				 * Clamping here marked the exchange valid,
+				 * reset the idle run, and handed up a
+				 * truncated superframe - so the strongest
+				 * available sign of a mismatch was being read
+				 * as proof of agreement, and the fallback
+				 * could never fire. The controller end has
+				 * always refused this case; this side did not.
+				 */
+				rx_oversize_n++;
+				xchg_note_invalid();
+				goto build;
+			}
+
+			/*
+			 * A header that parses AND fits what this exchange
+			 * carried is the evidence that both ends agree on the
+			 * length. An empty payload still counts: the other end
+			 * had nothing to say, not nothing to say it with.
+			 *
+			 * It is not conclusive on its own. Under software
+			 * slave-select management a mis-framed link still
+			 * presents this side with the controller's genuine
+			 * header at offset zero, so this test passes on a link
+			 * that is clocking the wrong length. Only the check
+			 * field spans the whole exchange. See the note beside
+			 * X8H7X_IDLE_LIMIT.
+			 */
+			xchg_note_valid();
+
+			if (their_payload > 0u) {
+				x8h7_consume_incoming(
+					&rx_buf[done][X8H7_HDR_BYTES],
+					their_payload);
+			}
+		} else {
+			xchg_note_invalid();
 		}
 
 build:
@@ -1014,4 +1404,69 @@ void x8h7_check_counts(uint32_t *errors, uint32_t *dropped)
 int x8h7_check_field(void)
 {
 	return X8H7_CHECK_FIELD;
+}
+
+/* The exchange length in force, which is what the other end has to be
+ * clocking. Reported rather than assumed, because a reader that assumes it
+ * derives every rate from a length that may not be the one running - which
+ * has already produced one wrong measurement on this bench. */
+uint16_t x8h7_exchange_bytes(void)
+{
+	return x8h7x_exchange_size(&xchg);
+}
+
+/*
+ * The two counters that say a length disagreement is happening, as opposed to
+ * the link merely being noisy.
+ *
+ * `oversize` is a header declaring more than its exchange carried, which with
+ * the check field off is the only evidence of a mismatch this side can get.
+ * `dropped` is completed exchanges the thread never sampled, which widens the
+ * window every other detector measures over and is otherwise invisible.
+ */
+void x8h7_rx_counts(uint32_t *oversize, uint32_t *dropped)
+{
+	if (oversize != NULL) {
+		*oversize = rx_oversize_n;
+	}
+	if (dropped != NULL) {
+		*dropped = rx_dropped_n;
+	}
+}
+
+/*
+ * Confirmed stalls recovered: exchanges that began, stopped part way, and
+ * were re-armed at the fallback by the thread rather than by a completion
+ * that was never coming.
+ *
+ * READ IT BESIDE `size_reverts`. A revert with no stall is a length that was
+ * wrong and detected by the check field; a stall is a length that was wrong
+ * in the direction where nothing completes, which is the case the run of
+ * invalid exchanges cannot count.
+ */
+uint32_t x8h7_stalls(void)
+{
+	return stalls_n;
+}
+
+/*
+ * Command a new exchange length. Returns 1 if accepted, 0 if refused.
+ *
+ * THE REPLY GOES OUT AT THE OLD LENGTH, and it has to. The new length is
+ * staged and comes into force at the next arming, so the exchange carrying
+ * this reply is still the one that was armed when the command arrived. A
+ * caller that switches its own length before reading the reply will not get
+ * one.
+ *
+ * WHAT THIS DOES NOT DO IS AGREE WITH THE OTHER END. It changes this side
+ * only. If the command never arrives, or its reply is lost and the controller
+ * switches anyway, the two ends are clocking different lengths and nothing
+ * valid crosses - which is the case the idle run and the fallback exist for,
+ * and the reason a reply is not treated as a handshake.
+ */
+int x8h7_command_exchange(uint16_t n)
+{
+	/* Through the locked wrapper: this runs on the thread, and the
+	 * completion handler can clear the staging it is about to write. */
+	return xchg_set_exchange(n);
 }

@@ -164,12 +164,52 @@ frame; and unknown types are counted rather than dropped silently.
 Full detail, including the verb table and the acquisition seam, is in
 `docs/PROTOCOL.md`.
 
+### Changing the exchange length, and why the order matters
+
+The link moves a fixed number of bytes per exchange, and **both ends must be
+set to the same number at every instant** — the coprocessor arms its transfer
+for exactly that many and Linux clocks exactly that many. The number is
+negotiable at runtime between 256 and 65532, in multiples of four.
+
+It cannot be handshaked. The coprocessor has to be armed at the length Linux
+will clock, and it cannot know whether its acknowledgment arrived, so no
+message makes the switch atomic. What makes it recoverable instead is that
+both ends independently fall back to **256**, a constant every build of both
+sides has always known, so having lost each other they meet again.
+
+```sh
+# 1. the coprocessor first, over the byte pipe
+python tools/x8link.py <host> exch 2048
+
+# 2. then Linux, immediately after
+echo 2048 | sudo tee /sys/module/x8h7_drv/parameters/exchange_bytes
+
+# 3. confirm from the coprocessor's own counters, not from the commands
+python tools/x8link.py <host> wire        # exchange_bytes, size_reverts, stalls
+```
+
+- **That order, not the reverse.** Between the two steps the ends disagree and
+  a few exchanges fail, which is expected and is why the fallback tolerates a
+  short run rather than firing on the first one.
+- **The reply to `exch` is not an agreement.** It says the coprocessor
+  accepted the number and will arm it; it cannot say Linux is clocking the
+  same one.
+- **Keep the check field on.** With `crc_enable=0` a mismatched length can
+  still present a plausible header at the start of each exchange, so the
+  disagreement is not reliably detected. The check field spans the whole
+  exchange and is what notices.
+- **If the link goes quiet**, write 256 to `exchange_bytes`: that is where the
+  coprocessor will have gone on its own, and it is the one length that needs
+  no agreement to reach.
+- `tools/linkpair.py` asserts that the two ends' fallback, idle limit, boot
+  default and ceiling still match. They live in different trees with no shared
+  header, and the boot default matters most: a disagreement there is
+  mismatched from the first exchange, with nothing to fall back *from*.
+
 ## Licensing, and where the boundary falls
 
-This tree is MIT except for two places, each with its own `LICENSE` saying so:
+This tree is MIT except for one place, which has its own `LICENSE` saying so:
 
-- **`m7-fw/`**, which will hold a fork of Arduino's STM32H747 bridge firmware
-  and is GPL-3.0-or-later because that firmware is.
 - **`kernel/x8h7/`**, the patch series for the vendor's Linux kernel modules,
   which is GPL-2.0-or-later because those modules are. These are diffs against
   out-of-tree kernel modules, applied during an image build; nothing in them is

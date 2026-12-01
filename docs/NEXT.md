@@ -81,7 +81,34 @@ landed. Measurements in `MEASURED.md`.
 
 ## Stage 1, which is the project's own first milestone
 
-### Make the frame bigger, which is where streaming speed now lives
+### ~~Make the frame bigger, which is where streaming speed now lives~~
+
+> **CLOSED 2026-12-01: the frame is not a lever, and this item's premise was
+> wrong twice.** The whole section is kept because the sequence of wrong
+> answers is the useful part — each was measured, and each was superseded by a
+> better-conditioned measurement rather than by an argument.
+>
+> The final reading: the cost is **about 0.93 us per byte at 25 MHz with an
+> intercept near zero**. There is no fixed per-transfer cost left to amortize,
+> so enlarging the frame spreads nothing. 4096 measured **2.2% worse** than
+> 1024. The ~62 us of genuinely fixed cost was already recovered by the
+> 256-to-1024 move.
+>
+> **And the per-byte term is not what the text below assumes either.** It
+> says "Direct memory access is already in use, so the overhead is setup and
+> completion, not byte copying". Direct memory access *is* in use — confirmed
+> from the interrupt counters, 1.82 memory-access completions per transfer
+> with the controller's own interrupt never having fired once — so the
+> per-byte cost is **not** the processor copying bytes. What it is has not
+> been established; cache maintenance inside the mapping was the obvious
+> candidate and is wrong by two orders of magnitude (32 cache-line operations
+> cannot account for 594 us). **That is the open question, and it is now the
+> largest single item on the link**: about 0.60 us per byte, roughly twice the
+> wire cost at 25 MHz.
+>
+> The exchange length became negotiable on 2026-12-01 so that this can be
+> measured across both axes without a flash per point. Every figure below was
+> taken at a length baked into two images.
 
 **The highest-value item in this file.** The per-transfer overhead is measured
 at 216 us against 123 us of wire, and it is charged **per transfer, not per
@@ -170,12 +197,23 @@ would pay too. So 16384 is the largest size worth measuring, and the ceiling
 is an argument for size negotiation rather than a target. Full table in
 `MEASURED.md`.
 
-- **What it needs:** the coprocessor's buffer and the driver's
-  `X8H7_BUF_SIZE` changed **together**. The coprocessor arms its transfer for
-  exactly 256 bytes, read off its own register. When the two sides disagreed,
-  four bytes went out against a 256-byte transfer and the slave stalled
-  mid-transfer with nothing crossing in either direction - a dead link that
-  cost a day to trace, because both sides looked correct on their own.
+- **~~What it needs:~~ no longer a pairing fixed at build time, as of
+  2026-12-01.** It
+  used to need the coprocessor's buffer and the driver's `X8H7_BUF_SIZE`
+  changed **together**, in one change, because each side armed or clocked a
+  compile-time constant. Both now hold the length as runtime state, so a size
+  change is a verb plus a parameter write and a disagreement is recovered
+  rather than reflashed.
+
+  **The failure that made it a pairing is unchanged and still the thing to
+  fear**: the two sides must agree at every instant, and when they disagreed,
+  four bytes went out against a 256-byte transfer and nothing crossed in
+  either direction - a dead link that cost a day to trace, because both sides
+  looked correct on their own. What changed is only the cost of getting out of
+  it. Note also that the coprocessor does **not** stall in every direction of
+  mismatch, which that account assumed: with software slave-select management
+  it is a clock counter, so it can concatenate several of the host's transfers
+  into one exchange and complete normally on garbage.
 - **Both sides are reachable:** the firmware builds here, is matched to the
   running revision, and flashes with no Linux downtime; the driver series is
   tracked in `kernel/x8h7/`.
@@ -186,9 +224,12 @@ is an argument for size negotiation rather than a target. Full table in
   bad overlay is skipped rather than fatal.
 - **The projection is an upper bound, not a measurement.** It assumes the
   216 us does not grow with the frame, which is true of descriptor setup and
-  false of the cache maintenance inside the mapping. There is no size to sweep
-  until the firmware changes, so change both sides and re-measure the same
-  four intervals rather than trusting the table.
+  false of the cache maintenance inside the mapping. ~~There is no size to
+  sweep until the firmware changes~~ — **as of 2026-12-01 there is: the
+  exchange length is a module parameter on the host and a verb on the
+  coprocessor, so the size axis sweeps without a flash.** The caveat itself
+  was right and for the wrong reason: the cost does grow with the frame, but
+  not through cache maintenance, which is far too small to account for it.
 
 ### The throughput half of the measurement
 
@@ -317,7 +358,25 @@ record of where to go back to was destroyed before anyone knew that.
   in the failing run and not in the others, which is a thread to pull before
   assuming it was transient.
 
-### The coprocessor's hardware check value does not match ours
+### ~~The coprocessor's hardware check value does not match ours~~ — RESOLVED 2026-12-01
+
+> **Fixed the same day it was found.** The register needs the polynomial's
+> implicit leading term written out: the chip vendor's own driver computes
+> `1 << ((crc_length >> SPI_CFG1_CRCSIZE_Pos) + 1)` and comments that the most
+> significant bit is mandatory, so for a 16-bit check the register takes
+> **0x11021**, not 0x1021. Writing the bare polynomial produced `0x0E73`,
+> which a sweep of 12544 parameter and span combinations matched to no
+> standard check of anything — the signature of a malformed polynomial rather
+> than a disagreement about parameters. See `X8H7_CHECK_POLY_REG` in
+> `shared/x8h7.h`.
+>
+> The check field has since run clean over 2850 exchanges at 25 MHz with zero
+> errors, and `tools/x8h7-params.conf` ships `crc_enable=1`. **This matters
+> beyond its own entry:** the negotiated exchange length is only safe with the
+> check field on, because with it off a mis-framed link can still present a
+> plausible header. An audit on 2026-12-01 read this entry as current and
+> concluded `crc_enable=0` was the only operable configuration, which it is
+> not.
 
 **Found 2026-12-01, with both halves of the check field enabled.** The
 instrument works: with the field on this side and off the coprocessor, every

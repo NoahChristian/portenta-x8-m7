@@ -37,7 +37,11 @@ PV = "0.1"
 # of the bridged analog input.
 
 # ON 0008, WHICH IS APPLIED as of 2026-11-29, together with coprocessor
-# firmware whose `X8H7_MAX_SUPERFRAME` is `X8H7_SUPERFRAME_ONE_FRAME`. It
+# firmware whose `X8H7_DEFAULT_SUPERFRAME` is `X8H7_SUPERFRAME_ONE_FRAME`.
+# (That symbol was `X8H7_MAX_SUPERFRAME` until 2026-12-01, when the one
+# constant doing two jobs was split: `X8H7_MAX_SUPERFRAME` is now the build's
+# absolute ceiling and the default is what pairs with the figure below. Naming
+# the ceiling here would state a pairing that does not exist.) It
 # raises the exchange from 256 to 1024 bytes, and the coprocessor arms the
 # same length, so one side alone leaves the other mid-transfer with bytes
 # outstanding and nothing crossing in either direction - with no error at
@@ -157,6 +161,7 @@ SRC_URI = " \
     file://0011-size-the-peripheral-subframe-independently-of-the-exchange.patch \
     file://0012-compute-the-check-field-from-a-table.patch \
     file://0013-make-the-link-clock-settable-at-runtime.patch \
+    file://0014-negotiate-the-exchange-length-at-runtime.patch \
 "
 SRCREV = "c0b3550691d234c043b5cd69b36275154cb19a8f"
 
