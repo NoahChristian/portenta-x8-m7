@@ -11264,3 +11264,117 @@ The way back from each is the vendor's own flashing script on the board, which
 needs no Linux downtime and has been exercised. **The bridged peripherals stop
 answering at step A** and that is expected rather than a fault: this firmware
 serves `0x09` and `0x0A` only.
+
+---
+
+## 2026-12-01 — step A: our firmware is on the coprocessor and answering
+
+### The signing key, and what it is actually for
+
+The project's image-signing keypair did not exist on this machine, so a flash
+through `tools/m7load.py` was impossible until it did. It was generated into a
+location outside both the repository and any session directory; the public
+half is committed as `tools/update_pubkey.h`, and `.gitignore` already
+excluded the private half by name and by extension.
+
+**The signature here is a wrong-file interlock, not a security control**, and
+the tool says so itself: *"The realistic failure is not an attacker. It is a
+stale argument naming the wrong file, which is one shell history entry away at
+any time."* The hash covers `image || magic` with a magic per core, so an
+image built for one core and offered for the other is refused on its magic,
+and editing that magic to retarget it breaks the signature instead.
+
+**That failure is live in this repository rather than hypothetical:**
+
+```
+build/m4/zephyr/zephyr.bin   24040 bytes
+build/m7/zephyr/zephyr.bin   28384 bytes
+```
+
+Two binaries in sibling directories, one character apart in the path.
+
+**Proved in both directions before being relied on**, because a control never
+seen to fire has not been tested:
+
+```
+m4 image offered for m7   REFUSED: this image is signed for the m4 core and
+                          was offered for m7 ...            exit status 2
+m7 image offered for m4   REFUSED: ... signed for the m7 core
+                          and was offered for m4 ...        exit status 2
+m7 image offered for m7   VERDICT valid                     exit status 0
+```
+
+The exit statuses were read separately, because the first attempt read them
+through a pipe and reported `tail`'s status rather than the tool's - which
+would have recorded a refusal as a success.
+
+### The flash, in the four separate verbs
+
+```
+install-revert   x8m7revert 755 and x8m7confirm.service, enabled
+stage            signature valid; 28704 bytes,
+                 sha256 a4747ea487adb32ff031d3f9016fa633260d3b08850cd1b90d90c266c8032565
+                 hash matches after the copy to the board
+flash            ** Programming Finished **  ** Verified OK **
+gate             PASS - whoami answered: appid 'portenta-x8-m7 fw 0.1.0'
+confirm          confirmed; this image is now the revert target for the next
+```
+
+**The decisive reading, from the board:**
+
+```
+/sys/kernel/x8h7_firmware/version -> portenta-x8-m7 0.1.0
+```
+
+That attribute is peripheral `0x09` answered over the inter-chip link. An hour
+earlier it read `0.0.5-next-53df799-20250314:072359`. A successful write
+proves an image was stored; a version that changed proves one is executing.
+
+### The expected consequence, which is evidence rather than a fault
+
+```
+/sys/bus/iio/devices/iio:device0/in_voltage0_raw -> -110
+```
+
+`-110` is `ETIMEDOUT` reported as a value. Our firmware serves `0x09` and
+`0x0A` only, so the bridged analog, pulse, controller-area-network, clock and
+serial devices have nothing answering them. **The channel erroring is how the
+swap is confirmed from the other side**, and a reader who takes it as a fault
+will revert a working flash.
+
+### One variable, and that was the point
+
+The board was on vendor firmware at 256 with a driver predating patch 0008,
+also at 256. Our firmware was built at 256 for this step so that **whose
+firmware is running** was the only thing that changed. Flashing the 1024 build
+against that driver would have changed the exchange size at the same moment,
+and a dead link looks identical whichever caused it - an ambiguity this
+project has already spent a day on.
+
+### Two things checked that turned out to be nothing
+
+**The status page reported the old version for one read.** `m7fw` is behind a
+30-second cache, and the first fetch after the flash was served from a value
+computed before it finished. Three fetches 35 seconds apart all read
+`portenta-x8-m7 0.1.0`. Worth knowing: for up to half a minute after a
+coprocessor flash, that page reports the previous firmware.
+
+**A defect was nearly recorded against `install-revert`.** The unit runs
+`/usr/local/sbin/x8m7revert` and a check for it came back absent - but the
+check globbed `x8m7confirm*`, which is the unit's name and not the script's.
+The script is installed, 755, and the unit loads and is enabled. The safety
+net was intact throughout the flash. **The pattern worth keeping: a negative
+result from a search is a claim about the search.**
+
+### Carried forward
+
+`tools/x8state.py` now covers both revert files, which `install-revert` asks
+for in its own output. It generates them from strings it holds rather than
+from tracked files, so a capture is the only copy in this repository - and
+`m7load.py install-revert` is the faster way back than a restore.
+
+Still to run, one variable each: **B** both sides to 1024 with the 0008-0011
+modules and one reboot, then patch 0007's four intervals re-read; **C** the
+check field on both sides, proved by a clean frame passing and a corrupted one
+being counted. Both binaries are already built and the driver patches are
+already compiled.

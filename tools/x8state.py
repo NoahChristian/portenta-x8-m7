@@ -166,6 +166,28 @@ ITEMS = [
                   "systemctl start x8-usb-serial.service"],
     },
     {
+        "key": "m7revert",
+        "path": "/usr/local/sbin/x8m7revert",
+        "mode": 0o755,
+        "why": "undoes a coprocessor image that was flashed and never "
+               "confirmed. There is no bootloader on that core to choose "
+               "between two images, so this script on the next boot of this "
+               "processor is the whole rollback - and it is needed exactly "
+               "when a flash has gone wrong, which is the worst time to find "
+               "it missing. `tools/m7load.py install-revert` writes it, so "
+               "that is the faster way back than a restore",
+    },
+    {
+        "key": "m7revertunit",
+        "path": "/etc/systemd/system/x8m7confirm.service",
+        "mode": 0o644,
+        "why": "runs the revert above, and only when a pending record exists "
+               "- its ConditionPathExists means an ordinary boot does "
+               "nothing. Installed by `tools/m7load.py install-revert`, which "
+               "generates both from strings it holds rather than from files "
+               "in the repository, so a capture is the only copy here",
+    },
+    {
         "key": "resync",
         "path": "/usr/local/sbin/x8h7-resync",
         "mode": 0o755,
