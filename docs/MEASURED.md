@@ -10576,3 +10576,153 @@ into the image build already chosen for other reasons. That is now an earned
 conclusion rather than a preference: three separate attempts at inferring the
 controller's view from this side have each been consistent with more than one
 explanation.
+
+---
+
+## 2026-12-01 — the status page after the reflash, and an IPv6 claim that was wrong
+
+Addresses here are placeholders on the same terms as the entries above:
+documentation space stands in for the real subnet, version 4 in `192.0.2.0/24`
+and version 6 in `2001:db8::/32`.
+
+### The page was not broken, it was absent
+
+Reported from the bench: `http://portenta-x8.local:8080/` served nothing. The
+first guess was the vendor's container stack, and it was wrong in a way worth
+recording, because the evidence looked like a stopped service:
+
+```
+docker images     (empty)
+docker ps -a      (empty - not even a stopped container)
+/var/sota/        No such file or directory
+aktualizr-lite    Failed to get unit file state: No such file or directory
+ID=lmp-base       NAME="Linux-microPlatform Base (no ostree)"
+```
+
+The container runtime is **active** on this image with an empty library, which
+is what made it look like the right thread to pull. It is not: the page on
+8080 is this project's own `tools/statusd.py`, and the factory app machinery
+that would serve a vendor page is not built into `lmp-base` at all. Nothing
+was lost from the image; what was lost was our four files, destroyed with the
+eMMC and never reinstalled.
+
+Reinstalled to `/usr/local/lib/x8status/` and `/etc/systemd/system/`, with the
+service record in `/etc/avahi/services/`. The selftest passes on this image's
+interpreter before the service was enabled, which is the check that the code
+runs here rather than that it was copied here:
+
+```
+# cache: 14 case(s), 0 failure(s)
+# report is 68 lines, 4161 bytes
+# reference parser: schema 1.0005, speaks [1], 25 field(s), 3 block(s)
+# RESULT pass
+```
+
+### The resolver fix was applied and did nothing, which is worth saying
+
+`/etc/systemd/resolved.conf.d/10-mdns-to-avahi.conf` was written back on the
+strength of the earlier entry about two responders disagreeing. Sockets bound
+to port 5353, counted before and after:
+
+```
+before   00000000:14E9 uid 980        (one socket, the responder)
+after    00000000:14E9 uid 980        (one socket, the responder)
+```
+
+One owner already, so the condition that fix cures was not present on this
+image - its multicast responder is off by default. The file is kept and is now
+tracked, because the condition can return; the point here is that applying it
+changed nothing measurable and claiming it as the cure would have been wrong.
+
+### The claim that was wrong: an IPv6 address nothing could reach
+
+The earlier entry recorded the slow-by-name path as cured by stopping the
+responder advertising IPv6, on the stated grounds that the address it offered
+was unreachable from here. **That premise does not hold.** Each family tried
+explicitly against port 8080, by name:
+
+```
+IPv6   2001:db8::1008    27 ms   HTTP/1.1 200 OK
+IPv4   192.0.2.80        10 ms   HTTP/1.1 200 OK
+```
+
+Resolution offers the IPv6 address **first**. So the stall was never
+unreachability - it was a listener that answered one family while the
+responder advertised two. A client took the advertised address, found nothing
+bound to that port, waited, and retried over the other family.
+
+`tools/statusd.py` created its socket as `AF_INET` with a hardcoded family and
+took `--bind 0.0.0.0` from its unit, so it could not have answered the
+address being advertised for it. One `AF_INET6` socket with `IPV6_V6ONLY`
+cleared carries both families, and IPv4 callers arrive in the `::ffff:0:0/96`
+form. Fetching `/whoami` by name, five runs:
+
+```
+                       before    after
+by name    min           -        69 ms
+by name    mean       4170 ms     95 ms
+by name    max           -       132 ms
+by address mean          90 ms   153 ms
+```
+
+The name is now as quick as the address, which matters because the name is the
+handle this board is meant to be reached by - both of its addresses come from
+a lease, and a script pinned to one of them has already read as the board
+being absent once in this project.
+
+**Two ways to remove that mismatch, and they are not equivalent.** Stopping
+the advertisement keeps one family; answering both opens a listener on every
+address the board holds. The first was chosen before and the second is in
+place now, so the consequence below is the one that follows from it.
+
+### What answering both families exposes, measured rather than assumed
+
+```
+eth0   inet6 2001:db8::1008/128   scope global dynamic
+
+iptables   -P INPUT ACCEPT
+ip6tables  -P INPUT ACCEPT
+
+sshd_config:  no ListenAddress, no AddressFamily   -> binds every address
+accounts with a usable password:  one, the vendor default
+```
+
+So the board holds a globally scoped address, filters no inbound traffic
+itself, and its shell daemon answers on that address authenticating an account
+whose password has never been changed. **That is not a consequence of the page
+and predates it** - the daemon ships configured that way and the entry above
+about port 22 already noted it answers on an address that is not private. The
+page adds a read-only listener to a surface the shell daemon opened far wider.
+
+**What was not measured, and cannot be from here:** whether anything outside
+this network reaches either port. That depends on the border router's inbound
+policy, which this board cannot observe. Consumer equipment commonly drops
+unsolicited inbound connections of this kind, and that is an assumption about
+hardware not visible from the board rather than a reading - so it is recorded
+as the open question it is. The cheap close is the account password; the
+narrower ones are an address family in the daemon's configuration, or a host
+filter.
+
+### Three files are tracked now that were not
+
+`10-mdns-to-avahi.conf` and `10-arp-dualhome.conf` existed only as prose in
+this file. They had been applied by hand, the eMMC was rewritten, and the
+cures had to be reconstructed from a measurement write-up rather than copied
+from a file. `tools/x8state.py` knew their paths, modes and reasons and could
+capture them from a board that had them - which is no use when the only
+capture was taken after the board was already fresh:
+
+```
+restore would write:
+  SKIP   arp       it was not on the board when captured
+  SKIP   mdns      it was not on the board when captured
+  WRITE  ifpin     /etc/avahi/avahi-daemon.conf   (the stock file, not the configured one)
+  SKIP   ...       12 of 14 items absent
+  REMOVE no-hold-shadow                            (would strip the coprocessor hold)
+```
+
+**A capture bundle is evidence about the board it was taken from.** Taken from
+a board that has already been wiped, it records absence faithfully and
+restores nothing - and restoring this one would also have removed the
+coprocessor reflash hold. The tracked file is what survives a wipe; the bundle
+is what survives a configuration change.
