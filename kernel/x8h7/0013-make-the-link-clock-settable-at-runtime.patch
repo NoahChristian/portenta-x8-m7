@@ -1,0 +1,70 @@
+diff --git a/x8h7_drv.c b/x8h7_drv.c
+index 3f0f037..0adda6e 100644
+--- a/x8h7_drv.c
++++ b/x8h7_drv.c
+@@ -220,6 +220,40 @@ MODULE_PARM_DESC(pkt_debug,
+  * settings, so which one it was built with is a readable line rather than a
+  * number to be inferred.
+  */
++/* The link clock, overriding the device tree, and writable while running.
++ *
++ * WHY A PARAMETER AND NOT A DEVICE TREE OVERLAY. The rate is a property of
++ * THIS end alone: the coprocessor is a bus peripheral and follows whatever
++ * clock arrives, so changing it needs no agreement and cannot desynchronize
++ * anything the way the exchange size or the check field can. An overlay would
++ * also have to survive the loader rebuilding its overlay list on every boot
++ * unless a particular variable is set - a trap already recorded for the
++ * persistent-store overlay - which is a lot of mechanism for one integer.
++ *
++ * WRITABLE AT 0644, UNLIKE `crc_enable` ABOVE, and the difference is what the
++ * two settings do. The check field changes the number of bytes on the wire,
++ * so writing it under traffic leaves the two ends disagreeing about the
++ * length. The clock changes only how fast the same bytes go, the rate is
++ * programmed per transfer, and a write therefore takes effect on the next one
++ * with nothing left half-configured.
++ *
++ * AND BEING WRITABLE IS THE POINT. Only 50/n is producible - 50, 25, 16.67,
++ * 12.5, 10 and so on - so there is no rate between the 16.67 this link has
++ * been running and the 25 that is next. Settling that step needs the error
++ * count from the check field compared across rates, and a parameter makes
++ * that a measurement rather than a flash each way. A rate far above what the
++ * part tolerates is also the only positive control available for the check
++ * field at speed: corruption that the field does not count is a field that is
++ * not working.
++ *
++ * ZERO MEANS THE DEVICE TREE, so the default changes nothing.
++ */
++static unsigned int link_hz;
++module_param(link_hz, uint, 0644);
++MODULE_PARM_DESC(link_hz,
++  "link clock in Hz, overriding spi-max-frequency; takes effect on the next "
++  "transfer; 0 uses the device tree");
++
+ static bool crc_enable = false;
+ module_param(crc_enable, bool, 0444);
+ MODULE_PARM_DESC(crc_enable,
+@@ -707,7 +741,11 @@ int x8h7_spi_trx(struct spi_device *spi,
+   t.tx_buf = tx_buf;
+   t.rx_buf = rx_buf;
+   t.len    = len;
+-  t.speed_hz = x8h7_spidev->speed_hz;
++  /* Read here rather than captured at attach, so a write to `link_hz` takes
++   * effect on the next transfer. The controller driver programs the rate per
++   * transfer, so this is the only place it has to be honored.
++   */
++  t.speed_hz = link_hz ? link_hz : x8h7_spidev->speed_hz;
+ 
+   spi_message_init(&m);
+   spi_message_add_tail(&t, &m);
+@@ -986,6 +1024,11 @@ static int x8h7_probe(struct spi_device *spi)
+   /* Device speed */
+   if (!of_property_read_u32(spi->dev.of_node, "spi-max-frequency", &value))
+     spidev->speed_hz = value;
++  if (link_hz) {
++    dev_info(&spi->dev, "x8h7: link clock overridden, %u Hz asked for where "
++                        "the device tree says %u\n", link_hz, spidev->speed_hz);
++    spidev->speed_hz = link_hz;
++  }
+   DBG_PRINT("Configuring speed_hz=%d\n", spidev->speed_hz);
+ 
+   /* Fixed length */

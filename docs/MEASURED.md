@@ -267,6 +267,31 @@ describes corruption above about 22.8 MHz on this family in slave mode with
 memory access, attributed to the lag from clock edge to data out - which is
 the slave-transmit direction, the one the application processor would see.
 
+**That paragraph runs three kinds of statement together, and they carry very
+different weight.** Separated, because the 22.8 figure was later used to argue
+about a clock step and deserves to be read for what it is:
+
+| | source | can it be checked from here |
+|---|---|---|
+| peripheral-mode input at half the kernel clock | the part's own documentation | yes, in the datasheet |
+| corruption above about 22.8 MHz | **a forum thread, read in an earlier session, whose address was not recorded** | **no** |
+| 25 MHz clean, 50 MHz wholly corrupt | this board, 2026-12-01, counted by the check field | yes, below in this file |
+
+**The 22.8 figure is second-hand and uncited.** It is a user report rather
+than vendor documentation, the thread was not linked when it was written down,
+and no attempt is made here to reconstruct a reference for it. A
+plausible-looking citation would be followed, found not to say this, and would
+leave a reader unable to tell which of the other references in this file were
+real. Anyone relying on the figure should find the thread first.
+
+**And this board neither confirms nor refutes it.** 25 MHz is above 22.8 and
+ran clean over 2850 exchanges with zero check errors; 50 MHz failed every
+exchange. Nothing was measured between 25 and 50, so the threshold could sit
+anywhere in that gap, and the mechanism the report describes - clock edge to
+data out - is not something these counters can see. What the measurement
+settles is the only question that mattered: whether 25 MHz is usable on this
+board. It is.
+
 That is exactly why the check field comes before the clock rather than after:
 raising the rate without it would produce a throughput number with no way to
 tell a faster link from a corrupt one.
