@@ -141,7 +141,11 @@ def spans_of(data, extra):
                     % (len(data) + 2), data + extra))
     # A register reset part way through covers a suffix; one armed early and
     # stopped covers a prefix. Both are tried at a few plausible boundaries.
-    for n in (248, 252, 256, 1020, 1024):
+    # 1022 is here because it was missing and the omission was noticed at the
+    # bench: if the check value sits INSIDE a 1024-byte exchange rather than
+    # after it, the covered span is 1022 and every other boundary tried here
+    # would have come back empty while the real answer went unsearched.
+    for n in (248, 252, 256, 1016, 1020, 1022, 1024):
         if 0 < n < len(data):
             out.append(("first %d bytes" % n, data[:n]))
             out.append(("last %d bytes" % n, data[len(data) - n:]))

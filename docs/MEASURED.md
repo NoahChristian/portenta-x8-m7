@@ -11736,3 +11736,67 @@ computed value matched.
 **A dump-on run should be expected to break the verb timeout**, which is a
 second reason the per-transfer dump defaults off and a sharper statement than
 the earlier note that the link "wedged" after one.
+
+---
+
+## 2026-12-01 — the check value belongs inside the exchange, not after it
+
+Raised at the bench: with a 1024-byte packet, 1022 is header and data and the
+last two are the check value. That is a different arrangement from the one
+built, and it is the one to adopt - though it is not the current defect.
+
+### As a diagnosis it is eliminated
+
+If the firmware had placed a check value at `[1022:1024]` of the exchange,
+those two bytes would have been non-zero, and the driver's computation over
+all 1024 bytes would not have matched a reconstruction of header plus 1020
+zeros. It matched exactly:
+
+```
+driver computed over all 1024 bytes      3223
+CCITT-FALSE over header + 1020 zeros     3223
+bytes [1022:1024] as captured            00 00
+```
+
+So nothing was written there. And a value could not have been hiding as a
+zero, because the check over the first 1022 bytes is `0x4EEE` rather than
+`0x0000`. `0x0E73` is not the check over the first 1022 bytes either.
+
+**The sweep had a hole that this found.** Its prefix boundaries were 248, 252,
+256, 1020 and 1024 - **1022 was missing**, which is precisely the span this
+arrangement implies. Added, along with 1016, and the sweep re-run: 12544
+combinations over 16 spans, still one match, still the same configuration the
+peripheral cannot be in, against about 0.38 expected by chance. A sweep is
+evidence about the spans it tried, and this one had not tried the right one.
+
+### As a design it keeps the exchange size one number
+
+The arrangement in place has the coprocessor arm its transfer for 1024 data
+frames and the peripheral append two more, so **1026 bytes cross the wire for
+a 1024-byte exchange**. The alternative arms 1022 and lets the hardware append
+two, so exactly **1024 cross** and two bytes of payload are given up instead.
+
+| | built | proposed |
+|---|---|---|
+| on the wire | 1026 | **1024** |
+| data frames armed | 1024 | 1022 |
+| payload region | 1020 | 1018 |
+| what "the exchange size" means | 1024 to a buffer, 1026 to the wire | one number everywhere |
+
+**That last row is the argument.** One number meaning two things is the defect
+patch 0011 had just finished splitting apart elsewhere in this driver, where
+`X8H7_PKT_SIZE` was serving as both a wire bound and a memory bound. Carrying
+the same ambiguity in the exchange size invites the same class of mistake -
+and it already has one concrete cost: every length check and buffer size in
+patch 0009 had to be written as "the exchange, plus two", which is an extra
+term in each place rather than a number that is simply right.
+
+It also costs nothing to adopt. The peripheral counts data frames and appends
+the check after them, confirmed from the silicon vendor's own driver before any
+of this was written, so arming 1022 instead of 1024 is a constant, and the
+driver's transfer length goes back to a single `FIXED_PACKET_LEN`.
+
+**To be taken with whatever fixes the check value itself**, since both sides
+move together and there is no reason to spend two flashes where one will do.
+Until then the check field stays off on both sides and the exchange stays at
+1024 with nothing appended, which is the state the board is in.
