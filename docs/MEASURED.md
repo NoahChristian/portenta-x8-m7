@@ -11163,3 +11163,104 @@ anything was built on the claim. The B case is what makes A meaningful: without
 it, "no warning" would have been consistent with the warning being disabled.
 Here A still warned, which is the opposite of the intended result and was worth
 an hour rather than a frame-size step taken on a false ceiling.
+
+---
+
+## 2026-12-01 — where the coprocessor firmware can still be built, and both check-field binaries
+
+### The Windows software development kit is gone, and two places still point at it
+
+`west build` on the Windows side fails before compiling anything:
+
+```
+-- Board: arduino_portenta_x8, qualifiers: stm32h747xx/m7
+CMake Error at .../FindZephyr-sdk.cmake:86 (find_package):
+  Could not find a package configuration file provided by "Zephyr-sdk"
+```
+
+The board definition resolves, so that part of the tree is fine. What is
+missing is the kit, and **two stale references claim it is present**:
+
+```
+CMake user package registry   HKCU\...\Kitware\CMake\Packages\Zephyr-sdk
+                              -> <home>/zephyr-sdk-1.0.1/cmake
+build/m7/CMakeCache.txt       CMAKE_C_COMPILER
+                              -> <home>/zephyr-sdk-1.0.1/gnu/...
+```
+
+Neither path exists, and a search of the user profile found no
+`arm-zephyr-eabi-gcc.exe` at all. So a reader who trusts either one concludes
+the toolchain is installed. The committed `build/m7/zephyr/zephyr.bin` is from
+**2026-11-24**, which predates the single-phase and 1024 work, so it is not
+the image that passed the gate and must not be flashed as though it were.
+
+### It builds in the other distro, against the same source
+
+The kit and a configured build directory are in the `Ubuntu-22.04` distro, the
+same one that holds the image build:
+
+| | |
+|---|---|
+| kit | `~/zephyr-sdk-1.0.1`, with `gnu/arm-zephyr-eabi` |
+| Zephyr | `~/zephyrproject`, version 4.5.0 (the Windows tree is 4.5.99) |
+| configured build | `~/x8build/m7sdk`, toolchain variant `zephyr`, from 2026-11-29 |
+| the source it builds | `/mnt/c/.../PortentaX8_BringUp/m7` |
+
+**It compiles the Windows repository directly over `/mnt/c`**, which is the
+property that matters: the source is the tree being edited, so there is no
+copy to go stale - and equally no copy protecting the tree from a build
+script, which is why the one below restores what it changes.
+
+### `west build` cannot run there, and the reason is a Python version
+
+```
+File ".../west_commands/build.py", line 571, in _sanity_check_source_dir
+  srcrel = pathlib.Path(self.source_dir).relative_to(pathlib.Path.cwd(), walk_up=True)
+TypeError: PurePath.relative_to() got an unexpected keyword argument 'walk_up'
+```
+
+`walk_up` arrived in Python 3.12 and that distro runs 3.10. It is raised by a
+sanity check on the source directory, before any compiling, and only because
+the source is on another root so the relative path has to walk upward.
+
+**The build directory is already configured**, so the generator can be driven
+straight past it: `ninja -C ~/x8build/m7sdk`. Board, source, toolchain and
+flags all come from its cache. Nothing about the build needs west.
+
+### Both check-field binaries, built and kept
+
+```
+m7-1024-crcoff.bin   28720 bytes   e24782c1c34d00d4ac5afd0ec54bd207
+m7-1024-crcon.bin    28800 bytes   909a52e962f382d23b302f5b7fbf99e5
+```
+
+Zero warnings each. The off binary is **byte-identical in size to the
+2026-11-29 build**, which is the expected result for an unchanged source and
+is worth having checked rather than assumed. The on binary is 80 bytes larger
+and the polynomial 0x1021 appears twice in its text, so the setting reached
+the image rather than merely the header. Both answer `portenta-x8-m7 0.1.0`.
+
+**The tracked source stays at `X8H7_CHECK_FIELD_NONE`.** The firmware's own
+note says the field flips in the same change that enables the driver patch
+computing it, because the length on the wire moves with it. Patch 0009 exists
+now but defaults the field off at load time, so the pairing is made when the
+board is set up rather than when the source is committed. The flip was applied
+in place, built, and reverted; the tree was confirmed clean afterwards.
+
+### What this leaves for the bench, and the order it has to run in
+
+The board is currently on **vendor firmware at 256 with a driver from the
+image that predates patch 0008**, which is why the link works. Getting to a
+checked 1024-byte exchange is three changes, and they are taken one at a time
+because a dead link gives the same symptom whatever caused it:
+
+| | change | proves |
+|---|---|---|
+| A | our firmware at 256, driver unchanged | whose firmware is running - `0x09` answers `portenta-x8-m7 0.1.0` instead of the vendor's version |
+| B | both sides to 1024 | the frame raise alone, with patch 0007's four intervals re-read |
+| C | the check field on both sides | a clean frame passes and a corrupted one is counted |
+
+The way back from each is the vendor's own flashing script on the board, which
+needs no Linux downtime and has been exercised. **The bridged peripherals stop
+answering at step A** and that is expected rather than a fault: this firmware
+serves `0x09` and `0x0A` only.
