@@ -228,7 +228,13 @@ static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
 
 	n = snprintk((char *)out, out_cap,
 	             "blocks %u\nrejected %u\ngap_us %llu\nfilled %u\n"
-	             "overwritten %u\nframes %u\ncrc_errors %u\nresyncs %u\n"
+	             /* `unknown_type` was counted in the frame layer and
+	              * reported nowhere, which is how a test came to
+	              * difference it and read zero either way. Added
+	              * 2026-12-01, with the frames it is a subset of.
+	              */
+	             "overwritten %u\nframes %u\nunknown_type %u\n"
+	             "crc_errors %u\nresyncs %u\n"
 	             "superframes %u\nbus_check_errors %u\nbus_malformed %u\n"
 	             "requests %u\nout_dropped %u\n",
 	             (unsigned)g_acq_stats.blocks,
@@ -237,6 +243,7 @@ static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)g_acq_stats.filled_sets,
 	             (unsigned)g_slot.overwritten,
 	             (unsigned)g_rx.stats.frames,
+	             (unsigned)g_rx.stats.unknown_type,
 	             (unsigned)g_rx.stats.crc_errors,
 	             (unsigned)g_rx.stats.resyncs,
 	             (unsigned)g_bus_stats.superframes,

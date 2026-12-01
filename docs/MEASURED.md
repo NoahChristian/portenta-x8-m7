@@ -13947,3 +13947,112 @@ difference it and get zero.
   **mandatory**, which is where they were.
 - The buffer flip and the flow-control line, from the drop entry, are
   untouched.
+
+---
+
+## 2026-12-01 — 50 MHz is not the kernel clock: the hypothesis tested and falsified
+
+**The serial peripheral's kernel clock was nearly doubled and 50 MHz failed
+exactly as before.** 18 of 18 exchanges refused at a 120 MHz kernel clock,
+against 19 of 19 at 64 MHz. The source has been put back to where it was.
+
+### The hypothesis, and why it was worth a flash
+
+In slave mode this peripheral shifts on a clock the other chip provides, and
+its kernel clock has to be fast enough relative to that clock for the
+peripheral to resolve every edge. The kernel clock was `per_ck` from the
+internal oscillator at **64 MHz**:
+
+| link clock | ratio to the kernel clock | result |
+|---|---|---|
+| 25 MHz | 2.6 | clean over hundreds of thousands of exchanges |
+| 50 MHz | 1.3 | every exchange refused |
+
+Two independent things pointed here rather than at the wiring.
+
+**Raising the core clock changed nothing.** The coprocessor went from 64 MHz
+to 480 that morning - a seven-fold increase in compute, and the bus clock
+with it - and 50 MHz failed identically. So that column is not a compute
+limit. The kernel clock was the one clock that had **not** moved.
+
+**And the corruption is deterministic.** Captured at 50 MHz, before anything
+was changed:
+
+```
+x8h7: exchange check field 1911 does not match 2B65 computed over 1024 bytes
+x8h7: exchange check field 1911 does not match 2B65 computed over 1024 bytes
+x8h7: exchange check field C6ED does not match 84F5 computed over 1024 bytes
+x8h7: exchange check field 1911 does not match 2B65 computed over 1024 bytes
+x8h7: exchange check field 1911 does not match 2B65 computed over 1024 bytes
+x8h7: exchange check field C6ED does not match 84F5 computed over 1024 bytes
+```
+
+The received field alternates between exactly **two** values and the value
+computed over the received payload between exactly **two** others - one pair
+per buffer set, repeating. That rules out two simpler stories at once: the
+field is not zero, so the coprocessor **is** driving the bus; and the errors
+do not vary, so this is not noise. A synchronizer that cannot resolve every
+edge gives the same wrong answer every time, which is what this looks like.
+
+### The experiment
+
+The loop is running since that morning, so the source the silicon's own
+device tree names became available. `div-q` was set to 8 for **120 MHz** and
+the peripheral's kernel clock moved from `per_ck` to the loop's Q output,
+making the ratio at 50 MHz **2.4** - essentially what 25 MHz has always had
+at 2.6.
+
+```
+  25 MHz, known good        checked +18, failed +0
+  50 MHz, the broken column checked +18, failed +18
+```
+
+**No change at all.** The link was clean at 25 MHz with the new source, so
+the selection took - a kernel clock that had not been selected would have
+left the device unable to initialize, which is this board's documented
+failure for exactly that mistake. So the ratio is not what breaks 50 MHz.
+
+### Put back, and why keeping it would have been worse
+
+The source is `per_ck` again. What the move left behind was a kernel clock
+that **depends on the loop**: a later change to the loop - moving to the
+external crystal, say - would move the link's timing with it, and the
+peripheral's note would have to be re-derived. What it bought was margin at a
+clock the link cannot reach, because the achievable set is 50/n and **there is
+nothing between 25 and 50 MHz**. Margin that cannot be spent against a
+dependency that can bite is the wrong trade.
+
+`div-q` went back to 2 and now feeds nothing, which is checked in the
+resolved device tree rather than assumed.
+
+### What is left as the candidate
+
+The wire and the two parts' timing at a 20 nanosecond bit period, or an
+absolute ceiling on slave-mode clock that this part has independently of its
+kernel clock. **The datasheet's serial peripheral timing table would settle
+it and has not been read here** - which is why the arithmetic above was worth
+an experiment rather than an assertion, and why the result is a falsified
+hypothesis rather than a diagnosis.
+
+### Two things about the measurement itself
+
+**The log's rate limiter hid the pattern at the new clock.** The refusal
+message is `printk_ratelimited`, and after 8800 of them the burst allowance
+was spent, so the 120 MHz run produced counters but no values. The pass/fail
+is unambiguous; whether the two-value pattern is *identical* at 120 MHz is
+not measured.
+
+**And my first attempt at the capture printed stale lines.** It wrote a
+marker into the log and matched it with `sed`, which finds the marker's
+FIRST occurrence - the one from the previous run. Both sections printed
+identical lines from before the change being tested. Counting the log's
+length first and reading only past it is what fixed it. A capture that reads
+the same bytes whatever it was pointed at will agree with every hypothesis
+it is shown, so a reader takes it as confirmation of whichever one they
+brought.
+
+### Also in this flash
+
+`unknown_type` is now reported by the `stats` verb. It was counted in the
+frame layer and reported nowhere, which is how a test earlier in the day came
+to difference it and read zero either way in every case.

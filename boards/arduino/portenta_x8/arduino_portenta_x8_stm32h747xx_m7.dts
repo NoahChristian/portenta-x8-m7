@@ -177,6 +177,15 @@
 	div-m = <8>;
 	mul-n = <120>;
 	div-p = <2>;
+	/*
+	 * Q FEEDS NOTHING ON THIS BOARD, checked in the resolved device tree.
+	 * It was briefly 8, for 120 MHz, while the link's serial peripheral
+	 * was taking its kernel clock from here - see the result of that
+	 * experiment at the multiplexer note below. With that reverted this
+	 * divisor has no consumer, and it is left at the system clock's value
+	 * rather than at a number chosen for a peripheral that no longer
+	 * reads it.
+	 */
 	div-q = <2>;
 	div-r = <2>;
 	clocks = <&clk_hsi>;
@@ -227,28 +236,35 @@
  * unverified and a loop would be one more unverified thing in the way of a
  * link that had never once worked.
  *
- * STILL `per_ck`, THOUGH THE FIRST LOOP IS NOW RUNNING. As of 2026-12-01 the
- * loop is enabled and fed from the internal oscillator, so the source this
- * multiplexer could not have had is now available - and this entry is left
- * alone deliberately, for two reasons.
+ * STILL `per_ck`, AND THE ALTERNATIVE WAS TRIED AND MEASURED. As of
+ * 2026-12-01 the loop is running, so the source this multiplexer could not
+ * have is available - and the experiment that would have justified moving to
+ * it came back negative.
  *
- * The first is that it works and is measured working. The second is that the
- * loop's Q output is 480 MHz, which is far past anything this peripheral
- * should be given, so pointing here at it would need `div-q` chosen for the
- * peripheral rather than left at the system clock's divisor - a change with
- * its own measurement, not a tidy-up to fold into a clock-speed change.
+ * THE HYPOTHESIS. In slave mode this peripheral shifts on a clock the other
+ * chip provides, and its kernel clock has to be fast enough relative to that
+ * clock for the peripheral to resolve each edge. At 25 MHz against a 64 MHz
+ * kernel clock the ratio is 2.6 and the link is clean over hundreds of
+ * thousands of exchanges; at 50 MHz the ratio is 1.3 and every exchange
+ * arrives corrupt. The corruption is also DETERMINISTIC - the received check
+ * field alternates between exactly two values and the value computed over
+ * the payload between exactly two others, one pair per buffer set - which is
+ * what a synchronizer that cannot resolve every edge would produce, where
+ * signal integrity would give varying errors.
  *
- * WORTH MEASURING NEXT, and it bears on a result already recorded. In slave
- * mode this peripheral shifts on a clock the other chip provides, and its
- * kernel clock has to be enough faster than that clock for the shift
- * register to follow. At 25 MHz against a 64 MHz kernel clock the ratio is
- * 2.6 and the link is clean over tens of thousands of exchanges; at 50 MHz
- * it is 1.3 and every single exchange arrives corrupt. That pattern is what
- * a kernel clock too slow for the incoming clock would produce, and it is a
- * better explanation of the 50 MHz column than signal integrity. A faster
- * kernel clock from this loop would test it - the exact ratio this part
- * requires is in the reference manual and has not been read here, so the
- * explanation is a hypothesis with an experiment rather than a finding.
+ * THE RESULT: NO. The kernel clock was moved to the loop's Q output at 120
+ * MHz, making the ratio 2.4 at 50 MHz - about what 25 MHz has always had -
+ * and 50 MHz still failed every single exchange, 18 of 18, exactly as it had
+ * at 64 MHz. So the ratio is not what breaks it, and the source went back to
+ * `per_ck`: what the move left behind was a kernel clock that depends on the
+ * loop, where a later change to the loop would move the link's timing with
+ * it, in exchange for margin that cannot be spent. There is nothing between
+ * 25 and 50 MHz to reach.
+ *
+ * WHAT IS LEFT AS THE CANDIDATE is the wire and the two parts' timing at a
+ * 20 nanosecond bit period, or an absolute ceiling on slave-mode clock that
+ * this part has independently of its kernel clock. The datasheet's serial
+ * peripheral timing table would settle it and has not been read here.
  */
 &perck {
 	clocks = <&rcc STM32_SRC_HSI_KER CKPER_SEL(0)>;
@@ -266,6 +282,17 @@
  * reason above. The bus clock entry is unchanged.
  */
 &spi3 {
+	/* The bus clock, then the kernel clock: selector 4 is `per_ck`, the
+	 * peripheral clock, fed from the internal oscillator at 64 MHz.
+	 *
+	 * TRIED THE LOOP'S Q OUTPUT AT 120 MHz AND PUT THIS BACK, measured
+	 * 2026-12-01. The experiment and its result are at the multiplexer
+	 * note above; the short of it is that it made no difference to the
+	 * only thing it was meant to fix, so what remained was a kernel clock
+	 * that depends on the loop - and a later change to the loop would
+	 * then move the link's timing with it. This source depends on nothing
+	 * but the internal oscillator.
+	 */
 	clocks = <&rcc STM32_CLOCK(APB1, 15)>,
 		 <&rcc STM32_SRC_CKPER SPI123_SEL(4)>;
 	status = "okay";
