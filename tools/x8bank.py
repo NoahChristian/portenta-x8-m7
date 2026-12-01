@@ -785,6 +785,16 @@ def cmd_carve(args):
     print("KEEP THE OLD uEnv.txt, which install-uenv saves beside the new")
     print("one, and image the whole boot partition before starting. The")
     print("environment capture install-env writes is the third way back.")
+    print("")
+    # The order above assumes the chain is already installed, because it was
+    # when this was performed. A board written from an image has no `rootdev`
+    # at all, so step 6 cannot move the root and there is no trial counter to
+    # return on - which sends a reader looking for a fault in the card.
+    print("ON A BOARD JUST WRITTEN FROM AN IMAGE, READ docs/carve-from-fresh.md")
+    print("FIRST. The order here assumes the two-bank chain is already in the")
+    print("loader environment. A freshly written board has no `rootdev`, so")
+    print("`install-env` has to run BEFORE the root can be moved to the card,")
+    print("and until it does, a card that will not boot has no way back.")
     return 0
 
 
