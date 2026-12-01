@@ -357,6 +357,39 @@ flash storage was never corrupt**, and the earlier plan to write an image to
 it one word at a time through the debug port was never needed - a route that
 would have taken weeks at the achievable rate.
 
+**Command output is not returned, but values can be.** The loader's variable
+query answers for any variable named with the query prefix, so
+`setenv <prefix>.q ${name}` followed by a query of `q` reads any variable
+back - a 64-byte answer, so long values truncate. That is a two-way channel
+with no console at all, and it is how the boot variables below were read.
+
+**Where this image keeps its boot logic, and where it does NOT.** The boot
+script's first two lines load `/uEnv.txt` from the boot partition and import
+it as environment, then it sets the overlay lists and runs the boot command
+that the imported file defined. So **that text file is the configuration**,
+and the whole boot sequence - which device, which overlays, the kernel
+command line - is editable without rebuilding anything.
+
+**Saving the environment from the loader does NOT persist here.** Variables
+were set, saved, the part was reset and a fresh loader read them back
+**unset**. Measured, not assumed. The file is the only route that sticks, and
+the downloader has a script that writes one file into that partition.
+
+Writing it was verified by reading it back FROM THE BOARD rather than by
+trusting the write's own success: the loader reported the file's new length,
+which matched the edited file and differed from the stock one. A write that
+reports success proves delivery, not storage - the same lesson as the data
+register echo above.
+
+**And the carrier overlays are selectable from that file.** The boot script
+documents two variables that disable carrier auto-detection and take an
+explicit overlay list, so a single overlay can be dropped - which is how the
+bridge node was removed so that nothing would probe the coprocessor. That
+change did not bring the board back, and with no console, no network and no
+device appearing over the universal serial bus, **whether it even reached user
+space is not established.** Recorded as attempted and unresolved rather than
+as a result.
+
 ### Claims from earlier today that are WITHDRAWN
 
 - **"The board stops at or before DRAM initialization."** It boots through the
