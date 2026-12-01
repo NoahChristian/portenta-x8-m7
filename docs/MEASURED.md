@@ -13491,3 +13491,132 @@ against about 11000 measured.
 `uptime_ms` was checked against real time independently - 8452 milliseconds
 across an 8.0 second host wait plus two verb round trips - so the microsecond
 conversions these figures rest on are sound.
+
+---
+
+## 2026-12-01 — the coprocessor at 480 MHz, and the drops are gone
+
+**The core now runs at its rated speed from the internal oscillator, and
+every drop in the table went to zero.** The throughput did not move at all,
+which was the expectation going in.
+
+### What changed
+
+One device tree node. The loop was disabled and the core ran from the
+internal oscillator directly:
+
+```
+internal oscillator  64 MHz
+  / div-m 8        =  8 MHz   reference
+  * mul-n 120      = 960 MHz  loop output
+  / div-p 2        = 480 MHz  system clock
+```
+
+**The crystal was never the point - the frequency was.** The earlier choice
+avoided the loop because this board's crystal is unverified, and feeding the
+loop from the internal oscillator skips that question entirely while still
+reaching the rated speed. Every divisor was checked against this part and
+this driver rather than copied: the reference must be 2 to 16 MHz and 8 is
+mid-band, the loop output must be 192 to 960 MHz and 960 is the top of it,
+and `clock_stm32_ll_h7.c` carries ceilings of 480 MHz system, 240 MHz bus and
+140 MHz peripheral bus. The prescalers in the common file were **already** the
+values this speed wants - they had been dividing 64 MHz down to 32 and 16.
+
+**8 rather than the 4 usually quoted.** `div-m = 4` gives a 16 MHz reference,
+which sits exactly on the documented maximum, and the internal oscillator's
+own tolerance of about a percent would carry it outside. 8 MHz costs nothing
+and leaves the margin.
+
+### Proved at the new speed, two ways
+
+`cpu_hz` reads **480000000**, which is what the build configured, so on its
+own it proves only that the configuration took. The measurement that proves
+the hardware followed is timekeeping: the coprocessor's `uptime_ms` advanced
+**8448 ms** across an 8.0 second host wait plus two verb round trips, against
+8452 ms measured the same way at 64 MHz. Had the core still been at 64 while
+Zephyr believed 480, uptime would have advanced about 1126 ms.
+
+### The drops, before and after
+
+Percent of completed exchanges the coprocessor dropped unserviced:
+
+```
+                 at 64 MHz                          at 480 MHz
+  size     6.25  8.33  10.0  12.5 16.67  25.0    6.25  8.33  10.0  12.5 16.67  25.0
+  256         -    21    40    55    60    55       -     0     0     0     0     0
+  512        77    83    84    86    68    76       0     0     0     0     0     0
+  1024       68    82    74    90    87    81       0     0     0     0     0     0
+  2048       67    88    69    55    88    74       0     0     0     0     0     0
+```
+
+**Zero in every cell.** And the payload sweep at a fixed 1024-byte exchange
+and 25 MHz, which is where the crossover was measured, no longer has one:
+
+| payload | 64 MHz cost | dropped | 480 MHz cost | dropped |
+|---:|---:|---:|---:|---:|
+| 8 | 251 us | 0% | 13 us | 0% |
+| 128 | 791 us | 0% | 28 us | 0% |
+| 256 | 924 us | 33% | 49 us | 0% |
+| 512 | 929 us | 65% | 94 us | 0% |
+| 1015 | 934 us | 81% | 248 us | 0% |
+
+Against a 934-microsecond exchange, 248 microseconds is 27% of the core with
+3.8 times the headroom. The completion interrupt went from 26 to 35
+microseconds an exchange down to **4.8**.
+
+**The improvement is larger than the clock ratio and that is not explained.**
+480/64 is 7.5, and the unsaturated points moved by 19 times at 8 payload
+bytes and 28 at 128. The bus clock rose by the same 7.5 and the flash wait
+states and cache behavior changed with it, so there is more than one
+contribution; no attempt is made here to apportion them.
+
+### What did NOT change, and three of them matter
+
+- **The transfer times are identical.** 256 bytes runs 723, 618, 561, 491,
+  411 and 327 microseconds across the clocks, against 723, 617, 562, 492, 411
+  and 328 before. The wire rate is untouched, so **this bought no
+  throughput** - it bought headroom and the removal of the drops. That was
+  the expectation going in rather than a disappointment.
+- **The 512-byte anomaly is still exactly there**: 1357 microseconds at
+  16.67 MHz against 1358 before. Independent confirmation that it is on the
+  application processor's side, which the headroom test had already shown.
+- **50 MHz still fails at every length**, with 256 bytes completing and every
+  check failing. A seven-fold increase in the coprocessor's compute changed
+  nothing there, which is strong evidence that column is not a compute limit.
+  It leaves the kernel clock as the candidate: that peripheral's kernel clock
+  is `per_ck` from the internal oscillator and is **still 64 MHz**, so the
+  ratio against a 50 MHz incoming clock is 1.3 where 25 MHz gives 2.6. The
+  loop could now supply a faster one, and the exact ratio this part needs is
+  in the reference manual and has not been read here.
+
+### A flash that exercised the fallback without being asked to
+
+The gate failed on the first attempt and the reason is worth keeping. A
+measurement script earlier in the session had left the application processor
+at 512 bytes and not restored it. Flashing reset the coprocessor to its
+1024-byte boot default, so the two ends came up mismatched - and the log
+shows exactly what the design says should happen:
+
+```
+x8h7: exchange check field 0000 does not match 8EC9 computed over 512 bytes,
+      discarded (6205 bad of 381002)
+x8h7: 8 exchanges carried nothing valid at 512 bytes, falling back to 256
+```
+
+Both ends independently reached 256, the check field then passed on every
+exchange, and the gate passed on the next attempt with nothing reset. The
+two-direction proof was run deliberately earlier in the day; this is the same
+mechanism recovering a mismatch nobody intended, which is the case it exists
+for.
+
+**The lesson for the tooling, not the firmware:** a script that changes the
+exchange length has to put it back, and `trxtime.py` did not. The committed
+sweep does.
+
+### Still open
+
+- The `spi_sync` size anomaly, unchanged and still in the controller driver.
+- Whether the peripheral's kernel clock is what limits 50 MHz.
+- The framer's cost is now 27% of a core rather than 100%, so making it
+  table driven is a tidy-up rather than a necessity - but the check value
+  should become optional anyway, which is the next piece of work.

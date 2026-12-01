@@ -426,6 +426,21 @@ above 64 MHz on this board, since the part allows 480 and this board runs no
 phase-locked loop. The last is the largest lever and is a board question
 rather than a code one.
 
+**The last one is done, the same day, and it closed the drops.** The loop is
+now fed from the internal oscillator - 64/8 = 8 MHz, times 120 = 960, over 2 =
+480 MHz - so the unverified crystal never entered it. `cpu_hz` reads
+480000000 and timekeeping was checked against real time to prove the hardware
+followed the configuration. **Every drop cell went to zero** across 256 to
+2048 bytes and 6.25 to 25 MHz; at a 1024-byte exchange the parse fell from
+934 microseconds to 248 against a 934-microsecond period, so 27% of the core
+with 3.8 times the headroom, and the completion interrupt from 26 to 35
+microseconds down to 4.8.
+
+Transfer times did not move at all, so this bought headroom rather than
+throughput. The remaining three remedies are therefore tidy-ups rather than
+necessities - except that the check value should become optional regardless,
+which is the next piece of work.
+
 ### The coprocessor loader's revert writes its state before the flash succeeds
 
 **Found 2026-12-01 by using it.** `m7load revert --yes-flash` reported
