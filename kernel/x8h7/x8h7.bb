@@ -87,6 +87,29 @@ PV = "0.1"
 # what separates a link running faster from a link running corrupt; the two
 # produce the same bytes per second.
 
+# ON 0010, WHICH IS WHAT ANY EXCHANGE ABOVE 1024 NEEDS FIRST. The vendor's
+# parse path declares the packet it hands to a peripheral hook as a local, and
+# that type carries the payload region of an exchange - so the exchange size
+# was tied to the kernel stack. On this board that stack is 16 KB, the build
+# warns past 2048 bytes of frame, and a virtually-mapped stack turns an
+# overflow into a panic rather than quiet corruption. 16384 is the whole
+# stack, and 16384 is the size worth measuring. This moves the packet onto the
+# device beside the transmit and receive buffers, serialized by the mutex they
+# already rely on, which makes every exchange size legal instead of moving the
+# ceiling up one step.
+#
+# A BIGGER STACK WAS THE OTHER CANDIDATE AND WAS NOT TAKEN. `THREAD_SHIFT` is
+# a literal with no Kconfig behind it, and this project builds its own kernel,
+# so it was available. It appears in head.S and entry.S because overflow
+# detection is a bit test resting on the stack alignment, every task carries
+# the change, and the frame-size warning would have to be raised too - two
+# guards disabled to permit one oversized local. The memory was affordable and
+# was not the objection.
+#
+# IT WANTS 0009 BEFORE IT, for context rather than for behavior: one hunk
+# lands next to the buffer sizing 0009 introduces. Nothing in it depends on
+# the check field, and the order here is the order they were written.
+
 SRC_URI = " \
     git://github.com/arduino/portentax8-x8h7.git;branch=main;protocol=https \
     file://0001-validate-the-received-header.patch \
@@ -98,6 +121,7 @@ SRC_URI = " \
     file://0007-time-the-four-parts-of-a-round-trip.patch \
     file://0008-raise-the-exchange-to-1024-bytes.patch \
     file://0009-check-the-exchange-with-a-crc-the-coprocessor-computes-in-hardware.patch \
+    file://0010-hold-the-parsed-packet-on-the-device-not-the-kernel-stack.patch \
 "
 SRCREV = "c0b3550691d234c043b5cd69b36275154cb19a8f"
 
