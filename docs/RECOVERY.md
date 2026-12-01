@@ -424,12 +424,42 @@ as a result.
   its own every fifteen seconds, so that observation is confounded and proves
   nothing.
 
-### The power path, promoted to leading candidate by a swap
+### The power path: a candidate, and the swap that does NOT establish it
 
-**Measured by substitution, not inference:** a different module on a
-different carrier restarts the same way, on the same period. Both boards and
-both carriers cannot reasonably all be faulty, so the fault is in what the
-two configurations share - the supply, the cable and the bench wiring.
+**This section was committed claiming more than it had and is corrected here
+the same evening.** It said a substitution had promoted the power path to the
+leading candidate. The substitution does not support that, for a reason found
+by searching the captures afterwards rather than by asking at the time.
+
+What is reported: a second module on a second carrier restarts the same way,
+on the same period, and does so on more than one carrier. That is the bench
+owner's observation and is taken as given.
+
+What makes it uninformative about the cause: **the second module has no
+history in this project at all.** Every capture in `captures/` carries one
+board identifier and only that one, three times over six files, and the
+module worked on all evening is that one - its identifier matched what the
+loader's download gadget reported. So the second module was never recorded
+here, is of unknown provenance, and **may carry the same programming as the
+first**. The bench owner raised exactly this: that both may have been
+programmed during a bring-up. If so, two modules failing alike is one defect
+observed twice, not two independent samples, and it argues FOR a module-side
+cause rather than against one.
+
+**So the coprocessor hypothesis is not retired.** An earlier version of this
+section said it was. It remains live, and the swap neither supports nor
+refutes it.
+
+The power path stays a candidate on its own merits - it would explain a
+power-on class reset with no watchdog bit, firing once the kernel raises the
+load while leaving the loader untouched through a 97-second write. That is a
+consistent story, not a measured one.
+
+**What would actually settle it**, and neither was done: power the carrier
+from its own supply rather than a host port, with the debug header unplugged,
+and read the console. The boot script warns in plain text that this carrier
+needs its external supply provided, and a host port's current limit is below
+what this combination draws with the kernel up.
 
 That explains every observation without any of the mechanisms proposed
 earlier. A rail that sags when the application processor raises its load
@@ -448,11 +478,13 @@ from the host rather than from its own supply is a configuration the vendor
 flags as insufficient. The debug header also feeds power in and should be
 unplugged while testing this.
 
-**What this retires:** the coprocessor hypothesis was never needed. It was
-built from a change that happened to precede the symptom, and it survived
-four hours because each new measurement was chosen to extend it. The thing
-that settled the question was swapping one part at a time, which costs
-minutes and was available from the start.
+**What a swap would be worth, done properly.** Swapping one part at a time
+costs minutes and was available from the first hour. But a swap is only
+evidence when the replacement's history is known: a second module that may
+have been programmed the same way is not a control, and treating it as one
+produced a conclusion in this file that had to be withdrawn within the hour.
+**Ask what the replacement has had done to it before drawing anything from
+it.**
 
 ### What this cost, and the one habit that caused most of it
 
