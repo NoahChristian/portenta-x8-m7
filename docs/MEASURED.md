@@ -12256,3 +12256,88 @@ The pricing of size negotiation is affected the same way: a peripheral read
 costs about 3.4 ms at 1024 bytes when it is alone and about 2.0 ms when eight
 are in flight, against about 1.0 ms at 256 bytes alone. The argument for
 negotiation is weaker than it looked an hour ago, though not gone.
+
+---
+
+## 2026-12-01 — the clock is 25 MHz, and a reboot failure I blamed on it
+
+### The sweep, with the check field as the instrument
+
+```
+rate asked   answered  mean xfer   checked   errors     kB/s
+tree          150/150    1169.8 us      450        0    875.3
+25000000      150/150     924.3 us      450        0   1107.9
+50000000        0/150     680.8 us      503      503   1504.1
+12500000      150/150    1405.3 us      450        0    728.7
+```
+
+**Read the 50 MHz row before anything else.** It reports 1504 kB/s, the
+highest figure in the table, with every one of 503 exchanges refused and not
+one read answered. A throughput number taken at that rate without the error
+count beside it would have been the best result of the evening. That is the
+whole case for ordering the check field before the clock, demonstrated rather
+than argued.
+
+12.5 MHz is there as the other control: slower, and still zero errors, so the
+field is not producing false positives at a rate the part is comfortable at.
+
+### 25 MHz, soaked
+
+```
+800/800 reads answered
+  exchanges checked 2400, errors 0 (0.0000%)
+  mean transfer 922.3 us, engine 1110.3 kB/s
+```
+
+Repeated after a power cycle and a fresh boot: 922.3 us against 922.7 us
+earlier, which is the same number twice from different boots. Against the
+device tree's effective 16.67 MHz that is **1110 kB/s from 875, about 26.5%**,
+and the transfer falls from 1169.8 us to 922.3 us.
+
+**A first soak had to be thrown away.** It reported 1165.9 us while claiming
+25 MHz, which is the 16.67 MHz figure - the rate had never been set, because
+`echo 25000000 | sudo -S tee ...` makes the elevation read its password from
+the pipe and the write silently fails. The timing is what caught it, which is
+why the soak script now prints a rate implied by the measured transfer rather
+than only the rate it asked for.
+
+### The reboot that did not come back, and the explanation that was wrong
+
+With `link_hz=25000000` added to the boot-time module arguments, the board was
+rebooted and did not return. Not the network: another device on the same
+subnet answered in 3 ms and the gateway was reachable, both checked before
+concluding anything.
+
+**It was blamed on the clock, and that was wrong.** The reasoning looked sound
+- the drop-in edits a unit that is `WantedBy=sysinit.target`, a hang there
+stalls the boot before the network starts, and the leading dash on that line
+forgives a non-zero exit but not a hang. A confident mechanism was written
+into the tracked configuration file.
+
+Then a power cycle brought the board back **with that exact line still in
+place**, and it came up clean: `link_hz` read 25000000, the identity verb
+answered, and the soak above found zero errors across 2400 exchanges. So the
+boot-time clock boots. The explanation was an over-attribution to the most
+recent change, and the file has been corrected.
+
+**The cause is unknown and is being left that way.** Guessing again would
+produce another plausible paragraph with the same standing as the last one.
+
+### What would have answered it, and has been deferred four times
+
+`console=ttymxc2,115200` is already on the kernel command line, so a 3.3 V
+serial adapter on the carrier's first serial port would have shown where the
+boot stopped - loader, kernel or userspace - instead of leaving it to
+inference and a power cycle. It has been on the "check at next bench session"
+list since the first session.
+
+**This evening is the second time an unexplained silence cost real time**, the
+first being the fifteen-second restarting that turned out to be a cable. In
+both, a console would have been the shortest path, and in both its absence
+turned a diagnosis into a sequence of guesses.
+
+### A number that held up
+
+Temperature through the sweeps and soaks: **58 to 61 C**, reported at the
+bench and read off the thermal zone. Nothing thermal is involved in any of
+the above, and the clock increase did not move it.
