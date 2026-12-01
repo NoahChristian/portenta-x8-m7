@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A read-only status page served by the i.MX, reporting in the whoami format.
 
-    python3 statusd.py [--port 8080] [--bind 0.0.0.0]
+    python3 statusd.py [--port 8080] [--bind ::]
     python3 statusd.py --report     the whoami report alone, to standard output
     python3 statusd.py --once       the whole HTML page, to standard output
     python3 statusd.py --selftest   parse our own report back; no port, no board
@@ -1236,8 +1236,33 @@ def serve_one(conn, addr):
 
 
 def serve_forever(bind, port):
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    # THE FAMILY FOLLOWS THE BIND ADDRESS, AND THE DEFAULT ACCEPTS BOTH.
+    # Measured 2026-12-01, before this was so: the responder advertises this
+    # host with an IPv6 address as well as an IPv4 one, and a listener on
+    # 0.0.0.0 answers only the second. A client resolving the name reached
+    # port 8080 over IPv6 first, found nothing bound there, waited, and
+    # retried over IPv4 - so fetching /whoami by name cost 4170 ms where the
+    # same fetch by address cost 90 ms, and every caller using the name paid
+    # it. The name is the handle this board is meant to be reached by, because
+    # its addresses come from a lease.
+    #
+    # An AF_INET6 socket with IPV6_V6ONLY cleared accepts both families on one
+    # descriptor, so IPv4 callers keep working and arrive with addresses in
+    # the ::ffff:0:0/96 form.
+    family = socket.AF_INET6 if ":" in bind else socket.AF_INET
+    srv = socket.socket(family, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if family == socket.AF_INET6:
+        # CLEARED EXPLICITLY RATHER THAN ASSUMED. Where this option is set,
+        # the socket carries IPv6 alone and every IPv4 caller is refused -
+        # which is the larger half of the callers on this bench. The failure
+        # is reported rather than raised, because a service that still answers
+        # IPv6 is worth starting and a traceback here would answer nobody.
+        try:
+            srv.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        except OSError as exc:
+            log("could not clear IPV6_V6ONLY: IPv4 callers will be refused"
+                " on this socket: %s" % exc)
     srv.bind((bind, port))
     srv.listen(16)
     log("x8status %s listening on %s:%d" % (SERVICE_VERSION, bind, port))
@@ -1419,7 +1444,10 @@ def selftest():
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--port", type=int, default=8080)
-    ap.add_argument("--bind", default="0.0.0.0")
+    # `::` serves both families, per the note in serve_forever. Pass an IPv4
+    # address to serve that family alone; a value carrying a colon selects
+    # IPv6 and, with IPV6_V6ONLY cleared, carries IPv4 callers with it.
+    ap.add_argument("--bind", default="::")
     ap.add_argument("--once", action="store_true",
                     help="print the HTML page and exit; no port is opened")
     ap.add_argument("--report", action="store_true",

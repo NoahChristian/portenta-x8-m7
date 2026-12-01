@@ -9,7 +9,12 @@ Wants=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /usr/local/lib/x8status/statusd.py --port 8080 --bind 0.0.0.0
+# `::` rather than `0.0.0.0`, and with IPV6_V6ONLY cleared this one socket
+# carries both families. The responder advertises this host over IPv6 as well
+# as IPv4, so an IPv4-only listener left a client that resolved the name
+# waiting on a connection to a port with nothing bound: measured 2026-12-01,
+# fetching /whoami by name cost 4170 ms against 90 ms by address.
+ExecStart=/usr/bin/python3 /usr/local/lib/x8status/statusd.py --port 8080 --bind ::
 
 # UNPRIVILEGED ON PURPOSE. Everything the page reads is world readable and
 # every program it runs answers to an ordinary user, measured on this image
