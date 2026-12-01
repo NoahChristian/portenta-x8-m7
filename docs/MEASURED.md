@@ -12814,3 +12814,221 @@ all-zero exchange was a legal empty superframe with a plausible header.
   `ttymxc2` is the instrument that would have answered it, and this is the
   second session that would have paid for it.
 - `m7load revert`'s state ordering.
+
+---
+
+## 2026-12-01 — the table, filled in: exchange length by link clock, with check results
+
+**54 points, 51025 exchanges checked, and a result the size axis alone could
+not have produced.** The exchange length became commandable at runtime earlier
+today, so for the first time both axes move without a flash. `tools/linktable.py`
+walks them; `tools/linktable_board.py` does the timing on the board, because
+over the network a per-transfer measurement would be network latency.
+
+Lengths are powers of two from the 256-byte fallback to the 65532-byte
+ceiling. Clocks are the achievable set: the controller divides a 50 MHz root
+by an integer, so only 50/n exists and **there is nothing at all between 25
+and 50**. Each request is a little above the rate it means, because the
+controller rounds a request down.
+
+### Microseconds per exchange
+
+```
+  size         6.25      8.33      10.0      12.5     16.67      25.0      50.0
+  256           723       617       562       492       411       328       374
+  512          1296      1119      1018      1001      1358      1066         -
+  1024         2389      1906      1666      1426      1168       942         -
+  2048         4681      3722      3242      2755      2265      1793         -
+  4096        10250      8458      7578      6487      5272      3859         -
+  8192        18609     14825     12938     11044      9136      7257         -
+  16384       40708     33624     30022     25682     20812     15148         -
+  32768       77164     65757     58966     58003     80975     62417         -
+  65532      162387    134154    119416    102425     82970     60321         -
+```
+
+### Wire megabytes a second, every byte the controller clocked
+
+```
+  size         6.25      8.33      10.0      12.5     16.67      25.0      50.0
+  256         0.357     0.418     0.459     0.525     0.628     0.787       bad
+  512         0.397     0.459     0.505     0.513     0.378     0.482         -
+  1024        0.429     0.538     0.616     0.719     0.878     1.089         -
+  2048        0.438     0.551     0.632     0.744     0.905     1.143         -
+  4096        0.400     0.485     0.541     0.632     0.777     1.062         -
+  8192        0.440     0.553     0.633     0.742     0.897     1.129         -
+  16384       0.403     0.487     0.546     0.638     0.787     1.082         -
+  32768       0.425     0.498     0.556     0.565     0.405     0.525         -
+  65532       0.404     0.488     0.549     0.640     0.790     1.086         -
+```
+
+### Check errors out of exchanges checked
+
+```
+  size           6.25        8.33        10.0        12.5       16.67        25.0        50.0
+  256          0/2701      0/3198      0/3528      0/4020      0/4777      0/5936     655/655
+  512          0/1535      0/1775      0/1929      0/1982      0/1457      0/1850           -
+  1024          0/833      0/1042      0/1198      0/1397      0/1683      0/2128           -
+  2048          0/426       0/535       0/614       0/723       0/877      0/1109           -
+  4096          0/195       0/235       0/263       0/307       0/378       0/516           -
+  8192          0/107       0/134       0/154       0/181       0/218       0/275           -
+  16384          0/49        0/59        0/66        0/77        0/96       0/131           -
+  32768          0/25        0/30        0/33        0/34        0/24        0/32           -
+  65532          0/24        0/24        0/24        0/24        0/24        0/33           -
+```
+
+**Zero check errors in every cell up to 25 MHz, at every length including the
+ceiling.** 51025 exchanges. The check field spans the whole exchange and has
+been seen to fire, so this is a clean link rather than an unexamined one.
+
+**50 MHz fails at every length**, and fails differently at the two ends. At
+256 bytes every exchange completes and every one is corrupt - 655 of 655 - and
+the engine rate still reads 0.690 megabytes a second, which is what a
+throughput figure without an error count beside it is worth. At every larger
+length no transfer completes at all, so there is nothing to report and the
+cell is blank.
+
+### The frame is not a lever, now measured across the whole range
+
+The previous entry on this settled it between 1024 and 4096 and said the size
+axis could not be swept. It can now, and the conclusion holds to the ceiling:
+at 25 MHz the wire rate is **1.089 at 1024, 1.143 at 2048, 1.062 at 4096,
+1.129 at 8192, 1.082 at 16384 and 1.086 at 65532**. A sixty-four-fold increase
+in frame size moves the rate by under 5%, and 1024 already reaches 96% of the
+best figure in the table.
+
+**256 is the only length that is clearly worse** - 0.787 against 1.143 - which
+is the one thing the old 256-to-1024 move did buy.
+
+### What two axes buy, and it is the open question in docs/NEXT.md
+
+At one length, time against one-over-clock is a straight line:
+
+    microseconds = A + N / f
+
+`N` is the number of bit-times the controller actually spends and `A` is
+everything that does not depend on the clock. **One axis cannot separate
+them**, which is why every earlier figure here reported a single lump and
+called it overhead.
+
+Three lengths - 1024, 2048 and 8192 - are described by that line to within 1%
+of their own fastest time, and those are the three the summary rests on:
+
+| length | bit-times spent | the frame's own bits | ratio | clock-free |
+|---|---|---|---|---|
+| 1024 | 12246 | 8208 | 1.492 | 444.7 us, 0.434 a byte |
+| 2048 | 24392 | 16400 | 1.487 | 809.2 us, 0.395 a byte |
+| 8192 | 95727 | 65552 | 1.460 | 3404.3 us, 0.416 a byte |
+
+So the controller spends about **1.48 bit-times for every bit the frame
+contains**, and the clock-free cost is **0.416 microseconds a byte with no
+measurable constant** - the fitted intercept across the three is -9.9
+microseconds, which is zero inside the noise rather than a negative cost.
+
+At 25 MHz, per byte:
+
+| | |
+|---|---|
+| the frame's own bits on the wire | 0.320 us |
+| clock-dependent, measured | 0.474 us |
+| **of which dead clock time** | **0.154 us** |
+| clock-free work on this side | 0.416 us |
+| total | 0.890 us, so 1.124 MB/s |
+
+Measured at 25 MHz: 1.089, 1.143 and 1.129. The prediction lands inside the
+measurements, which is the check on the decomposition.
+
+**This revises the standing claim.** `docs/NEXT.md` carried about 0.60
+microseconds a byte as unexplained and "roughly twice the wire cost at 25
+MHz", which was right in magnitude and undifferentiated. It splits: **0.154 of
+it is clock-proportional and 0.416 is not.** Three quarters of the cost will
+not move for any clock change, and the quarter that would is dead clock time
+rather than work.
+
+**The clock asked for is the clock that ran, and that matters to the above.**
+The root clock reads 50 MHz in `clk_summary`, and every rate requested here
+sits at or just above a 50/n value, so the controller's divider lands on it
+exactly. The alternative reading - that the clock is two thirds of what was
+asked and there is no dead time - is ruled out by the achievable set rather
+than by a register: a uniform 1.48 factor across seven requests would need
+each achieved rate to be that request over 1.48, and those values (4.26, 5.68,
+6.76, 8.45, 11.28, 16.89) are not 50/n. Divider rounding produces errors that
+differ per request; the measured factor does not differ.
+
+**The register that would have settled it directly is unreadable on this
+kernel.** `tools/ecspi_divider_board.py` fails with `[Errno 14] Bad address`
+reading 0x30840000, because this build has `CONFIG_STRICT_DEVMEM=y`. That tool
+has therefore never run on this image, and its header's own warning - that a
+throughput figure is equally consistent with a slow clock running
+continuously and a fast one idling - is exactly the ambiguity it could not be
+used to resolve. The arithmetic above is what resolved it instead.
+
+### The payload cap, which decides what length to actually use
+
+The byte pipe clamps one write to 1024 bytes - `X8H7_UI_DATA_MAX` in
+`x8h7_ui.c` - whatever the exchange length, and the driver packs a subframe
+only while `frame + 4 + size < exchange - 4`, so a write may carry at most
+`exchange - 9`. Payload a second through that channel:
+
+```
+  size         6.25      8.33      10.0      12.5     16.67      25.0
+  256         0.344     0.401     0.440     0.502     0.600     0.754
+  1024        0.424     0.532     0.609     0.711     0.866     1.077
+  2048        0.218     0.275     0.316     0.370     0.452     0.570
+```
+
+**1024 is the optimum for this channel and every larger exchange is strictly
+worse**, because the payload stops growing at 1024 while the wire time keeps
+growing. At 2048 half the wire is padding; at 65532, 98% of it is. The
+link's wire rate is flat across those lengths, so nothing is gained to offset
+it.
+
+That is a property of this channel rather than of the link. A path that could
+fill a long exchange would see the flat wire rate instead. Nothing in the tree
+has one today.
+
+### A write that is too large is dropped where nobody can see it
+
+Found by making the mistake. `x8h7_ui_write` passes the buffer to
+`x8h7_pkt_send_sync` and returns the count it accepted without consulting the
+result, so a write exceeding what the exchange can carry is discarded inside
+the driver, **the write reports success, and no exchange happens**. The first
+run of the sweep asked for 1024 bytes at a 256-byte exchange and reported "no
+transfers", which is true and says nothing about why.
+
+### Two reproducible anomalies, cause not established
+
+**512 and 32768 are not monotonic in clock, and both are worst at 16.67 MHz.**
+512 runs 1001 microseconds at 12.5 and 1358 at 16.67, and 32768 runs 58003 at
+12.5 and 80975 at 16.67. The 512 row reproduced across two runs to within 0.4
+microseconds, so it is not sampling noise; 32768 has only 24 to 34 transfers
+a point and is weaker evidence. A straight line through either misses by 24%
+and 27%, so both are left out of the decomposition and named here instead.
+
+**And three more lengths carry systematic curvature rather than one bad
+point**: at 4096, 16384 and 65532 the middle clocks all sit above the line
+through the ends, missing by 8%. So the two-term model describes some lengths
+within 1% and others not, and the split above is approximate - good enough to
+separate 0.154 from 0.416, not good enough to carry a third digit.
+
+### Noted
+
+- **The driver's own transfer timer did not move during any of this.**
+  `t_trx_n` showed a zero delta at every point, so the timing here is
+  wall-clock across the writing thread. The counters are 0444 and cumulative;
+  why they stayed still on this path is not established, and it means the
+  driver's own view of a transfer was unavailable as a cross-check.
+- Each write produced **exactly one transfer** and exactly `length + 2` bytes
+  at every point, checked rather than assumed, which is what rules out the
+  factor above being extra transfers.
+- The sweep leaves both ends at 1024, the boot default.
+
+### Still open
+
+- Why the dead clock time is 32%. Eight bits a word with no burst override is
+  what the driver asks for; whether the gap is per word, per burst or
+  somewhere else needs the register this kernel will not read, or a scope.
+- What makes 512 and 32768 behave differently from their neighbors.
+- The 0.416 microseconds a byte on this side. It is now known to be
+  clock-free, which rules out the wire and narrows it to work in the driver or
+  the mapping - and the cache-maintenance explanation was already ruled out by
+  two orders of magnitude.

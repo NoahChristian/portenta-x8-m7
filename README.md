@@ -262,6 +262,7 @@ about how much it has been trusted.
 | `tools/x8link.py` | host client: verbs, identity, major negotiation |
 | `tools/test_x8link.py` | proves the client against the firmware's own output |
 | `tools/linkbench.py` | the link cadence measurement, with die temperature |
+| `tools/linktable.py` | the exchange length by link clock table, with a check-error count in every cell; drives `linktable_board.py` on the board and fits the clock-dependent and clock-free parts apart |
 | `tools/x8relay_board.py` | runs on the board: one request and response against the byte pipe, with a bounded read, because the driver's own read ignores a non-blocking open |
 | `tools/x8m7frame_board.sh` | runs on the board: reads the bus, frame, verb and output counters either side of one write, so a request that goes unanswered says which handoff lost it |
 | `tools/x8m7rate_board.sh` | runs on the board: provokes a known number of transfers and reads the completion counter either side, so the completion rate is a measurement |

@@ -106,6 +106,24 @@ landed. Measurements in `MEASURED.md`.
 > largest single item on the link**: about 0.60 us per byte, roughly twice the
 > wire cost at 25 MHz.
 >
+> **Separated into two terms on 2026-12-01, by sweeping both axes.** At one
+> length, time
+> against one-over-clock is a straight line whose slope is the bit-times the
+> controller spends and whose intercept is everything the clock does not
+> touch; one axis could never separate those, which is why the 0.60 was a
+> single lump. From the three lengths that line describes to within 1% (1024,
+> 2048, 8192): the controller spends **1.48 bit-times per bit the frame
+> contains**, and the clock-free cost is **0.416 us a byte** with no
+> measurable constant. At 25 MHz that is 0.320 us of frame bits, **0.154 us of
+> dead clock time** and **0.416 us of work on this side** - total 0.890,
+> predicting 1.124 MB/s against 1.089 to 1.143 measured.
+>
+> So three quarters of the non-wire cost will not move for any clock change,
+> and the quarter that would is idle clock rather than work. The remaining
+> question is narrower than it was: what the 0.416 is, knowing it is
+> clock-free, not the processor copying bytes, and not cache maintenance. The
+> full table is in docs/MEASURED.md.
+>
 > The exchange length became negotiable on 2026-12-01 so that this can be
 > measured across both axes without a flash per point. Every figure below was
 > taken at a length baked into two images.
@@ -142,6 +160,15 @@ asymptotes around **980 kB/s** rather than the wire's 2083 - so 4096 and
 16384 are worth far less than projected. **Two points cannot distinguish a
 line from other shapes**, so the next move is a third point (512 or 2048, one
 flash each) rather than planning from this. Full numbers in `MEASURED.md`.
+
+**Closed 2026-12-01 with nine lengths and seven clocks, and no flash for any
+of them.** The two-point fit's 0.54 us a byte of growth was close: the
+measured total is 0.890 us a byte at 25 MHz, of which 0.320 is the frame's own
+bits, so 0.570 is growth - and the asymptote it predicted, around 980 kB/s,
+came out at **1089 to 1143 kB/s** across 1024 to 65532. The shape question
+the caveat raised is answered too: the growth is a straight line in the
+length, and splitting it by clock shows 0.154 us a byte of it is dead clock
+time and 0.416 is clock-free. See the table entry in `MEASURED.md`.
 
 **It also reorders the two remaining levers.** A faster clock cuts the 0.48 us
 per byte of wire and leaves the 0.54 us of overhead untouched, so the clock is
