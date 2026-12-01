@@ -200,6 +200,22 @@ def derive(row):
             if serviced > 0:
                 row["co_us_per_serviced"] = row["co_thread_us"] / serviced
                 row["co_serviced"] = serviced
+
+    # Die temperatures, in degrees, or absent.
+    #
+    # A SENTINEL RATHER THAN A ZERO, because 0 degrees is a temperature. The
+    # board side sends -100000 millidegrees when it could not read a sensor,
+    # and the coprocessor's firmware sends a small negative value when its
+    # own read failed - so anything below a plausible floor is "no reading"
+    # and is left absent here rather than printed as a number.
+    for key, out in (("lin_temp_mc", "lin_temp_c"),
+                     ("lin_temp0_mc", "lin_temp0_c"),
+                     ("co_temp_mc", "co_temp_c"),
+                     ("co_temp0_mc", "co_temp0_c")):
+        mc = row.get(key)
+        if mc is not None and mc > -40000:
+            row[out] = mc / 1000.0
+
     return row
 
 
@@ -242,7 +258,9 @@ def selftest():
             "ctl_errors=0 ctl_timeouts=0 cpu_ns=40000000 busy_ticks=16 "
             "irq_ticks=2 idle_ticks=64 cpus=4 co_isr_us=10000 "
             "co_thread_us=20000 co_window_ms=200 co_exchanges=200 "
-            "co_dropped=100 co_overruns=0 size_after=1024")
+            "co_dropped=100 co_overruns=0 lin_temp_mc=61000 "
+            "lin_temp0_mc=60500 co_temp_mc=46706 co_temp0_mc=-100000 "
+            "size_after=1024")
     row = derive(parse_row(line))
     checks = [
         ("size", row["size"] == 1024),
@@ -269,6 +287,15 @@ def selftest():
         ("the drop fraction", abs(row["co_drop_pct"] - 50.0) < 1e-9),
         ("cost per exchange actually serviced",
          abs(row["co_us_per_serviced"] - 200.0) < 1e-9),
+        ("the application processor's die temperature",
+         abs(row["lin_temp_c"] - 61.0) < 1e-9),
+        ("the coprocessor's die temperature",
+         abs(row["co_temp_c"] - 46.706) < 1e-9),
+        # -100000 is the board side saying it could not read a sensor. Zero
+        # degrees is a temperature, so an unreadable sensor has to be absent
+        # rather than a number.
+        ("an unreadable sensor is absent, not zero",
+         row.get("co_temp0_c") is None),
     ]
     # A row with no coprocessor sample must leave the figure absent rather
     # than report zero: an unanswered verb and an idle coprocessor are
@@ -407,6 +434,12 @@ def main(argv=None):
     ap.add_argument("--seconds", type=float, default=1.5,
                     help="roughly how long each point drives traffic")
     ap.add_argument("--raw", help="write every board line to this file")
+    ap.add_argument("--results", default="sweep_results.md",
+                    help="markdown file to REWRITE with the tables; it is "
+                         "replaced rather than appended, so it always "
+                         "describes one run")
+    ap.add_argument("--no-results", action="store_true",
+                    help="do not write the markdown file")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args(argv)
 
@@ -547,7 +580,166 @@ def main(argv=None):
             board.close()
 
     report(rows, sizes, clocks)
+    if not args.no_results:
+        write_results(args.results, rows, sizes, clocks)
     return 0
+
+
+def md_grid(fh, rows, sizes, clocks, key, fmt, absent="n/a"):
+    """One markdown table: lengths down, requested clocks across."""
+    by = {(r["size"], r["hz"]): r for r in rows}
+    fh.write("| exchange bytes | " +
+             " | ".join(NOMINAL.get(c, str(c)) + " MHz" for c in clocks) +
+             " |\n")
+    fh.write("|---:|" + "---:|" * len(clocks) + "\n")
+    for size in sizes:
+        cells = []
+        for hz in clocks:
+            r = by.get((size, hz))
+            if r is None or "aborted" in r or r.get(key) is None:
+                cells.append(absent)
+            else:
+                cells.append(fmt % r[key])
+        fh.write("| %d | %s |\n" % (size, " | ".join(cells)))
+    fh.write("\n")
+
+
+def write_results(path, rows, sizes, clocks):
+    """Rewrite the markdown summary. Replaced, never appended.
+
+    WHY REWRITTEN. This file answers "what is the link doing now", so a
+    growing file of past runs would make the reader work out which tables
+    belong together. The history lives in docs/MEASURED.md, where each entry
+    says what changed and why; this one is a snapshot and says so at the top.
+    """
+    sizes = [s for s in sizes if any(r["size"] == s for r in rows)]
+    good = [r for r in rows if "aborted" not in r and r.get("transfers")]
+    if not good:
+        print("  no point produced a transfer, so %s was left alone" % path)
+        return
+
+    def seen(key):
+        return [r[key] for r in good if r.get(key) is not None]
+
+    lin = seen("lin_temp_c")
+    co = seen("co_temp_c")
+    hz_set = sorted({r["hz"] for r in good})
+    cpu_hz = None
+    for r in good:
+        if r.get("co_window_ms", 0) > 0:
+            cpu_hz = r.get("cpu_hz")
+    del cpu_hz
+
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("# Link sweep results\n\n")
+        fh.write("Generated by `tools/linktable.py`. **This file is "
+                 "rewritten on every run** and describes one sweep only; "
+                 "the history, with what changed between runs and why, is "
+                 "in `docs/MEASURED.md`.\n\n")
+        fh.write("Taken %s. %d points over %d exchange length(s) and %d "
+                 "requested clock(s).\n\n"
+                 % (time.strftime("%Y-%m-%d %H:%M"), len(good), len(sizes),
+                    len(hz_set)))
+
+        fh.write("## Conditions\n\n")
+        fh.write("| | |\n|---|---|\n")
+        fh.write("| exchange lengths | %s |\n"
+                 % ", ".join(str(s) for s in sizes))
+        fh.write("| requested clocks | %s MHz |\n"
+                 % ", ".join(NOMINAL.get(h, str(h)) for h in hz_set))
+        fh.write("| check field | on; every cell below carries its error "
+                 "count |\n")
+        if lin:
+            fh.write("| application processor die, range over the run | "
+                     "%.1f to %.1f C |\n" % (min(lin), max(lin)))
+            fh.write("| its throttle trip points | 95 C and 105 C, so "
+                     "%.0f C of margin |\n" % (95.0 - max(lin)))
+        if co:
+            fh.write("| coprocessor die, range over the run | %.1f to "
+                     "%.1f C |\n" % (min(co), max(co)))
+        fh.write("\n")
+
+        fh.write("## Clock: microseconds per exchange\n\n")
+        fh.write("What one exchange costs end to end, which is set by the "
+                 "wire and the controller rather than by either "
+                 "processor.\n\n")
+        md_grid(fh, rows, sizes, clocks, "us_per_xfer", "%.0f")
+
+        fh.write("## Clock: wire megabytes a second\n\n")
+        fh.write("Every byte the controller clocked, which is the exchange "
+                 "length plus the two check bytes.\n\n")
+        md_grid(fh, rows, sizes, clocks, "wire_mbs", "%.3f")
+
+        fh.write("## Processor idle: application processor\n\n")
+        fh.write("Percent of ONE of the four Cortex-A53 cores left idle by "
+                 "the link. The transfer is synchronous in the writing "
+                 "thread, so that thread's processor time is the link's "
+                 "cost.\n\n")
+        for r in rows:
+            if r.get("lin_pct") is not None:
+                r["lin_idle"] = 100.0 - r["lin_pct"]
+        md_grid(fh, rows, sizes, clocks, "lin_idle", "%.1f")
+
+        fh.write("## Processor idle: coprocessor\n\n")
+        fh.write("Percent of the Cortex-M7 left idle by the link: its "
+                 "exchange thread, over the exchanges it serviced.\n\n")
+        for r in rows:
+            if r.get("co_pct") is not None:
+                r["co_idle"] = 100.0 - r["co_pct"]
+        md_grid(fh, rows, sizes, clocks, "co_idle", "%.1f")
+
+        fh.write("## Packet size: payload a second through the byte pipe\n\n")
+        fh.write("The byte pipe clamps one write to 1024 bytes whatever the "
+                 "exchange length, so above a 1024-byte exchange the rest "
+                 "of the wire is padding and this falls away.\n\n")
+        md_grid(fh, rows, sizes, clocks, "payload_mbs", "%.3f")
+
+        fh.write("## Packet size: exchanges the coprocessor dropped\n\n")
+        fh.write("Percent of completed exchanges whose receive buffer was "
+                 "overwritten before anything read it. The bytes were "
+                 "clocked and passed their check; nothing received them. "
+                 "**This column decides whether the rates above are "
+                 "deliverable.**\n\n")
+        md_grid(fh, rows, sizes, clocks, "co_drop_pct", "%.0f")
+
+        fh.write("## Die temperature at the end of each measurement\n\n")
+        fh.write("Degrees Celsius, sampled when each point finished. It is "
+                 "not expected to vary much across a sweep; it is here as "
+                 "evidence of what the clocks cost in power, and because a "
+                 "throttling processor and a slow one cannot be told apart "
+                 "from timing alone.\n\n")
+        fh.write("### Application processor\n\n")
+        md_grid(fh, rows, sizes, clocks, "lin_temp_c", "%.1f")
+        fh.write("### Coprocessor\n\n")
+        md_grid(fh, rows, sizes, clocks, "co_temp_c", "%.1f")
+
+        fh.write("## Check errors\n\n")
+        fh.write("Out of the exchanges checked, per point. A rate without "
+                 "an error count beside it is not a measurement of a "
+                 "link.\n\n")
+        by = {(r["size"], r["hz"]): r for r in rows}
+        fh.write("| exchange bytes | " +
+                 " | ".join(NOMINAL.get(c, str(c)) + " MHz" for c in clocks) +
+                 " |\n")
+        fh.write("|---:|" + "---:|" * len(clocks) + "\n")
+        for size in sizes:
+            cells = []
+            for hz in clocks:
+                r = by.get((size, hz))
+                if r is None:
+                    cells.append("n/a")
+                elif "aborted" in r:
+                    cells.append("no xfer")
+                else:
+                    cells.append("%d / %d" % (r.get("crc_errors", 0),
+                                              r.get("crc_checked", 0)))
+            fh.write("| %d | %s |\n" % (size, " | ".join(cells)))
+        fh.write("\n")
+
+        fh.write("`n/a` means the point was not measured; `no xfer` means "
+                 "no transfer completed, so there is nothing to report.\n")
+
+    print("  wrote %s" % path)
 
 
 def grid(rows, sizes, clocks, key, fmt, width):

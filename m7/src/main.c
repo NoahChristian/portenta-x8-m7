@@ -35,6 +35,8 @@
  */
 
 #include <zephyr/kernel.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/sensor.h>
 #include <zephyr/sys/printk.h>
 #include <soc.h>                /* UID_BASE, the part's unique identifier */
 #include <string.h>
@@ -164,6 +166,51 @@ void x8h7_rx_counts(uint32_t *oversize, uint32_t *dropped);
 uint32_t x8h7_stalls(void);
 void x8h7_load_us(uint32_t *isr_us, uint32_t *thread_us);
 
+/*
+ * ======================================================================
+ * THE PART'S OWN TEMPERATURE, IN MILLIDEGREES, OR A REASON.
+ * ======================================================================
+ *
+ * A NEGATIVE VALUE IS NOT A COLD PART. It says the reading could not be
+ * taken, and the two have to be distinguishable: a sensor that reported a
+ * plausible number while not working would have that number believed, and a
+ * reader would conclude the part is cool when nothing has measured it.
+ *
+ *   -1  the device never became ready, so the driver or its converter did
+ *       not initialize
+ *   -2  the sample could not be fetched
+ *   -3  the sample could not be converted to a value
+ *
+ * Read on demand rather than polled. It is wanted beside a measurement, and
+ * a background poller would put a converter sequence inside the arming
+ * window this transport exists to keep empty.
+ */
+#define DIE_TEMP_NOT_READY   (-1)
+#define DIE_TEMP_NO_FETCH    (-2)
+#define DIE_TEMP_NO_VALUE    (-3)
+
+static int32_t die_temp_millidegrees(void)
+{
+#if DT_HAS_COMPAT_STATUS_OKAY(st_stm32_temp_cal)
+	const struct device *dev = DEVICE_DT_GET_ONE(st_stm32_temp_cal);
+	struct sensor_value val;
+
+	if (!device_is_ready(dev)) {
+		return DIE_TEMP_NOT_READY;
+	}
+	if (sensor_sample_fetch(dev) != 0) {
+		return DIE_TEMP_NO_FETCH;
+	}
+	if (sensor_channel_get(dev, SENSOR_CHAN_DIE_TEMP, &val) != 0) {
+		return DIE_TEMP_NO_VALUE;
+	}
+	/* val1 is whole degrees, val2 is millionths. */
+	return (int32_t)(val.val1 * 1000 + val.val2 / 1000);
+#else
+	return DIE_TEMP_NOT_READY;
+#endif
+}
+
 static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
                           uint8_t *out, size_t out_cap, size_t *out_len)
 {
@@ -269,7 +316,8 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             "rx_oversize %u\nrx_dropped %u\nstalls %u\n"
 	             "declared_cap %u\ncheck_field %d\ncheck_errors %u\n"
 	             "check_dropped %u\n"
-	             "isr_us %u\nthread_us %u\nuptime_ms %u\ncpu_hz %u\n",
+	             "isr_us %u\nthread_us %u\nuptime_ms %u\ncpu_hz %u\n"
+	             "die_temp_mc %d\n",
 	             (unsigned)p->exchanges, (unsigned)p->short_exchanges,
 	             (unsigned)p->overruns, (unsigned)x8h7_arm_failures(),
 	             /*
@@ -308,7 +356,8 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)check_errors, (unsigned)check_dropped,
 	             (unsigned)isr_us, (unsigned)thread_us,
 	             (unsigned)k_uptime_get(),
-	             (unsigned)sys_clock_hw_cycles_per_sec());
+	             (unsigned)sys_clock_hw_cycles_per_sec(),
+	             (int)die_temp_millidegrees());
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}

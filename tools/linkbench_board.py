@@ -22,12 +22,19 @@ few bytes of payload inside a frame that could carry up to 1024, so the bytes
 per second seen here is a floor set by payload size, not a limit of the link.
 Reporting it as throughput would understate the link by orders of magnitude.
 
-TEMPERATURE IS PART OF THE RESULT, NOT CONTEXT. This part idles at roughly 62
-degrees Celsius with its first throttle point at 75, and throttling means
-dropping the processor clock. A cadence measured on a throttled machine is a
-measurement of the thermal situation wearing the link's clothes. So the
-temperature and the throttle state are sampled throughout and reported beside
-the timing, and the run says plainly whether it throttled.
+TEMPERATURE IS PART OF THE RESULT, NOT CONTEXT. A cadence measured on a
+throttled machine is a measurement of the thermal situation wearing the
+link's clothes, and throttling here means dropping the processor clock. So
+the temperature and the throttle state are sampled throughout and reported
+beside the timing, and the run says plainly whether it throttled.
+
+CORRECTED 2026-12-01: THE TRIP POINTS ARE 95 AND 105 DEGREES, read from the
+thermal zone itself rather than recalled. This text said "idles at roughly 62
+degrees Celsius with its first throttle point at 75", and the 75 was wrong -
+`thermal_zone0` reports `trip_point_0_temp` at 95000 and
+`trip_point_1_temp` at 105000 millidegrees. The idle figure was about right:
+a sweep on 2026-12-01 found it between 60 and 61 across every point, so the
+margin to the first trip is about 34 degrees rather than the 13 this implied.
 """
 
 import sys

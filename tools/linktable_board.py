@@ -166,6 +166,21 @@ def field(text, name):
     return None
 
 
+def die_temp_mc():
+    """The application processor's die temperature, in millidegrees, or None.
+
+    FROM THE THERMAL FRAMEWORK, which reports millidegrees directly. The zone
+    is `cpu-thermal` and its trip points on this image are 95 and 105
+    degrees, so a reading near either is throttling territory and the sweep
+    says so rather than leaving a slow row unexplained.
+    """
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp") as fh:
+            return int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
 def proc_stat():
     """The aggregate processor line, in clock ticks, plus the core count.
 
@@ -200,6 +215,9 @@ def snapshot():
         "irq_ticks": st["irq_ticks"],
         "idle_ticks": st["idle_ticks"],
         "cpus": st["cpus"],
+        # Sampled either side of the run, so a rise across one point is
+        # visible rather than only the value at the end.
+        "lin_temp_mc": die_temp_mc(),
         "bytes": read_int("%s/bytes" % STATS),
         "transfers": read_int("%s/transfers" % STATS),
         "errors": read_int("%s/errors" % STATS),
@@ -401,6 +419,7 @@ def main():
         # a fraction of the real per-iteration cost - which is why some cells
         # read almost exactly half.
         co_isr = co_thread = co_ms = co_x = co_drop = co_over = -1
+        co_temp = co_temp0 = -100000
         if co0 is not None and co1 is not None:
             a_i, a_t = field(co0, "isr_us"), field(co0, "thread_us")
             b_i, b_t = field(co1, "isr_us"), field(co1, "thread_us")
@@ -412,6 +431,17 @@ def main():
                             a_d, b_d, a_o, b_o):
                 co_isr, co_thread, co_ms = b_i - a_i, b_t - a_t, b_m - a_m
                 co_x, co_drop, co_over = b_x - a_x, b_d - a_d, b_o - a_o
+            # Its die temperature at the end of the run. Reported as an
+            # absolute reading rather than a difference: the point of it is
+            # where the part is sitting, and a negative value is the
+            # firmware saying it could not read the sensor rather than a
+            # cold part.
+            t1 = field(co1, "die_temp_mc")
+            t0 = field(co0, "die_temp_mc")
+            if t1 is not None:
+                co_temp = t1
+            if t0 is not None:
+                co_temp0 = t0
 
         # One line per field, so the host side parses rather than guesses and
         # nothing is computed twice.
@@ -420,7 +450,9 @@ def main():
               "crc_errors=%d reverts=%d ctl_errors=%d ctl_timeouts=%d "
               "cpu_ns=%d busy_ticks=%d irq_ticks=%d idle_ticks=%d cpus=%d "
               "co_isr_us=%d co_thread_us=%d co_window_ms=%d "
-              "co_exchanges=%d co_dropped=%d co_overruns=%d size_after=%d"
+              "co_exchanges=%d co_dropped=%d co_overruns=%d "
+              "lin_temp_mc=%d lin_temp0_mc=%d co_temp_mc=%d "
+              "co_temp0_mc=%d size_after=%d"
               % (args.size, hz, n, d_x, d_t, d_b, n * pay_per, d_trxn,
                  d_trxs, d_chk, d_err, d_rev, d_cerr, d_cto,
                  after["cpu_ns"] - before["cpu_ns"],
@@ -428,7 +460,12 @@ def main():
                  after["irq_ticks"] - before["irq_ticks"],
                  after["idle_ticks"] - before["idle_ticks"],
                  after["cpus"], co_isr, co_thread, co_ms, co_x,
-                 co_drop, co_over, still))
+                 co_drop, co_over,
+                 after["lin_temp_mc"] if after["lin_temp_mc"] is not None
+                 else -100000,
+                 before["lin_temp_mc"] if before["lin_temp_mc"] is not None
+                 else -100000,
+                 co_temp, co_temp0, still))
 
         write_param("link_hz", SAFE_HZ)
 

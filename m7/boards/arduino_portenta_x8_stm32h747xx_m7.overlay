@@ -134,3 +134,70 @@
 		x8h7-nss-gpios = <&gpioa 15 GPIO_ACTIVE_LOW>;
 	};
 };
+
+/*
+ * ======================================================================
+ * THE PART'S OWN TEMPERATURE SENSOR.
+ * ======================================================================
+ *
+ * Enabled 2026-12-01, when the core clock went from 64 MHz to 480. The
+ * temperature is the only direct evidence of what that costs in power, and
+ * it is also the only way to tell a throttling processor from a slow one -
+ * from the link's timing alone those look identical.
+ *
+ * It reads an internal channel of the third converter, so no pin is
+ * involved and nothing external is required. The factory calibration pair
+ * lives in one-time-programmable memory and the node already names it.
+ *
+ * NO CLOCK TO RE-POINT, checked rather than assumed. `adc3_common` declares
+ * a single bus clock and no domain multiplexer, so the driver does not ask
+ * the clock controller to select a source - which is what failed for the
+ * serial peripheral, whose kernel clock defaulted to a loop this board was
+ * not running and returned `-ENOTSUP` with no console to report it.
+ *
+ * IF IT FAILS ANYWAY, the firmware says so over the link rather than
+ * silently reporting a plausible number: `verb_wire` reports `die_temp_mc`
+ * as a reading in millidegrees and a negative value when the device is not
+ * ready or the fetch failed. A sensor that cannot be read and a cold part
+ * are different results.
+ */
+/*
+ * THE CONVERTER'S CLOCK, AND WHY IT IS THE ASYNCHRONOUS ONE.
+ *
+ * The binding requires both a source and a prescaler, and the synchronous
+ * source cannot be used here. Synchronous means derived from the bus clock,
+ * where the only division available on this part is by 1, 2 or 4 - and the
+ * bus clock is now 240 MHz, so the slowest synchronous option is 60 MHz,
+ * past what this converter is rated for.
+ *
+ * So: asynchronous, from the peripheral clock, which on this board is the
+ * internal oscillator at 64 MHz and is the same source the link's serial
+ * peripheral runs from. Divided by two that is 32 MHz at the converter,
+ * inside its limit. It also keeps this off the loop, so a later change to
+ * the loop's outputs cannot quietly take the temperature reading with it.
+ *
+ * The bus clock entry is repeated here because a `clocks` property in an
+ * overlay replaces the one in the silicon's device tree rather than adding
+ * to it, and dropping it would leave the converter unclocked.
+ */
+&adc3_common {
+	clocks = <&rcc STM32_CLOCK(AHB4, 24)>,
+		 <&rcc STM32_SRC_CKPER ADC_SEL(2)>;
+	/* "adcx" is the register clock and is mandatory; "adc_ker" is the
+	 * kernel clock the asynchronous source needs. Both have to be named
+	 * because the binding requires a name per clock, and the silicon's
+	 * device tree declares only the first.
+	 */
+	clock-names = "adcx", "adc_ker";
+	st,adc-clock-source = "ASYNC";
+	st,adc-prescaler = <2>;
+	status = "okay";
+};
+
+&adc3 {
+	status = "okay";
+};
+
+&die_temp {
+	status = "okay";
+};

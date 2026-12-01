@@ -13725,3 +13725,92 @@ length. That is the next piece of work.
 `tools/crctable.py --check` is not wired into the pre-commit hooks. It is a
 one-line addition and the hooks are per-clone and untracked here, so it is
 left as a decision rather than made quietly.
+
+---
+
+## 2026-12-01 — die temperature on both processors, and neither is near throttling
+
+**Both dies are now read during the sweeps, and the prediction that they
+would barely move was right.** Across 25 points the application processor sat
+between **60.0 and 61.0 degrees** and the coprocessor between **46.7 and
+49.0**. The application processor's first trip point is 95, so there is about
+34 degrees of margin and nothing in the tables is a thermal artifact.
+
+The coprocessor runs 13 degrees cooler than the application processor, at 480
+MHz, which is worth knowing: the part that was suspected of being the
+expensive one is the cold one.
+
+### Where each reading comes from
+
+| | |
+|---|---|
+| application processor | `thermal_zone0`, type `cpu-thermal`, in millidegrees. Needed nothing built |
+| coprocessor | its own sensor on an internal channel of the third converter, newly enabled, reported over the link as `die_temp_mc` |
+
+**The coprocessor needed a flash and three things it did not have**:
+`CONFIG_SENSOR`, `CONFIG_ADC`, and the device tree nodes enabled. Flash grew
+from 30820 to 37844 bytes, 3.61% of the part, and memory by 192 bytes.
+
+**The converter's clock had to be chosen, not defaulted.** The binding
+requires a source and a prescaler. The synchronous source is derived from the
+bus clock, where this part offers division by 1, 2 or 4 only - and the bus is
+now 240 MHz, so the slowest synchronous option is 60 MHz, past what the
+converter is rated for. So it runs asynchronously from `per_ck`, the internal
+oscillator at 64 MHz, divided by two: **32 MHz at the converter**, inside its
+limit, and off the loop so a later change to the loop's outputs cannot
+quietly take the temperature reading with it.
+
+**Two build errors caught it before any flash**, which is the point of
+checking: the node needed `st,adc-clock-source` and `st,adc-prescaler`, and
+then a name per clock once a second clock was added. Neither reached the
+board.
+
+**A failed reading is distinguishable from a cold part.** `die_temp_mc`
+carries a negative value when the device never became ready, when the sample
+could not be fetched, and when it could not be converted - three different
+reasons, three different values. Zero degrees is a temperature, so a sensor
+reporting a plausible number while not working would have that number
+believed and a reader would conclude the part is cool when nothing measured
+it. The host side therefore leaves an unreadable sensor absent from its
+tables rather than printing it.
+
+### What the tables show
+
+```
+  application processor, degrees, by requested clock
+  size         6.25   8.33   10.0   12.5  16.67   25.0   50.0
+  256          60.0   60.0   61.0   60.0   61.0   61.0   61.0
+  1024         61.0   61.0   61.0   61.0   61.0   61.0    n/a
+  4096         61.0   61.0   61.0   61.0   61.0   61.0    n/a
+  65532        61.0   61.0   61.0   61.0   61.0   61.0    n/a
+
+  coprocessor, degrees
+  256          46.7   46.7   47.3   47.7   47.0   46.7    n/a
+  1024         47.0   47.3   47.7   48.3   47.7   47.3    n/a
+  4096         47.7   48.3   47.7   47.3   47.3   48.6    n/a
+  65532        48.3   48.0   49.0   48.3   47.7   47.7    n/a
+```
+
+The coprocessor's reading is quantized to about a third of a degree, which is
+the calibration pair's resolution over this range rather than noise. Its
+spread of 2.3 degrees tracks nothing in particular; the link is a small part
+of what that part is doing thermally.
+
+### A correction this found
+
+`tools/linkbench_board.py` has said since it was written that this part
+"idles at roughly 62 degrees Celsius with its first throttle point at 75".
+**The trip points are 95 and 105**, read from `thermal_zone0` rather than
+recalled. The idle figure was about right; the 75 was not, and it understated
+the margin by a factor of two and a half. Corrected in place.
+
+### `sweep_results.md`
+
+`tools/linktable.py` now **rewrites** `sweep_results.md` on every run: the
+conditions, then tables for clock, processor idle on each core, packet size,
+the drop fraction, both die temperatures at the end of each point, and the
+check errors. It is replaced rather than appended, and says so at the top,
+because it answers "what is the link doing now" - the history, with what
+changed between runs and why, is this file.
+
+`--no-results` suppresses it; `--results PATH` puts it somewhere else.
