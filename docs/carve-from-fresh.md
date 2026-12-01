@@ -7,10 +7,58 @@ already had the two-bank chain in its loader environment. This one starts
 from a board that has just been written from an image, where that chain does
 not exist yet, and the step order is different because of it.
 
-Written 2026-12-01, from an attempt that got as far as the card boot and
-stopped there. **The parts marked as measured were measured; the rest is
-planned and has not been performed in this order.** Setbacks are expected
-and the point of writing it down is to not pay for the same ones twice.
+Written 2026-12-01 and **performed the same evening, start to finish, in this
+order.** What follows was measured rather than planned, except the data
+partition, which has no filesystem for the reason given in step 8. Setbacks
+are expected and the point of writing it down is to not pay for the same
+ones twice.
+
+## What it produced
+
+```
+  p1    87.2 MB   boot partition, untouched
+  p2  4295.0 MB   bank 2, the running root, clean and sized to the partition
+  p3  4295.0 MB   bank 3, a verified bootable copy
+  p4  6964.6 MB   data, no filesystem
+
+  rootpart 2  rootdev 2  bank_known_good 2  rootdev_good 2
+  bootlimit 3  no bank on trial
+```
+
+The card boot worked on the first attempt once the chain was installed. The
+shrink, the table write and the regrow each verified before the next ran:
+the filesystem went to 1024000 blocks of 4k - 4,194,304,000 bytes against a
+partition of 4,294,967,296 - the table read back byte-identical to what was
+staged, and the regrow landed at exactly the partition's 1048576 blocks. The
+copy into bank 3 matched the source file for file, 8394 each.
+
+**One wrinkle found at the end, and it is about the coprocessor rather than
+the layout.** After the application processor reboots, that part comes up out
+of step with a freshly started driver and the version attribute times out,
+because our reflash hold blanks the unit that would have reset it and this
+image carries no resync unit either. Pulsing the reset line releases it:
+
+```
+  echo 10 > /sys/class/gpio/export
+  echo out > /sys/class/gpio/gpio10/direction
+  echo 0 > /sys/class/gpio/gpio10/value
+  echo 1 > /sys/class/gpio/gpio10/value
+  echo in > /sys/class/gpio/gpio10/direction
+  echo 10 > /sys/class/gpio/unexport
+```
+
+**Do not use the debugger configuration to do that.** Every invocation of it
+halts the part and leaves it halted - which `docs/MEASURED.md` already
+records - so a reset through it stops the coprocessor and the link goes quiet
+in a way that reads as a worse fault than the one being fixed.
+
+**And `-110` from a bridged channel is not a reading.** It is a timeout
+reported as a value, so a channel that answers `-110` has not answered at
+all. After the reset the version attribute answers live and repeatedly while
+the analog channel still returns `-110`, so that peripheral is not working
+even though the link is. The firmware this image carries is newer than the
+one its driver was built against, which is the first thing to test - the
+blob in `backup/` matches the driver's vintage.
 
 ## What is different from the original procedure
 
