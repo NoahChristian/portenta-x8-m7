@@ -187,6 +187,17 @@ printf '  kept %s module(s) as %s\n' \
 
 echo
 echo "--- is the link alive? ---"
+loaded=$(lsmod | grep -c '^x8h7' || true)
+if [ "$loaded" -eq 0 ]; then
+  # NOTHING TO UNLOAD MEANS NOTHING TO WAIT ON. The check below guards the
+  # unload, so with no module loaded it is asking about a step that will be
+  # skipped - and refusing there would block the one install that carries no
+  # risk at all, which is the install that puts a driver back after there was
+  # none. Reached on 2026-12-01, when a reset during the load step left the
+  # board with nine empty files and no bridge driver.
+  echo "  nothing is loaded, so there is nothing to unload and this install"
+  echo "  does not need the link"
+else
 # ==========================================================================
 # UNLOADING NEEDS A WORKING LINK. THIS IS NOT OPTIONAL CAUTION.
 # ==========================================================================
@@ -222,6 +233,7 @@ if [ "@FORCE@" -eq 0 ]; then
 else
   echo "  NOT CHECKED - --force was passed, so an unload may block here"
 fi
+fi
 
 echo
 echo "--- unloading, dependents first ---"
@@ -248,6 +260,48 @@ for f in @FILES@; do
 done
 printf '  installed %s module(s)\n' "$(ls -1 "$D"/extra/x8h7_*.ko | wc -l)"
 if [ "$rc" -ne 0 ]; then echo "  AN INSTALL FAILED" >&2; exit 2; fi
+
+echo
+echo "--- flushing to disk before anything else runs ---"
+# ==========================================================================
+# WHY A sync BELONGS BETWEEN THE INSTALL AND THE LOAD.
+# ==========================================================================
+#
+# On 2026-12-01 the board reset during the load step below. Afterwards the
+# module directory held nine names and every one of them was ZERO BYTES, and
+# so was the set copied aside seconds earlier. That is what delayed
+# allocation leaves behind: the names reach the journal while the data blocks
+# were never allocated, so the files exist and are empty. `insmod` then
+# reports `Invalid parameters`, because a zero-byte file is not an ELF
+# object, and the board had no bridge driver at all - including after a
+# reboot, because what is on disk is what boots.
+#
+# This does not stop the board resetting. It stops a reset from taking the
+# installed modules with it.
+sync
+echo "  done"
+
+echo
+echo "--- checking what landed, by digest ---"
+# COUNTING FILES CANNOT SEE THIS. The count above was nine both times, and
+# nine empty files satisfy it. A digest is a statement about the contents.
+bad=0
+for f in @FILES@; do
+  a=$(sha256sum "$STAGE/$f" 2>/dev/null | cut -d' ' -f1)
+  b=$(sha256sum "$D/extra/$f" 2>/dev/null | cut -d' ' -f1)
+  if [ -n "$a" ] && [ "$a" = "$b" ]; then
+    printf '  %-14s %s\n' "$f" "$(echo "$a" | cut -c1-16)"
+  else
+    printf '  %-14s STAGED %s INSTALLED %s\n' "$f" "${a:-unreadable}" \
+      "${b:-unreadable}" >&2
+    bad=$((bad + 1))
+  fi
+done
+if [ "$bad" -ne 0 ]; then
+  echo "  $bad module(s) did not land intact - loading none of them" >&2
+  exit 2
+fi
+printf '  all %s match what was staged\n' "$(echo @FILES@ | wc -w)"
 
 echo
 echo "--- reindexing ---"

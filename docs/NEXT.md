@@ -109,6 +109,14 @@ landed. Measurements in `MEASURED.md`.
 > The exchange length became negotiable on 2026-12-01 so that this can be
 > measured across both axes without a flash per point. Every figure below was
 > taken at a length baked into two images.
+>
+> **Negotiation runs on the board as of 2026-12-01 and both directions of its
+> failure are proved.** 1024 through 8192 were commanded and used with no
+> revert and no stall; then a command was dropped deliberately and both ends
+> reached 256 on their own — the coprocessor through its thread timeout
+> (`stalls 8`), the host through a run of eight invalid exchanges — with the
+> coprocessor running throughout and no reset. So the size axis is now swept
+> from the host, and nothing below is blocked on a flash.
 
 **The highest-value item in this file.** The per-transfer overhead is measured
 at 216 us against 123 us of wire, and it is charged **per transfer, not per

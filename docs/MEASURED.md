@@ -12611,3 +12611,185 @@ about what it was given.
   path to the `exch` verb is the link it changes. Any state the fallback cannot
   recover is a power cycle or a reflash.
 - The packet-size and clock-rate measurement this was built to enable.
+
+---
+
+## 2026-12-01 — the fallback proved on hardware in both directions, and a deploy that left the board with nine empty files
+
+**The negotiated exchange length runs on the board, and both directions of
+the failure it exists to survive have now been clocked over the wire.** The
+previous entry ended with "none of it has been clocked over a wire"; this is
+that measurement. It also records a deploy failure that cost the board its
+bridge driver, because the two defects behind it were in committed code and
+would have fired on anybody who ran it.
+
+### What was deployed
+
+Driver first, then firmware, which is the order
+`kernel/deploy_x8h7_modules.py` enforces: the peripheral modules talk to the
+coprocessor as they unload, so that step needs the link it is about to break.
+
+- The nine bridge modules from the build carrying patch 0014, driver 37648
+  bytes, installed and verified by digest against the staged copies.
+- `zephyr.bin` 29788 bytes, sha256 `d02ae51ab2689465`, signed, staged, flashed
+  over the debug port with OpenOCD reporting `** Verified OK **`, gated, and
+  confirmed. The firmware reports `built Dec  1 2026 01:48:25`, which is how a
+  running image is told from a stored one.
+
+The coprocessor's counters came up carrying everything the change added:
+`exchange_max 65532`, `exchange_fallback 256`, `sizes_taken`,
+`sizes_refused`, `size_reverts`, `rx_oversize`, `rx_dropped`, `stalls`.
+
+**Loading the driver resets the coprocessor.** Its uptime read 18 s
+immediately after the module set came up. Worth knowing because
+`x8h7-resync.service` explains that rebooting the application processor does
+NOT reset that core, which is true and is about a different event.
+
+### Proof one — a size change commanded, accepted and used
+
+Run four times, 1024 → 2048 → 4096 → 8192 → 1024, each by commanding the
+coprocessor over the byte pipe and then writing the module parameter.
+
+**Both commands go over one secure-shell session.** Two invocations of the
+host tool would each pay a fresh connection and the ends would disagree for
+seconds; over one session the window measured **0.58 to 0.59 s** every time,
+and no fallback fired in it.
+
+| | |
+|---|---|
+| the reply to `exch` | `staged 8192, in_force 4096` — it reports the length it will arm and the one still in force, because the reply itself has to be clocked at the old length |
+| both ends after | at the commanded length, read from the coprocessor's own counters rather than from the commands returning |
+| `sizes_taken` | advanced by one per change; `sizes_refused` 0, `size_reverts` 0, `stalls` 0 |
+| the wire | 21 transfers after the change carried 172074 bytes, which is 21 × 8194 exactly: every one of them at 8192 plus the two check bytes |
+| check errors | 0 across 142 exchanges checked |
+
+### Proof two — the command dropped, and both ends reach 256 on their own
+
+The coprocessor was commanded to **16384** and Linux was told nothing,
+leaving it clocking **8192**. This is the direction that had no mechanism at
+all before this change set. The coprocessor is armed for 16386 bytes and
+Linux clocks 8194, so its transfer cannot complete, and the end-of-transfer
+interrupt that notices everything else never fires.
+
+```
+  coprocessor  exchange_bytes 8192  size_reverts 0  stalls 0  check_errors 0  uptime 283s
+  host         exchange_bytes 8192  size_reverts 0  crc_errors 0
+  coprocessor replied: staged 16384 | in_force 8192 | max 65532 | fallback 256
+     3.3s  host 256    reverts 1    link silent
+     3.9s  host 256    reverts 1    link answers
+  coprocessor  exchange_bytes 256  size_reverts 1  stalls 8  check_errors 182  uptime 288s
+  host         exchange_bytes 256  size_reverts 1  crc_errors 8
+```
+
+**Both detectors fired, and each saw only its own half of the failure.**
+
+- The coprocessor **stalled 8 times** and reverted. That is the thread
+  timeout, double-sampling the outstanding-frame count, and it is the only
+  thing that could have seen this: a transfer that never completes looks
+  exactly like a quiet link to every counter driven by the completion
+  interrupt.
+- Linux's check errors advanced by **exactly 8**, which is `X8H7_IDLE_LIMIT`,
+  and then it reverted. Its exchanges completed the whole time, carrying
+  content it could not parse.
+- The coprocessor counted **182 check errors** during the mismatch and
+  delivered none of them.
+
+**The coprocessor ran throughout: 283 s of uptime before, 288 s after.** It
+recovered because both ends independently chose the same constant, not
+because anything restarted. Linux reached the fallback 3.3 s after the
+command and the link answered again at 3.9 s.
+
+Then 1024 was commanded on both ends and the link returned to 21 transfers of
+1026 bytes each, which is where the board was left — the boot default, so a
+reboot comes up matched.
+
+### The deploy failure, which is the part worth reading
+
+The first run of `deploy_x8h7_modules.py` left the board **with nine
+zero-byte modules in `/lib/modules/<release>/extra/` and no bridge driver**,
+and `insmod` reporting `Invalid parameters` because a zero-byte file is not an
+ELF object. The host-side read waited out its full 600 s timeout, because the
+board reset and the channel never returned end-of-file.
+
+**The signature was unmistakable once the backups were read.** The set copied
+aside seconds BEFORE the install was also nine zero-byte files, digest
+`e3b0c44298fc1c14`, which is the digest of nothing. The install had not
+truncated anything. That is what delayed allocation leaves behind when a
+machine resets: the names reach the journal and the data blocks were never
+allocated, so the files exist and are empty.
+
+Staging was then replicated on its own and all nine arrived with matching
+digests, which is what ruled the transfer out. The reset itself left no
+record — no pstore entry, and this image keeps no persistent journal.
+
+**Two defects in committed code, both of which would fire on anybody.**
+
+- **The relocation glob was `extra.bak-*`**, and the board carried
+  `extra.pre0011` — put there by hand before the script existed, holding the
+  vendor's 2018 driver, with `modules.dep` resolving every bridge module to
+  it. So the index named the vendor's driver while the patched one ran,
+  because the boot path `insmod`s `extra/x8h7_drv.ko` by absolute path. Had
+  the reset not happened, the index check would have refused once the unload
+  and the install were already done, leaving nothing loaded. Now every
+  `extra.*` is relocated.
+- **The reload used a bare `modprobe`**, dropping `crc_enable=1
+  link_hz=25000000`. Those live in a systemd drop-in because `crc_enable` is
+  read-only once loaded and the vendor's loader uses `insmod`, which does not
+  read `modprobe.d`. A driver loaded without them clocks 1024 where the
+  coprocessor is armed for 1026. The arguments are now read out of that
+  drop-in rather than repeated, so a reload and a boot cannot differ.
+
+Two checks were added for what the failure showed:
+
+- **A `sync` between the install and the load.** It does not stop the board
+  resetting; it stops a reset from taking the installed modules with it,
+  including after a reboot, because what is on disk is what boots.
+- **A digest comparison of what landed against what was staged.** The script
+  counted files, and the count was nine both times — nine empty files satisfy
+  it. This is the same lesson as the word list and the dead counter: a check
+  that cannot produce a false clean is the only kind worth having.
+
+And one refusal was narrowed: the link-alive check guards the unload, so with
+nothing loaded it was asking about a step that would be skipped, and refusing
+there blocks the one install that carries no risk — the install that puts a
+driver back after there was none.
+
+### Two other things this session established
+
+**The secure-shell host key changes on every boot of this image.** Six
+distinct keys had been recorded across one evening and none matched what the
+board presented. `sshtrust`'s refusal says a reflash changes the key, which is
+true and too narrow: this image regenerates it every boot, so the refusal
+fires after every reboot. The board was identified instead through its own
+read-only status page on port 8080 — hostname, model, image version and the
+coprocessor's firmware version — which needs no credential, and only then was
+the stale entry removed.
+
+**Six check errors at boot, all reading a check field of `0000`, and none in
+the nine hours after.** They are not an error rate; they are the first
+exchanges before the coprocessor has filled a buffer. Patch 0014 counts a
+zero check field as invalid for exactly this reason, where before an
+all-zero exchange was a legal empty superframe with a plausible header.
+
+### Noted, not fixed
+
+- **`pkt_dump` carries an 8192-byte buffer on the stack**, giving an
+  8208-byte frame against the kernel's 2048-byte warning threshold. Confirmed
+  against the pre-0014 source, so it predates this work; it is compiled only
+  under verbose debug, which this build has on.
+- **Cumulative counters are not a length.** `bytes / transfers` on the
+  controller spans the driver's whole life, so after a change it reads
+  between the two lengths — 1308 when the old was 1026 and the new 2050. Two
+  of my own measurements said a proof had failed when the link was correct.
+  The figure that means something is the difference across a mark taken after
+  the change settles.
+
+### Still open
+
+- The packet-size and clock-rate measurement this was built to enable, now
+  unblocked: the length is commandable at runtime and both ends recover from
+  disagreeing about it.
+- Whatever reset the board during the install. The serial console on
+  `ttymxc2` is the instrument that would have answered it, and this is the
+  second session that would have paid for it.
+- `m7load revert`'s state ordering.
