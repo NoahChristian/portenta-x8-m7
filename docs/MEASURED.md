@@ -11991,3 +11991,98 @@ spurious transfer is the largest single cost on the link.
 1024 bytes cross rather than 1026 and "the exchange size" means one number
 everywhere. Recorded earlier today; worth taking with the next firmware
 change rather than on its own.
+
+---
+
+## 2026-12-01 — the check field is now free, and the third transfer is explained
+
+### Driver patch 0012: a table, and it recovered more than was predicted
+
+The estimate was 35 us of the 45 us the software check cost. Measured:
+
+```
+                        no check field    bit-serial    table
+mean transfer              1122.9 us      1168.0 us    1122.9 us
+engine rate                 911.9 kB/s     876.7 kB/s   911.9 kB/s
+```
+
+**It recovered all of it.** A byte at a time through a 256-entry table is
+about an eighth of the operations of a bit-serial loop, which against a
+1122.9 us transfer leaves nothing measurable. The check field now costs
+nothing in the mean.
+
+**A check field that became free is what a check field that stopped working
+looks like**, so that was the first thing tested rather than the last:
+
+```
+crc_checked 1521   t_trx_n 1521        every transfer checked, none skipped
++50 reads -> checked +150, transfers +150, errors 0
+```
+
+`crc_checked` equal to `t_trx_n` exactly is the proof - the counter moves once
+per transfer, so no transfer went unchecked.
+
+**The table is built at attach, before the selftest**, so the selftest proves
+the table rather than building it afterwards and proving nothing. And the
+bit-serial form is kept, used only by that selftest, which now compares the
+two over every byte value at every length from 1 to 256. The published vector
+alone would not have caught a single wrong table entry: nine bytes cannot
+reach 247 of the 256 entries, so a typo in any of them would pass. The
+arithmetic was also checked on the host before the build - the published
+value, zero disagreements against the loop, and 0x3223 over the real
+exchange - so the board was not the first place the algorithm ran.
+
+The driver refuses to attach if either check fails, so a working link is
+itself the evidence both passed.
+
+### The third transfer, read out of the code rather than guessed
+
+Three transfers per read, 3.00 in every run tonight, and the handler says why:
+
+```
+m7/src/x8h7_slave.c:526
+    /* Arm before waking anyone: the controller may start the next
+     * exchange immediately and does not wait for a thread. */
+    arm_exchange(&next);
+    k_sem_give(&exchange_done);
+```
+
+The completion handler arms the next exchange **before** waking the thread,
+which it must: the controller does not wait, and arming late is the defect
+this transport was rebuilt to avoid - 217 of 336 handler runs found chip
+select already asserted for the next exchange. So when the thread then builds
+a reply, the buffer it writes is the one after the exchange already armed.
+
+```
+transfer 1   the request arrives
+transfer 2   the exchange already armed, carrying the other buffer - empty
+transfer 3   the reply
+```
+
+**So it is an artifact of request and reply, not a link defect.** In a
+streaming pattern every buffer carries payload, so the middle exchange carries
+data rather than nothing and the cost disappears. The earlier reading of this
+as "a spurious transfer is 1122 us of pure cost" holds only for a peripheral
+read.
+
+### And it prices the case for size negotiation
+
+A peripheral read costs three transfers whatever the exchange size, so the
+frame size multiplies it:
+
+```
+at 256 bytes    3 x ~339 us  = about 1.0 ms a read
+at 1024 bytes   3 x 1122.9 us = about 3.4 ms a read
+```
+
+**A peripheral read is therefore 3.4 times slower at the larger frame**, while
+streaming is faster. That is the strongest argument yet for the coprocessor
+asking for a size rather than one size being chosen: streaming takes the large
+exchange, peripheral reads keep a small one, and neither pays the other's
+cost.
+
+Whether the empty middle exchange can be removed at all is a separate
+question. The thread would have to abort the armed exchange and re-arm with
+the reply before the controller clocks it, which reintroduces exactly the race
+that arming-in-the-handler exists to avoid. It is not worth taking for
+streaming, where the exchange is not empty.

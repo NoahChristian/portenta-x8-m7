@@ -155,6 +155,7 @@ SRC_URI = " \
     file://0009-check-the-exchange-with-a-crc-the-coprocessor-computes-in-hardware.patch \
     file://0010-hold-the-parsed-packet-on-the-device-not-the-kernel-stack.patch \
     file://0011-size-the-peripheral-subframe-independently-of-the-exchange.patch \
+    file://0012-compute-the-check-field-from-a-table.patch \
 "
 SRCREV = "c0b3550691d234c043b5cd69b36275154cb19a8f"
 
