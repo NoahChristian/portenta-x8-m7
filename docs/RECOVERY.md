@@ -424,6 +424,36 @@ as a result.
   its own every fifteen seconds, so that observation is confounded and proves
   nothing.
 
+### The power path, promoted to leading candidate by a swap
+
+**Measured by substitution, not inference:** a different module on a
+different carrier restarts the same way, on the same period. Both boards and
+both carriers cannot reasonably all be faulty, so the fault is in what the
+two configurations share - the supply, the cable and the bench wiring.
+
+That explains every observation without any of the mechanisms proposed
+earlier. A rail that sags when the application processor raises its load
+produces a genuine power-on class reset, which is what both status registers
+reported and what was wrongly dismissed; it leaves no watchdog bit; it fires
+once the kernel brings up the physical layer, the flash storage and the
+clocks; and it leaves the loader alone, which is why a 97-second write
+completed without a stumble while nothing else could stay up for fifteen
+seconds.
+
+**And the image itself warns about this.** The boot script's carrier overlay
+list carries, verbatim, a warning that this carrier needs its external supply
+provided or peripherals will not work. A host port's current limit is below
+what this combination draws once the kernel is up, so powering the carrier
+from the host rather than from its own supply is a configuration the vendor
+flags as insufficient. The debug header also feeds power in and should be
+unplugged while testing this.
+
+**What this retires:** the coprocessor hypothesis was never needed. It was
+built from a change that happened to precede the symptom, and it survived
+four hours because each new measurement was chosen to extend it. The thing
+that settled the question was swapping one part at a time, which costs
+minutes and was available from the start.
+
 ### What this cost, and the one habit that caused most of it
 
 Several hours, and a working theory discarded roughly every forty minutes.
