@@ -14121,10 +14121,60 @@ are now known to be different statements for this board, where before today
 only the first had been established.
 
 16.67 MHz, which is what `spi-max-frequency = 20000000` actually produced and
-what the link ran at before 2026-12-01, is 60 ns and comfortably inside. The
-step to 25 MHz bought about 26% and spent the margin to get it. That is a
-trade someone should get to make deliberately; it was made on measurement
-alone.
+what the link ran at before 2026-12-01, is 60 ns and inside the master's 43 ns
+cycle time. The step to 25 MHz bought about 26% and spent that margin to get
+it. That is a trade someone should get to make deliberately; it was made on
+measurement alone.
+
+### Composing the two parts, which moves the compliant limit down again
+
+**Written the same day, after this entry first called 16.67 MHz
+"comfortably inside". Against the master's cycle time alone it is. Against
+the two parts TOGETHER it is not**, and the difference is the slave's output
+delay, which the 43 ns figure does not contain.
+
+The per-edge chain, assuming the ordinary mode-0 relationship - the slave
+drives on the falling edge, the controller samples on the next rising edge,
+so the window is half a clock period:
+
+| term | value |
+|---|---|
+| `tv(SO)`, the coprocessor making MISO valid after the edge | 12.5 ns typical, 16 ns maximum |
+| `tSmiso`, the controller needing MISO stable before its sample | 18 ns |
+| **sum that must fit in half a period** | **30.5 ns typical, 34 ns worst case** |
+
+So the pair closes at **16.4 MHz** on typical figures and **14.7 MHz** on
+worst-case ones - both below the 23.26 MHz the master's cycle time allows on
+its own, because that figure assumes a slave which drives MISO instantly.
+
+Against the rates this controller can actually produce, which are 50/n:
+
+| rate | half period | verdict against 30.5 / 34 ns |
+|---|---:|---|
+| 10 MHz | 50 ns | inside worst case, about 16 ns spare. **This is what the factory image uses** |
+| 12.5 MHz | 40 ns | inside worst case, about 6 ns spare. The fastest achievable rate that is |
+| 16.67 MHz | 30 ns | outside worst case by 4 ns, on the typical boundary |
+| 25 MHz | 20 ns | outside by 10 to 14 ns. What this link runs at |
+| 50 MHz | 10 ns | outside by 20 to 24 ns. Measured wholly corrupt |
+
+**The factory setting of 10 MHz is the only one in this project's history
+that fits both parts' worst-case figures with margin left over**, and the
+20 MHz in the device tree is this project's own change rather than the
+vendor's. An earlier
+draft of this reasoning credited the vendor with choosing a figure that sat
+exactly on the timing boundary; it was reading intent into a number this
+project picked, and 16.67 sitting near the typical boundary is a coincidence.
+
+**12.5 MHz had not been considered.** The ladder is 10, 12.5, 16.67, 25, and
+the compliance line falls between 12.5 and 16.67 - so there is a rate 25%
+above the factory setting that is still inside both worst-case budgets.
+
+Two things this rests on, neither verified: the mode-0 edge relationship above
+is taken from the parameter names rather than from the timing diagrams, which
+are images in both documents; and adding two vendors' worst-case numbers is
+pessimistic, since real parts will not both sit at their limits. The
+direction is not in doubt - 25 MHz is outside, 10 and 12.5 are inside - but
+the 0.5 ns by which 16.67 misses is well inside what this method can resolve.
 
 ### The forum figure this file discounted was right
 

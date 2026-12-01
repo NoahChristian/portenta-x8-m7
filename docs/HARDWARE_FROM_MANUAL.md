@@ -100,11 +100,38 @@ not the 100 MHz that slave receiver mode allows. The same table gives
 maximum at 2.7 to 3.6 V, and `ta(SO)` access time as 9 / 13 / 27 ns.
 
 **So the two ceilings are 23.26 MHz at the master and 31 MHz at the slave,
-and the master is the binding one.** Composing the master's 18 ns input setup
-with the slave's 16 ns output valid into a single per-edge budget would need
-both parts' timing diagrams read against each other, which has NOT been done
-here - the two cycle-time and frequency rows above are directly comparable
-and are what the conclusions in `docs/MEASURED.md` rest on.
+and the master is the binding one.**
+
+### And composing the two parts puts it lower still
+
+The 43 ns above is what the master needs **given a slave that drives MISO
+instantly**. A real slave takes time, and the two delays share one half-period
+window - the coprocessor drives MISO on the falling edge, the controller
+samples it on the next rising edge:
+
+| term | value |
+|---|---|
+| `tv(SO)`, coprocessor output valid after the edge | 12.5 ns typ, 16 ns max |
+| `tSmiso`, controller input setup before its sample | 18 ns |
+| **must fit in half a period** | **30.5 ns typ, 34 ns worst** |
+
+That closes at **16.4 MHz typical, 14.7 MHz worst case**. Against the rates
+this controller can produce, which are only 50/n:
+
+| rate | half period | inside 30.5 / 34 ns |
+|---|---:|---|
+| 10 MHz | 50 ns | yes, ~16 ns spare — **the factory image's setting** |
+| 12.5 MHz | 40 ns | yes, ~6 ns spare — the fastest that is |
+| 16.67 MHz | 30 ns | no, short by 4 ns worst case |
+| 25 MHz | 20 ns | no, short by 10 to 14 ns — **what this link runs at** |
+| 50 MHz | 10 ns | no, short by 20 to 24 ns |
+
+Two caveats, both real: the mode-0 edge relationship is taken from the
+parameter names rather than from the timing diagrams, which are images in
+both documents; and adding two vendors' worst-case figures is pessimistic,
+because real parts will not both sit at their limits. The direction is firm -
+10 and 12.5 inside, 25 and 50 outside - while the 4 ns by which 16.67 misses
+is inside what this method can resolve.
 
 ### The clock is a property of the image, not of the board
 
