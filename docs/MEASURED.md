@@ -11639,3 +11639,100 @@ The driver parameter was flipped to its off form rather than removed, so the
 mechanism and its reasoning stay in the tree. Final state: 1024 on both sides,
 check field off on both, `crc_errors` 0, the coprocessor answering
 `portenta-x8-m7 0.1.0`.
+
+---
+
+## 2026-12-01 — sweeping the check value instead of guessing at it
+
+Suggested at the bench, and it is the better method: dump the bytes and
+compute over a range of variants to find out whether the assumptions and the
+hardware agree, rather than change one parameter and reflash to see. It needs
+no erase cycles and it answers "which of all of them" instead of "is it this
+one". `tools/crcsweep.py` is that sweep, and its engine is proved against the
+published check values of twelve named variants before being trusted.
+
+### The bytes turned out not to need capturing
+
+With the per-transfer dump on for a single read, the received exchange is a
+**valid zero-length superframe**:
+
+```
+RX: len = 1024, data = [ 00 00 55 55 00 00 00 ... ]
+     size 0x0000, checksum 0x5555, and 0x0000 ^ 0x5555 = 0x5555, so the
+     header is well formed and declares no payload
+```
+
+So the 1024 bytes are reconstructible exactly: four header bytes and 1020
+zeros, the buffer having been cleared before the exchange. **Checked rather
+than assumed** - CRC-16/CCITT-FALSE over that reconstruction gives `0x3223`,
+which is precisely what the driver recorded computing during the check-field
+run. The bytes are therefore the right bytes, and no capture under the
+check-field firmware was needed.
+
+### The sweep, and it found nothing
+
+14 polynomials, 7 initial values, input and output reflection, two final
+XORs, over 12 spans - the whole exchange, the payload after the header, the
+exchange plus the check bytes both ways round, and prefixes and suffixes at
+five boundaries. **9408 combinations, one match**, and that match is in a
+configuration the peripheral cannot be in (polynomial 0xA001, initial 0xC6C6,
+both reflections, over exactly the first 248 bytes) against about **0.29
+false matches expected by chance** on a 16-bit target. So it is chance.
+
+Directly computed and eliminated as well:
+
+```
+target                                      0E73
+CCITT over the received exchange            3223   what the driver computed
+CCITT over the TRANSMITTED exchange         4393   the other CRC register
+CCITT over the 4-byte header alone          7FDA
+CCITT over 1020 zeros without the header    630C
+CCITT over 1024 zeros                       B76F
+received exchange with 0E 73 appended       1A0D   not a zero residue
+received exchange with 73 0E appended       CB32   nor reversed
+```
+
+The byte-swap hypothesis was already eliminated: 0x3223 reversed is 0x2332.
+
+**So `0x0E73` is not a standard 16-bit CRC of this exchange under any
+parameterization or span tried, is not the other direction's register, and is
+not a residue arrangement.** Those two bytes were produced by something that
+is not a cyclic check over the data.
+
+### What that leaves, and the firmware ordering is not it
+
+The configuration order was the next suspicion and it is correct: the check
+registers are written at lines 786-790 of `m7/src/x8h7_slave.c`, after
+`LL_SPI_Disable` at 764, so they are set while the peripheral is disabled
+rather than being silently refused.
+
+**What remains is the combination never read out of the reference manual**: a
+16-bit check width over 8-bit data frames. `HARDWARE_FROM_MANUAL.md` still has
+no entry for that unit, and the question has now been flagged three times and
+answered none. If that combination is not supported, the two bytes clocked
+after the payload are whatever the transmit path held, which fits a value that
+is constant across 70 exchanges and unrelated to their contents.
+
+**The next move is still a read.** Either the manual section, or the
+peripheral's own `CFG1` read back over the debug port to see whether the check
+width actually holds 16 after configuration or was clamped - which needs the
+check-field firmware on the part, so it is one deliberate flash for a
+measurement rather than for a guess.
+
+### And a dump artifact worth knowing
+
+The exchange captured above **timed out** - `x8h7_h7_pkt_get: ERROR: timeout
+expired` - and the reply was empty. That is the dump's own cost, not a fault:
+every exchange prints about three kilobytes to the kernel log, which is slow
+enough to miss the two-second verb deadline. With the dump off again, three
+consecutive version reads answered `portenta-x8-m7 0.1.0` and `crc_errors`
+stayed at zero.
+
+It also means the reconstructed bytes come from a failing exchange - which is
+the same shape as every exchange during the check-field run, where the gate
+failed and nothing answered. The two are consistent, and that is why the
+computed value matched.
+
+**A dump-on run should be expected to break the verb timeout**, which is a
+second reason the per-transfer dump defaults off and a sharper statement than
+the earlier note that the link "wedged" after one.
