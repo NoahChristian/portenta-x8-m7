@@ -10808,3 +10808,94 @@ at build time, so the drop-in that would shadow it is correctly absent and
 `tools/x8state.py` is right to treat that path as one that must NOT exist. The
 status page reports the hold by reading the effective `ExecStart` rather than
 by looking for the drop-in, which is what makes it agree with the board.
+
+---
+
+## 2026-12-01 — the tool that exists to survive a reflash could not have, two ways
+
+Found by using it rather than by reading it, which is the only reason either
+of these surfaced. Both were in `tools/x8state.py`, and both reported success.
+
+### One: the elevation prompt was inside every captured file
+
+A fresh capture was taken and every file came out **exactly ten bytes longer
+than its source**. `Password: ` is ten characters:
+
+```
+$ head -c 40 <bundle>/files/etc__systemd__resolved.conf.d__10-mdns-to-avahi.conf | od -c
+0000000   P   a   s   s   w   o   r   d   :       #       G   i   v   e
+0000020       m   u   l   t   i   c   a   s   t       n   a   m   e
+
+$ board facts recorded in the bundle
+  "hostname": "Password: portenta-x8"
+  "kernel":   "Password: 6.1.24-lmp-xeno4"
+```
+
+The command channel ran `sudo -S sh -c '...' 2>&1`. Merging the error stream
+is deliberate, because the caller wants the message when a file is missing -
+and sudo writes its prompt to that same stream, so the prompt landed at the
+front of the content.
+
+**What it would have cost.** A unit file beginning `Password: [Unit]` does not
+parse, and a shell script beginning `Password: #!/bin/sh` does not execute.
+Restoring a bundle onto a fresh board would have written thirteen files in
+that state, and the one item the bundle is the only possible source for -
+the responder's own configuration file, which is a vendor file we edit rather
+than a file we ship - is among them.
+
+**And the integrity check could not have caught it.** `verify` compares each
+file against a hash recorded at capture, and that hash was computed over the
+corrupted bytes, so it reports the bundle intact and is right to. The check is
+faithful to what was captured and says nothing about whether what was captured
+is what was on the board. Every bundle taken before this date is therefore
+unusable, the date is the only way to tell, and they are called out in the
+tool's own header rather than left to be discovered during a recovery.
+
+Fixed with `-p ''`, which silences the prompt without hiding the error text.
+Capture now also **refuses outright** and writes no bundle if it ever sees
+content starting that way again. After the fix, every size matches its source:
+`statusd` 61551, `whoami` 11678, `resync` 3793, `mdns` 1805.
+
+### Two: restore skipped the files the repository could have supplied
+
+The bundle taken on 2026-11-30, before the carve, recorded twelve of fourteen
+items as absent, because it was taken from a board that had just been written
+from an image. `plan` on it:
+
+```
+  SKIP   statusd   it was not on the board when captured
+  SKIP   resync    it was not on the board when captured
+  ...    12 of 14 absent, 1 item writable
+```
+
+Ten of those twelve are files this repository holds. The record carried a
+pointer to the repository copy **only when the file had been present**, and
+the skip was decided on presence alone - so for the one situation the tool
+exists for, a wiped board, it skipped everything it could have rebuilt.
+
+Three things were wrong and all three were needed:
+
+| | |
+|---|---|
+| capture dropped the repository pointer on the absent path | it is kept now, and the capture line says where the bytes will come from |
+| `plan`, `restore` and the follow-up command list each decided skippability themselves, and disagreed | one `restorable()` predicate, five cases in the selftest |
+| eight items had a repository copy recorded but were not marked as sourced from it | marked, because the repository is the source of truth for a unit or a script we wrote |
+
+`plan` on a capture taken after the fix writes **13 of 14**. The one skip is
+the wireless profile, which is correct: it holds a key, so it is deliberately
+not in the repository and restore refuses without `X8_WIFI_PSK`.
+
+A selftest case now asserts that every item declaring a repository copy points
+at a file that is actually in the repository. A pointer to something nobody
+committed turns restore into a refusal at the moment it is needed.
+
+### What this says about the method, and it is the same lesson twice
+
+Both defects produced a success report. The first made a corrupt bundle that
+verified clean; the second made a plan that read as "there was nothing to
+restore" rather than as "this tool declined to use what it had". Neither is
+visible from reading the code, and both appeared on the first real use after a
+reflash - which is the first time the tool had ever been asked to do the thing
+it was written for. **A recovery path that has never been exercised is not a
+recovery path**, which this project already wrote down about the coprocessor
+reflash and had not applied to its own configuration bundle.

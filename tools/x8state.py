@@ -35,6 +35,15 @@ against this board, where most items already match, which tests the transport
 and the file writing and does NOT test the case it exists for. `plan` is
 therefore the verb to trust so far, and the gap is stated here rather than
 discovered during a recovery.
+
+EVERY BUNDLE CAPTURED BEFORE 2026-12-01 IS CORRUPT. Discard them. The
+elevation prompt was being merged into captured content, so every file in
+them begins with the ten bytes `Password: ` and every recorded board fact
+reads `Password: <value>`. `verify` reports those bundles intact, because the
+hash was computed over the corrupted bytes - so the check cannot be used to
+tell a good bundle from a bad one here, and the date is the only test. Fixed
+in `sudo_run`, which now silences the prompt, and `capture` refuses outright
+if it ever sees content starting that way again.
 """
 
 import argparse
@@ -75,6 +84,8 @@ ITEMS = [
                "answers address resolution for the other's address and the "
                "router caches the board at the wrong hardware address, "
                "dropping sessions with nothing in any log",
+        "repo": "tools/10-arp-dualhome.conf",
+        "from_repo": True,
         "after": ["sysctl -p /etc/sysctl.d/10-arp-dualhome.conf"],
     },
     {
@@ -84,6 +95,8 @@ ITEMS = [
         "why": "two multicast responders claimed this board's name and "
                "disagreed; resolution from a host took 10.8 s and failed 1 "
                "in 5 until one owner was chosen",
+        "repo": "tools/10-mdns-to-avahi.conf",
+        "from_repo": True,
         "after": ["systemctl restart systemd-resolved",
                   "systemctl restart avahi-daemon"],
     },
@@ -110,6 +123,7 @@ ITEMS = [
                "the allowed interface to whichever one holds an address, "
                "preferring the wired path",
         "repo": "tools/50-avahi-iface",
+        "from_repo": True,
     },
     {
         "key": "ifboot",
@@ -121,6 +135,7 @@ ITEMS = [
                "address and unreachable by name; this evaluates the state the "
                "board boots into",
         "repo": "tools/avahi-iface.service",
+        "from_repo": True,
         "after": ["systemctl daemon-reload",
                   "systemctl enable avahi-iface.service",
                   "systemctl start avahi-iface.service"],
@@ -135,6 +150,7 @@ ITEMS = [
                "serial gadget function, so an ordinary port costs no extra "
                "software on either side and works when the network does not",
         "repo": "tools/x8-usb-serial",
+        "from_repo": True,
     },
     {
         "key": "usbserunit",
@@ -144,6 +160,7 @@ ITEMS = [
                "cases it covers are a board that has not finished booting and "
                "one whose network configuration is being changed",
         "repo": "tools/x8-usb-serial.service",
+        "from_repo": True,
         "after": ["systemctl daemon-reload",
                   "systemctl enable x8-usb-serial.service",
                   "systemctl start x8-usb-serial.service"],
@@ -157,6 +174,7 @@ ITEMS = [
                "stayed dead across two root filesystems and several reboots "
                "until the coprocessor was reset",
         "repo": "tools/x8h7-resync",
+        "from_repo": True,
     },
     {
         "key": "resyncunit",
@@ -166,6 +184,7 @@ ITEMS = [
                "invisible: testing whether the coprocessor is in step means "
                "using the link that is broken",
         "repo": "tools/x8h7-resync.service",
+        "from_repo": True,
         "after": ["systemctl daemon-reload",
                   "systemctl enable x8h7-resync.service"],
     },
@@ -186,6 +205,7 @@ ITEMS = [
         "why": "advertises the status page, so the board is found by name "
                "rather than by an address its lease can change",
         "repo": "tools/x8status.avahi.service",
+        "from_repo": True,
     },
     {
         "key": "unit",
@@ -196,6 +216,7 @@ ITEMS = [
                "board's state without already knowing which of its two "
                "addresses is answering",
         "repo": "tools/x8status.service",
+        "from_repo": True,
         "after": ["systemctl daemon-reload",
                   "systemctl enable x8status.service",
                   "systemctl restart x8status.service"],
@@ -269,9 +290,21 @@ def connect(host, password):
 
 
 def sudo_run(client, password, cmd, timeout=120):
-    """Run one command with privilege. Returns (stdout+stderr, exit status)."""
+    """Run one command with privilege. Returns (stdout+stderr, exit status).
+
+    `-p ''` SILENCES THE PROMPT, AND IT IS LOAD-BEARING. Error text is wanted
+    here, so stderr is merged into stdout - and sudo writes its password
+    prompt to stderr, so without this every captured file began with the ten
+    bytes `Password: `. A unit file starting `Password: [Unit]` does not
+    parse and a script starting `Password: #!/bin/sh` does not execute, so
+    restoring such a bundle wrote files that could not work. `verify` could
+    not catch it either: the hash was computed over the corrupted bytes, so it
+    faithfully reported the bundle intact. Measured 2026-12-01 on a fresh
+    capture - every file was exactly 10 bytes longer than its source, and the
+    board facts read `Password: portenta-x8`.
+    """
     quoted = "'" + cmd.replace("'", "'\\''") + "'"
-    stdin, stdout, stderr = client.exec_command("sudo -S sh -c %s 2>&1"
+    stdin, stdout, stderr = client.exec_command("sudo -S -p '' sh -c %s 2>&1"
                                                 % quoted, timeout=timeout)
     stdin.write(password + "\n")
     stdin.flush()
@@ -281,6 +314,26 @@ def sudo_run(client, password, cmd, timeout=120):
 
 
 # ---------------------------------------------------------------- the verbs
+
+def restorable(rec):
+    """Whether restore can write this record, and the reason it can.
+
+    Returns "board" for bytes held in the bundle, "repo" for bytes taken from
+    the repository, or None when there is nothing to write.
+
+    ONE PREDICATE FOR THREE CALLERS. `plan`, `restore` and the follow-up
+    command list each decided this for themselves, and they disagreed: a
+    record marked `from_repo` was reported by `plan` as skippable and would
+    have been written by `restore`, so the plan a person read was not the
+    restore they got. The file already shares one reporting function between
+    its two scan modes for the same reason.
+    """
+    if rec.get("restore_from_repo"):
+        return "repo"
+    if rec.get("present"):
+        return "board"
+    return None
+
 
 def cmd_list(args):
     print("Files this manages, and the consequence of each being lost:")
@@ -351,10 +404,39 @@ def cmd_capture(args):
             if rc != 0:
                 rec["present"] = False
                 rec["note"] = "not present on the board: %s" % text.strip()[:120]
-                print("  %-9s ABSENT on the board" % it["key"])
+                # THE REPOSITORY POINTER IS KEPT EVEN THOUGH THE FILE WAS NOT
+                # THERE. For an item the repository is the source of truth
+                # for, absence on the captured board says nothing about
+                # whether it can be restored - the bytes come from the
+                # repository either way. Dropping the pointer here is what
+                # made a bundle captured on 2026-11-30 restore nothing: it was
+                # taken from a board that had just been written from an image,
+                # so twelve of fourteen items recorded absent and the ten with
+                # repository copies were skipped along with them.
+                if it.get("from_repo"):
+                    rec["restore_from_repo"] = it["repo"]
+                    print("  %-9s absent on the board; will come from %s"
+                          % (it["key"], it["repo"]))
+                else:
+                    print("  %-9s ABSENT on the board" % it["key"])
                 bundle["items"].append(rec)
                 continue
             rec["present"] = True
+            # REFUSED RATHER THAN STORED. The elevation prompt once leaked
+            # into captured content and the hash was then taken over the
+            # corrupted bytes, so `verify` called the bundle intact and the
+            # corruption only showed up as every file being ten bytes longer
+            # than its source. A bundle stored in that state is the one a
+            # later recovery reaches for, so it would write unit files
+            # beginning `Password: [Unit]` onto a board whose own copies had
+            # just been destroyed, and report each one as written.
+            if text.startswith("Password:"):
+                print("REFUSED, and no bundle was written: the content of %s "
+                      "begins with the elevation prompt, so the command "
+                      "channel is mixing it into captured data. Nothing here "
+                      "is usable until that is fixed." % it["path"],
+                      file=sys.stderr)
+                return 1
             stripped = 0
             if it.get("secret"):
                 keep = []
@@ -525,15 +607,22 @@ def cmd_plan(args):
     print("restore would write:")
     need_psk = False
     for rec in b.get("items", []):
-        if not rec.get("present"):
+        how = restorable(rec)
+        if how is None:
             print("  SKIP   %-9s %s" % (rec["key"], rec["path"]))
-            print("         it was not on the board when captured")
+            print("         it was not on the board when captured, and no "
+                  "repository copy is declared for it")
             continue
-        src = rec.get("restore_from_repo")
         print("  WRITE  %-9s %s  mode %04o" % (rec["key"], rec["path"],
                                                rec.get("mode", 0o644)))
-        print("         source: %s" % ("the repository, %s" % src if src
-                                       else rec.get("file")))
+        if how == "repo":
+            print("         source: the repository, %s%s"
+                  % (rec["restore_from_repo"],
+                     "" if rec.get("present")
+                     else "   (absent on the captured board, which does not "
+                          "matter for this one)"))
+        else:
+            print("         source: %s" % rec.get("file"))
         if rec.get("secret_lines_stripped"):
             need_psk = True
             print("         %d key line(s) to be supplied from X8_WIFI_PSK"
@@ -556,7 +645,7 @@ def cmd_plan(args):
 def restore_commands(b):
     seen, out = set(), []
     for rec in b.get("items", []):
-        if not rec.get("present"):
+        if restorable(rec) is None:
             continue
         for it in ITEMS:
             if it["key"] != rec["key"]:
@@ -594,7 +683,7 @@ def cmd_restore(args):
     try:
         sftp = client.open_sftp()
         for rec in b.get("items", []):
-            if not rec.get("present"):
+            if restorable(rec) is None:
                 print("  SKIP   %s" % rec["key"])
                 continue
             it = byrec.get(rec["key"], {})
@@ -704,6 +793,52 @@ def cmd_selftest(args):
             json.dump(b, fh)
         if restore_commands(b):
             fails.append("an absent item still produced follow-up commands")
+
+        # restorable(), in every direction, because this predicate decided
+        # whether a reflash could be recovered from and it got it wrong once.
+        # The case that matters is the second: absent on the captured board
+        # but declared as coming from the repository.
+        cases = [
+            ({"present": False}, None, "absent with no repository copy"),
+            ({"present": False, "restore_from_repo": "tools/x.py"}, "repo",
+             "absent, but the repository is the source of truth"),
+            ({"present": True}, "board", "captured from the board"),
+            ({"present": True, "restore_from_repo": "tools/x.py"}, "repo",
+             "captured, and the repository copy wins"),
+            ({}, None, "neither flag set"),
+        ]
+        for rec, want, label in cases:
+            got = restorable(rec)
+            if got != want:
+                fails.append("restorable(%s) gave %r, wanted %r"
+                             % (label, got, want))
+
+        # And the follow-up commands must now run for a repository-sourced
+        # item that was absent. Writing the file and skipping its `after`
+        # would leave the address-resolution setting on disk and not applied,
+        # which looks identical to a working board until it is rebooted.
+        b_repo = {"captured_at": "x", "board": {},
+                  "items": [{"key": "arp", "path": "/etc/sysctl.d/x.conf",
+                             "present": False,
+                             "restore_from_repo": "tools/10-arp-dualhome.conf"}],
+                  "absences": []}
+        if not restore_commands(b_repo):
+            fails.append("a repository-sourced absent item produced no "
+                         "follow-up commands")
+
+        # Every declared repository copy must actually be in the repository.
+        # A pointer to a file nobody committed turns restore into a refusal
+        # at the moment it is needed, which is the worst time to find out.
+        for it in ITEMS:
+            if not it.get("from_repo"):
+                continue
+            rel = it.get("repo")
+            if not rel:
+                fails.append("%s is from_repo with no repo path" % it["key"])
+                continue
+            if not os.path.isfile(os.path.join(REPO, rel)):
+                fails.append("%s points at %s, which is not in the repository"
+                             % (it["key"], rel))
 
         # verify, in both directions. A checker that only ever passes is
         # evidence about nothing, so each of the four failures it exists to
