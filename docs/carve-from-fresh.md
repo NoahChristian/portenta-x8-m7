@@ -33,10 +33,30 @@ staged, and the regrow landed at exactly the partition's 1048576 blocks. The
 copy into bank 3 matched the source file for file, 8394 each.
 
 **One wrinkle found at the end, and it is about the coprocessor rather than
-the layout.** After the application processor reboots, that part comes up out
-of step with a freshly started driver and the version attribute times out,
-because our reflash hold blanks the unit that would have reset it and this
-image carries no resync unit either. Pulsing the reset line releases it:
+the layout.** The coprocessor sits on its own reset line, so rebooting the
+application processor leaves it exactly as it was. When its serial transfer
+is out of step, a freshly started driver finds nothing there and the version
+attribute times out - and because our reflash hold stops the vendor unit that
+would otherwise have reset it, nothing on the board clears that by itself.
+
+**It is intermittent, and the first draft of this section said it happened
+every reboot, which is wrong.** Measured on two boots of the same system:
+one came up with the link answering and needed nothing, and the next came up
+silent and needed **two** resets before it answered - one was not enough,
+which has now happened on two separate boots. So the condition cannot be
+predicted from the reboot alone, and a procedure that resets every time and a
+procedure that never resets are both wrong.
+
+**`tools/x8h7-resync` and its unit are the fix, and they are installed.** The
+script reads the version attribute first and exits without touching the reset
+line when the link already answers, so a healthy board is left alone; when
+the link is silent it pulses up to three times and reports the firmware it
+got. Verified both ways on this board - exercised by hand while healthy
+("link already up ... no reset needed") and on a real boot where it logged
+"attempt 1: reset, link still silent" then "attempt 2: reset, link up".
+
+The manual pulse below remains the fallback, and is what to use when
+instrumenting with the unit masked:
 
 ```
   echo 10 > /sys/class/gpio/export

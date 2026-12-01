@@ -10726,3 +10726,85 @@ a board that has already been wiped, it records absence faithfully and
 restores nothing - and restoring this one would also have removed the
 coprocessor reflash hold. The tracked file is what survives a wipe; the bundle
 is what survives a configuration change.
+
+---
+
+## 2026-12-01 — the link does not come back by itself after a reboot, and not every time either
+
+### The question, and why it was worth asking rather than assuming
+
+The entry above recorded the coprocessor needing its reset line pulsed after
+the application processor reboots, and the bench reading of that was that the
+pulse had only ever been a convenience for instrumenting. Both readings were
+testable, so `tools/x8h7-resync` was installed and one reboot was taken.
+
+`/usr/local/sbin` does not exist on this image, so the install failed cleanly
+on the first attempt and nothing was written - worth noting because the
+directory is in the unit's `ExecStart` and a reader will assume it is there.
+
+### Exercised while healthy first, which is the half that could do harm
+
+A reset takes every bridged peripheral down with it, so the script reads the
+version attribute before touching anything:
+
+```
+x8h7-resync: link already up, firmware 0.0.5-next-53df799-20250314:072359; no reset needed
+```
+
+### Then a real boot, and the link was dead
+
+```
+Starting Reset the coprocessor if the inter-chip link is not answering...
+x8h7-resync[435]: attempt 1: reset, link still silent
+x8h7-resync[435]: attempt 2: reset, link up, firmware 0.0.5-next-53df799-20250314:072359
+x8h7-resync.service: Deactivated successfully.
+
+Result=success   ExecMainStatus=0
+```
+
+So it is a real gap and not scaffolding: with a correct driver loaded and the
+system otherwise healthy, the version attribute did not answer until the reset
+line was pulsed. **And one pulse was not enough.** That has now happened on
+two separate boots - the script's limit of three exists because of the first
+one, and this is the second - so a limit of two would have had no margin on
+either boot there is evidence from.
+
+### But it is intermittent, which corrects what was written yesterday
+
+The earlier entry said the part comes up out of step *after the application
+processor reboots*, which reads as every reboot. Two boots of the same system
+say otherwise:
+
+| boot | link on arrival | resets needed |
+|---|---|---|
+| 02:36 | answering - the version attribute read at 02:52 with nothing pulsed | 0 |
+| 03:15 | silent | 2 |
+
+The coprocessor sits on its own reset line, so a reboot of the application
+processor leaves whatever state it was in untouched; whether that state is in
+step appears to depend on what the link was doing when the reset landed, which
+nothing here observes. **So a procedure that resets on every boot and a
+procedure that never resets are both wrong**, and the conditional unit is the
+only one of the three that matches what was measured.
+
+Nothing on the board can detect the condition without using the link that is
+broken, but *silence* is detectable even when *desync* is not - reading the
+attribute and timing out is the test, which is why test-then-repair works here
+despite the earlier note that it could not.
+
+### The reflash hold is in the image, not in a drop-in
+
+Worth recording because the absence looks like a missing hold:
+
+```
+/etc/systemd/system/stm32h7-program.service.d/   No such file or directory
+
+systemctl show -p ExecStart stm32h7-program.service
+  argv[]=/bin/echo stm32h7: automatic reflash held by local policy
+```
+
+The hold is baked into the unit the image ships, by `kernel/hold_m7_firmware.py`
+at build time, so the drop-in that would shadow it is correctly absent and
+`tools/x8state.py` is right to treat that path as one that must NOT exist. The
+status page reports the hold by reading the effective `ExecStart` rather than
+by looking for the drop-in, which is what makes it agree with the board.
