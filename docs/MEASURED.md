@@ -1266,7 +1266,7 @@ a clean one.
 
 ### A 13.5 gigabyte accident, recorded because the command looked right
 
-`west sdk install -t arm-zephyr-eabi --install-dir /home/builder` **ignored
+`west sdk install -t arm-zephyr-eabi --install-dir <home>` **ignored
 both arguments**. It installed every architecture, not the one named, and
 placed them in the Windows home rather than the directory given - then failed
 looking for `setup.sh`, because what it had fetched was the **Windows** kit:
@@ -5494,7 +5494,7 @@ and separating them took measuring the address directly:
 192.0.2.87           10452 bytes in   1468 ms     <- the page generating itself
 portenta-x8.local    10452 bytes in   3537 ms     <- plus ~2.1 s
 
-getaddrinfo order:  IPv6 2603:...:1009 first, then IPv4 192.0.2.87
+getaddrinfo order:  IPv6 2001:db8::1009 first, then IPv4 192.0.2.87
 ```
 
 An IPv6 address was offered first, the client waited on it and fell back. The
@@ -11378,3 +11378,133 @@ modules and one reboot, then patch 0007's four intervals re-read; **C** the
 check field on both sides, proved by a clean frame passing and a corrupted one
 being counted. Both binaries are already built and the driver patches are
 already compiled.
+
+---
+
+## 2026-12-01 — step B: 1024 on both sides, and the projection was wrong
+
+### The order, which was the part that could have gone badly
+
+The driver went first and the firmware second, because `x8m7confirm.service`
+reverts a coprocessor image whenever `/var/lib/x8m7/pending.json` exists at
+boot. Flashing the firmware and then rebooting to pick up the driver would
+have rebooted with a pending record and **reverted the flash**, leaving both
+sides mismatched again and the cause invisible. So: modules installed, reboot,
+then stage and flash and gate and confirm with no reboot in between.
+
+The nine modules were replaced together, not just the core one. Patch 0011
+changes what `X8H7_PKT_SIZE` evaluates to and every module in the family
+compiles against it, so one left behind would disagree with the others about
+the structure they pass each other. The originals are kept on the board in
+`extra.pre0011`.
+
+### Phase 1, and the dead link was the point
+
+```
+/sys/module/x8h7_drv/parameters/  ->  crc_checked crc_enable crc_errors ...
+crc_enable=N   crc_checked=0
+/sys/kernel/x8h7_firmware/version: Connection timed out
+```
+
+The three new parameters are patch 0009's, so their presence is what proves
+the patched driver loaded rather than the old one. The timeout is the driver
+at 1024 against firmware still at 256, which is the state this step is
+deliberately passing through.
+
+**And `x8h7-resync` behaved correctly in a case it cannot fix.** It reset the
+coprocessor three times, reported the link still silent each time, and exited
+zero rather than failing the unit:
+
+```
+attempt 1: reset, link still silent
+attempt 2: reset, link still silent
+attempt 3: reset, link still silent
+```
+
+A size mismatch is not a desynchronized transfer and no reset repairs it. The
+script tried, said so, and left the system up - which is what its own comment
+says it is for.
+
+### Phase 2
+
+```
+stage     signature valid, 28720 bytes,
+          sha256 e76210d15481c437312b1e8c1e609773a7d0ab03fdc7252dd32a72953aba6ce5
+flash     ** Verified OK **
+gate      PASS - whoami answered: appid 'portenta-x8-m7 fw 0.1.0'
+confirm   confirmed; now the revert target for the next image
+```
+
+**A 1024-byte superframe crosses and a reply returns.** That is the frame
+raise working, on both sides, for the first time.
+
+### The four intervals at 1024, and what they say
+
+Two runs, 200 reads and 100 reads of the version attribute, counters read
+either side of each window rather than since boot:
+
+```
+interval              count   mean us      count   mean us
+transfer                600    1121.5        300    1123.9
+turnaround              400      94.9        200     193.9
+thread wakeup           400      20.4          -         -
+pre-transfer            400       0.7        200       1.1
+
+transfers per read     3.00               3.00
+```
+
+**The per-transfer cost grows with the frame, and the projection assumed it
+would not.** At 16.67 MHz a 1024-byte transfer is 491.5 us of clocked time.
+The measured transfer is about **1122 us**, so roughly **630 us of overhead**
+where the 256-byte measurement gave 216.
+
+| | 256 bytes | 1024 bytes |
+|---|---|---|
+| wire | 122.9 us | 491.5 us |
+| measured transfer | ~339 us | ~1122 us |
+| overhead | 216 us | **630 us** |
+| wire as a fraction of the transfer | 36% | 44% |
+| bytes a second through the engine | 755 kB/s | **913 kB/s** |
+
+So the frame raise bought about **21%**, where the table in this file
+projected 732 to 1436 kB/s - a figure it overshot by more than half. **The
+table's own caveat named this exact mechanism**: it assumed the 216 us does
+not grow with the frame, "which is true of descriptor setup and false of the
+cache maintenance inside the mapping." The measurement says the cache
+maintenance dominates.
+
+### A provisional model, with its limits stated
+
+Two points fit a line of about **0.54 us of overhead per byte** on top of the
+216 us fixed cost. Added to 0.48 us per byte of wire at 16.67 MHz, that is
+roughly 1.02 us per byte all in, which asymptotes near **980 kB/s** rather
+than the wire's 2083:
+
+```
+                 overhead    wire    total    kB/s
+  1024 bytes       630 us   492 us  1122 us    913     measured
+  4096 bytes      2290 us  1966 us  4256 us    961     model only
+ 16384 bytes      8925 us  7865 us 16790 us    976     model only
+```
+
+**Two points cannot distinguish a line from several other shapes**, so this is
+a reason to measure a third rather than a result to plan from. 512 or 2048
+would settle it, and both are now one flash each. But the direction is not in
+doubt and it changes the plan's arithmetic: **frame size beyond 1024 is worth
+much less than the earlier table claimed**, and the clock becomes the larger
+of the two remaining levers rather than the smaller - a faster clock cuts the
+0.48 us per byte of wire and leaves the 0.54 us of overhead alone, which is
+about 19% at 25 MHz.
+
+### Two numbers not to misread
+
+**Three transfers per read, where 256 bytes gave two.** Counted, not inferred,
+and the same in both runs. Why a third transfer appears at the larger size is
+not established and is worth one look before any further size change, because
+a spurious transfer is 1122 us of pure cost.
+
+**The 10.35 ms round trip from the wall clock is not link latency.** Each read
+in that loop spawns a process, and that is charged to the figure. The transfer
+mean above is taken inside the kernel by patch 0007 and is the number to
+compare against the 256-byte era; the wall-clock figure is only there to show
+the window was long enough for the counters to be meaningful.

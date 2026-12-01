@@ -95,6 +95,24 @@ at 16.67 MHz               732 kB/s  1436 kB/s  1873 kB/s
 at 25 MHz                  832 kB/s  1868 kB/s  2677 kB/s
 ```
 
+**Measured 2026-12-01, and the projection above is wrong.** 1024 bytes is now
+running on both sides, and the transfer costs about **1122 us** against
+491.5 us of wire - so **630 us of overhead where 256 bytes gave 216**. The
+per-transfer cost grows with the frame, which is exactly the risk the table's
+own caveat named. Measured engine rate went 755 to **913 kB/s**, about
+**21%**, where the table projected 732 to 1436.
+
+A two-point fit puts the growth near 0.54 us per byte, which added to wire
+asymptotes around **980 kB/s** rather than the wire's 2083 - so 4096 and
+16384 are worth far less than projected. **Two points cannot distinguish a
+line from other shapes**, so the next move is a third point (512 or 2048, one
+flash each) rather than planning from this. Full numbers in `MEASURED.md`.
+
+**It also reorders the two remaining levers.** A faster clock cuts the 0.48 us
+per byte of wire and leaves the 0.54 us of overhead untouched, so the clock is
+now the larger lever rather than the smaller one - about 19% at 25 MHz against
+the frame's remaining few percent.
+
 **That per-transfer cost IS bandwidth, not a separate tax on it.** Stated by
 the owner 2026-12-01 and worth having in the words that make it obvious:
 setup time is what cuts bandwidth at small payloads, which is why 248 bytes
