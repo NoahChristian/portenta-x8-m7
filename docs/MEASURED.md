@@ -11800,3 +11800,94 @@ driver's transfer length goes back to a single `FIXED_PACKET_LEN`.
 move together and there is no reason to spend two flashes where one will do.
 Until then the check field stays off on both sides and the exchange stays at
 1024 with nothing appended, which is the state the board is in.
+
+---
+
+## 2026-12-01 — reading both sides instead of testing them, which should have come first
+
+Put plainly at the bench: both sides are in this repository, so this is
+parseable from code rather than from experiments. That is right, and the code
+answers in minutes what an evening of flashing did not.
+
+### What the firmware actually arms, from the source
+
+```
+shared/x8h7_xchg.c:18    arm->len = X8H7X_EXCHANGE_BYTES;          /* 1024 */
+shared/x8h7_xchg.c:45    if (moved != (uint16_t)X8H7X_EXCHANGE_BYTES) {
+m7/src/x8h7_slave.c:140  static uint8_t tx_buf[2][X8H7X_EXCHANGE_BYTES]
+m7/src/x8h7_slave.c:141  static uint8_t rx_buf[2][X8H7X_EXCHANGE_BYTES]
+m7/src/x8h7_slave.c:353  LL_SPI_SetTransferSize(spi, a->len);
+```
+
+So the coprocessor arms **1024 data frames**, its buffers are **1024 bytes
+with no room for a check value**, and it treats an exchange as complete when
+exactly **1024** frames moved.
+
+**`X8H7_CHECK_BYTES` appears nowhere in the firmware.** It is defined in
+`shared/x8h7.h` and used only by the driver patch. So the firmware switches
+the peripheral's check generation on and then accounts for it in no other
+place: not in the armed length, not in the buffer sizes, and not in the
+completion test.
+
+**That last one is the code-level consequence worth chasing.** `moved` is read
+from the peripheral's own remaining-frame register rather than from what was
+armed - deliberately, and the comment says why. If the generated check frames
+count toward that register, `moved` is 1026 against an expectation of 1024, so
+every exchange is classified as the wrong length and the state machine
+re-arms on that basis. `shared/x8h7.h` asserts that the engines "stay
+programmed for the payload and never see those two bytes"; the firmware never
+checks that assertion, and nothing in the tree establishes it for the
+generation side.
+
+### A counter that nearly became evidence, and did not
+
+The gate's failure message reads
+`no reply to verb 0x01 within 2.0s (crc_errors=0, resyncs=0)`, and that zero
+was about to be written down as "the coprocessor's receive check agreed, so
+the algorithm is right and only the transmit path is wrong" - a conclusion
+that would have redirected the whole investigation.
+
+It is `self.decoder.stats.crc_errors` from `tools/linkframe.py`: **the host
+client's inner-frame decoder**, counting our own `A5 5A` framing. It reads
+zero because the kernel driver refused every exchange on the exchange-level
+check, so no bytes ever reached the frame layer at all.
+
+**So there is no evidence either way about the coprocessor's receive check**,
+and the asymmetry that number seemed to show does not exist in the data.
+Checked before use, which is the only reason it is not in this file as a
+finding. The host driver's own `crc_errors` was climbing through 56 and 64 at
+the same moment, which is what made the zero worth questioning.
+
+### What arithmetic has eliminated, so the code reading has less to cover
+
+`0x0E73`, against a received exchange of a four-byte header and 1020 zeros
+whose software check is `0x3223`:
+
+- not a byte swap - `0x3223` reversed is `0x2332`
+- not a standard 16-bit check under 14 polynomials, 7 initial values, both
+  reflections and two final XORs, over 16 spans including 1016, 1020, 1022
+  and the exchange plus the check bytes both ways round - 12544 combinations,
+  one match against 0.38 expected by chance, in a configuration the
+  peripheral cannot hold
+- not the other direction's value - the host's own transmit buffer checks to
+  `0x4393`
+- not a residue arrangement - appending the value either way round gives
+  `0x1A0D` and `0xCB32`, neither zero
+- not a slice of a wider register - 32-bit, 24-bit and 8-bit variants over the
+  same bytes produce nothing containing `0x0E73`
+- not a value hiding inside the exchange at `[1022:1024]` - those bytes were
+  zero, established because the driver's own computation over all 1024 matched
+  a reconstruction of header plus zeros exactly
+
+### So the question is narrower than it was
+
+Two bytes are being clocked after the payload that are not a cyclic check of
+it under any arrangement tried. The firmware enables the generator and adjusts
+nothing else. **The next read is the peripheral's own registers** - the check
+width as it actually holds after configuration, and whether the remaining-frame
+register counts the generated frames - and both need the check-field firmware
+on the part, so that is one flash taken for a measurement.
+
+The manual section on that unit is still unread and still the shortest path.
+`HARDWARE_FROM_MANUAL.md` has no entry for it, which is now the fourth time
+that gap has been the blocker.
