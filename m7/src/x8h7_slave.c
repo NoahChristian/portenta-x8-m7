@@ -154,9 +154,15 @@ static const struct gpio_dt_spec req_line =
 static const struct gpio_dt_spec flow_line =
 	GPIO_DT_SPEC_GET(USER_NODE, x8h7_flow_gpios);
 
-/* How long the line has been held, and how often, so the effect of the
- * mechanism is a measurement rather than a claim. */
-static uint32_t flow_asserts_n;
+/* How often this side has told the controller it is not ready, and whether
+ * it is saying so now, so the effect of the mechanism is a measurement
+ * rather than a claim.
+ *
+ * NAMED FOR WHAT IT MEANS RATHER THAN FOR THE WIRE. It counted `asserts`,
+ * which describes a pin being driven and leaves a reader to work out what
+ * that asks for. Holding off is the thing being counted, and the controller
+ * side counts the matching pauses. */
+static uint32_t flow_holdoff_n;
 static volatile uint8_t flow_held;
 
 /* A deliberate hold, commanded over the link so the controller's side of the
@@ -826,7 +832,7 @@ static void x8h7_spi_isr_body(const void *arg)
 		 */
 		if (!flow_held) {
 			flow_held = 1u;
-			flow_asserts_n++;
+			flow_holdoff_n++;
 			gpio_pin_set_dt(&flow_line, 1);
 		}
 		/* That set's payload has been clocked out, so it is no longer
@@ -1781,9 +1787,9 @@ uint32_t x8h7_stalls(void)
  * against the controller's behavior is what shows whether the other half is
  * listening.
  */
-uint32_t x8h7_flow_asserts(void)
+uint32_t x8h7_flow_holdoff(void)
 {
-	return flow_asserts_n;
+	return flow_holdoff_n;
 }
 
 int x8h7_flow_held(void)
@@ -1864,7 +1870,7 @@ int x8h7_flow_hold(uint32_t ms)
 
 	flow_hold_until = k_uptime_get_32() + ms;
 	flow_hold_active = 1u;
-	flow_asserts_n++;
+	flow_holdoff_n++;
 	gpio_pin_set_dt(&flow_line, 1);
 	k_timer_start(&flow_hold_timer, K_MSEC(ms), K_NO_WAIT);
 	return 1;

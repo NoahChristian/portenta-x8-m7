@@ -661,63 +661,96 @@ is `IS_ERR` and `PTR_ERR`, which is what the rest of the kernel uses. Vendor
 code, not ours - patch 0015 added only the two log lines beside it - so it is
 a patch of its own rather than a change folded into something else.
 
-## The flow-control wait measures nominal time, not real time
+## The flow-control wait no longer has a bound to get wrong
 
-**Defect, located 2026-12-02, not fixed.** In driver patch 0015:
+**Fixed 2026-12-02 in driver patch 0019, and the fix was a deletion.** The
+wait used to run for 2000 nominal microseconds and then transfer anyway. What
+it failed into was an exchange clocked at a coprocessor whose receive handoff
+was still occupied, so the earlier exchange was overwritten before anything
+parsed it. **A bound here is a rate at which this side chooses to lose data**,
+and `rx_dropped` is meant to be zero at every clock rate rather than small at
+fast ones.
 
-    unsigned waited = 0;
-    while (gpiod_get_value(spidev->flow_ctrl_gpio)) {
-      if (waited >= X8H7_FLOW_WAIT_US_MAX) { ... break; }
+So there is no bound: if the coprocessor says it is not ready, the controller
+does not transfer. A slow coprocessor, a loaded one, or one at a fraction of
+its clock now costs throughput and nothing else.
 
-`waited` is a sum of **nominal** poll intervals. `usleep_range(5, ...)` does not
-sleep five microseconds - hrtimer granularity and scheduling make it tens -
-and `gpiod_get_value` is a memory-mapped input/output (MMIO) read of
-comparable cost. So:
+Proved on the board, 4000 milliseconds commanded through the `flowhold` verb
+with the command issued from the board so the reads land inside the window:
 
-- **`flow_us` is fiction.** It is built from the same sum. 2558320 over
-  57134 waits reported 44.8 microseconds average; the real figure is
-  several times that.
-- **The bound has never been 2000 microseconds.** Four hundred iterations at
-  a real 30 to 60 microseconds each is 12 to 24 milliseconds. That is why
-  only 0.23% of waits expired while the framing needed 14 to 51
-  milliseconds: the bound was accidentally an order of magnitude more
-  generous than it claimed.
-- **It retracts a figure in `MEASURED.md`.** The 24 MHz collapse entry
-  reports "86 of 98 waits timing out, averaging 1778 microseconds". The
-  average was nominal. The CONCLUSION stands on the check fields arriving as
-  0000 and the request line freezing, but that number is wrong and anything
-  derived from `flow_us` needs re-reading.
+```
+  read  0    3996 ms      <- waited the hold out, within 4 ms
+  read  1      15 ms
+  flow_pause 2 -> 3,  crc_errors 0,  rx_dropped 0
+```
 
-Fix, in order:
+The old driver would have returned that read in about 2 milliseconds and
+clocked the transfer anyway. **Issuing the command from the host does not
+show this** - two secure-shell sessions cost more than a second, the hold
+expires in the gap, and the first two attempts measured 15 milliseconds and
+proved nothing.
 
-1. **Measure real time** - `ktime_get` before, `ktime_us_delta` against the
-   bound. Then the bound means what it says.
-2. **Stop polling.** The flow line is a GPIO; make it edge-triggered and wait
-   on a completion with a timeout. The wake-up becomes exact and the bound a
-   real kernel timeout, which removes the quantization rather than tuning
-   around it.
-3. **Compute the bound** as `exchange_bytes / reported_rate * S`, the rate
-   coming from the status package above. No constants.
+**And an unbounded wait is still recoverable, which is the question to ask of
+it.** The application processor owns this coprocessor's reset line, and a
+reset releases the flow line: measured the same day, the core held in reset
+through the debug port and the pin read **high**, the inactive level for an
+active-low line, steady across two seconds. The pin is a floating input while
+the core is reset, so the net is biased high and a reset clears the hold-off
+rather than freezing it. Liveness does not depend on the transfer path giving
+up.
 
-## The receive buffer depth is why a bound has to exist at all
+### What was removed with it, and what is left
 
-**Structural, not scheduled.** Two receive buffers mean the exchange thread
-can be at most ONE exchange behind. The flow line and its fail-open bound
-exist to paper over that, and a fail-open bound is a choice to drop data
-when the guess is wrong - 36 drops in 19281 exchanges, measured.
+- **`flow_us` is gone.** It summed a fixed 5 per poll of a
+  `usleep_range(5, 10)` that can sleep longer, so it reported a loop count
+  wearing microseconds. **It retracts a figure in `MEASURED.md`**: the 24 MHz
+  collapse entry reports "86 of 98 waits timing out, averaging 1778
+  microseconds". That average was nominal. The conclusion stands on the check
+  fields arriving as 0000 and the request line freezing, but the number is
+  wrong and anything derived from `flow_us` needs re-reading.
+- **`flow_timeouts` is gone**, because there is no bound for a wait to hit.
+- **`flow_waits` became `flow_pause`** and **`flow_asserts` became
+  `flow_holdoff`**, named for what they mean rather than for a pin being
+  driven. One end holds off, the other pauses, and the two counts are a
+  matched pair: 151 hold-offs against 148 exchanges plus 3 commanded holds.
+- **Still worth doing: stop polling.** The line is a GPIO, so an edge trigger
+  and a wait queue would make the wake-up exact and cost nothing while
+  waiting. The polling loop is correct but it wakes every 5 microseconds to
+  read a memory-mapped register. This is an efficiency item now rather than a
+  correctness one.
 
-The arithmetic says where the guess stops being possible. At a measured ~60
-cycles a byte with a safety factor of two:
+**A zero in `flow_pause` does not mean the mechanism is untested.** At idle
+the coprocessor collects a finished exchange in about 45 microseconds while
+the controller starts one about every 400, so the line is already clear every
+time it is read. Back pressure engages under load, which is where it has to
+be tested - and the `flowhold` verb is how to engage it without a load rig.
 
-| exchange | 480 MHz | 60 MHz | 4 MHz |
-|---:|---:|---:|---:|
-| 1024 B | 0.3 ms | 2 ms | 31 ms |
-| 65532 B | 16 ms | 131 ms | **2.0 s** |
+## The receive buffer depth, which is now the only way an exchange can be lost
 
-**This is a library and there is no production clock** - it could be 4 MHz.
-At that end a computed bound is seconds, which means a dead far end goes
-unnoticed for seconds. More depth, or a proper queue, makes the bound stop
-being load-bearing.
+**Structural, not scheduled.** With the fail-open gone, the remaining path to
+a drop is the one back pressure cannot close: **the line cannot retract an
+exchange the controller has already begun.** The coprocessor asserts it at
+completion, which is the earliest it can know, and the controller may already
+be clocking the next one.
+
+Two receive buffers and a one-deep handoff mean the exchange thread can be at
+most ONE exchange behind. If a second completes before the thread takes the
+first, the handoff is overwritten and that payload is never parsed - which is
+exactly what `rx_dropped` counts.
+
+What closes it is depth: a small ring, so that *being filled*, *completed and
+unclaimed* and *being parsed* are never the same memory, with the line
+asserted while there is no free slot for the **next** completion rather than
+when the slot becomes non-empty. Back pressure then leads by one exchange,
+which is what it has to do to stop something already in flight.
+
+**And `rx_dropped` cannot currently prove its own invariant.** Its declaration
+says so: the thread's clear races the interrupt's set, so "a drop at that
+instant may be missed. It is read to find out whether drops happen at all."
+A zero from it is not evidence of no loss. The detector that cannot miss is
+already there and is a cross-check rather than a counter - **`exchanges`
+against `thread_iters`**, every exchange being serviced exactly once, so a
+persistent gap is the loss. Both read 148 after the hold test above.
 
 ## The bandwidth sweep is owed again, and every existing one predates the fix
 

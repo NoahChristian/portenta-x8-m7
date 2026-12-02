@@ -15059,3 +15059,125 @@ carried the new parameters - so the tool's own report was the only thing
 wrong. What a reader needs to know is that its failure is not evidence the
 install failed; check the digests and the loaded parameters before undoing
 anything.
+
+---
+
+## 2026-12-02, last: the controller stops transferring into a coprocessor that is not ready
+
+**The fail-open is gone, and the counters are named for what they mean.** The
+link had a rule that said: wait 2000 microseconds for the coprocessor to be
+ready, then transfer anyway. What that failed into was an exchange clocked at
+a coprocessor whose receive handoff was still occupied, so the earlier
+exchange was overwritten before anything parsed it.
+
+**The invariant this session adopted:** `rx_dropped` is to be **zero at every
+clock rate**, not small at fast ones. A bound on the wait is a rate at which
+this side chooses to lose data, and the fix for a drop is never to make the
+receiver faster - that only moves the rate at which it starts losing, and a
+faster controller moves it back.
+
+### What was changed
+
+| | |
+|---|---|
+| driver patch 0019 | the wait has no bound; if the coprocessor says it is not ready, no transfer happens |
+| `flow_waits` -> `flow_pause` | transfers that found the coprocessor holding off and paused |
+| `flow_asserts` -> `flow_holdoff` | times the coprocessor said it was not ready (firmware) |
+| `flow_timeouts` | removed - there is no bound for a wait to hit |
+| `flow_us` | removed - it summed a fixed 5 per `usleep_range(5, 10)`, so it reported a loop count wearing microseconds |
+
+Driver `x8h7_drv.ko` 46192 bytes, md5 `2e830179b6f4077a`, 1184 bytes smaller
+than the build before it. Coprocessor `zephyr.bin` 43864 bytes, sha256
+`9505b86abafac7cb`, signed, flashed, gated, confirmed.
+
+### The question an unbounded wait has to answer, measured rather than argued
+
+An unbounded wait is only safe if a stuck hold-off can be cleared from
+outside. The application processor owns this coprocessor's reset line, so the
+question is whether a reset **releases** the flow line - and the pin is a
+floating input while the core is reset, so that depends on the net's bias
+rather than on the firmware.
+
+The core was held in reset through the debug port and the pin read:
+
+```
+gpio-14  (                    |flow-ctrl           ) in  hi ACTIVE LOW
+```
+
+**High, which is the inactive level for an active-low line**, steady across
+two seconds, and the same before and after. So the net is biased high, a
+reset genuinely clears the hold-off, and liveness does not depend on the
+transfer path giving up. Had it read low, a reset would have been the thing
+that caused the hang rather than the thing that cleared it, and the bound
+would have had to stay.
+
+### The proof that the wait now honors a long hold-off
+
+The `flowhold` verb asserts the line for a commanded number of milliseconds,
+bounded at 5000 in the firmware - 6000 is refused with status 3, which is
+correct and was worth meeting.
+
+**Issuing the command from the host does not demonstrate anything**, and two
+attempts that way measured nothing: a second secure-shell session costs more
+than a second, so a 300 or 3000 millisecond hold had already expired before
+the reads ran, and every read came back at the usual 15 milliseconds. The
+third attempt built the request frame on the host, wrote it to the byte pipe
+from a script **on the board**, and timed reads in that same script with
+nothing in between:
+
+```
+commanding a 4000 ms hold-off, then reading straight away
+  read  0    3996 ms
+  read  1      15 ms
+  read  2      15 ms
+  ...
+flow_pause 2 -> 3
+crc_errors 0,  the link answers
+```
+
+**3996 of a commanded 4000 milliseconds.** The old driver would have returned
+that first read in about 2 milliseconds and clocked the transfer anyway. One
+transfer entered the wait and stayed in it for the whole hold; everything
+behind it serialized on the bus mutex, which is why `flow_pause` advanced by
+exactly one rather than by the hundreds of exchanges the window spans.
+
+### Both ends afterwards
+
+```
+exchanges 148     thread_iters 148      <- every exchange serviced
+rx_dropped 0      rx_oversize 0
+short_exchanges 0 stalls 0              check_errors 0
+flow_holdoff 151                        <- 148 completions + 3 commanded holds
+flow_pause 3
+```
+
+`flow_holdoff` and `flow_pause` are a matched pair now, and the 151 is exact
+arithmetic rather than a round number.
+
+**`exchanges` against `thread_iters` is the detector that matters**, not
+`rx_dropped`. `rx_dropped`'s own declaration admits the thread's clear races
+the interrupt's set, so "a drop at that instant may be missed"; a zero from it
+is not evidence of no loss. Every exchange must be serviced exactly once, so a
+persistent gap between those two counts is the loss, and neither can hide it.
+
+### What a zero in `flow_pause` does and does not mean
+
+Before the hold test it read **0** while the coprocessor's `flow_holdoff`
+read 10 of 10 exchanges. That is not the mechanism failing: at idle the
+coprocessor collects a finished exchange in about 45 microseconds while the
+controller starts one about every 400, so the line is already clear every time
+it is read and pausing never becomes necessary.
+
+So **back pressure does not engage at idle at all**, and "no timeouts observed"
+was never evidence the fail-open was harmless. It engages under load, and
+`flowhold` is how to engage it deliberately without a load rig.
+
+### Still open after this
+
+- **The receive handoff is one deep**, and that is now the only way an
+  exchange can be lost: the line cannot retract an exchange the controller has
+  already begun. `NEXT.md` carries what closes it - depth, with the line
+  asserted while there is no free slot for the next completion.
+- **The wait still polls** every 5 microseconds. The line is a GPIO, so an
+  edge trigger and a wait queue would make the wake-up exact. Correctness item
+  no longer; efficiency item now.

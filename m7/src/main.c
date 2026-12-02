@@ -282,7 +282,7 @@ uint16_t x8h7_exchange_bytes(void);
 int x8h7_command_exchange(uint16_t n);
 void x8h7_rx_counts(uint32_t *oversize, uint32_t *dropped);
 uint32_t x8h7_stalls(void);
-uint32_t x8h7_flow_asserts(void);
+uint32_t x8h7_flow_holdoff(void);
 int x8h7_flow_held(void);
 int x8h7_flow_hold(uint32_t ms);
 int x8h7_flow_hold_remaining(void);
@@ -725,12 +725,19 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             "exchange_max %u\nexchange_fallback %u\n"
 	             "sizes_taken %u\nsizes_refused %u\nsize_reverts %u\n"
 	             "rx_oversize %u\nrx_dropped %u\nstalls %u\n"
-	             /* Back pressure: how often this side asked the controller
-	              * to wait, and whether it is asking now. A nonzero count
-	              * beside a zero `rx_dropped` is the mechanism working;
-	              * a nonzero count beside a nonzero `rx_dropped` means the
-	              * controller is not reading the line. */
-	             "flow_asserts %u\nflow_held %d\n"
+	             /* Back pressure: how often this side told the controller it
+	              * was not ready, and whether it is saying so now.
+	              *
+	              * READ THEM AGAINST `rx_dropped` ABOVE, which is the
+	              * invariant rather than a statistic. `rx_dropped` is to be
+	              * zero at every clock rate, not small at fast ones: a
+	              * hold-off that is honored costs throughput, while one that
+	              * is overridden costs a whole exchange of payload that
+	              * nothing ever parsed. So a climbing `flow_holdoff` beside a
+	              * zero `rx_dropped` is the mechanism doing its job, and any
+	              * nonzero `rx_dropped` says an exchange was clocked at this
+	              * side while it was saying do not. */
+	             "flow_holdoff %u\nflow_held %d\n"
 	             "declared_cap %u\ncheck_field %d\ncheck_errors %u\n"
 	             "check_dropped %u\n"
 	             /* THREAD ITERATIONS, against `exchanges` above. The two
@@ -793,7 +800,7 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)p->reverts,
 	             (unsigned)rx_oversize, (unsigned)rx_dropped,
 	             (unsigned)x8h7_stalls(),
-	             (unsigned)x8h7_flow_asserts(), x8h7_flow_held(),
+	             (unsigned)x8h7_flow_holdoff(), x8h7_flow_held(),
 	             /*
 	              * THE BUILD'S ABSOLUTE CAP, not the payload region.
 	              *
@@ -965,8 +972,8 @@ static uint8_t verb_flowhold(void *ctx, const uint8_t *args, uint16_t args_len,
 	}
 
 	n = snprintk((char *)out, out_cap,
-	             "flow_hold_ms %u\nflow_asserts %u\n",
-	             (unsigned)ms, (unsigned)x8h7_flow_asserts());
+	             "flow_hold_ms %u\nflow_holdoff %u\n",
+	             (unsigned)ms, (unsigned)x8h7_flow_holdoff());
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}
