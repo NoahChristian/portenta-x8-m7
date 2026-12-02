@@ -526,7 +526,7 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	              * would be as unreadable as the controller's flow
 	              * counters were when they lived on its device
 	              * structure. */
-	             "frame_compactions %u\n",
+	             "frame_compactions %u\nframe_parse_calls %u\n",
 	             (unsigned)p->exchanges, (unsigned)p->short_exchanges,
 	             (unsigned)p->overruns, (unsigned)x8h7_arm_failures(),
 	             /*
@@ -576,7 +576,8 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             linkf_crc_policy_name(linkf_rx_crc_policy(&g_rx)),
 	             (unsigned)g_rx.stats.crc_accepted_bad,
 	             (unsigned)g_rx.stats.crc_unchecked,
-	             (unsigned)g_rx.stats.compactions);
+	             (unsigned)g_rx.stats.compactions,
+	             (unsigned)g_rx.stats.parse_calls);
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}

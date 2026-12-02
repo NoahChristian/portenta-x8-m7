@@ -259,6 +259,17 @@ def derive(row):
                                         / row["co_iters"])
             row["co_frames_per_iter"] = (row["co_feed_frames"]
                                          / row["co_iters"])
+            # PARSER ENTRIES PER BYTE. About two per frame is the design:
+            # one attempt that defers and one that completes. Far above
+            # that means the loop is re-examining bytes, which is a
+            # different defect from the same loop running slower.
+            if row.get("co_parse_calls", -1) >= 0 \
+                    and row["co_feed_bytes"] > 0:
+                row["co_parse_per_byte"] = (row["co_parse_calls"]
+                                            / row["co_feed_bytes"])
+                if row.get("co_feed_frames", 0) > 0:
+                    row["co_parse_per_frame"] = (row["co_parse_calls"]
+                                                 / row["co_feed_frames"])
             if row["co_feed_bytes"] > 0:
                 row["co_ns_per_feed_byte"] = (
                     (row["co_feed_us"] - row["co_verb_us"])
@@ -1026,6 +1037,8 @@ def report(rows, sizes, clocks):
     print("    and the frame layer's cost PER BYTE, in nanoseconds, which")
     print("    is the only figure that compares across lengths")
     grid(rows, sizes, clocks, "co_ns_per_feed_byte", "%.0f", 11)
+    print("    parser entries per frame, where about two is the design")
+    grid(rows, sizes, clocks, "co_parse_per_frame", "%.2f", 11)
 
     print("")
     print("=== whole-chip load across all four Cortex-A53 cores, for context")

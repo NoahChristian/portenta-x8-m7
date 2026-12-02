@@ -91,6 +91,7 @@ customization point; the checker is not.
 | `DNS` | domain name system. Multicast DNS is the variant with no server, where a host answers for its own name on the local link; it is what makes `portenta-x8.local` resolve |
 | `PIO` | programmed input/output — the processor moving each byte itself, the alternative to DMA |
 | `SDMA` | smart direct memory access — the i.MX DMA engine, a coprocessor running a per-peripheral script |
+| `wml` | water mark level — the controller's DMA burst threshold, `MX51_ECSPI_DMA_RX_WML` in the register and `spi_imx->wml` in its driver. Lowercase because it is that driver's own identifier, which is also why `acrocheck.py` cannot see it: the checker looks for capitalized terms |
 | `ECSPI` | enhanced configurable serial peripheral interface — the i.MX controller driving the inter-chip link |
 | `UDC` | USB device controller — the side that answers a host rather than enumerating one |
 | `OTG` | on-the-go — a USB port able to take either role, selected at run time |

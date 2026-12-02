@@ -515,6 +515,7 @@ def main():
         co_iters = co_consume = co_build = -1
         co_feed = co_verb = -1
         co_fbytes = co_fframes = -1
+        co_parse = -1
         if co0 is not None and co1 is not None:
             a_i, a_t = field(co0, "isr_us"), field(co0, "thread_us")
             b_i, b_t = field(co1, "isr_us"), field(co1, "thread_us")
@@ -559,6 +560,10 @@ def main():
             a_bu, b_bu = field(co0, "build_us"), field(co1, "build_us")
             a_fu, b_fu = field(co0, "feed_us"), field(co1, "feed_us")
             a_vu, b_vu = field(co0, "verb_us"), field(co1, "verb_us")
+            a_pc = field(co0, "frame_parse_calls")
+            b_pc = field(co1, "frame_parse_calls")
+            if None not in (a_pc, b_pc):
+                co_parse = b_pc - a_pc
             a_fb, b_fb = field(co0, "feed_bytes"), field(co1, "feed_bytes")
             a_ff, b_ff = field(co0, "feed_frames"), field(co1,
                                                           "feed_frames")
@@ -584,7 +589,8 @@ def main():
               "lin_temp_mc=%d lin_temp0_mc=%d co_temp_mc=%d "
               "co_temp0_mc=%d co_cpu_hz=%d co_iters=%d co_consume_us=%d "
               "co_build_us=%d co_feed_us=%d co_verb_us=%d "
-              "co_feed_bytes=%d co_feed_frames=%d size_after=%d"
+              "co_feed_bytes=%d co_feed_frames=%d co_parse_calls=%d "
+              "size_after=%d"
               % (args.size, hz, n, d_x, d_t, d_b, n * pay_per, d_trxn,
                  d_trxs, d_chk, d_err, d_rev, d_cerr, d_cto,
                  after["cpu_ns"] - before["cpu_ns"],
@@ -599,6 +605,7 @@ def main():
                  else -100000,
                  co_temp, co_temp0, co_cpu, co_iters, co_consume,
                  co_build, co_feed, co_verb, co_fbytes, co_fframes,
+                 co_parse,
                  still))
 
         write_param("link_hz", SAFE_HZ)
