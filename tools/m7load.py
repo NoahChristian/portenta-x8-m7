@@ -50,6 +50,7 @@ import json
 import os
 import posixpath
 import sys
+import time
 
 # Print the board's own output without crashing on it.
 #
@@ -89,6 +90,56 @@ PENDING = posixpath.join(STATE_DIR, "pending.json")
 CURRENT = posixpath.join(STATE_DIR, "current.json")
 PREVIOUS = posixpath.join(STATE_DIR, "previous.bin")
 FAILED = posixpath.join(STATE_DIR, "failed.json")
+
+# ======================================================================
+# THE JOURNAL: WHAT WAS DONE TO THIS BOARD, ON THIS BOARD
+# ======================================================================
+#
+# The files above are STATE - what is true now. None of them is HISTORY, and
+# the difference cost a day and a half on this bench: a session was torn
+# down partway through work on the coprocessor, and because the record of
+# what it had been doing lived only in that session, the cause could not be
+# established afterwards. The recovery was to go back a step in the plan and
+# start again from a vendor-loaded system.
+#
+# So every step that can change what the board runs appends one line here,
+# BEFORE it acts as well as after. The before-line is the point: an entry
+# that says a flash began and is followed by nothing tells the next session
+# exactly what was in flight, which is the question that could not be
+# answered. A line written only on success records only the runs that did
+# not need recording.
+#
+# ON THE BOARD, not on the host, for three reasons: it outlives the host
+# session, it outlives the host machine, and it sits beside the images it
+# describes. A journal on the machine that was torn down would have been
+# lost with it.
+#
+# Append-only, and never read back by this tool to make a decision - a
+# record that something acts on becomes state, and then someone is tempted
+# to repair it.
+JOURNAL = posixpath.join(STATE_DIR, "journal")
+
+
+def journal(board, action, detail=""):
+    """Append one line to the board's journal. Never fails the caller.
+
+    A journal write that refused the operation it was recording would make
+    the record more important than the work, and on a board whose root
+    filesystem can be read-only that is the wrong trade. A failure to
+    journal is reported and carried on from.
+    """
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    line = "%s %s %s" % (stamp, action, detail)
+    # Single-quoted on the remote side with any quote in the detail removed,
+    # so a hash or a label can never close the quoting and run something.
+    safe = line.replace("'", "").replace("\n", " ")
+    try:
+        out, rc = board.sudo("mkdir -p %s && printf '%%s\\n' '%s' >> %s"
+                             % (STATE_DIR, safe, JOURNAL))
+        if rc != 0:
+            print("  (the journal could not be written: %s)" % out.strip())
+    except Exception as exc:                            # noqa: BLE001
+        print("  (the journal could not be written: %s)" % exc)
 
 
 def need_password():
@@ -228,6 +279,19 @@ def cmd_status(args):
                                        sort_keys=True).splitlines():
                     print("  %-8s %s" % (name, line))
                 name = ""
+
+        # THE HISTORY, after the state and separate from it. A `flash-begin`
+        # with no `flash-written` under it is a flash that was interrupted,
+        # and that pair is the thing nobody could see when a session was
+        # torn down mid-operation.
+        out, rc = board.sudo("tail -12 %s 2>/dev/null" % JOURNAL)
+        print("")
+        print("the last dozen things done to this board, from %s" % JOURNAL)
+        if rc != 0 or not out.strip():
+            print("  (no journal yet; it begins at the next stage or flash)")
+        else:
+            for line in out.strip().splitlines():
+                print("  %s" % line)
         out, _ = board.sudo("ls -la %s 2>/dev/null || echo '(no state "
                             "directory yet)'" % STATE_DIR)
         print("")
@@ -292,6 +356,8 @@ def cmd_stage(args):
         })
         print("staged at %s, %d bytes, hash matches after the copy"
               % (STAGED, len(image)))
+        journal(board, "staged", "%s %d bytes %s"
+                % (digest[:16], len(image), args.label or ""))
         print("")
         print("Nothing has been flashed. `flash --yes-flash` is the next step")
         print("and it needs that flag, because this is where erase cycles")
@@ -358,6 +424,12 @@ def cmd_flash(args):
             "stage": "about to write",
         })
 
+        # BEFORE the write, so an interruption leaves a line saying what was
+        # in flight. This is the entry that was missing when a torn-down
+        # session left a board nobody could account for.
+        journal(board, "flash-begin", "%s %d bytes revert_to=%s"
+                % (meta["sha256"][:16], meta["bytes"], fallback))
+
         out, rc = board.sudo(
             "openocd -f %s -c 'program %s verify reset exit %s'"
             % (OPENOCD_CFG, STAGED, M7_BASE), timeout=900)
@@ -381,12 +453,15 @@ def cmd_flash(args):
         back = board.sha256("/tmp/x8m7-readback.bin")
         board.sudo("rm -f /tmp/x8m7-readback.bin")
         if back != meta["sha256"]:
+            journal(board, "flash-readback-mismatch",
+                    "wrote=%s read=%s" % (meta["sha256"][:16], back[:16]))
             print("FAILED: the flash reads back as %s and the image is %s."
                   % (back, meta["sha256"]), file=sys.stderr)
             print("This is a transfer-integrity failure, not an "
                   "authenticity one. The pending record stands.",
                   file=sys.stderr)
             return 1
+        journal(board, "flash-written", meta["sha256"][:16])
         print("")
         print("written, and the flash reads back equal to the image")
         board.write_json(PENDING, {
@@ -480,6 +555,8 @@ def cmd_confirm(args):
             "gate": note,
         })
         board.sudo("rm -f %s" % PENDING)
+        journal(board, "confirmed", "%s %s"
+                % (pending["sha256"][:16], pending.get("label", "")))
         print("confirmed. %s" % note)
         print("This image is now the revert target for the next one.")
         return 0
@@ -520,6 +597,8 @@ def cmd_revert(args):
             print("")
             print("%s recorded as failed, so `stage` refuses it again."
                   % pending["sha256"][:16])
+            journal(board, "revert-failed-image", pending["sha256"][:16])
+        journal(board, "reverted", "")
         print("reverted.")
         return 0
     finally:
