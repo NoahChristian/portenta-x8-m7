@@ -107,7 +107,42 @@ uint16_t linkf_crc16_bitwise(uint16_t crc, const uint8_t *data, size_t len)
  * with itself. `tools/crctable.py --check` asserts the same thing from
  * outside the build.
  */
-static const uint16_t linkf_crc_table[256] = {
+/*
+ * ======================================================================
+ * PLACING THE HOT PATH IN THE TIGHTLY-COUPLED MEMORIES
+ * ======================================================================
+ *
+ * Measured 2026-12-01: moving the framer's DATA to the data tightly-coupled
+ * memory changed nothing at any ordinary clock, which was taken as evidence
+ * that the cost is execution rather than waiting. That test left two of the
+ * three paths in flash, reached through the caches:
+ *
+ *   the bytes being framed   data memory, zero wait state, no cache at all
+ *   this table               read-only data in FLASH, through the data cache
+ *   the code below           flash, through the instruction cache
+ *
+ * A cache serves a small working set well and these are small - sixteen
+ * lines for the table, a few hundred bytes of loop - so the expectation is
+ * that both are resident after the first pass and neither costs anything.
+ * That is an expectation about a hit rate nothing here measures, though, and
+ * a miss costs a flash access. Putting both in memory that cannot miss
+ * removes the question rather than reasoning about it.
+ *
+ * KEPT PORTABLE, because this file is also compiled by the host compiler
+ * for the frame tests, where these sections do not exist. An attribute
+ * naming a section the host linker has never heard of does not warn, it
+ * fails the link - and the host tests are what prove the framer.
+ */
+#if defined(__ZEPHYR__)
+#include <zephyr/linker/section_tags.h>
+#define LINKF_HOT_TEXT   __itcm_section
+#define LINKF_HOT_RODATA __dtcm_data_section
+#else
+#define LINKF_HOT_TEXT
+#define LINKF_HOT_RODATA
+#endif
+
+static const uint16_t linkf_crc_table[256] LINKF_HOT_RODATA = {
 	0x0000u, 0x1021u, 0x2042u, 0x3063u, 0x4084u, 0x50A5u, 0x60C6u, 0x70E7u,
 	0x8108u, 0x9129u, 0xA14Au, 0xB16Bu, 0xC18Cu, 0xD1ADu, 0xE1CEu, 0xF1EFu,
 	0x1231u, 0x0210u, 0x3273u, 0x2252u, 0x52B5u, 0x4294u, 0x72F7u, 0x62D6u,
@@ -142,7 +177,8 @@ static const uint16_t linkf_crc_table[256] = {
 	0x6E17u, 0x7E36u, 0x4E55u, 0x5E74u, 0x2E93u, 0x3EB2u, 0x0ED1u, 0x1EF0u,
 };
 
-uint16_t linkf_crc16_update(uint16_t crc, const uint8_t *data, size_t len)
+uint16_t LINKF_HOT_TEXT linkf_crc16_update(uint16_t crc, const uint8_t *data,
+                                            size_t len)
 {
 	size_t i;
 
@@ -288,7 +324,7 @@ int linkf_rx_init(struct linkf_rx *rx, uint8_t *buf, size_t cap,
  * which is once per bufferful rather than once per frame, and `compactions`
  * counts those so the saving is visible rather than asserted.
  */
-static void compact(struct linkf_rx *rx)
+static void LINKF_HOT_TEXT compact(struct linkf_rx *rx)
 {
 	if (rx->head == 0u) {
 		return;
@@ -303,7 +339,7 @@ static void compact(struct linkf_rx *rx)
 	rx->stats.compactions++;
 }
 
-static void consume(struct linkf_rx *rx, size_t n)
+static void LINKF_HOT_TEXT consume(struct linkf_rx *rx, size_t n)
 {
 	size_t avail = rx->len - rx->head;
 
@@ -323,7 +359,7 @@ static void consume(struct linkf_rx *rx, size_t n)
  * Returns the number of bytes consumed, or 0 when more data is needed. The
  * caller loops until this returns 0.
  */
-static size_t parse_front(struct linkf_rx *rx)
+static size_t LINKF_HOT_TEXT parse_front(struct linkf_rx *rx)
 {
 	size_t hdr;
 	size_t total;
@@ -459,7 +495,8 @@ static size_t parse_front(struct linkf_rx *rx)
 	return total;
 }
 
-void linkf_rx_feed(struct linkf_rx *rx, const uint8_t *data, size_t len)
+void LINKF_HOT_TEXT linkf_rx_feed(struct linkf_rx *rx, const uint8_t *data,
+                                   size_t len)
 {
 	size_t i;
 

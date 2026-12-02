@@ -47,6 +47,21 @@
 		 * three buffers.
 		 */
 		zephyr,dtcm = &dtcm;
+
+		/*
+		 * THE INSTRUCTION TIGHTLY-COUPLED MEMORY, 64K at 0x00000000.
+		 * Gated by the architecture's linker script in exactly the
+		 * same way as the data one above, so `__itcm_section` without
+		 * this line places into flash and says nothing - which is
+		 * what happened to the data sections before that node was
+		 * declared.
+		 *
+		 * Unlike the data memory this one is LOADED: the section has
+		 * a load address in flash and is copied into the memory
+		 * before main runs, so a function placed there costs flash
+		 * for its image and runs out of zero-wait-state memory.
+		 */
+		zephyr,itcm = &itcm;
 	};
 
 	/*

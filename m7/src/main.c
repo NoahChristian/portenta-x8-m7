@@ -80,9 +80,17 @@ static const char fw_version_string[] = "portenta-x8-m7 " FW_VERSION;
 
 static struct acq_slot g_slot;
 static struct acq_stats g_acq_stats;
-static struct linkv_counters g_verb_counters;
-static struct x8h7_stats g_bus_stats;
-static struct linkf_rx g_rx;
+/*
+ * THE STATE THE HOT PATH TOUCHES, in the tightly-coupled memory with the
+ * buffers below it. `g_rx` holds the read offset, the length and the
+ * counters that `parse_front` reads and writes on every byte, and the two
+ * counter structures are incremented per frame and per subframe. Leaving
+ * them in the bus-side memory would have left a cached access in the middle
+ * of a path put here to have none.
+ */
+static struct linkv_counters g_verb_counters __dtcm_bss_section;
+static struct x8h7_stats g_bus_stats __dtcm_bss_section;
+static struct linkf_rx g_rx __dtcm_bss_section;
 /*
  * ======================================================================
  * THE FRAMER'S BUFFERS LIVE IN THE TIGHTLY-COUPLED MEMORY

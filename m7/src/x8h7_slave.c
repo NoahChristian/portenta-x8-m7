@@ -87,6 +87,8 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/cache.h>
+#include <zephyr/linker/section_tags.h>
+#include <zephyr/kernel/thread_stack.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/clock_control.h>
 #include <zephyr/drivers/clock_control/stm32_clock_control.h>
@@ -898,7 +900,30 @@ static void request_assert(void)
 #define SLAVE_STACK 2048
 #define SLAVE_PRIORITY 3
 
-static K_THREAD_STACK_DEFINE(slave_stack, SLAVE_STACK);
+/*
+ * THE STACK GOES IN THE TIGHTLY-COUPLED MEMORY TOO, because every local in
+ * the framer's loop and every call frame on the way into it lives here. A
+ * path placed in that memory for its data and its instructions, running on
+ * a stack in the bus-side memory, would still take a cached access per
+ * local - which is most of what the inner loop touches.
+ *
+ * Z_KERNEL_STACK_DEFINE_IN rather than K_THREAD_STACK_DEFINE, which takes
+ * no section argument, and rather than Z_THREAD_STACK_DEFINE_IN, which
+ * looks like the obvious choice and is declared only when CONFIG_USERSPACE
+ * is set. Without userspace a thread stack and a kernel stack are the same
+ * object, and this is the variant that exists in that configuration.
+ *
+ * It being absent did not read as absent: the compiler parsed
+ * `Z_THREAD_STACK_DEFINE_IN(slave_stack, SLAVE_STACK, ...)` as a function
+ * declarator and complained about a numeric constant where it wanted a
+ * parenthesis, forty-five columns into a line whose real problem was a
+ * missing definition.
+ *
+ * NOINIT, not bss: a stack has nothing to initialize, and zeroing it at
+ * boot would be work for no reason.
+ */
+static Z_KERNEL_STACK_DEFINE_IN(slave_stack, SLAVE_STACK,
+				__attribute__((section(".dtcm_noinit"))));
 static struct k_thread slave_thread;
 
 /*
