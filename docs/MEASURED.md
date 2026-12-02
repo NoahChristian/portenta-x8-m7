@@ -14458,3 +14458,255 @@ It no longer implies anything about the receive side. Captures from before
 today read differently and the header says so: without that note, someone
 comparing this week's `overruns` against this morning's 58140 would read a
 hazard that had been removed as a hazard that had become rare.
+
+## 2026-12-01 into 12-02: the core clock swept down, and what the link's cost is made of
+
+Four core clocks measured with the full link sweep, then the coprocessor's
+per-exchange cost taken apart until the parts added up. The clock ladder was
+the question; most of what it found was about the instrument.
+
+### The ladder: 480, 240, 120, 60 MHz, and 24 which does not run
+
+One divider changes between rungs - the loop output stays at 960 MHz and
+only `div-p` moves - so each rung differs from production in one number.
+Built with `m7/boards/coreclock.overlay`, which is named rather than
+auto-included so a throttled image cannot ship by being forgotten.
+
+Full 30-point sweeps at 240, 120 and 60 MHz, in `sweeps/`. **Zero check
+errors and zero drops in all 30 cells of all three.** Delivered rate is
+untouched at every rung: 3.23 / 3.91 / 4.38 / 5.16 / 6.32 / 8.70 Mbit/s
+against the 480 MHz baseline's 3.23 / 3.91 / 4.38 / 5.15 / 6.32 / 8.69.
+
+What a slower core costs is the exchange period at the short lengths, and
+only after the thread stops keeping up. At 1024 bytes and 12.5 MHz:
+
+| core | period | coprocessor busy |
+|---|---:|---:|
+| 480 MHz | 1427 us | 7.3% |
+| 240 MHz | 1429 us | 24.7% |
+| 120 MHz | 1476 us | 99.5% |
+| 60 MHz | 1669 us | 99.6% |
+
+7.3 -> 24.7 is 3.4x for a 2x drop and 24.7 -> 99.5 is 4.0x for the next,
+both steeper than proportional. From 120 MHz the thread is saturated and
+flow control absorbs it as a longer period rather than as loss - which is
+the first time both halves of that mechanism showed up in one table.
+
+**24 MHz does not work at all.** Built, flashed, and it failed its gate: no
+`whoami` inside two seconds, and peripheral 0x09 timing out too. The
+evidence, all from the controller because the verb layer is what stopped
+answering:
+
+- `flow_timeouts` 86 of 98 waits, averaging 1778 us against a 2000 us bound
+- eight consecutive exchanges with the check field arriving as **0000** - a
+  buffer that was never built, which is what distinguishes this from wire
+  corruption
+- the driver then fell back to 256 bytes, which makes it worse: the same
+  per-exchange cost, more exchanges
+- then silence. The `x8h7` interrupt froze at 996 and `t_trx_n` at 82804
+  across five seconds, so the coprocessor had stopped requesting exchanges
+- stepping the link clock 12.5 -> 6.25 -> 3.2 -> 1.6 MHz did not recover it
+
+So the floor is between 24 and 60 MHz, and below it the link does not
+degrade, it collapses into the circular stall the firmware's own comments
+describe: the controller clocks when this side asks, and this side cannot
+ask.
+
+### The per-exchange cost was real, and the instrument could not say so
+
+`thread_us / exchanges` had been read as a cost per exchange. It is a sum of
+elapsed time per loop **iteration** divided by exchanges, so it cannot tell "one
+exchange costs 1469 us" from "the thread ran continuously and there was one
+exchange per 1476 us". At 120 MHz it read 1469 against a 1476 us period,
+which is consistent with both. It also moved with the LINK clock - 1469 us
+at 12.5 MHz against 940 at 25 for the same payload on the same core - and a
+cost per exchange cannot depend on the wire rate.
+
+So a loop-iteration counter went in beside it. **It reads 1.00 per exchange
+in every cell**, so the figure is a genuine per-exchange cost and the
+hypothesis was wrong. Worth recording as a wrong turn that cost a flash:
+the suspicion was reasonable, the measurement refuted it, and without the
+counter it would still be believed.
+
+Brackets around the two places the work is, then inside the first of them.
+At 1024 bytes and 12.5 MHz on a 120 MHz core, of a 1467 us pass:
+
+| part | us |
+|---|---:|
+| superframe walk | 2 |
+| **frame layer** | **1298** |
+| verb dispatch | 140 |
+| building the reply | 20 |
+
+88% in `linkf_rx_feed`. At 16384 bytes the cost moves to the builder - 3113
+of 3800 us - which is nearly all `memset` over the padding.
+
+### The framer asked after every byte, and that was the cost
+
+`linkf_rx_feed` appended one byte and then called `parse_front`: **990 calls
+to deliver 33 frames**, 957 of them re-reading a preamble and a length to
+reach the same "not yet". The frame's length is known after four bytes, so
+the next attempt can be deferred until it could possibly succeed. A `need`
+field holds what the last refusal was waiting for, counted in **held bytes**
+rather than as an index so it survives the squeeze that moves them down.
+
+| frame layer, 120 MHz core | before | after |
+|---|---:|---:|
+| 1024 B at 12.5 MHz | 1298 us | **821** |
+| 1024 B at 25 MHz | 808 | **491** |
+| 16384 B at 12.5 MHz | 527 | **219** |
+| 16384 B at 25 MHz | 528 | **223** |
+
+37 to 58% off, and **the exchange period went back to wire speed**: 1476 ->
+1425 us at 1024 bytes and 12.5 MHz, against a 1427 us baseline at 480 MHz.
+So a quarter of the production core clock now carries full rate, where
+before the thread was gating it. Busy at that cell fell from 99.5% to 81%.
+
+Proved by eight feed shapes agreeing on 33 frames - one byte at a time,
+seven at a time, whole buffer, exactly one frame per chunk, extended
+length, garbage then frames, frames behind a stalled header - and two
+plants refused. A third plant passed, correctly: it removed a reset that
+cannot change an outcome, because `linkf_rx_init` refuses a buffer below
+`LINKF_MAX_FRAME` and an over-long declared length is rejected before
+`need` is set from it. The comment there had claimed that line prevented a
+wedged stream; the test written to prove it could not be built. The line
+stays and the comment now says it is unreachable.
+
+### Memory placement: three layouts, and the caches were already winning
+
+The framer's cost per byte looked high enough - 157 core cycles a byte at
+120 MHz for a table lookup and a copy - to suspect stalling. Three layouts,
+16384-byte exchanges on a 60 MHz core, frame layer nanoseconds per byte:
+
+| placement | 6.25 | 8.33 | 10.0 | 12.5 | 16.67 | 25.0 |
+|---|---:|---:|---:|---:|---:|---:|
+| AXI static memory, both caches | 2963 | 1148 | 1670 | **14242** | 2520 | 1773 |
+| data in the data memory, code and table in flash | 3133 | 1156 | 1663 | **20354** | 2657 | 1775 |
+| code in the instruction memory, all data and the stack in the data memory | 3651 | 1420 | 1992 | **17943** | 3239 | 2142 |
+
+Payload held at 1005 to 1014 bytes in all three, so this is the same work.
+
+**Zero-wait-state memory is about 20% **slower** than flash plus cache**, at
+every clock. If cache misses were the cost, memory that cannot miss would
+have to be faster. The best available explanation is that the third row
+concentrates four access streams - stack, buffers, framer state and table -
+into one memory with one port pair, where before they were spread across
+the data memory, the data cache, the instruction cache and the bus-side
+memory and ran in parallel. Not tested; the useful part is the refutation
+rather than the replacement.
+
+Also measured and null: caching the outgoing buffer. Parsing halved with
+the incoming one cached, 665 -> 325 us at 16384 bytes, while building went
+3113 -> 3463. Obvious once measured - this core writes every byte of the
+outgoing buffer, so the flush writes every line back and the bus carries
+what the uncached writes carried, with a maintenance walk added. The split
+configuration - reads cached, writes uncached - cut the whole pass 3800 ->
+2546 us.
+
+### The payload per exchange does not scale with the exchange, and why
+
+Measured at the coprocessor for the first time, since it is the receiving
+end and the only count worth trusting: **~1010 payload bytes an exchange at
+every exchange length**, 1024 through 65532, with one writer or with four.
+
+The wire rate rises with length and the payload rate collapses:
+
+| exchange bytes | wire MB/s | payload MB/s | useful |
+|---:|---:|---:|---:|
+| 1024 | 0.776 | 0.749 | 97% |
+| 4096 | 1.034 | 0.257 | 25% |
+| 16384 | 1.081 | 0.067 | 6% |
+| 65532 | 1.085 | 0.017 | 1.6% |
+
+From the driver's source rather than inference: `x8h7_ui_write` caps one
+write at `X8H7_UI_DATA_MAX` (1024) and sends it with `x8h7_pkt_send_sync`,
+which enqueues AND transfers. One write is one subframe is one exchange,
+and concurrent writers queue inside that call rather than filling a
+superframe together - which is why four writers changed nothing. A 16 kB
+exchange was 94% padding.
+
+Driver patches 0016 and 0017 address the two directions. 0016 splits a
+write across as many subframes as it needs and sends them in one
+superframe, using the `x8h7_pkt_send_defer` / `x8h7_pkt_send_now` pair that
+was already exported; the buffer moves to the heap, because raising a
+kilobyte of kernel stack to the exchange ceiling would overrun it. 0017
+replaces the receive buffer with a queue, so a partial read keeps the rest
+instead of discarding it, and counts an overflow instead of dropping it
+with a bare `goto`. Neither is compiled yet.
+
+And the firmware half, which was a bug reachable before any of this: the
+builder emitted ONE subframe of `min(queued, room)`, and the driver's
+receive path truncates a subframe past 1020 bytes rather than refusing it.
+With a 1024-byte queue any take of 1021 to 1024 lost its tail, on the wire,
+past the check field, with nothing on either side to say so. It now emits
+as many subframes as fit, each inside `X8H7_PEER_SUBPKT_MAX`, draining with
+one offset so a filled exchange costs one move instead of sixteen.
+
+### The 12.5 MHz peak, and the five things it is not
+
+At 16384 bytes on a 60 MHz core, the frame layer costs 5 to 9 times more at
+12.5 MHz than at either neighbor, and the shape is a peak in one bin rather
+than a trend:
+
+    6.25   8.33   10.0    12.5   16.67   25.0
+    3651   1420   1992   17943    3239   2142
+
+Ruled out, each by measurement rather than argument:
+
+- **the iteration normalization**: the per-byte figure is a ratio of two
+  deltas over one window and never divides by exchanges
+- **sample size**: five times the exchanges, from 58 to 310, changed nothing
+- **payload volume**: constant at 1005 to 1014 bytes across the row
+- **memory**: present in all three layouts above, including one where the
+  whole hot path is in zero-wait-state memory
+- **the stall path, drops, resyncs and length renegotiation**: `stalls 0`,
+  `rx_dropped 0`, `sizes_refused 0`, `size_reverts 0`, `arm_failures 0`,
+  and the period is 25.8 ms against a 50 ms stall timeout
+
+A peak that sharp suggests a beat between two periodic things. The system
+tick was the obvious candidate and is dead: `CONFIG_SYS_CLOCK_TICKS_PER_SEC`
+is 10000, so a tick is 100 us against a 25.8 ms period and cannot produce a
+factor of nine. The fixed times in the firmware are `X8H7_STALL_MS` 50,
+`X8H7_STALL_SETTLE_US` 200, a 1 us busy wait in the arming path, and the
+acquisition thread's 48 ms block interval - which cannot preempt the
+exchange thread, being priority 5 against 3. On the controller side,
+`X8H7_FLOW_WAIT_US_MAX` 2000 polled every 5 us, and an `HZ/10` wait in the
+identity peripheral's get path, which the byte pipe does not use. None of
+them lands near 25.8 ms. **Unexplained, and the search for a magic number
+has not found one.**
+
+### Build host notes that cost time today
+
+- **The configure needs the project's virtual environment.** A fresh cmake
+  without `-DPython3_EXECUTABLE=$HOME/.x8venv/bin/python` fails on a missing
+  `jsonschema`, and without `-DBOARD_ROOT=<repo>` it cannot find the board.
+- **Two build directories with different toolchains.** `x8build/m7` uses the
+  distribution's cross compiler and `x8build/m7sdk` the Zephyr one, and they
+  produce images 376 bytes apart. The measured baseline came from the first,
+  so every rung was built there; using the other would have changed the
+  compiler as well as the clock.
+- **`zephyr,dtcm` and `zephyr,itcm` have to be declared or the section tags
+  place into FLASH.** The architecture's linker script wraps each
+  tightly-coupled group in a test for its chosen node, so without the node
+  the tag names an output section no region claims. Measured: `.dtcm_bss` at
+  0x08009d28, the region reporting zero bytes used, on buffers written on
+  every arriving byte. The build succeeded and the image grew by exactly the
+  three buffers. Only the map file showed it.
+- **`Z_THREAD_STACK_DEFINE_IN` is declared only under `CONFIG_USERSPACE`**,
+  and its absence reads as a syntax error forty-five columns into the line -
+  the compiler parses the undefined macro as a function declarator and
+  complains about a numeric constant. `Z_KERNEL_STACK_DEFINE_IN` is the
+  variant that exists without userspace, and without userspace the two
+  objects are the same thing.
+- **`bitbake` piped into `tail` writes nothing until it exits**, so a run
+  that was killed partway left a zero-byte output file. A reader waiting on
+  it concludes the build is still working and keeps waiting, which is what
+  happened for most of an hour - and the `cleansstate` before it meant
+  nothing survived to resume from. Log to a file on the host, and do not
+  clean before a run that may be interrupted.
+- **A short sweep used to replace a long one.** `sweep_results.md` is
+  rewritten whole, so a two-point check after a firmware change overwrote
+  the 30-point reference table. It now refuses unless the run has at least
+  as many points, and the Conditions block records the coprocessor's core
+  clock so two sweeps taken at different ones cannot be read as one
+  experiment.
