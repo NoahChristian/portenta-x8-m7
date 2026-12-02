@@ -200,10 +200,25 @@ extern "C" {
 /* What the transport should arm next. The offset is into the active buffers
  * and is always zero for a single-phase exchange; it is kept so the transport
  * does not have to care which state machine it is driving. */
+/*
+ * What to arm the two engines with.
+ *
+ * TWO BUFFER INDICES, NOT ONE, and the single index this replaced was a
+ * defect rather than a simplification.
+ *
+ * The outgoing set may legitimately stay put: with nothing newly built, the
+ * same superframe is clocked again, which the note on `ready` below explains.
+ * The incoming set may NOT stay put once its contents have been handed to the
+ * thread, because the thread is reading the buffer the next transfer would
+ * fill. One index made the outgoing decision govern both, so an exchange that
+ * found nothing new to send re-armed the receive engine into the buffer the
+ * thread had just been given.
+ */
 struct x8h7x_arm {
 	uint16_t offset;
 	uint16_t len;
-	uint8_t buf;
+	uint8_t tx_buf;
+	uint8_t rx_buf;
 };
 
 struct x8h7x_stats {
@@ -217,14 +232,52 @@ struct x8h7x_stats {
 	 * alongside 182 check errors, on 2026-12-01.
 	 */
 	uint32_t short_exchanges;
-	uint32_t overruns;         /* completed with no built buffer to swap to */
+	/*
+	 * Exchanges that completed with nothing newly built to send, so the
+	 * previous outgoing superframe was clocked a second time.
+	 *
+	 * WHAT THIS NUMBER STOPPED MEANING ON 2026-12-01. It used to mark two
+	 * things at once, because one index served both engines: no new
+	 * superframe to send, AND the receive engine re-armed into the buffer
+	 * just handed to the thread. The second is gone - the incoming set
+	 * now flips on every handed-up exchange - so this counts only the
+	 * duplicate send, which is harmless and expected on an idle link.
+	 *
+	 * Captures from before that date read differently: 58140 of 92135 on
+	 * the morning of 2026-12-01, when the coprocessor ran at 64 MHz and
+	 * the thread could not keep up, every one of which was also an
+	 * exchange received into a buffer being parsed. After the core went
+	 * to 480 MHz it fell to 1 in 5785. The hazard was removed structurally
+	 * rather than by the processor being fast enough, because the next
+	 * tenant - more payload, more processing - makes the thread lag again.
+	 */
+	uint32_t overruns;
 	uint32_t sizes_taken;      /* commanded sizes accepted and put in force */
 	uint32_t sizes_refused;    /* commanded sizes outside what this build allows */
 	uint32_t reverts;          /* times the idle run drove us to the fallback */
 };
 
 struct x8h7x {
-	uint8_t active;            /* buffer set currently armed */
+	uint8_t active;            /* OUTGOING set currently armed */
+	/*
+	 * The INCOMING set currently armed, which moves on its own.
+	 *
+	 * IT FLIPS ON EVERY EXCHANGE THAT IS HANDED UP, whatever the outgoing
+	 * side does. That is the whole point of it being a separate field:
+	 * once a completed exchange has been handed to the thread, the thread
+	 * owns that buffer until it says otherwise, so the next transfer has
+	 * to fill the other one.
+	 *
+	 * TWO BUFFERS ARE ENOUGH ONLY BECAUSE SOMETHING ELSE HOLDS THE
+	 * CONTROLLER BACK. Flipping gives the thread one exchange period to
+	 * finish reading; the exchange after that would fill the buffer it was
+	 * given. What stops it is the one-deep handoff refusing to be
+	 * overwritten and the flow-control line asserted while it is occupied,
+	 * so the controller waits. That line fails open on a bound, by
+	 * decision, so a thread stalled longer than the bound can still be
+	 * read from underneath - and `rx_dropped` is what counts it.
+	 */
+	uint8_t rx_active;
 	uint8_t ready;             /* 1 if the other set holds a built superframe */
 	/*
 	 * The length in force, and a length commanded but not yet armed.

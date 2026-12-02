@@ -43,7 +43,8 @@ static void arm_active(struct x8h7x *x, struct x8h7x_arm *arm)
 
 	arm->offset = 0u;
 	arm->len = x->exchange_bytes;
-	arm->buf = x->active;
+	arm->tx_buf = x->active;
+	arm->rx_buf = x->rx_active;
 }
 
 void x8h7x_init(struct x8h7x *x, struct x8h7x_arm *arm)
@@ -53,6 +54,9 @@ void x8h7x_init(struct x8h7x *x, struct x8h7x_arm *arm)
 	}
 
 	x->active = 0u;
+	/* The incoming set starts where the outgoing one does; they diverge
+	 * from the first exchange that is handed up. */
+	x->rx_active = 0u;
 	x->ready = 0u;
 	x->exchange_bytes = (uint16_t)X8H7X_EXCHANGE_BYTES;
 	x->pending_bytes = 0u;
@@ -245,6 +249,25 @@ int x8h7x_exchange_done(struct x8h7x *x, uint16_t moved, struct x8h7x_arm *arm)
 		x->stats.overruns++;
 	}
 
+	/*
+	 * THE INCOMING SET FLIPS HERE, OUTSIDE THAT DECISION, and putting it
+	 * inside was the defect.
+	 *
+	 * This return hands the finished exchange to the thread, so from this
+	 * instant the thread owns the buffer that was just filled. The next
+	 * transfer must fill the other one. While the flip lived in the
+	 * `ready` branch above, an exchange with nothing new to send left both
+	 * indices alone and the receive engine was re-armed into the buffer
+	 * the thread had just been handed - the hardware writing one end of a
+	 * buffer while the parser read the other.
+	 *
+	 * It could not be seen in a passing run. `overruns` counts exactly the
+	 * exchanges where it happened, and the check field would not catch it
+	 * either, because the field is computed over the bytes the engine
+	 * delivered and the corruption arrives after that.
+	 */
+	x->rx_active = (uint8_t)(x->rx_active ^ 1u);
+
 	arm_active(x, arm);
 	return 1;
 }
@@ -285,7 +308,7 @@ int x8h7x_selftest(void)
 
 	/* Starts on set 0, armed for a whole exchange from the beginning. */
 	x8h7x_init(&x, &a);
-	CHECK(a.buf == 0u, "init arms set 0");
+	CHECK(a.tx_buf == 0u, "init arms set 0");
 	CHECK(a.offset == 0u, "init arms offset 0");
 	CHECK(a.len == X8H7X_EXCHANGE_BYTES, "init arms the full length");
 	CHECK(x8h7x_build_target(&x) == 1u, "build into the set not armed");
@@ -297,14 +320,33 @@ int x8h7x_selftest(void)
 	CHECK(rc == 1, "a full exchange completes");
 	CHECK(x.stats.exchanges == 1u, "a completed exchange is counted");
 	CHECK(x.stats.overruns == 1u, "no built buffer is an overrun");
-	CHECK(a.buf == 0u, "without a built buffer the same set is re-armed");
+	CHECK(a.tx_buf == 0u, "without a built buffer the same set is re-armed");
+	/*
+	 * ==================================================================
+	 * AND THE RECEIVE SET MOVES ANYWAY. This is the case the split
+	 * exists for, and it is the one no earlier check could fail.
+	 * ==================================================================
+	 *
+	 * The exchange above was handed up, so the thread now owns the buffer
+	 * that was just filled. The outgoing set correctly stayed at 0 for
+	 * want of anything new to send. While one index served both, that
+	 * decision re-armed the receive engine into set 0 as well - the
+	 * buffer the thread had been handed - so the hardware wrote it while
+	 * the parser read it. Every assertion above passes either way, which
+	 * is why this had to be written as its own case.
+	 */
+	CHECK(a.rx_buf == 1u,
+	      "the receive set moves off the buffer just handed up, even with "
+	      "nothing new to send");
+	CHECK(a.rx_buf != a.tx_buf,
+	      "so the two engines are on different sets");
 
 	/* Declare the other set built, then a full exchange swaps to it. */
 	x8h7x_buffer_ready(&x);
 	CHECK(x8h7x_build_target(&x) == 1u, "target unchanged until the swap");
 	rc = x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a);
 	CHECK(rc == 1, "a full exchange completes after a build");
-	CHECK(a.buf == 1u, "the swap arms the built set");
+	CHECK(a.tx_buf == 1u, "the swap arms the built set");
 	CHECK(x.stats.overruns == 1u, "a built buffer is not an overrun");
 	CHECK(x8h7x_build_target(&x) == 0u, "the target follows the swap");
 
@@ -312,7 +354,13 @@ int x8h7x_selftest(void)
 	x8h7x_buffer_ready(&x);
 	rc = x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a);
 	CHECK(rc == 1, "the second swap completes");
-	CHECK(a.buf == 0u, "the sets alternate");
+	CHECK(a.tx_buf == 0u, "the sets alternate");
+	/* Three exchanges have been handed up, so the receive set has flipped
+	 * three times from 0: it must be back on 1, and it must have got
+	 * there independently of the outgoing side, which spent one of those
+	 * three exchanges not moving at all. */
+	CHECK(a.rx_buf == 1u,
+	      "the receive set has flipped once per handed-up exchange");
 
 	/* A SHORT exchange: not handed up, counted, and the same set re-armed
 	 * at full length so the next edge finds the peripheral ready. These
@@ -324,8 +372,14 @@ int x8h7x_selftest(void)
 	CHECK(rc == 0, "a short exchange is not handed up");
 	CHECK(x.stats.short_exchanges == 1u, "a short exchange is counted");
 	CHECK(x.stats.exchanges == 0u, "a short exchange is not a completion");
-	CHECK(a.buf == 0u, "a short exchange re-arms the same set");
+	CHECK(a.tx_buf == 0u, "a short exchange re-arms the same set");
 	CHECK(a.len == X8H7X_EXCHANGE_BYTES, "and at the full length");
+	/* AND THE RECEIVE SET MUST NOT MOVE HERE. Nothing was handed up, so
+	 * no thread owns a buffer, and flipping would strand the partial
+	 * bytes in a set nothing is going to read or overwrite next. */
+	CHECK(a.rx_buf == 0u,
+	      "a short exchange leaves the receive set alone, because nothing "
+	      "was handed up");
 
 	/* Zero bytes is short, not a completion - the case where the
 	 * controller asserted and released without clocking. */
@@ -347,7 +401,7 @@ int x8h7x_selftest(void)
 	CHECK(rc == 0, "short with a built buffer is still short");
 	CHECK(x.ready == 1u, "a short exchange keeps the built buffer");
 	rc = x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a);
-	CHECK(a.buf == 1u, "and the next full exchange still swaps to it");
+	CHECK(a.tx_buf == 1u, "and the next full exchange still swaps to it");
 
 	/* ------------------------------------------- a negotiated length */
 

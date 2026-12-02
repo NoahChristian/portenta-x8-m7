@@ -427,7 +427,7 @@ static struct dma_config rx_cfg;
 static void arm_exchange(const struct x8h7x_arm *a)
 {
 	SPI_TypeDef *spi = SPI_REG;
-	const uint8_t *src = &tx_buf[a->buf][a->offset];
+	const uint8_t *src = &tx_buf[a->tx_buf][a->offset];
 	int rc;
 
 	/*
@@ -474,7 +474,7 @@ static void arm_exchange(const struct x8h7x_arm *a)
 	 * the first byte arrives on the same edge as the first one sent. */
 	rc = dma_reload(dma_rx_dev, DMA_RX_CHANNEL,
 			(uint32_t)LL_SPI_DMA_GetRxRegAddr(spi),
-			(uint32_t)&rx_buf[a->buf][a->offset], a->len);
+			(uint32_t)&rx_buf[a->rx_buf][a->offset], a->len);
 	if (rc < 0) {
 		arm_failures++;
 		return;
@@ -637,7 +637,12 @@ static void x8h7_spi_isr_body(const void *arg)
 	uint16_t armed;
 	uint16_t remaining;
 	uint16_t moved;
-	uint8_t finished_buf;
+	/* TWO INDICES, because the two engines no longer share one. The
+	 * outgoing set is what has finished being clocked out; the incoming
+	 * set is what has just been filled and is about to be handed up. They
+	 * are equal until the first exchange is handed up and then diverge. */
+	uint8_t finished_tx;
+	uint8_t finished_rx;
 	uint8_t check_bad = 0u;
 
 	ARG_UNUSED(arg);
@@ -693,7 +698,9 @@ static void x8h7_spi_isr_body(const void *arg)
 	remaining = (uint16_t)LL_SPI_GetRemainingDataFrames(spi);
 	moved = (remaining > armed) ? 0u : (uint16_t)(armed - remaining);
 
-	finished_buf = xchg.active;
+	/* Both read BEFORE the call below, which is what advances them. */
+	finished_tx = xchg.active;
+	finished_rx = xchg.rx_active;
 
 	if (x8h7x_exchange_done(&xchg, moved, &next)) {
 		/* The thread has not taken the previous one, so overwriting
@@ -701,7 +708,11 @@ static void x8h7_spi_isr_body(const void *arg)
 		if (completed_pending) {
 			rx_dropped_n++;
 		}
-		completed_buf = finished_buf;
+		/* The set the receive engine filled, not the one the transmit
+		 * engine emptied. Those were the same number until the two
+		 * were separated, which is why the race this closes was
+		 * invisible in the handoff itself. */
+		completed_buf = finished_rx;
 		completed_bad = check_bad;
 		/* Taken from the peripheral, before the arming below can
 		 * change what it reports. */
@@ -721,7 +732,7 @@ static void x8h7_spi_isr_body(const void *arg)
 		}
 		/* That set's payload has been clocked out, so it is no longer
 		 * waiting for anything. */
-		tx_payload[finished_buf] = 0u;
+		tx_payload[finished_tx] = 0u;
 		/* Arm before waking anyone: the controller may start the next
 		 * exchange immediately and does not wait for a thread. */
 		arm_exchange(&next);

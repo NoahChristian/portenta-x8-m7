@@ -14373,3 +14373,88 @@ control driven and honored.
 The 30-point sweep across five lengths and six clocks: **43729 exchanges,
 zero check errors and zero drops in every cell**, and throughput unchanged
 from before these two changes.
+
+## 2026-12-01, last: the receive buffer is no longer re-armed under the reader
+
+The defect, in one sentence: **one buffer index served both engines, so an
+exchange with nothing new to send re-armed the receive engine into the buffer
+the thread had just been handed.**
+
+### How it worked, and why the counter that recorded it was not read that way
+
+`x8h7x_exchange_done` decides what to arm next. On a completed full exchange
+it swapped the buffer set only `if (x->ready)` - that is, only when the thread
+had built a new outgoing superframe. With nothing built it counted an
+`overrun` and re-armed the same set, which is correct and documented for the
+outgoing side: the previous superframe is clocked again rather than a
+half-built one.
+
+But `arm->buf` was a single field, used by the caller for both
+`tx_buf[a->buf]` and `rx_buf[a->buf]`. So that outgoing decision governed the
+incoming engine too. The exchange had already been handed up - the thread was
+given `completed_buf` and woken - so the receive engine was reloaded into the
+buffer the parser was walking.
+
+**`overruns` was counting it the whole time and nobody read it that way.** It
+was documented as "completed with no built buffer to swap to", which is true
+and is only half of what the condition meant. On the morning of 2026-12-01 it
+read **58140 of 92135 exchanges** - the coprocessor was at 64 MHz and the
+thread could not keep up - so for 63% of exchanges the hardware was writing a
+buffer being parsed. After the core went to 480 MHz it fell to **1 in 5785**,
+which is why it stopped looking urgent.
+
+**The check field cannot catch this.** It is computed over the bytes the
+engine delivered, and the corruption arrives afterwards, written by the next
+transfer into memory the parser has not reached yet. A clean check and a
+corrupt parse are compatible.
+
+### The fix
+
+`struct x8h7x` gained `rx_active` beside `active`, and `struct x8h7x_arm`
+carries `tx_buf` and `rx_buf` instead of one `buf`. The incoming set flips on
+**every exchange that is handed up**, whatever the outgoing side does; a short
+exchange leaves it alone, because nothing was handed up and no thread owns a
+buffer.
+
+**Two buffers are enough only because something else holds the controller
+back**, and that is worth stating because it is not self-evident. Flipping
+gives the thread one exchange period; the exchange after that would fill the
+buffer it was given. What prevents it is the one-deep handoff refusing to be
+overwritten and the flow-control line asserted while it is occupied. **Fixing
+this after the flow-control line, rather than before, is what makes two
+buffers sufficient rather than merely better.** The line fails open on a 2000
+microsecond bound by decision, so a thread stalled longer than that can still
+be read from underneath, and `rx_dropped` is what counts it.
+
+### How it is verified, and what the verification does not cover
+
+**Proved against the defect it replaced, not against an invented break.** Two
+plants in a copy, both refused:
+
+- the flip moved back inside the `ready` branch, which is exactly where it
+  used to live - the old behavior, restored
+- the flip also applied to short exchanges, which is the other way to get it
+  wrong
+
+Three new selftest cases exist because **every assertion already there passes
+either way**: the old code and the new one agree on the outgoing set in all of
+them, and nothing checked the incoming one. The new cases assert that the
+receive set moves off a handed-up buffer with nothing new to send, that it
+does not move on a short exchange, and that it has flipped once per handed-up
+exchange after a run that included an overrun.
+
+**On hardware: 5785 exchanges at 12.5 MHz with 1024-byte and 65532-byte
+payloads, zero drops, zero check errors, zero short exchanges.** That shows
+the split did not break the link. It is **not** a demonstration that the race
+is closed, because the bench traffic produces the triggering condition once in
+5785 exchanges - the thread at 480 MHz nearly always has something built. The
+evidence that the hazard is gone is structural, and the plants are what make
+the structure testable rather than asserted.
+
+### What the counter means now
+
+`overruns` counts only the duplicate send, which is harmless on an idle link.
+It no longer implies anything about the receive side. Captures from before
+today read differently and the header says so: without that note, someone
+comparing this week's `overruns` against this morning's 58140 would read a
+hazard that had been removed as a hazard that had become rare.
