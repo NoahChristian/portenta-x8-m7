@@ -35,6 +35,7 @@
  */
 
 #include <zephyr/kernel.h>
+#include <zephyr/linker/section_tags.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/sys/printk.h>
@@ -82,8 +83,74 @@ static struct acq_stats g_acq_stats;
 static struct linkv_counters g_verb_counters;
 static struct x8h7_stats g_bus_stats;
 static struct linkf_rx g_rx;
-static uint8_t g_rx_buf[LINKF_MAX_FRAME];
-static uint8_t g_tx_buf[LINKF_MAX_FRAME];
+/*
+ * ======================================================================
+ * THE FRAMER'S BUFFERS LIVE IN THE TIGHTLY-COUPLED MEMORY
+ * ======================================================================
+ *
+ * This core's default RAM is the 512 KB AXI static memory in the D1 domain
+ * - see `zephyr,sram` in the board's device tree - which reaches the rest of
+ * the chip through the bus matrix and is therefore shared with every other
+ * master on it. The one that matters here is the memory-access engine
+ * streaming an exchange into `rx_buf` while this code is parsing the
+ * previous one.
+ *
+ * The data tightly-coupled memory is 128 KB at 0x20000000 on a bus private
+ * to the core, 64 bits wide and ZERO WAIT STATE at any core frequency. No
+ * other master can reach it, so no other master can contend for it. That is
+ * the whole reason to put these three here.
+ *
+ * WHICH BUFFERS MAY MOVE, AND WHICH MAY NOT. The engine cannot address the
+ * tightly-coupled memories at all - the link is served by `dma1` through
+ * `dmamux1`, a bus-matrix master with no path to them - so `rx_buf` and
+ * `tx_buf` must stay in the AXI memory or the transfer does not merely slow
+ * down, it fails. They also would not fit: each pair is 128 KB, the whole
+ * of this region. These three are 1 KB each, are named by no engine
+ * channel, and are only ever read and written by this core:
+ *
+ *   g_rx_buf   the framer copies arriving bytes into it, then re-reads them
+ *              to find frames and to walk the check field
+ *   g_tx_buf   verb replies are built in it
+ *   g_out      replies wait in it until an exchange can carry them, and are
+ *              copied from it into the outgoing buffer
+ *
+ * SO THE COPY STILL CROSSES THE BUS, ONCE, LINEARLY - which is the access a
+ * cache line fill serves best - and everything after it runs against memory
+ * nothing else touches: the per-byte parse checks and the check-field walk,
+ * which the brackets put at 88% of a pass.
+ *
+ * ======================================================================
+ * AND IT BOUGHT NOTHING MEASURABLE. THE MOVE WAS MADE TO TEST A THEORY
+ * AND THE THEORY WAS WRONG.
+ * ======================================================================
+ *
+ * It was done to find out whether the frame layer's cost was being stalled
+ * by the memory-access engine streaming an exchange on the same bus. The
+ * frame layer's nanoseconds per byte, 16384-byte exchanges on a 60 MHz core,
+ * before and after the move:
+ *
+ *   link MHz    6.25   8.33   10.0    12.5   16.67   25.0
+ *   AXI         2963   1148   1670   14242    2520   1773
+ *   this        3133   1156   1663   20354    2657   1775
+ *
+ * Unchanged within noise at every ordinary clock, and the one anomalous
+ * cell got WORSE. So contention is not what the frame layer is paying for,
+ * and the per-byte cost is computation rather than stalling - which also
+ * says the 12.5 MHz anomaly is something else again, still unexplained,
+ * with no stall, drop, resync or negotiation counter moving under it.
+ *
+ * THE BUFFERS STAY HERE ANYWAY, for reasons that are not performance: it
+ * frees 3 KB of the region the engine does contend for, and the declaration
+ * it needed - `zephyr,dtcm` in the board device tree - fixes a trap for
+ * whoever uses this section tag next. Without that chosen node the
+ * architecture's linker script omits its whole tightly-coupled group, and
+ * the tag silently places into FLASH: measured at 0x08009d28 with the region
+ * reporting zero bytes used, on buffers this firmware writes every byte that
+ * arrives. The build succeeded and the image grew by exactly these three
+ * buffers; only the map file showed it.
+ */
+static uint8_t g_rx_buf[LINKF_MAX_FRAME] __dtcm_bss_section;
+static uint8_t g_tx_buf[LINKF_MAX_FRAME] __dtcm_bss_section;
 
 /*
  * Outbound bytes waiting for the master to collect them. The bus master
@@ -100,7 +167,25 @@ static uint8_t g_tx_buf[LINKF_MAX_FRAME];
  * The queue is drained across as many exchanges as it takes: see
  * x8h7_build_outgoing.
  */
-static uint8_t g_out[LINKF_MAX_FRAME];
+/*
+ * HOW MUCH MAY WAIT FOR AN EXCHANGE, raised from one frame.
+ *
+ * At one frame the queue could never hold more than a single subframe's
+ * worth, so a long exchange had nothing to fill it with even once the
+ * builder above learned to emit several. Eight frames lets a burst of
+ * replies queue and lets a filled exchange carry more than one.
+ *
+ * NOT THE EXCHANGE CEILING, deliberately. Sixty-four kilobytes would be
+ * capacity for a producer that does not exist: the only thing that queues
+ * here today is verb replies, and the acquisition seam that would produce
+ * more is still synthetic. Sizing for a load nobody generates would put
+ * the number beyond what any measurement here could justify - and it would
+ * push this buffer out of the tightly-coupled memory, which holds 128 KB
+ * and is shared with the framer's two.
+ */
+#define G_OUT_BYTES   (8u * LINKF_MAX_FRAME)
+
+static uint8_t g_out[G_OUT_BYTES] __dtcm_bss_section;
 static size_t g_out_len;
 static uint32_t g_out_dropped;
 static struct k_spinlock g_out_lock;
@@ -207,6 +292,21 @@ void x8h7_work_us(uint32_t *iters, uint32_t *consume_us, uint32_t *build_us);
  */
 static uint64_t feed_cycles;
 static uint64_t verb_cycles;
+
+/*
+ * HOW MUCH THERE WAS TO DO, so the cost above can be divided by it.
+ *
+ * Every per-exchange figure this firmware reports has been read as a cost
+ * for about 990 payload bytes, which was verified only at a 1024-byte
+ * exchange - the length where the exchange itself is the limit. Nothing
+ * caps how many of the host's 1024-byte writes accumulate into ONE longer
+ * exchange, so a 16384-byte exchange may carry several times as much, and
+ * at a slow clock the host has longer to queue more. If so, the cost that
+ * appeared to track the exchange period was tracking the work, and these
+ * two counters are what tells those apart.
+ */
+static uint32_t feed_bytes;
+static uint32_t feed_frames;
 
 static inline void add_cycles(uint64_t *acc, uint32_t started)
 {
@@ -400,6 +500,7 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	              */
 	             "thread_iters %u\nconsume_us %u\nbuild_us %u\n"
 	             "feed_us %u\nverb_us %u\n"
+	             "feed_bytes %u\nfeed_frames %u\n"
 	             "isr_us %u\nthread_us %u\nuptime_ms %u\ncpu_hz %u\n"
 	             "die_temp_mc %d\n"
 	             /* The frame check field's policy on THIS end, with the
@@ -459,6 +560,7 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)build_us,
 	             (unsigned)k_cyc_to_us_floor64(feed_cycles),
 	             (unsigned)k_cyc_to_us_floor64(verb_cycles),
+	             (unsigned)feed_bytes, (unsigned)feed_frames,
 	             (unsigned)isr_us, (unsigned)thread_us,
 	             (unsigned)k_uptime_get(),
 	             (unsigned)sys_clock_hw_cycles_per_sec(),
@@ -732,6 +834,7 @@ static int on_frame(void *ctx, uint8_t type, const uint8_t *payload,
 	int rc;
 
 	ARG_UNUSED(ctx);
+	feed_frames++;
 	rc = linkv_handle(&verb_table, &g_verb_counters, type, payload, len,
 	                  queue_out, NULL, g_tx_buf, sizeof(g_tx_buf));
 	add_cycles(&verb_cycles, t0);
@@ -802,6 +905,9 @@ static int on_subframe(void *ctx, uint8_t periph, uint8_t opcode,
 		if (opcode == X8H7_OP_DATA) {
 			uint32_t t0 = k_cycle_get_32();
 
+			/* Counted BEFORE the feed, so a feed that throws
+			 * bytes away still shows what it was given. */
+			feed_bytes += len;
 			linkf_rx_feed(&g_rx, data, len);
 			add_cycles(&feed_cycles, t0);
 		}
@@ -894,17 +1000,50 @@ size_t x8h7_build_outgoing(uint8_t *buf, size_t cap)
 	 * because no exchange is that big: 244 bytes of stream is the most one
 	 * subframe can declare at this exchange size.
 	 */
+	/*
+	 * AS MANY SUBFRAMES AS FIT, NOT ONE AS LARGE AS FITS.
+	 *
+	 * This added a single subframe of `min(queued, room)`, and at any
+	 * exchange longer than about a kilobyte that is a subframe the other
+	 * end TRUNCATES - see X8H7_PEER_SUBPKT_MAX. The bytes past 1020 were
+	 * handed to the wire, passed the check field, and were dropped inside
+	 * the driver with nothing on this side to show it. Reachable before
+	 * any of today's changes: the queue holds 1024 bytes, so a take of
+	 * 1021 to 1024 lost its tail.
+	 *
+	 * An offset rather than a move per subframe: the queue is drained
+	 * from the front and shifting it once at the end costs one move
+	 * instead of one per subframe, which at a filled exchange is the
+	 * difference between one and sixteen.
+	 */
 	n = g_out_len;
 	if (n > 0u) {
-		size_t room = x8h7_room(&b);
-		size_t take = n < room ? n : room;
+		size_t off = 0;
 
-		if (take > 0u &&
-		    x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, g_out,
-		             (uint16_t)take) == X8H7_OK) {
-			g_out_len -= take;
+		while (off < n) {
+			size_t room = x8h7_room(&b);
+			size_t take = n - off;
+
+			if (take > room) {
+				take = room;
+			}
+			if (take > X8H7_PEER_SUBPKT_MAX) {
+				take = X8H7_PEER_SUBPKT_MAX;
+			}
+			if (take == 0u) {
+				break;
+			}
+			if (x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA,
+				     &g_out[off], (uint16_t)take) != X8H7_OK) {
+				break;
+			}
+			off += take;
+		}
+
+		if (off > 0u) {
+			g_out_len -= off;
 			if (g_out_len > 0u) {
-				memmove(g_out, &g_out[take], g_out_len);
+				memmove(g_out, &g_out[off], g_out_len);
 			}
 		}
 	}

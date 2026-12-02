@@ -27,6 +27,26 @@
 		zephyr,sram = &sram0;		/* AXI SRAM, D1 domain, 512K */
 		zephyr,flash = &flash0;		/* flash bank 1 at 0x08000000 */
 
+		/*
+		 * THE DATA TIGHTLY-COUPLED MEMORY, 128K at 0x20000000 on a
+		 * bus private to this core: 64 bits wide, zero wait state at
+		 * any core frequency, and unreachable by any other master -
+		 * so nothing can contend for it.
+		 *
+		 * WITHOUT THIS LINE THE SECTION TAG SILENTLY PLACES INTO
+		 * FLASH. The architecture's linker script wraps its whole
+		 * tightly-coupled group in a test for this chosen node, so
+		 * with the node absent `__dtcm_bss_section` names an output
+		 * section that no memory region claims, and it lands in the
+		 * read-only region that happened to be current. Measured
+		 * 2026-12-01: `.dtcm_bss` at 0x08009d28, which is flash, with
+		 * the region reporting zero bytes used - and the firmware
+		 * writes those buffers on every byte that arrives. Caught by
+		 * reading the map file, which is the only thing that shows
+		 * it: the build succeeded and the image grew by exactly the
+		 * three buffers.
+		 */
+		zephyr,dtcm = &dtcm;
 	};
 
 	/*

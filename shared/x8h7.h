@@ -202,6 +202,29 @@ extern "C" {
 
 #define X8H7_MAX_DECLARED   X8H7_DECLARED_CAP_0008
 
+/*
+ * THE LARGEST SUBFRAME THE OTHER END WILL ACCEPT, which is not the largest
+ * one this end can declare.
+ *
+ * It mirrors `X8H7_SUBPKT_MAX` in the controller's driver, where it sizes
+ * the data array inside the packet structure handed to each peripheral's
+ * hook. A subframe bigger than that is TRUNCATED there rather than refused:
+ * the driver clamps the size and delivers the first 1020 bytes, so the rest
+ * are lost with nothing but its own log to say so. Nothing in the superframe
+ * header or the check field notices, because the superframe was well formed
+ * and the loss happens after it was parsed.
+ *
+ * SO A SENDER HAS TO SPLIT, and this is the number it splits at. The
+ * superframe can hold many such subframes, up to the length in force, which
+ * is how a long exchange is filled - not by one large subframe.
+ *
+ * It cannot be derived from the exchange length, because it is a property
+ * of a structure in the other end's source rather than of the wire. If that
+ * driver's constant moves, this one has to move with it, and a capture of
+ * the driver's log is what would say so.
+ */
+#define X8H7_PEER_SUBPKT_MAX   1020u
+
 #define X8H7_CHECK_XOR      0x5555u
 
 /*
