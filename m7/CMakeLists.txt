@@ -33,6 +33,10 @@ project(portenta_x8_m7)
 target_sources(app PRIVATE
 	src/main.c
 	src/x8h7_slave.c
+	# The restart counter, kept in the backup domain's registers. In m7/
+	# rather than shared/ because it is the only file here that reads this
+	# part's registers for something other than the bus.
+	src/bootepoch.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/x8h7.c
 	# x8h7_xchg.c replaced x8h7_phase.c on 2026-11-29: one transfer per
 	# exchange rather than two. The reason given at the time - that the
@@ -46,6 +50,7 @@ target_sources(app PRIVATE
 	# harness checks that - but nothing links it, so it is not listed here.
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/x8h7_xchg.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/linkframe.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../shared/linkstatus.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/linkverb.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/whoami_core.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/whoami_app.c

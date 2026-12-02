@@ -43,7 +43,9 @@
 #include <string.h>
 
 #include "acq.h"
+#include "bootepoch.h"
 #include "linkframe.h"
+#include "linkstatus.h"
 #include "linkverb.h"
 #include "whoami_app.h"
 #include "x8h7.h"
@@ -77,6 +79,13 @@ static const char fw_version_string[] = "portenta-x8-m7 " FW_VERSION;
  * exactly the same from here.
  */
 #define V_FLOWHOLD 0x15u
+/*
+ * What this end would say about itself on the protocol channel, and what it
+ * last heard the other end say. A verb for it because the channel's traffic
+ * is one subframe per restart: without this the only way to see whether the
+ * announcement mechanism works is to watch the wire at the moment it fires.
+ */
+#define V_PROTO    0x16u
 
 static struct acq_slot g_slot;
 static struct acq_stats g_acq_stats;
@@ -319,6 +328,204 @@ static uint32_t feed_frames;
 static inline void add_cycles(uint64_t *acc, uint32_t started)
 {
 	*acc += (uint64_t)(uint32_t)(k_cycle_get_32() - started);
+}
+
+/*
+ * ======================================================================
+ * THE TRANSPORT SAYING WHAT IT IS, ON ITS OWN CHANNEL
+ * ======================================================================
+ *
+ * Neither end of this link announced a restart and neither end looked for
+ * one, which is the defect behind a day lost more than once: the other end
+ * holding a negotiated exchange length and a half-finished handoff from a
+ * coprocessor that had been replaced underneath it.
+ *
+ * Two numbers answer two different questions and must not be folded into
+ * one:
+ *
+ *   `epoch` is identity. It changes when this core restarts and at no other
+ *   time. A reader seeing a value it does not hold knows that everything it
+ *   cached is void.
+ *
+ *   `rate_bps` is capability, and it is MEASURED rather than derived. The
+ *   core clock was the first candidate and is the wrong thing to report: it
+ *   makes the reader compute a rate from ingredients it has no business
+ *   knowing - cycles a byte, what the check policy costs, the exchange
+ *   length. One measured number accounts for all of them without modeling
+ *   any of them, and this image has been measuring it all along.
+ *
+ * Folding both into one field would leave a reader unable to tell "throw
+ * everything away" from "the rate moved", and this core throttles.
+ *
+ * WHAT THE RATE IS DIVIDED BY, and it is not the whole thread cost. An idle
+ * link still exchanges, so charging the empty exchanges against zero
+ * payload would report a capability that falls while nothing is being
+ * asked of it. The denominator is the framer's own cost for bytes it was
+ * actually given - `feed_cycles` with the nested verb work taken back out,
+ * because what a verb costs depends on what was asked for rather than on
+ * how many bytes carried the request.
+ */
+#define RATE_MIN_BYTES 4096u    /* below this the average is noise */
+#define STATUS_PERIOD  K_SECONDS(1)
+
+static struct links_peer g_peer;
+static char g_status_buf[LINKS_MAX_PACKAGE];
+static size_t g_status_len;
+static bool g_status_due;
+static uint32_t g_status_sent;
+static uint32_t g_status_deferred;
+static uint32_t g_status_rx;
+static uint32_t g_rate_bps;
+static uint32_t g_rate_gen;
+
+static void status_due(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&g_out_lock);
+
+	g_status_due = true;
+	k_spin_unlock(&g_out_lock, key);
+}
+
+/*
+ * Prepared here and copied under the lock, so that the builder - which runs
+ * in the window between the controller starting an exchange and this side
+ * arming the next one - does no formatting of its own. The scratch buffer is
+ * static rather than automatic because the work queue's stack is 1 KB and
+ * this would be a quarter of it; only this function writes it, and its two
+ * callers cannot run at once (main runs before the work item is scheduled,
+ * and the work queue serializes the rest).
+ */
+static void status_build(void)
+{
+	static char scratch[LINKS_MAX_PACKAGE];
+	struct links_builder b;
+	k_spinlock_key_t key;
+	uint32_t epoch = bootepoch_count();
+	size_t len = 0u;
+
+	links_begin(&b, scratch, sizeof(scratch));
+
+	/*
+	 * An epoch of zero means the counter could not be advanced, and the
+	 * key is left out rather than sent as a zero: an epoch that never
+	 * changes reads as a core that never restarts, which is the one
+	 * conclusion this channel exists to prevent.
+	 */
+	if (epoch != 0u) {
+		(void)links_add_u32(&b, LINKS_KEY_EPOCH, epoch);
+		(void)links_add_u32(&b, LINKS_KEY_EPOCH_VALID,
+		                    bootepoch_kept() ? 1u : 0u);
+	}
+
+	/*
+	 * Absent until enough bytes have crossed to average over, which is
+	 * the honest state on the first exchange after boot. `rate_gen` is
+	 * what lets a reader hold a rate across packages that do not carry
+	 * one.
+	 */
+	if (g_rate_bps != 0u) {
+		(void)links_add_u32(&b, LINKS_KEY_RATE_BPS, g_rate_bps);
+		(void)links_add_u32(&b, LINKS_KEY_RATE_GEN, g_rate_gen);
+	}
+
+	(void)links_add(&b, LINKS_KEY_CRC_POLICY,
+	                linkf_crc_policy_name(linkf_rx_crc_policy(&g_rx)));
+	(void)links_add_u32(&b, LINKS_KEY_EXCHANGE_MAX,
+	                    (uint32_t)X8H7X_EXCHANGE_MAX);
+	(void)links_add_u32(&b, LINKS_KEY_EXCHANGE_NOW,
+	                    (uint32_t)x8h7_exchange_bytes());
+
+	if (links_finish(&b, &len) != LINKS_OK) {
+		len = 0u;
+	}
+
+	key = k_spin_lock(&g_out_lock);
+	if (len > 0u) {
+		memcpy(g_status_buf, scratch, len);
+	}
+	g_status_len = len;
+	k_spin_unlock(&g_out_lock, key);
+}
+
+/*
+ * Re-measure, and mark a package due when the figure has moved enough to be
+ * worth another subframe.
+ *
+ * A sixteenth is the threshold, which is wide on purpose: the measurement is
+ * a running average over the life of the run, so it drifts by small amounts
+ * continuously and a tighter bound would announce the drift rather than a
+ * change in what this end can do.
+ */
+static void rate_sample(void)
+{
+	uint64_t feed = feed_cycles;
+	uint64_t verb = verb_cycles;
+	uint32_t bytes = feed_bytes;
+	uint32_t hz = (uint32_t)sys_clock_hw_cycles_per_sec();
+	uint64_t cost;
+	uint64_t rate;
+	uint32_t moved;
+
+	if (bytes < RATE_MIN_BYTES || hz == 0u) {
+		return;
+	}
+	if (feed <= verb) {
+		/*
+		 * The two counters are read without a lock, and the bus
+		 * thread writes them, so a pair read across one update can
+		 * come back inconsistent. That shows up as the nested cost
+		 * exceeding the one it nests in, and the sample is dropped
+		 * rather than yielding a rate from numbers that were never
+		 * true together. The next tick is a second away.
+		 */
+		return;
+	}
+	cost = feed - verb;
+	if (cost == 0u) {
+		return;
+	}
+
+	rate = ((uint64_t)bytes * (uint64_t)hz) / cost;
+	if (rate > 0xFFFFFFFFu) {
+		rate = 0xFFFFFFFFu;
+	}
+
+	moved = (uint32_t)rate;
+	if (g_rate_bps == 0u) {
+		g_rate_bps = moved;
+		g_rate_gen++;
+		status_due();
+		return;
+	}
+
+	if (moved > g_rate_bps) {
+		if ((moved - g_rate_bps) <= (g_rate_bps >> 4)) {
+			return;
+		}
+	} else {
+		if ((g_rate_bps - moved) <= (g_rate_bps >> 4)) {
+			return;
+		}
+	}
+
+	g_rate_bps = moved;
+	g_rate_gen++;
+	status_due();
+}
+
+static void status_work_fn(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(g_status_work, status_work_fn);
+
+static void status_work_fn(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	/* Sampled before building, so a tick that moves the rate puts the new
+	 * figure into the package it just marked due rather than into the
+	 * one after it. */
+	rate_sample();
+	status_build();
+	(void)k_work_schedule(&g_status_work, STATUS_PERIOD);
 }
 
 /*
@@ -778,6 +985,84 @@ static uint8_t verb_crcpol(void *ctx, const uint8_t *args, uint16_t args_len,
 	return LINKV_S_OK;
 }
 
+/*
+ * What this end would announce, and what it last heard announced at it.
+ *
+ * The package itself is echoed line by line under a `pkg` key, rather than
+ * described, so that the bytes a reader would receive can be compared with
+ * the bytes this end believes it is sending. A description of a format is
+ * not evidence about it.
+ *
+ * The peer fields are read without taking the lock, the same way the other
+ * counter verbs here read theirs: the bus thread writes them, so a report
+ * can catch one mid-update. For a diagnostic that is the right trade -
+ * holding the lock across a reply this long would put the formatting inside
+ * the window the transport exists to keep empty.
+ */
+static uint8_t verb_proto(void *ctx, const uint8_t *args, uint16_t args_len,
+                          uint8_t *out, size_t out_cap, size_t *out_len)
+{
+	size_t used = 0;
+	size_t i;
+	size_t line;
+	int n;
+
+	(void)ctx;
+	(void)args;
+	(void)args_len;
+
+	n = snprintk((char *)out, out_cap,
+	             "epoch %u\nepoch_valid %u\nrate_bps %u\nrate_gen %u\n"
+	             "package_bytes %u\nsent %u\ndeferred %u\ndue %u\n"
+	             "received %u\npeer_packages %u\npeer_epoch %u\n"
+	             "peer_epoch_held %u\npeer_epoch_valid %u\n"
+	             "peer_restarts %u\npeer_rate_bps %u\npeer_rate_gen %u\n"
+	             "peer_exchange_max %u\npeer_exchange_now %u\n"
+	             "peer_crc_policy %s\npeer_unknown_keys %u\n"
+	             "peer_malformed %u\n",
+	             (unsigned)bootepoch_count(),
+	             (unsigned)(bootepoch_kept() ? 1 : 0),
+	             (unsigned)g_rate_bps, (unsigned)g_rate_gen,
+	             (unsigned)g_status_len, (unsigned)g_status_sent,
+	             (unsigned)g_status_deferred,
+	             (unsigned)(g_status_due ? 1 : 0),
+	             (unsigned)g_status_rx,
+	             (unsigned)g_peer.packages, (unsigned)g_peer.epoch,
+	             (unsigned)g_peer.have_epoch,
+	             (unsigned)g_peer.epoch_valid,
+	             (unsigned)g_peer.epoch_changes,
+	             (unsigned)g_peer.rate_bps, (unsigned)g_peer.rate_gen,
+	             (unsigned)g_peer.exchange_max,
+	             (unsigned)g_peer.exchange_now,
+	             g_peer.have_crc_policy ? g_peer.crc_policy : "unreported",
+	             (unsigned)g_peer.unknown_keys,
+	             (unsigned)g_peer.malformed);
+	if (n < 0 || (size_t)n >= out_cap) {
+		return LINKV_S_TOO_BIG;
+	}
+	used = (size_t)n;
+
+	/* The prepared package, one line at a time. */
+	i = 0u;
+	while (i < g_status_len) {
+		for (line = i; line < g_status_len; line++) {
+			if (g_status_buf[line] == '\n') {
+				break;
+			}
+		}
+		n = snprintk((char *)out + used, out_cap - used, "pkg %.*s\n",
+		             (int)(line - i), &g_status_buf[i]);
+		if (n < 0 || (size_t)n >= (out_cap - used)) {
+			return LINKV_S_TOO_BIG;
+		}
+		used += (size_t)n;
+		i = line + 1u;
+	}
+
+	*out_len = used;
+	return LINKV_S_OK;
+}
+
 static const struct linkv_row verb_rows[] = {
 	{ LINKV_V_WHOAMI, LINKV_OPEN, "whoami", whoami_app_verb },
 	{ V_BLOCK,        LINKV_OPEN, "block",  verb_block },
@@ -786,6 +1071,7 @@ static const struct linkv_row verb_rows[] = {
 	{ V_EXCH,         LINKV_OPEN, "exch",   verb_exch },
 	{ V_CRCPOL,       LINKV_OPEN, "crcpol", verb_crcpol },
 	{ V_FLOWHOLD,     LINKV_OPEN, "flowhold", verb_flowhold },
+	{ V_PROTO,        LINKV_OPEN, "proto",  verb_proto },
 };
 
 static const struct linkv_table verb_table = {
@@ -957,6 +1243,45 @@ static int on_subframe(void *ctx, uint8_t periph, uint8_t opcode,
 			return 0;
 		}
 
+	case X8H7_PERIPH_PROTOCOL:
+		switch (opcode) {
+		case X8H7_OP_STATUS:
+			g_status_rx++;
+			if (links_absorb(&g_peer, (const char *)data, len)) {
+				/*
+				 * The far end restarted, so whatever it knew
+				 * about this one went with it. Answering
+				 * without being asked is what closes the
+				 * case this channel exists for: the end that
+				 * did not restart is the one that has to
+				 * speak up, and the end that did has no way
+				 * of knowing it should ask.
+				 *
+				 * Marked under the same lock the builder
+				 * clears it under. A plain store would race
+				 * with that clear, and the set is the one
+				 * that would be lost - leaving a restart
+				 * unannounced, which is the whole failure.
+				 */
+				status_due();
+			}
+			return 1;
+
+		case X8H7_OP_STATUS_GET:
+			/*
+			 * Asked for. The answer is the same package as the
+			 * announcement rather than a different reply shape,
+			 * so a missed announcement is recovered by asking
+			 * rather than by a second code path that only runs
+			 * when the first one failed.
+			 */
+			status_due();
+			return 1;
+
+		default:
+			return 0;
+		}
+
 	default:
 		/* A peripheral this firmware does not serve. Returning 0 has
 		 * it counted, so traffic for a device we dropped is visible
@@ -996,6 +1321,33 @@ size_t x8h7_build_outgoing(uint8_t *buf, size_t cap)
 		             g_h7_reply, g_h7_reply_len) == X8H7_OK) {
 			g_h7_reply_pending = false;
 			g_h7_reply_len = 0;
+		}
+	}
+
+	/*
+	 * THE STATUS PACKAGE, WHEN ONE IS DUE - which for a run that is
+	 * behaving is once, on the first exchange after boot.
+	 *
+	 * Second rather than first, because the identity reply has something
+	 * blocked on a two-second timeout behind it while this has a
+	 * subframe's worth of bytes and no deadline. Before the stream,
+	 * because the stream will take every byte left and a package that
+	 * waits for a quiet exchange on a busy link waits forever.
+	 *
+	 * Already formatted: the bytes were prepared outside this window, so
+	 * what happens here is a length check and a copy.
+	 */
+	if (g_status_due && g_status_len > 0u) {
+		if (x8h7_add(&b, X8H7_PERIPH_PROTOCOL, X8H7_OP_STATUS,
+		             g_status_buf, (uint16_t)g_status_len)
+		    == X8H7_OK) {
+			g_status_due = false;
+			g_status_sent++;
+		} else {
+			/* No room in this exchange. It stays due, so the
+			 * announcement is late rather than lost, and the
+			 * count says how often that happened. */
+			g_status_deferred++;
 		}
 	}
 
@@ -1199,10 +1551,31 @@ int main(void)
 	acq_slot_init(&g_slot);
 	whoami_app_init(&id);
 
+	/*
+	 * The restart count is advanced before anything can report it, so
+	 * that the first exchange after boot carries the epoch this run will
+	 * keep rather than the previous run's.
+	 */
+	bootepoch_init();
+
 	if (linkf_rx_init(&g_rx, g_rx_buf, sizeof(g_rx_buf), on_frame, NULL)
 	    != LINKF_OK) {
 		return 0;
 	}
+
+	/*
+	 * After the frame layer, because the package reports that layer's
+	 * check policy and reading it before initialization would publish
+	 * whatever the uninitialized structure happened to hold.
+	 *
+	 * Marked due immediately and built before the bus starts, so the
+	 * announcement rides the FIRST exchange rather than waiting for
+	 * anything to ask. The far end sees an epoch it does not hold and
+	 * invalidates; that costs one subframe per restart and no polling.
+	 */
+	status_build();
+	status_due();
+	(void)k_work_schedule(&g_status_work, STATUS_PERIOD);
 
 	k_thread_create(&acq_thread, acq_stack, K_THREAD_STACK_SIZEOF(acq_stack),
 	                acq_loop, NULL, NULL, NULL, ACQ_PRIORITY, 0, K_NO_WAIT);

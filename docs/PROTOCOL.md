@@ -187,10 +187,155 @@ filter with memory. A filter fed from a latest-wins queue silently changes its
 own time constant whenever a value is dropped. Anything with state is computed
 where the data is produced, in order, and the result is what crosses the queue.
 
-## The 0x0B migration
+## The transport's own channel — `0x0B`, keys and values
+
+Everything above this line is the application protocol, inside the byte pipe.
+This section is not: it is the **transport** describing itself, on a
+peripheral identifier of its own, below the frame layer and visible to the
+Linux driver without a frame parser.
+
+### The problem it solves
+
+Neither end announced a restart and neither end looked for one. Every reflash
+of the coprocessor and every reload of the driver left the other end
+reasoning about an image that no longer exists, and the concrete cost is one
+sentence: **one end holds an exchange length it negotiated with a far end
+that has since been replaced**, which produces a link that clocks and carries
+nothing.
+
+### The package
+
+Lines of `key value`, in ASCII, newline terminated. Keys are `[a-z][a-z0-9_]*`
+up to 23 bytes; a value runs to the end of its line, up to 47 bytes, and may
+contain spaces but not a newline. One package is at most 256 bytes and travels
+as one subframe.
+
+    epoch 7
+    epoch_valid 1
+    rate_bps 1100000
+    rate_gen 12
+    crc_policy mandatory
+    exchange_max 65532
+    exchange_now 16428
+
+Three rules make this extensible without a flag day, and each is tested in
+`shared/linkstatus_selftest.c` by a case that exists to show the refusal:
+
+- **A reader skips a key it does not know**, and counts it. The Linux driver
+  reads exactly two keys and publishes the rest verbatim, so a key added to
+  the coprocessor needs no driver release to be useful.
+- **An absent key means this end does not report that**, which is different
+  from a zero. A rate of zero is a far end that can service nothing; an
+  absent rate is one that has not measured yet, which is the honest state on
+  the first exchange after boot.
+- **A line that is not a key and a value is counted, not ignored.** Including
+  a package that stops mid-line, which is counted rather than parsed: a value
+  cut short would otherwise read as a smaller number.
+
+The alternative considered was a versioned binary layout with a table of
+sentinel values meaning things, kept in step across two repositories under
+two licenses. The cost of the text is about a hundred bytes once per restart,
+which is affordable precisely because the package is in no loop. Anything
+needed per exchange does not belong here.
+
+### `epoch` is identity; `rate_bps` is capability
+
+They are separate fields because they answer different questions, and a
+reader given one field carrying both cannot tell *throw everything away* from
+*the rate moved* — on a core that throttles, the second happens often.
+
+`epoch` changes when that end restarts and at no other time.
+
+- The **coprocessor** reports a boot counter kept in two of the 32 backup
+  registers in its real-time clock block, which a system reset, a watchdog
+  and the reset the application processor asserts to reflash it all leave
+  alone. `epoch_valid 0` says the store was not found intact and the count
+  restarted from one, which is what explains an epoch that went backwards.
+  It does not survive the board losing power, and that is reported rather
+  than hidden — a power cycle takes the other end's cached state too. The
+  reasoning for that store over main memory, flash and the backup static
+  memory is in `m7/src/bootepoch.h`.
+- The **driver** reports a random value drawn once per module load. Nothing
+  in a driver survives a reload, and a driver has no business writing a file
+  to find out, so its epoch says only *different* rather than *how many*.
+  The format is what makes the asymmetry legal: both answer whether this is
+  the same run as last time.
+
+`rate_bps` is **measured, not derived**. The core clock was the first
+candidate and is the wrong thing to report: it makes the reader compute a
+rate from ingredients it has no business knowing — cycles a byte, what the
+check policy costs, cache state, the exchange length. One measured number
+accounts for all of them without modeling any of them. The coprocessor
+divides the payload bytes it has ingested by the frame layer's own cost for
+them, with the nested verb work taken back out, because what a verb costs
+depends on what was asked for rather than on how many bytes carried the
+request. `rate_gen` increments whenever the figure is republished, so a
+reader can hold a rate across packages that do not carry one.
+
+### Announcement, not discovery
+
+The coprocessor emits one package on its **first exchange after boot**. The
+reader sees an epoch it does not hold and invalidates. That costs one
+subframe per restart and no polling.
+
+Both ends announce, and an end that learns the other restarted announces
+again unasked — the end that restarted has no way of knowing it should ask.
+A missed announcement is recovered by asking: opcode `0x21` requests one, and
+the answer is the same package rather than a second code path that only runs
+when the first failed.
+
+| | |
+|---|---|
+| peripheral | `0x0B` |
+| `0x20` | a package, unsolicited or in answer |
+| `0x21` | ask for one |
+
+**Not another opcode on `0x09`.** That peripheral is the vendor's firmware
+identity, read by the vendor's own flashing script through
+`/sys/kernel/x8h7_firmware/version`, and its reply format has to stay exactly
+what that script expects. A second meaning on the same number is one every
+reader has to be told about separately. `0x08` was free as well and was not
+taken, because it is a gap inside the vendor's own sequence and the next
+peripheral they add is likelier to land in a gap than past the end.
+
+**Not in the superframe header.** That is four bytes — a size and a check
+field — with no spare room, and widening it is a flag day on both sides for
+something a subframe carries.
+
+### Requesting a rate is deliberately not implemented
+
+The shape would be: one side asks for N bytes a second, the other replies
+with what it **will** do, and the asker adapts. Never request-causes-action —
+raising a clock costs power, heat and a voltage scale the asker cannot see,
+and a reboot is never something a far end should do to itself because it was
+asked.
+
+The driver follows the same rule where it already could act. On learning that
+the coprocessor's `exchange_now` disagrees with its own setting, it **warns
+and changes nothing**: correcting the length from there would be one end
+commanding a link it has just been told the other end does not understand.
+
+And the coprocessor cannot change its core clock at run time today. Zephyr
+exposes no system-clock rate change, and every microsecond figure and every
+timeout in that image is compiled against the configured clock — change it
+underneath and the instrument and the stall bounds are wrong by the ratio.
+The levers it can actually offer are the check policy, the exchange length,
+and a declared rate so the other end stops asking for more.
+
+### What each end exposes
+
+| where | what |
+|---|---|
+| coprocessor | the `proto` verb: this end's fields, the peer's held fields, and the prepared package echoed line by line under a `pkg` key |
+| driver | `/sys/module/x8h7_drv/parameters/proto_*` — `proto_status` is the last package verbatim, `proto_restarts` is the count that matters, and writing anything to `proto_request` asks for a fresh one |
+
+## The dedicated byte-pipe migration
 
 If the shared `0x0A` channel becomes crowded, the application moves to its own
-peripheral identifier. The cost is a small Linux kernel module modeled on the
+peripheral identifier. **`0x0C`**, since `0x0B` is now the transport's own
+channel above; an earlier draft of this section reserved `0x0B` for this, and
+a deferred migration should not hold the first free number against work that
+has landed. The cost is a small Linux kernel module modeled on the
 existing byte-pipe one, a line in its makefile, a device-tree node, and an
 image rebuild.
 

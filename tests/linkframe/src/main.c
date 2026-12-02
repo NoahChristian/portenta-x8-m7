@@ -13,6 +13,7 @@
 #include <zephyr/kernel.h>
 
 #include "linkframe.h"
+#include "linkstatus.h"
 #include "linkverb.h"
 #include "whoami_app.h"
 #include "acq.h"
@@ -144,8 +145,9 @@ int main(void)
 	int acq_fails = acq_selftest();
 	int x8h7_fails = x8h7_selftest();
 	int phase_fails = x8h7p_selftest();
+	int status_fails = links_selftest();
 	int fails = frame_fails + verb_fails + whoami_fails + acq_fails + x8h7_fails +
-		    phase_fails;
+		    phase_fails + status_fails;
 
 	dump_vectors();
 	dump_block_vectors();
@@ -214,6 +216,17 @@ int main(void)
 	if (phase_fails != 0) {
 		printk("  first failing case: %s\n",
 		       x8h7p_selftest_failed_case ? x8h7p_selftest_failed_case
+						  : "(not recorded)");
+	}
+
+	printk("linkstatus selftest\n");
+	printk("  package      %u bytes max, %u-byte keys, %u-byte values\n",
+	       (unsigned)LINKS_MAX_PACKAGE, (unsigned)LINKS_MAX_KEY,
+	       (unsigned)LINKS_MAX_VALUE);
+	printk("  failures     %d\n", status_fails);
+	if (status_fails != 0) {
+		printk("  first failing case: %s\n",
+		       links_selftest_failed_case ? links_selftest_failed_case
 						  : "(not recorded)");
 	}
 

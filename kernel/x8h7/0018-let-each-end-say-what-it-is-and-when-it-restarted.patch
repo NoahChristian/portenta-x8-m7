@@ -1,0 +1,337 @@
+--- a/x8h7_drv.c
++++ b/x8h7_drv.c
+@@ -37,6 +37,8 @@
+ #include <linux/of_device.h>
+ #include <linux/interrupt.h>
+ #include <linux/delay.h>   /* usleep_range, for the flow-control wait */
++#include <linux/workqueue.h>  /* the announcement, sent outside the transfer */
++#include <linux/random.h>     /* this end's own restart identity */
+ 
+ #include <linux/spi/spi.h>
+ #include <linux/spi/spidev.h>
+@@ -416,6 +418,281 @@ module_param_named(size_reverts, x8h7_size_reverts, ulong, 0444);
+ MODULE_PARM_DESC(size_reverts,
+   "times a run of invalid exchanges drove the length back to the fallback");
+ 
++/* ===================================================================
++ * THE PROTOCOL CHANNEL: EACH END SAYING WHAT IT IS, AND WHEN IT RESTARTED
++ * ===================================================================
++ *
++ * Neither end of this link announced a restart and neither end looked for
++ * one. Every reflash of the coprocessor and every reload of this module left
++ * the other end reasoning about an image that no longer exists, and the
++ * concrete cost is directly below: this end holding an exchange length it
++ * negotiated with a coprocessor that has since been replaced, which produces
++ * a link that clocks and carries nothing.
++ *
++ * KEYS AND VALUES, AS TEXT, and this module deliberately understands almost
++ * none of them. It reads `epoch`, because a restart is transport state and
++ * therefore its business, and `exchange_now`, because disagreeing about the
++ * length is the failure. Everything else is published verbatim through
++ * `proto_status` for whoever wants it. A key added at the far end therefore
++ * needs no change here - which is the property the format was chosen for,
++ * and it is worth nothing if this end parses fields it has no use for.
++ *
++ * A CHANNEL OF ITS OWN, NOT ANOTHER OPCODE ON 0x09. That peripheral is the
++ * firmware identity, read by the vendor's own flashing script through
++ * /sys/kernel/x8h7_firmware/version, and its format has to stay exactly what
++ * that script expects. A second meaning on the same number is one every
++ * reader has to be told about separately.
++ *
++ * THE TWO ENDS COUNT DIFFERENTLY, and the format is what makes that legal.
++ * The coprocessor reports a boot counter kept in its backup domain, so its
++ * epoch says how many times. This end has nowhere to keep a counter across a
++ * module reload - a driver has no business writing a file to find out - so it
++ * reports a random value per load, which says only "different". Both answer
++ * the question a reader actually asks, which is whether this is the same run
++ * as last time.
++ */
++#define X8H7_PERIPH_PROTOCOL  0x0B
++#define X8H7_OP_STATUS        0x20
++#define X8H7_OP_STATUS_GET    0x21
++
++#define X8H7_PROTO_MAX  256
++
++/*
++ * The last package, verbatim, with room for a terminator this module adds.
++ * Published rather than summarized: a key this build does not know is still
++ * readable by something that does, and the alternative is a driver release
++ * standing between a new field and anyone who wants it.
++ */
++static char x8h7_proto_status[X8H7_PROTO_MAX + 1];
++module_param_string(proto_status, x8h7_proto_status,
++                    sizeof(x8h7_proto_status), 0444);
++MODULE_PARM_DESC(proto_status,
++  "the last status package the coprocessor sent, exactly as it sent it");
++
++static unsigned long x8h7_proto_epoch;
++module_param_named(proto_epoch, x8h7_proto_epoch, ulong, 0444);
++MODULE_PARM_DESC(proto_epoch,
++  "the coprocessor's restart counter as last reported");
++
++static unsigned long x8h7_proto_restarts;
++module_param_named(proto_restarts, x8h7_proto_restarts, ulong, 0444);
++MODULE_PARM_DESC(proto_restarts,
++  "times the coprocessor's epoch differed from the one held, which is a "
++  "coprocessor that restarted since this end last heard from it");
++
++static unsigned long x8h7_proto_packages;
++module_param_named(proto_packages, x8h7_proto_packages, ulong, 0444);
++MODULE_PARM_DESC(proto_packages, "status packages received");
++
++static unsigned long x8h7_proto_malformed;
++module_param_named(proto_malformed, x8h7_proto_malformed, ulong, 0444);
++MODULE_PARM_DESC(proto_malformed,
++  "packages carrying no epoch this end could read");
++
++static unsigned long x8h7_proto_self_epoch;
++module_param_named(proto_self_epoch, x8h7_proto_self_epoch, ulong, 0444);
++MODULE_PARM_DESC(proto_self_epoch,
++  "what this end reports as its own restart identity, new on every load");
++
++static unsigned long x8h7_proto_announced;
++module_param_named(proto_announced, x8h7_proto_announced, ulong, 0444);
++MODULE_PARM_DESC(proto_announced, "packages this end has sent");
++
++static int x8h7_proto_seen;
++
++/*
++ * One key, as a decimal value. Written here rather than reached for from a
++ * library because this module needs exactly two keys and a kernel module is
++ * not the place to carry a parser for a format it mostly passes through.
++ *
++ * A value that is nearly a number is not one: a trailing character, an empty
++ * value, or anything past 32 bits is refused rather than yielding a prefix,
++ * because a truncated number would be acted on as though it were the whole
++ * one.
++ */
++static int x8h7_proto_u32(const char *buf, size_t len, const char *key,
++                          u32 *out)
++{
++  size_t klen = strlen(key);
++  size_t i = 0;
++
++  while (i < len) {
++    size_t start = i;
++    size_t sp;
++    size_t end;
++    u32 acc = 0;
++    size_t d;
++
++    while (i < len && buf[i] != '\n')
++      i++;
++    end = i;
++    if (i >= len)
++      return 0;   /* stopped mid-line: truncated, so nothing here is read */
++    i++;
++
++    for (sp = start; sp < end; sp++)
++      if (buf[sp] == ' ')
++        break;
++    if (sp == start || sp >= end)
++      continue;                 /* no key, or no value */
++    if ((sp - start) != klen || memcmp(&buf[start], key, klen) != 0)
++      continue;
++
++    d = sp + 1;
++    if (d >= end || (end - d) > 10)
++      return 0;
++    for (; d < end; d++) {
++      u32 digit;
++
++      if (buf[d] < '0' || buf[d] > '9')
++        return 0;
++      digit = (u32)(buf[d] - '0');
++      if (acc > ((0xFFFFFFFFu - digit) / 10u))
++        return 0;
++      acc = (acc * 10u) + digit;
++    }
++    *out = acc;
++    return 1;
++  }
++
++  return 0;
++}
++
++static void x8h7_proto_announce(struct work_struct *work);
++static DECLARE_WORK(x8h7_proto_work, x8h7_proto_announce);
++
++/*
++ * Arriving status, and a request for ours.
++ *
++ * THIS RUNS INSIDE THE TRANSFER, in the same context as every other
++ * peripheral hook, and a send from here would take the mutex the transfer
++ * already holds. So nothing is sent here: the work item below does it, and
++ * what happens in this function is a copy, a parse and two counters.
++ */
++static void x8h7_proto_hook(void *priv, x8h7_pkt_t *pkt)
++{
++  size_t n;
++  u32 epoch;
++  u32 their_exchange;
++
++  (void)priv;
++
++  if (pkt->opcode == X8H7_OP_STATUS_GET) {
++    /* The coprocessor asking who this end is, which is what it does when it
++     * has restarted and lost whatever it knew. */
++    schedule_work(&x8h7_proto_work);
++    return;
++  }
++  if (pkt->opcode != X8H7_OP_STATUS)
++    return;
++
++  n = pkt->size;
++  if (n > X8H7_PROTO_MAX)
++    n = X8H7_PROTO_MAX;
++
++  /*
++   * Cleared before the copy. A reader catching this mid-update then sees a
++   * truncated package instead of this one's head sitting on the last one's
++   * tail, which would parse cleanly and report a mixture of two runs.
++   */
++  memset(x8h7_proto_status, 0, sizeof(x8h7_proto_status));
++  memcpy(x8h7_proto_status, pkt->data, n);
++
++  x8h7_proto_packages++;
++
++  if (!x8h7_proto_u32(x8h7_proto_status, n, "epoch", &epoch)) {
++    /* Counted, not ignored. A coprocessor that reports no epoch cannot be
++     * told apart from one that never restarts, and the count is the only
++     * thing that distinguishes them. */
++    x8h7_proto_malformed++;
++    return;
++  }
++
++  if (!x8h7_proto_seen || epoch != (unsigned long)x8h7_proto_epoch) {
++    x8h7_proto_epoch = epoch;
++    x8h7_proto_seen = 1;
++    x8h7_proto_restarts++;
++
++    printk(KERN_INFO
++      "x8h7: coprocessor epoch %u, so it has restarted since this end last "
++      "heard from it; anything cached about it is void\n", epoch);
++
++    /*
++     * THE LENGTH IS THE THING THAT ACTUALLY BREAKS. A coprocessor that
++     * restarted is back at its own default, and this end keeps whatever was
++     * negotiated - after which every exchange clocks a length the other end
++     * is not armed for. Reported rather than corrected: changing the length
++     * from here would be this end commanding a link it has just been told it
++     * does not understand, and the operator has a module argument for it.
++     */
++    if (x8h7_proto_u32(x8h7_proto_status, n, "exchange_now",
++                       &their_exchange) &&
++        their_exchange != exchange_bytes) {
++      printk(KERN_WARNING
++        "x8h7: the coprocessor is clocking %u bytes an exchange and this end "
++        "is set to %u; set exchange_bytes to match or the link carries "
++        "nothing\n", their_exchange, exchange_bytes);
++    }
++
++    /* It restarted, so it knows nothing about this end either. */
++    schedule_work(&x8h7_proto_work);
++  }
++}
++
++/*
++ * This end's own package. Sent from a work item so that it is never sent
++ * from inside a transfer, and so that the announcement at probe happens
++ * after probe has finished rather than during it.
++ */
++static void x8h7_proto_announce(struct work_struct *work)
++{
++  char pkg[X8H7_PROTO_MAX];
++  int n;
++
++  (void)work;
++
++  n = scnprintf(pkg, sizeof(pkg),
++                "epoch %lu\nexchange_now %u\nexchange_max %u\n",
++                x8h7_proto_self_epoch, exchange_bytes,
++                (unsigned)X8H7_BUF_SIZE);
++  if (n <= 0)
++    return;
++
++  if (x8h7_pkt_send_sync(X8H7_PERIPH_PROTOCOL, X8H7_OP_STATUS,
++                         (uint16_t)n, pkg) == 0)
++    x8h7_proto_announced++;
++}
++
++/*
++ * Ask the coprocessor for a package. Writing anything to this is the ask.
++ *
++ * It exists because an announcement can be missed - this end's hook is not
++ * attached until probe, and the coprocessor announces on its first exchange
++ * - and recovering by asking is cheaper than either end repeating itself on
++ * a timer forever.
++ */
++static int x8h7_proto_set_request(const char *val,
++                                  const struct kernel_param *kp)
++{
++  uint8_t ask = 1;
++
++  (void)val;
++  (void)kp;
++
++  return x8h7_pkt_send_sync(X8H7_PERIPH_PROTOCOL, X8H7_OP_STATUS_GET,
++                            sizeof(ask), &ask);
++}
++
++static unsigned long x8h7_proto_request;
++static const struct kernel_param_ops x8h7_proto_request_ops = {
++  .set = x8h7_proto_set_request,
++  .get = NULL,
++};
++module_param_cb(proto_request, &x8h7_proto_request_ops, &x8h7_proto_request,
++                0200);
++MODULE_PARM_DESC(proto_request,
++  "write anything to ask the coprocessor for a status package");
++
+ /* An exchange carried something this end could act on, so the run that was
+  * counting toward a fallback starts again. */
+ static inline void x8h7_note_valid(void)
+@@ -1537,6 +1814,28 @@ static int x8h7_probe(struct spi_device *spi)
+ 
+   x8h7_spidev = spidev;
+ 
++  /*
++   * THE PROTOCOL CHANNEL, ATTACHED LAST, so that a package arriving in the
++   * same breath as the attachment meets a module that has finished setting
++   * itself up.
++   *
++   * The identity is drawn once per load and is random rather than counted,
++   * because nothing here survives a reload. It is drawn before the hook is
++   * attached: a package can arrive on the next exchange, and answering it
++   * with an epoch of zero would tell the coprocessor this end has no
++   * identity when in fact it had not been given one yet.
++   */
++  x8h7_proto_self_epoch = (unsigned long)get_random_u32();
++  x8h7_proto_seen = 0;
++  if (x8h7_hook_set(X8H7_PERIPH_PROTOCOL, x8h7_proto_hook, NULL) != 0)
++    dev_warn(&spi->dev,
++      "x8h7: the protocol channel could not be hooked, so a coprocessor "
++      "restart will go unnoticed by this end\n");
++  else
++    /* Unsolicited, because the coprocessor has no way of knowing a new
++     * module was loaded underneath it. */
++    schedule_work(&x8h7_proto_work);
++
+   if (status == 0)
+     spi_set_drvdata(spi, spidev);
+   else
+@@ -1549,6 +1848,14 @@ static void x8h7_remove(struct spi_device *spi)
+ {
+   struct spidev_data	*spidev = spi_get_drvdata(spi);
+ 
++  /*
++   * The hook goes first and the work item is waited for second, in that
++   * order. Canceling the work first would leave a hook still attached and
++   * able to schedule it again straight afterwards.
++   */
++  x8h7_hook_set(X8H7_PERIPH_PROTOCOL, NULL, NULL);
++  cancel_work_sync(&x8h7_proto_work);
++
+   /* make sure ops on existing fds can abort cleanly */
+   kfree(spidev);
+ 

@@ -587,111 +587,94 @@ and has nothing to demonstrate until one of those changes.
 Not brought out on this carrier. Wanted for firmware work, and the memory
 buffer instrument above is the way around it.
 
-## The transport has no way to say what it is or what changed
+## The transport can say what it is now, and has not yet said it on hardware
 
-**Decided 2026-12-02. This is the next piece of work.** Nothing is blocking
-it.
+**Built 2026-12-02. Not exercised on the board.** The design reasoning moved
+to `docs/PROTOCOL.md`, under "The transport's own channel", because it is a
+protocol decision rather than a to-do; what is left here is what has not been
+seen to work.
 
-Neither side announces a restart and neither side looks for one. Every
-reflash, module reload and silent revert leaves one end reasoning about an
-image that no longer exists, and it has bitten most days of this project -
-four firmware flashes and a driver reload in one day, with Linux holding a
-negotiated length and a half-finished handoff from a coprocessor that had
-been replaced underneath it.
+The two decisions that were open are taken:
 
-### What to build: a self-describing status package on peripheral 0x09
+- **`epoch` is a boot counter**, not a random per-session value, because the
+  count has diagnostic worth here - an end that restarted four times in a day
+  is a different problem from one that restarted once. The storage question
+  that made this doubtful is answered: two of the 32 backup registers in the
+  coprocessor's real-time clock block, which a system reset, a watchdog and
+  the reset the application processor asserts to reflash it all leave alone.
+  The `ramoops` entry above said no memory on this system survives a reset,
+  and that is still true - of the application processor's own memory. It was
+  never true of the coprocessor's backup domain, and that distinction is what
+  the first draft of this plan got wrong.
+- **The channel is `0x0B`, not a second opcode on `0x09`.** 0x09 is the
+  vendor's firmware identity and its reply format is read by the vendor's own
+  flashing script, so a second meaning there is one every reader has to be
+  told about separately.
 
-Key-value text, in the SHAPE of `whoami` but not the `whoami` verb:
+What exists and compiles, with nothing yet run on the board:
 
-    epoch 7
-    rate_bps 1100000
-    rate_gen 12
-    crc_policy mandatory
-    exchange_max 65532
+| | |
+|---|---|
+| `shared/linkstatus.{c,h}` | the package, platform-free, with 44 selftest cases that pass on the emulated target |
+| `m7/src/bootepoch.{c,h}` | the boot counter in the backup registers |
+| `m7/src/main.c` | the `0x0B` dispatch, the announcement on the first exchange after boot, the measured rate, and a `proto` verb |
+| driver patch 0018 | the hook, the two keys it parses, the package published verbatim, and the length-disagreement warning |
 
-Both directions. The controller reports its own epoch so the coprocessor
-learns the driver was reloaded, which it currently cannot know.
+### What has to happen at the bench, in this order
 
-**Why this shape.** A reader ignores keys it does not know and an absent key
-means this end does not report that, so neither side needs a flag day to add
-a field. The alternative is a versioned binary layout with a table of
-sentinel values meaning things - `0xA5A55A5A` means one thing and
-`0xA5A5A5A5` another - kept in step across two repositories under two
-licenses.
+1. **Install the driver module first.** Patch 0018 only adds a peripheral
+   hook, so a driver carrying it talks to the firmware now on the board
+   exactly as before - the coprocessor never sends on `0x0B` and the hook
+   never fires. That makes it the half that can be installed alone.
+2. **Then flash the firmware**, and the first thing to read is
+   `proto_restarts`, which should be 1 and not 0: the announcement rides the
+   first exchange after boot, and a zero there means the first exchange
+   happened before the hook was attached rather than that the mechanism is
+   broken. `proto_request` is how to tell those apart - write to it and read
+   `proto_status` again.
+3. **Read the epoch twice across a reset.** The counter is the one claim here
+   that cannot be checked by building: it has to survive a real reset, and
+   the honest expectation is that it survives `m7load.py` reflashing the core
+   and does not survive the board losing power. Both halves are worth
+   confirming, because the whole value of a counter over a random value is
+   that it keeps counting.
+4. **Then disagree about the length on purpose.** Set `exchange_bytes` to
+   something the coprocessor is not clocking and confirm the warning names
+   both numbers. A warning never seen to fire has not been tested, and this
+   one exists for the failure that has cost the most time.
 
-**Why 0x09 and not `whoami`.** `whoami` is an application verb on 0x0A,
-served by the verb table on top of the frame layer. The driver has no frame
-parser, no check field over frames and no verb dispatch - it dispatches
-subframes to peripheral hooks. Reading `whoami` to configure the transport
-would mean userspace reading an application verb and writing a transport
-parameter back down, which is the application telling the transport how to
-behave. Peripheral 0x09 is already the driver's own identity channel: it
-queries `X8H7_H7_OC_FW_GET` at probe, parses the reply and exposes
-`chip_uid` from it. `whoami` keeps version negotiation and the conformant
-refusal, and does not become load-bearing for the transport.
+### Known limits, written down rather than discovered
 
-**A new opcode, not a change to FW_GET.** The vendor's flashing script reads
-`/sys/kernel/x8h7_firmware/version`, fed by that reply, so its format stays
-byte-compatible.
+- **The rate is absent until 4096 payload bytes have crossed**, so the first
+  package carries no `rate_bps` at all. That is deliberate and it exercises
+  the format's own rule that an absent key is not a zero - but it means the
+  first thing a reader sees is a package with two of its seven keys missing.
+- **The package can be up to a second stale** in `crc_policy`, `exchange_now`
+  and `rate_bps`. It is prepared on a 1 Hz work item so that the builder -
+  which runs in the window between the controller starting an exchange and
+  this side arming the next one - does no formatting. The epoch, which is the
+  field that matters, never changes after boot.
+- **The driver's epoch is random per load, not counted.** Nothing in a driver
+  survives a reload and a driver has no business writing a file to find out.
+  So the two ends count differently, which the format permits and which
+  `docs/PROTOCOL.md` records.
 
-### `epoch` is identity, and must not track throttling
+### Found while building this, and not fixed
 
-It changes when that end RESTARTS, and nothing else. A core that throttles
-up and down would otherwise drive it without bound, and a reader cannot tell
-"everything I cached is void" from "the rate moved" if one field carries
-both. Capability changes bump `rate_gen`; `epoch` stays rare.
+The vendor's flow-control pin acquisition tests an error pointer by casting
+it to `int`:
 
-Open question, deliberately left: a boot **counter** says how many times, which
-has diagnostic value given how often this has bitten, and needs storage that
-survives a reset - which this part does not have, see the `ramoops` entry
-above. A **random** per-session value needs no storage and cannot wrap or be
-reset misleadingly, and says only "different". Decide before building.
+    spidev->flow_ctrl_gpio = devm_gpiod_get_optional(...);
+    if ((int)spidev->flow_ctrl_gpio < 0)
 
-### The metric is a measured rate, not a clock
-
-**`cpu_hz` is the wrong thing to report** and the first draft of this plan
-had it. It makes the reader compute capability from ingredients it has no
-business knowing: cycles per byte, what the check policy costs, cache state,
-the exchange length. The question the transport actually asks is "how many
-payload bytes a second can you service right now", and that is one number.
-
-The coprocessor already MEASURES it - `feed_us / feed_bytes`, which this
-project has been reading all day. Reporting the measurement rather than the
-clock is strictly better because it accounts for clock, check policy, length
-and anything else without modeling any of them.
-
-This removes three things from the plan: a `cycles_per_byte` constant in the
-repository, `cpu_hz` as the control input (it stays in `whoami` as
-diagnostics), and any driver-side estimate of the far end's speed.
-
-### Announcement, not discovery
-
-The coprocessor emits one 0x09 status subframe on its FIRST exchange after
-boot. The reader sees an epoch it does not hold and invalidates. That is the
-announcement, and it costs one subframe per boot rather than any polling.
-Because the package is small, re-reading it after a resync or a stall is
-cheap, so a missed announcement is self-healing.
-
-NOT in the superframe header: it is four bytes, a size and a check field,
-with no spare room, and widening it is a flag day on both sides for
-something a subframe carries.
-
-### Requesting a rate: the half to leave until the reporting half works
-
-Shape: one side asks for N bytes a second, the other replies with what it
-**will** do, and the asker adapts. Never request-causes-action - raising a clock
-costs power, heat and a voltage scale the asker cannot see, and a reboot is
-never something a far end should do to itself because it was asked.
-
-**And the coprocessor cannot change its core clock at run time today.**
-Zephyr exposes no system-clock `set_rate`, and every microsecond figure and
-every timeout in that image is compiled against
-`CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC` - change the clock underneath and the
-instrument and the stall bounds are wrong by the ratio. The levers it can
-actually offer are the check policy, the exchange length, and a declared
-rate so the other end stops asking for more. Core frequency and memory
-layout need the time-base problem solved first, which is work and not a
-flag.
+This is a 64-bit kernel, so the cast throws away the top half of the pointer,
+and the compile says so twice - `cast from pointer to integer of different
+size`, at the test and at the return. It happens to work, because an error
+pointer's low 32 bits are still a small negative number, and it is wrong for
+a reason that has nothing to do with the values it happens to meet. The cure
+is `IS_ERR` and `PTR_ERR`, which is what the rest of the kernel uses. Vendor
+code, not ours - patch 0015 added only the two log lines beside it - so it is
+a patch of its own rather than a change folded into something else.
 
 ## The flow-control wait measures nominal time, not real time
 

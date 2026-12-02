@@ -338,6 +338,22 @@ extern "C" {
 #define X8H7_PERIPH_H7      0x09u  /* firmware version and unique identifier */
 #define X8H7_PERIPH_UI      0x0Au  /* the generic byte pipe - ours */
 
+/*
+ * The transport describing itself: a restart epoch and a measured service
+ * rate, as keys and values. See shared/linkstatus.h for the package and
+ * docs/PROTOCOL.md for the reasoning. Ours, and the first identifier past
+ * the vendor's range.
+ *
+ * A channel of its own rather than another opcode on 0x09, decided
+ * 2026-12-02. 0x09 is the vendor's firmware identity, read by the vendor's
+ * own flashing script, and both repositories already describe it that way;
+ * a second meaning on that number is one a reader has to be told about to
+ * get right. The number 0x08 was free as well and was not taken, because it
+ * is a gap inside the vendor's own sequence and the next peripheral they add
+ * is likelier to land in a gap than past the end.
+ */
+#define X8H7_PERIPH_PROTOCOL 0x0Bu
+
 /* Opcodes on the H7 peripheral, which is the one a replacement firmware must
  * answer whatever else it drops: the vendor's flashing script reads the
  * version through it to decide whether to reflash. */
@@ -347,6 +363,15 @@ extern "C" {
 
 /* The byte pipe carries data under one opcode. */
 #define X8H7_OP_DATA        0x01u
+
+/*
+ * Opcodes on the protocol channel. Numbered away from 0x01 although opcodes
+ * are scoped to their peripheral, so that a subframe quoted out of context -
+ * in a packet dump, which is how this link gets read - cannot be taken for
+ * byte-pipe data.
+ */
+#define X8H7_OP_STATUS      0x20u  /* a package, unsolicited or in answer */
+#define X8H7_OP_STATUS_GET  0x21u  /* ask for one */
 
 #define X8H7_OK            0
 #define X8H7_E_ARG       (-1)

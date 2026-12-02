@@ -1,0 +1,93 @@
+/*
+ * bootepoch - how many times this coprocessor has started, kept where a
+ * reset cannot reach it.
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * The transport's status package needs a number that changes when this end
+ * restarts and at no other time, so that the far end can tell "everything I
+ * cached about you is void" from "something about you moved". A counter was
+ * chosen over a random per-session value because the count itself has
+ * diagnostic worth here: an end that restarted four times in a day is a
+ * different problem from one that restarted once, and that distinction has
+ * been wanted on most days of this project.
+ *
+ * Where it is kept, and why not the obvious places:
+ *
+ *   The backup registers in the real-time clock block. Thirty-two 32-bit
+ *   registers in the backup domain, reset only by a backup domain reset or
+ *   by that domain losing power - not by a system reset, a watchdog, or the
+ *   reset the application processor asserts to reflash this core, which is
+ *   the case that matters.
+ *
+ *   Not main memory, because a reset clears it. This was established the
+ *   expensive way on the other processor in this system - a persistent
+ *   store was built, installed and registered there, and kept nothing
+ *   across a reset at two addresses far apart, because the reset
+ *   re-initializes the memory controller from scratch.
+ *
+ *   Not internal flash, because that is one erase cycle per boot of a part
+ *   with a finite number of them, to store a number that is allowed to
+ *   restart.
+ *
+ *   Not the backup static memory in the same domain, which would also work
+ *   and is what Zephyr's own sample for this silicon uses. Its driver spins
+ *   on a hardware ready flag while enabling the backup regulator, during
+ *   kernel initialization, in an image with no console: if that flag never
+ *   came up the board would be dead with nothing to read. The backup
+ *   registers need no regulator, so that wait does not exist. Four bytes is
+ *   all this needs.
+ *
+ * What it honestly cannot do: survive the board losing power. The backup
+ * domain is retained from the backup supply pin, which is not wired to a
+ * cell on this carrier, so a power cycle takes the count with it. That is
+ * reported rather than hidden - see bootepoch_kept - and it is not a gap in
+ * the mechanism, because a power cycle takes the application processor's
+ * cached state too.
+ */
+
+#ifndef BOOTEPOCH_H
+#define BOOTEPOCH_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Read the count, add one, and store it. Call once, early, before anything
+ * reports an epoch.
+ *
+ * Idempotent in the sense that matters: a second call does not increment
+ * again, so a caller that is not sure whether initialization has run cannot
+ * invent a restart.
+ */
+void bootepoch_init(void);
+
+/*
+ * This boot's number, counting from one.
+ *
+ * Zero means there is no number to report - the backup domain could not be
+ * opened for writing, so the count could not be advanced. The status package
+ * omits the key entirely in that case rather than sending a zero, because an
+ * epoch that never changes would read as a coprocessor that never restarts,
+ * which is the one conclusion this whole mechanism exists to prevent.
+ */
+uint32_t bootepoch_count(void);
+
+/*
+ * 1 when the stored count was found intact and continued, 0 when it was not
+ * and the count restarted from one.
+ *
+ * Reported to the far end as `epoch_valid`, because an epoch that went
+ * backwards needs an explanation: without this the reader has to guess
+ * between a store that lost power and a package arriving out of order.
+ */
+int bootepoch_kept(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BOOTEPOCH_H */

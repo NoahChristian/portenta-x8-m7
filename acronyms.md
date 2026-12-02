@@ -83,6 +83,7 @@ customization point; the checker is not.
 | `AHB` | advanced high-performance bus |
 | `AP` | application processor — here, the i.MX 8M Mini side |
 | `AXI` | advanced extensible interface |
+| `ASCII` | American Standard Code for Information Interchange — the character set the transport's status package is written in |
 | `CAN` | controller area network |
 | `CS` | chip select |
 | `ADB` | Android Debug Bridge — the vendor's documented route to the board over universal serial bus; the daemon is absent from the image this board currently runs |
