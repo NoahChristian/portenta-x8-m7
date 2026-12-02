@@ -228,6 +228,22 @@ struct linkf_stats {
 	 * than only in the commit that made it.
 	 */
 	uint32_t compactions;
+
+	/*
+	 * How many times the parser was actually entered.
+	 *
+	 * Expected is about two per frame: one attempt that defers because
+	 * the frame is incomplete, and one that completes it. Anything far
+	 * above that means the deferral is not holding and the loop is
+	 * re-examining bytes it has already seen.
+	 *
+	 * It exists to settle one fork: at a (length, clock) cell where the
+	 * frame layer costs five times what it costs a clock step away, for
+	 * the same bytes and the same frames, either the loop is executing
+	 * more iterations or the same iterations are taking longer. Those
+	 * need different fixes and nothing measured so far tells them apart.
+	 */
+	uint32_t parse_calls;
 };
 
 struct linkf_rx {

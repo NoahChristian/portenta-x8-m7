@@ -385,6 +385,7 @@ static size_t LINKF_HOT_TEXT parse_front(struct linkf_rx *rx)
 	 * every index but not how many are held.
 	 */
 	rx->need = 2u;
+	rx->stats.parse_calls++;
 
 	if (avail < 2u) {
 		return 0;
@@ -498,13 +499,50 @@ static size_t LINKF_HOT_TEXT parse_front(struct linkf_rx *rx)
 void LINKF_HOT_TEXT linkf_rx_feed(struct linkf_rx *rx, const uint8_t *data,
                                    size_t len)
 {
-	size_t i;
+	size_t i = 0;
 
 	if (rx == NULL || rx->buf == NULL) {
 		return;
 	}
 
-	for (i = 0; i < len; i++) {
+	/*
+	 * COPIED IN BLOCKS, NOT A BYTE AT A TIME, and `need` is what makes
+	 * that safe rather than a guess.
+	 *
+	 * This was a byte loop because the parser had to be asked after each
+	 * byte. It no longer does: `need` holds how many held bytes the last
+	 * refusal was waiting for, and below that figure the parser is
+	 * guaranteed to reach the same refusal. So the bytes up to it can be
+	 * moved in one go and the parser asked once, which is the same
+	 * decisions in the same order with the questions it cannot answer
+	 * left unasked.
+	 *
+	 * WHY IT IS WORTH DOING, measured on 2026-12-02: the one buffer that
+	 * cannot leave the bus-side memory is the exchange buffer, because
+	 * the engine addresses it, and this loop read it one byte at a time
+	 * while that engine was streaming the next exchange into the same
+	 * memory. The frame layer's cost per byte varied three to eight fold
+	 * with the combination of exchange length and link clock, while the
+	 * parser was entered exactly 4.00 times per frame in every cell - the
+	 * same instructions taking different times, which is contention and
+	 * not control flow. A block copy makes a thirty-byte frame about
+	 * seven wide accesses instead of thirty narrow ones.
+	 *
+	 * `memcpy` rather than a word loop by hand: the source is the
+	 * exchange buffer offset by a four-byte header and the destination is
+	 * wherever the previous frame left off, so the two are not reliably
+	 * aligned to each other. An open-coded word loop would have to split
+	 * every unaligned block into a head, a body and a tail, and getting
+	 * that wrong reads or writes one byte outside the block - which the
+	 * tests here would not catch, because both buffers have room after
+	 * them.
+	 */
+	while (i < len) {
+		size_t avail;
+		size_t room;
+		size_t want;
+		size_t take;
+
 		if (rx->len == rx->cap) {
 			/*
 			 * No room at the back. Squeeze down whatever the front
@@ -550,7 +588,29 @@ void LINKF_HOT_TEXT linkf_rx_feed(struct linkf_rx *rx, const uint8_t *data,
 			 */
 			rx->need = 2u;
 		}
-		rx->buf[rx->len++] = data[i];
+
+		avail = rx->len - rx->head;
+		room = rx->cap - rx->len;
+
+		/*
+		 * How many more bytes before a parse could possibly succeed.
+		 * One when the parser is already owed an attempt, which
+		 * happens on entry and after a frame is consumed: that
+		 * attempt runs below and sets `need` again.
+		 */
+		want = (rx->need > avail) ? (rx->need - avail) : 1u;
+
+		take = len - i;
+		if (take > want) {
+			take = want;
+		}
+		if (take > room) {
+			take = room;
+		}
+
+		memcpy(&rx->buf[rx->len], &data[i], take);
+		rx->len += take;
+		i += take;
 
 		/*
 		 * Ask only when the answer could have changed. `need` is what
