@@ -84,6 +84,24 @@ struct whoami_app_cfg {
 	 * because a reader parses by position.
 	 */
 	uint64_t (*uptime_ms)(void);
+
+	/*
+	 * The core clock this image runs at, in hertz.
+	 *
+	 * A PLAIN VALUE RATHER THAN A HOOK, unlike the uptime above, and the
+	 * difference is the point of the field. The core clock is fixed when
+	 * the image is built - this part's clock tree is configured from the
+	 * device tree before main runs, and nothing here can change it
+	 * afterwards without invalidating every microsecond figure the image
+	 * reports, because those conversions are compiled against this rate.
+	 * A hook would invite a reader to believe it could vary at run time.
+	 *
+	 * Zero means the platform did not supply it, and the field reads
+	 * `unreported` rather than `0 MHz` - a clock of zero is not a rate a
+	 * running part can have, so printing it as one would be a number a
+	 * reader could average.
+	 */
+	uint32_t cpu_hz;
 };
 
 /* Assemble the report's fixed parts. Call once, before serving anything. */

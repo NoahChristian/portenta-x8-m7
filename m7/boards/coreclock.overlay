@@ -1,0 +1,71 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * A CHOSEN CORE CLOCK, for measuring how much of it the link needs.
+ *
+ * Not auto-included: Zephyr picks up `boards/<board>.overlay` by itself, and
+ * this file is named for what it does, so only a build that asks for it by
+ * name gets it. That is what keeps a throttled image out of production -
+ * editing the board's own device tree and editing it back leaves the revert
+ * to a person's memory, and the resulting image is identical in every
+ * respect until something is timed.
+ *
+ *   cmake ... -DEXTRA_DTC_OVERLAY_FILE=boards/coreclock.overlay \
+ *             -DDTS_EXTRA_CPPFLAGS="-DCORE_MUL_N=120 -DCORE_DIV_P=8"
+ *
+ * THE DECLARED FREQUENCY IS DERIVED FROM THE SAME TWO NUMBERS as the
+ * dividers, rather than written out beside them. Stating it separately is
+ * the one mistake here that does not announce itself: the part would run at
+ * the divided rate while Zephyr compiled its cycle conversions against the
+ * stated one, so every microsecond the image reports - and every timeout,
+ * timer and stall bound - would be wrong by that ratio, and the measurement
+ * would be of a firmware the act of measuring had broken.
+ *
+ *   internal oscillator 64 MHz, / div-m 8 = 8 MHz reference
+ *     * CORE_MUL_N = loop output, which must land in 192 .. 960 MHz
+ *     / CORE_DIV_P = system clock, and div-p must be EVEN for this output
+ *
+ * Rungs used on this bench, all with div-m 8 unchanged from production:
+ *
+ *   mul-n 120 (loop 960 MHz): div-p 2 = 480, 4 = 240, 8 = 120, 16 = 60,
+ *                             32 = 30 MHz
+ *   mul-n  48 (loop 384 MHz): div-p 16 = 24 MHz
+ *
+ * THE BUSES FOLLOW THE CORE DOWN and cannot be held up: on this part the
+ * bus clock derives from the core clock, so a bus faster than the core is
+ * not expressible. With the board's prescalers unchanged at 2, each rung
+ * runs a bus at half the core and a peripheral bus at a quarter. So this is
+ * a slower coprocessor, bus included, rather than a pure core throttle.
+ *
+ * WHAT IT DOES NOT CHANGE, which is what keeps the rungs comparable: the
+ * serial peripheral's kernel clock is `per_ck` from the internal oscillator
+ * at 64 MHz, selected in the board's own tree and untouched here. The
+ * link's own timing budget - docs/timing.md - is a property of that clock
+ * and of the controller, so it is identical on every rung.
+ */
+
+#ifndef CORE_MUL_N
+#define CORE_MUL_N 120
+#endif
+
+#ifndef CORE_DIV_P
+#error "coreclock.overlay needs CORE_DIV_P, via DTS_EXTRA_CPPFLAGS"
+#endif
+
+&pll {
+	div-m = <8>;
+	mul-n = <CORE_MUL_N>;
+	div-p = <CORE_DIV_P>;
+
+	/* Q and R feed nothing on this board - checked in the resolved tree,
+	 * and the board's own file says so. Moved with P anyway, because that
+	 * file states the invariant that they sit at the system clock's
+	 * divisor; leaving them put would make that sentence false here.
+	 */
+	div-q = <CORE_DIV_P>;
+	div-r = <CORE_DIV_P>;
+};
+
+&rcc {
+	clock-frequency = <(8000000 * CORE_MUL_N / CORE_DIV_P)>;
+};

@@ -102,12 +102,39 @@ int x8h7_selftest(void)
 	      "MUST REJECT a header whose check disagrees with its length");
 	CHECK(stats.check_errors == 1u, "the check failure is counted");
 
-	/* MUST REJECT: a length past what the other end will accept, even
-	 * though the document permits it and the check field is correct. */
-	x8h7_write_header(hdr, X8H7_DOC_MAX);
+	/*
+	 * MUST REJECT: a length past what this build will accept, even though
+	 * the check field is correct and the protocol's own `size` field can
+	 * express it.
+	 *
+	 * THIS CASE USED TO NAME X8H7_DOC_MAX AND HAD STOPPED TESTING
+	 * ANYTHING. It was written when the build's maximum was 1024, below
+	 * the document's 2048, so the document's own maximum was the
+	 * shortest length this build would truncate. The ceiling later rose
+	 * to 65532 and 2048 became an ordinary legal length - so the case
+	 * asserted a rejection that correct code no longer performs, and the
+	 * seven failures it caused sat unnoticed because nothing had run this
+	 * harness since. Written against the limit rather than against a
+	 * constant that happened to exceed it, it follows the limit instead.
+	 *
+	 * One past the ceiling is still inside the 16-bit field: the ceiling
+	 * is 65532 because a superframe is a whole number of words, and
+	 * 65533 through 65535 are expressible and illegal, which is exactly
+	 * the band this check defends.
+	 */
+	x8h7_write_header(hdr, X8H7_MAX_SUPERFRAME + 1u);
 	CHECK(x8h7_parse_header(hdr, &size, &stats) == X8H7_E_TOO_LONG,
 	      "MUST REJECT a superframe the far end would truncate");
 	CHECK(stats.oversize == 1u, "the oversize is counted");
+
+	/* And the document's maximum is now ACCEPTED, which is the change
+	 * that invalidated the case above. Asserted so the next person to
+	 * raise or lower the ceiling sees both halves move. */
+	x8h7_write_header(hdr, X8H7_DOC_MAX);
+	CHECK(x8h7_parse_header(hdr, &size, &stats) == X8H7_OK,
+	      "the document's maximum is within this build's ceiling");
+	CHECK(size == X8H7_DOC_MAX, "and yields its length");
+	CHECK(stats.oversize == 1u, "with no further oversize counted");
 
 	/* ---- building and walking -------------------------------------- */
 	CHECK(x8h7_begin(&b, buf, sizeof(buf)) == X8H7_OK, "a builder starts");

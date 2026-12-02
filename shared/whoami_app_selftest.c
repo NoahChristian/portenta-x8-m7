@@ -71,6 +71,7 @@ int whoami_app_selftest(void)
 	cfg.project = "Portenta X8 bring-up";
 	cfg.board = "arduino_portenta_x8";
 	cfg.uptime_ms = fake_uptime;
+	cfg.cpu_hz = 480000000u;
 
 	/* MUST REFUSE: rendering before init would emit a report of defaults
 	 * that a reader would believe. */
@@ -97,6 +98,9 @@ int whoami_app_selftest(void)
 	CHECK(strstr(buf, "1:02:03") != NULL,
 	      "the uptime is formatted from the platform's counter");
 	CHECK(has_line_prefix(buf, "link "), "this project's own extra field appears");
+	CHECK(strstr(buf, "core clock") != NULL, "the core clock is reported");
+	CHECK(strstr(buf, "480 MHz") != NULL,
+	      "and it is the rate the platform supplied, in megahertz");
 
 	/* THE UNIT FIELD MUST BE ABSENT. One board, per the registry. */
 	CHECK(!has_line_prefix(buf, "unit "),
@@ -113,6 +117,8 @@ int whoami_app_selftest(void)
 	      "MUST NOT emit a body for a major it was not asked for");
 	CHECK(!has_line_prefix(buf, "link "),
 	      "MUST NOT emit extras after a refusal either");
+	CHECK(strstr(buf, "core clock") == NULL,
+	      "and the core clock is an extra, so it goes with them");
 
 	/*
 	 * ---- THE BUFFER MUST BE TERMINATED, AND THIS TEST MUST NOT CLEAR IT
@@ -193,6 +199,63 @@ int whoami_app_selftest(void)
 	status = whoami_app_verb(NULL, NULL, 0, out, 16u, &out_len);
 	CHECK(status == LINKV_S_TOO_BIG,
 	      "MUST REPORT an answer that will not fit, rather than truncating");
+
+	/*
+	 * ---- HOW THE CORE CLOCK IS WRITTEN -----------------------------
+	 *
+	 * Last, because each case re-initializes with a different rate and
+	 * nothing after it may depend on the configuration above.
+	 *
+	 * The three branches exist because this field's whole job is telling
+	 * two captures apart. A rate written in megahertz when megahertz
+	 * cannot express it would make two different clocks print the same,
+	 * which is the one failure the field cannot be allowed to have.
+	 */
+	{
+		struct whoami_app_cfg c2 = cfg;
+
+		/* A rate that is a whole number of megahertz. */
+		c2.cpu_hz = 24000000u;
+		whoami_app_init(&c2);
+		memset(buf, 0, sizeof(buf));
+		n = whoami_app_render(buf, sizeof(buf), WHOAMI_CORE_MAJOR);
+		CHECK(n > 0u && strstr(buf, "24 MHz") != NULL,
+		      "a whole megahertz rate is written as megahertz");
+
+		/* A whole number of kilohertz, but not of megahertz. */
+		c2.cpu_hz = 7500000u;
+		whoami_app_init(&c2);
+		memset(buf, 0, sizeof(buf));
+		n = whoami_app_render(buf, sizeof(buf), WHOAMI_CORE_MAJOR);
+		CHECK(n > 0u && strstr(buf, "7.500 MHz") != NULL,
+		      "a fractional megahertz rate keeps its kilohertz");
+
+		/* Not a whole kilohertz: megahertz would drop part of it, so
+		 * it is written in hertz instead. */
+		c2.cpu_hz = 479999999u;
+		whoami_app_init(&c2);
+		memset(buf, 0, sizeof(buf));
+		n = whoami_app_render(buf, sizeof(buf), WHOAMI_CORE_MAJOR);
+		CHECK(n > 0u && strstr(buf, "479999999 Hz") != NULL,
+		      "a rate megahertz cannot express is written in hertz");
+		CHECK(strstr(buf, "480 MHz") == NULL,
+		      "and is NOT rounded to the rate it is nearly");
+
+		/* No platform value. A clock of zero is not a rate a running
+		 * part can have, so it must not print as one. */
+		c2.cpu_hz = 0u;
+		whoami_app_init(&c2);
+		memset(buf, 0, sizeof(buf));
+		n = whoami_app_render(buf, sizeof(buf), WHOAMI_CORE_MAJOR);
+		CHECK(n > 0u && strstr(buf, "unreported") != NULL,
+		      "an unsupplied core clock reads as unreported");
+		CHECK(strstr(buf, "0 MHz") == NULL,
+		      "and NOT as a rate of zero");
+
+		/* Left as it was found, so this block cannot change what a
+		 * later caller of the selftest sees. */
+		whoami_app_init(&cfg);
+	}
 
 	return fails;
 }

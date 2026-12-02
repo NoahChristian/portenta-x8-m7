@@ -16,6 +16,7 @@ static int s_ready;
 
 /* Preformatted, because the core does no time arithmetic of its own. */
 static char s_uptime[24];
+static char s_cpu[24];
 
 /*
  * The emit target. The core hands us one line at a time with no newline, so
@@ -83,6 +84,37 @@ static void format_uptime(void)
 	               days, hours, mins, secs);
 }
 
+/*
+ * The core clock, as text, formatted once at init because it cannot change.
+ *
+ * WRITTEN IN MEGAHERTZ ONLY WHEN THAT IS EXACT. A rate that is not a whole
+ * number of kilohertz is written in hertz instead, so the field never rounds
+ * silently: the reason it exists is to tell two captures apart, and a rate
+ * that printed as the same megahertz figure as a different one would defeat
+ * that for the one case where it matters.
+ */
+static void format_cpu_hz(void)
+{
+	uint32_t hz = s_cfg.cpu_hz;
+
+	if (hz == 0u) {
+		(void)snprintf(s_cpu, sizeof(s_cpu), "unreported");
+		return;
+	}
+	if ((hz % 1000u) != 0u) {
+		(void)snprintf(s_cpu, sizeof(s_cpu), "%u Hz", (unsigned)hz);
+		return;
+	}
+	if ((hz % 1000000u) == 0u) {
+		(void)snprintf(s_cpu, sizeof(s_cpu), "%u MHz",
+		               (unsigned)(hz / 1000000u));
+		return;
+	}
+	(void)snprintf(s_cpu, sizeof(s_cpu), "%u.%03u MHz",
+	               (unsigned)(hz / 1000000u),
+	               (unsigned)((hz % 1000000u) / 1000u));
+}
+
 void whoami_app_init(const struct whoami_app_cfg *cfg)
 {
 	memset(&s_info, 0, sizeof(s_info));
@@ -128,6 +160,9 @@ void whoami_app_init(const struct whoami_app_cfg *cfg)
 
 	format_uptime();
 	s_info.uptime = s_uptime;
+
+	/* Once, here, rather than per request: it cannot change. */
+	format_cpu_hz();
 
 	/*
 	 * No capabilities are attested yet. "none" is a valid and common
@@ -196,6 +231,17 @@ size_t whoami_app_render(char *buf, size_t cap, int requested_major)
 	/* This project's own extras, in the same columns as the required
 	 * fields because whoami_field keeps the grid. */
 	whoami_field(sink_line, &s, "link", "x8h7 byte pipe, framed");
+
+	/*
+	 * THE CORE CLOCK, in the identity report rather than only in the
+	 * statistics verb, because it is a property of the image and not of
+	 * the run. Every microsecond this image reports was converted with
+	 * this rate, so two captures taken at different core clocks are
+	 * measurements of different machines; a reader holding one capture
+	 * had no way to tell which, and the number was reachable only by
+	 * asking a second verb that a reader of a saved report cannot ask.
+	 */
+	whoami_field(sink_line, &s, "core clock", s_cpu);
 
 	if (s.overflowed) {
 		/* Report nothing rather than something cut short: a reader

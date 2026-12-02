@@ -185,6 +185,33 @@ int x8h7_flow_held(void);
 int x8h7_flow_hold(uint32_t ms);
 int x8h7_flow_hold_remaining(void);
 void x8h7_load_us(uint32_t *isr_us, uint32_t *thread_us);
+void x8h7_work_us(uint32_t *iters, uint32_t *consume_us, uint32_t *build_us);
+
+/*
+ * WHERE THE PARSE COST ACTUALLY GOES.
+ *
+ * The thread-level brackets put 1373 of 1432 microseconds of a pass into
+ * `x8h7_consume_incoming` at a 1024-byte exchange, and 325 into the same
+ * call at 16384 bytes - for the SAME 1016 payload bytes, because the byte
+ * pipe caps one write at 1024 whatever the exchange length. A per-byte cost
+ * cannot do that, so these two split the call further.
+ *
+ * `verb_cycles` NESTS INSIDE `feed_cycles`: the frame layer calls on_frame
+ * as it completes each frame. So the framer's own work is the difference,
+ * and reporting the two separately rather than the difference is what lets
+ * a reader see that the nesting was accounted for.
+ *
+ * DECLARED HERE, ABOVE THE VERB THAT REPORTS THEM, rather than beside the
+ * functions that write them further down - which is where they were first
+ * put, and the build refused it.
+ */
+static uint64_t feed_cycles;
+static uint64_t verb_cycles;
+
+static inline void add_cycles(uint64_t *acc, uint32_t started)
+{
+	*acc += (uint64_t)(uint32_t)(k_cycle_get_32() - started);
+}
 
 /*
  * ======================================================================
@@ -305,6 +332,9 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	uint32_t rx_dropped = 0;
 	uint32_t isr_us = 0;
 	uint32_t thread_us = 0;
+	uint32_t thread_iters = 0;
+	uint32_t consume_us = 0;
+	uint32_t build_us = 0;
 	uint16_t in_force = x8h7_exchange_bytes();
 	int n;
 
@@ -335,6 +365,7 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	 * most of its life is a number nobody asked for.
 	 */
 	x8h7_load_us(&isr_us, &thread_us);
+	x8h7_work_us(&thread_iters, &consume_us, &build_us);
 	n = snprintk((char *)out, out_cap,
 	             "exchanges %u\nshort_exchanges %u\noverruns %u\n"
 	             "arm_failures %u\nexchange_bytes %u\npayload_bytes %u\n"
@@ -349,6 +380,26 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             "flow_asserts %u\nflow_held %d\n"
 	             "declared_cap %u\ncheck_field %d\ncheck_errors %u\n"
 	             "check_dropped %u\n"
+	             /* THREAD ITERATIONS, against `exchanges` above. The two
+	              * are equal when the thread services one exchange per
+	              * pass; more iterations than exchanges means the per-pass
+	              * cost derived from thread_us is overstated by that
+	              * ratio, and fewer means exchanges completed with nobody
+	              * reading them. Without this field thread_us/exchanges
+	              * cannot be told apart from the exchange period, which
+	              * is what it came to equal at a low core clock.
+	              *
+	              * consume_us and build_us bracket the two places the
+	              * work is, so what is left of thread_us is everything
+	              * else in the pass rather than an unattributed total.
+	              */
+	             /* Inside consume_us: the frame layer's feed, and the verb
+	              * dispatch nested inside that. The framer's own work is
+	              * feed_us minus verb_us, and consume_us minus feed_us is
+	              * the superframe walk that reached it.
+	              */
+	             "thread_iters %u\nconsume_us %u\nbuild_us %u\n"
+	             "feed_us %u\nverb_us %u\n"
 	             "isr_us %u\nthread_us %u\nuptime_ms %u\ncpu_hz %u\n"
 	             "die_temp_mc %d\n"
 	             /* The frame check field's policy on THIS end, with the
@@ -404,6 +455,10 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)X8H7_MAX_DECLARED,
 	             x8h7_check_field(),
 	             (unsigned)check_errors, (unsigned)check_dropped,
+	             (unsigned)thread_iters, (unsigned)consume_us,
+	             (unsigned)build_us,
+	             (unsigned)k_cyc_to_us_floor64(feed_cycles),
+	             (unsigned)k_cyc_to_us_floor64(verb_cycles),
 	             (unsigned)isr_us, (unsigned)thread_us,
 	             (unsigned)k_uptime_get(),
 	             (unsigned)sys_clock_hw_cycles_per_sec(),
@@ -656,12 +711,31 @@ static void queue_out(void *ctx, const uint8_t *data, size_t n)
 	k_spin_unlock(&g_out_lock, key);
 }
 
+/*
+ * WHERE THE PARSE COST ACTUALLY GOES.
+ *
+ * The thread-level brackets put 1373 of 1432 microseconds of a pass into
+ * `x8h7_consume_incoming` at a 1024-byte exchange, and 325 into the same
+ * call at 16384 bytes - for the SAME 1016 payload bytes, because the byte
+ * pipe caps one write at 1024 whatever the exchange length. A per-byte cost
+ * cannot do that, so these two split the call further.
+ *
+ * `verb_cycles` NESTS INSIDE `feed_cycles`: the frame layer calls on_frame
+ * as it completes each frame. So the framer's own work is the difference,
+ * and reporting the two separately rather than the difference is what lets
+ * a reader see that the nesting was accounted for.
+ */
 static int on_frame(void *ctx, uint8_t type, const uint8_t *payload,
                     uint16_t len)
 {
+	uint32_t t0 = k_cycle_get_32();
+	int rc;
+
 	ARG_UNUSED(ctx);
-	return linkv_handle(&verb_table, &g_verb_counters, type, payload, len,
-	                    queue_out, NULL, g_tx_buf, sizeof(g_tx_buf));
+	rc = linkv_handle(&verb_table, &g_verb_counters, type, payload, len,
+	                  queue_out, NULL, g_tx_buf, sizeof(g_tx_buf));
+	add_cycles(&verb_cycles, t0);
+	return rc;
 }
 
 /* ------------------------------------------------------ the bus peripherals */
@@ -726,7 +800,10 @@ static int on_subframe(void *ctx, uint8_t periph, uint8_t opcode,
 		/* Our channel. The bytes are an inner frame stream, so they go
 		 * to the frame layer rather than being interpreted here. */
 		if (opcode == X8H7_OP_DATA) {
+			uint32_t t0 = k_cycle_get_32();
+
 			linkf_rx_feed(&g_rx, data, len);
+			add_cycles(&feed_cycles, t0);
 		}
 		return 1;
 
@@ -959,6 +1036,16 @@ int main(void)
 		.project = "Portenta X8 bring-up",
 		.board = CONFIG_BOARD_TARGET,
 		.uptime_ms = uptime_ms,
+		/*
+		 * The same source the `wire` verb reports as `cpu_hz`, so the
+		 * two can never disagree about which clock this image runs
+		 * at. Zephyr derives it from the device tree, which is where
+		 * the clock tree is actually configured - a constant written
+		 * here would be a second claim about the same fact, and the
+		 * one that went stale after a device-tree change would be
+		 * this one.
+		 */
+		.cpu_hz = (uint32_t)sys_clock_hw_cycles_per_sec(),
 	};
 
 	acq_slot_init(&g_slot);

@@ -86,6 +86,7 @@
  */
 
 #include <zephyr/kernel.h>
+#include <zephyr/cache.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/clock_control.h>
 #include <zephyr/drivers/clock_control/stm32_clock_control.h>
@@ -190,8 +191,58 @@ PINCTRL_DT_DEFINE(BUS_NODE);
  * controller at the other end does its own cache maintenance per transfer
  * instead, which is a per-byte cost it pays and this side does not.
  */
+/*
+ * CACHED, WITH MAINTENANCE BY HAND - changed 2026-12-01, and measured
+ * rather than assumed.
+ *
+ * Uncached was the safe choice and it was expensive: with the work brackets
+ * added, parsing one 1024-byte exchange cost 1472 of 1505 microseconds at a
+ * 120 MHz core, which is 178 core cycles for every payload byte, against a
+ * table lookup and a copy that should need about ten. Building showed the
+ * same shape at long lengths - 3113 microseconds of a 3800 microsecond pass
+ * at 16384 bytes, nearly all of it zeroing padding. Both figures are reads
+ * and writes crossing the bus one access at a time with no line fill, which
+ * is what uncached memory means on this part.
+ *
+ * So the maintenance is done here instead, once per exchange over the
+ * length that was actually clocked, rather than per byte by the hardware:
+ *
+ *   - the incoming buffer is INVALIDATED after the engine has filled it and
+ *     before this core reads it, or a stale line shadows what arrived
+ *   - the outgoing buffer is FLUSHED after this core fills it and before
+ *     the engine reads it, or the engine clocks what memory held before
+ *
+ * GET EITHER ORDER WRONG AND THE FAILURE IS SILENT, which is why the
+ * previous choice was uncached. The check field is what makes it loud: a
+ * flush that did not happen clocks stale bytes, and the controller counts
+ * them as a check error rather than delivering them.
+ *
+ * ALIGNED AND PADDED TO A CACHE LINE. A line is 32 bytes on this core and
+ * invalidating a range discards whole lines, so two buffers sharing a line
+ * would let maintenance on one throw away the other's bytes. The stride
+ * rounds the exchange maximum up to a line so buffer 1 starts on its own.
+ */
+#define XCHG_LINE    32u
+#define XCHG_STRIDE  ROUND_UP(X8H7X_EXCHANGE_MAX, XCHG_LINE)
+
+/*
+ * SPLIT, AND THE SPLIT IS MEASURED. Caching both directions was tried at a
+ * 120 MHz core on 2026-12-01 and only one direction gained:
+ *
+ *   parse, 16384 bytes   665 -> 325 us   cached wins, a clear halving
+ *   build, 16384 bytes  3113 -> 3463 us  cached LOSES
+ *
+ * Caching the outgoing buffer cannot win, which is obvious once measured:
+ * this core writes every byte of it, so the flush writes every line back
+ * and the bus carries exactly what the uncached writes carried, with the
+ * maintenance walk added on top. The incoming buffer is read, where a line
+ * fill serves 32 bytes for one bus access.
+ *
+ * So the outgoing buffer stays uncached and needs no maintenance, and the
+ * incoming one is cached and is invalidated before each read.
+ */
 static uint8_t tx_buf[2][X8H7X_EXCHANGE_MAX] __nocache __aligned(4);
-static uint8_t rx_buf[2][X8H7X_EXCHANGE_MAX] __nocache __aligned(4);
+static uint8_t rx_buf[2][XCHG_STRIDE] __aligned(XCHG_LINE);
 
 static struct x8h7x xchg;
 static struct x8h7_stats bus_stats;
@@ -302,6 +353,31 @@ static uint32_t rx_oversize_n;
 static uint64_t isr_cycles;
 static uint64_t thread_cycles;
 
+/*
+ * WHAT THE THREAD'S FIGURE CANNOT SAY ON ITS OWN, and why these exist.
+ *
+ * `thread_cycles / exchanges` was read as the cost of servicing one
+ * exchange. It is not: it accumulates elapsed time per LOOP ITERATION and is
+ * divided by exchanges, so a thread that runs two iterations per exchange is
+ * reported at twice its per-iteration cost, and a thread that never catches
+ * up is reported at the exchange period whatever its work costs. At 120 MHz
+ * it read 1469 microseconds against a 1476 microsecond period, which is
+ * consistent with one exchange costing that much AND with the thread simply
+ * running all the time - two different findings the counter cannot separate.
+ *
+ * The same figure also moved with the LINK clock, 1469 microseconds at
+ * 12.5 MHz against 940 at 25 MHz for the same payload on the same core. A
+ * cost per exchange cannot depend on the wire rate, so the figure was
+ * tracking the period rather than the work.
+ *
+ * So: count the iterations, and bracket the two places the work actually
+ * happens. Iterations against exchanges settles which claim is true, and the
+ * two brackets attribute the cost instead of leaving it to be guessed at.
+ */
+static uint32_t thread_iters;
+static uint64_t consume_cycles;
+static uint64_t build_cycles;
+
 static inline void cyc_add(uint64_t *acc, uint32_t started)
 {
 	*acc += (uint64_t)(uint32_t)(k_cycle_get_32() - started);
@@ -329,6 +405,27 @@ void x8h7_load_us(uint32_t *isr_us, uint32_t *thread_us)
 	}
 	if (thread_us != NULL) {
 		*thread_us = (uint32_t)k_cyc_to_us_floor64(t);
+	}
+}
+
+/*
+ * NO INTERRUPT LOCK HERE, unlike the function above, and the difference is
+ * the point rather than an oversight. All three of these are written only by
+ * the exchange thread, and the verb that reads them is dispatched from
+ * `x8h7_consume_incoming` - which runs in that same thread. Writer and
+ * reader are one context, so a 64-bit read cannot catch a half-written
+ * value. Locking anyway would state a race that does not exist.
+ */
+void x8h7_work_us(uint32_t *iters, uint32_t *consume_us, uint32_t *build_us)
+{
+	if (iters != NULL) {
+		*iters = thread_iters;
+	}
+	if (consume_us != NULL) {
+		*consume_us = (uint32_t)k_cyc_to_us_floor64(consume_cycles);
+	}
+	if (build_us != NULL) {
+		*build_us = (uint32_t)k_cyc_to_us_floor64(build_cycles);
 	}
 }
 
@@ -877,6 +974,9 @@ static uint16_t build_into(uint8_t which)
 	 */
 	x8h7_write_header(tx_buf[which], payload);
 
+	/* NO FLUSH: the outgoing buffer is uncached, for the measured reason
+	 * beside its declaration. */
+
 	/* Recorded so the request line can be held until this actually goes
 	 * out, and returned for the caller's convenience. */
 	tx_payload[which] = payload;
@@ -1127,11 +1227,29 @@ static void slave_loop(void *a, void *b, void *c)
 		 * that makes the figure a load rather than an uptime.
 		 */
 		work_started = k_cycle_get_32();
+		thread_iters++;
 
 		done = completed_buf;
 		bad = completed_bad;
 		done_len = completed_len;
 		completed_pending = 0u;
+
+		/*
+		 * INVALIDATE WHAT THE ENGINE JUST WROTE, before this core
+		 * reads a byte of it. This core never writes the incoming
+		 * buffers, so there is no dirty line to lose and invalidating
+		 * can only discard a stale one.
+		 *
+		 * Over the length that was clocked rather than the whole
+		 * buffer: at the ceiling that is 64 KB of lines to walk every
+		 * exchange, which would spend most of what the cache was
+		 * added to save.
+		 */
+		if (done_len > 0u) {
+			sys_cache_data_invd_range(rx_buf[done],
+						  ROUND_UP(done_len,
+							   XCHG_LINE));
+		}
 
 		/*
 		 * The handoff is free again, so let the controller proceed.
@@ -1242,9 +1360,12 @@ static void slave_loop(void *a, void *b, void *c)
 			xchg_note_valid();
 
 			if (their_payload > 0u) {
+				uint32_t t0 = k_cycle_get_32();
+
 				x8h7_consume_incoming(
 					&rx_buf[done][X8H7_HDR_BYTES],
 					their_payload);
+				cyc_add(&consume_cycles, t0);
 			}
 		} else {
 			xchg_note_invalid();
@@ -1252,7 +1373,12 @@ static void slave_loop(void *a, void *b, void *c)
 
 build:
 		/* Fill the set that is not being clocked, then publish it. */
-		built = build_into(x8h7x_build_target(&xchg));
+		{
+			uint32_t t0 = k_cycle_get_32();
+
+			built = build_into(x8h7x_build_target(&xchg));
+			cyc_add(&build_cycles, t0);
+		}
 		x8h7x_buffer_ready(&xchg);
 
 		/*
