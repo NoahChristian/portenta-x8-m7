@@ -228,6 +228,16 @@ Three rules make this extensible without a flag day, and each is tested in
   from a zero. A rate of zero is a far end that can service nothing; an
   absent rate is one that has not measured yet, which is the honest state on
   the first exchange after boot.
+
+  **This rule earned its keep on 2026-12-02, the first day the channel ran.**
+  The coprocessor's announcement is built before the bus starts so that it can
+  ride the first exchange, and at that moment the exchange length is not in
+  force - so `exchange_now` went out as `0`, the driver compared it against
+  its own 1024, and it logged that the link was carrying nothing while the
+  link was carrying 1026-byte transfers with no check errors. The cure was to
+  leave the key out until there is a length, and no driver change was needed
+  because a reader only compares a key that is present. Measured in
+  `MEASURED.md`.
 - **A line that is not a key and a value is counted, not ignored.** Including
   a package that stops mid-line, which is counted rather than parsed: a value
   cut short would otherwise read as a smaller number.
@@ -283,6 +293,16 @@ again unasked — the end that restarted has no way of knowing it should ask.
 A missed announcement is recovered by asking: opcode `0x21` requests one, and
 the answer is the same package rather than a second code path that only runs
 when the first failed.
+
+**And after that, a package goes out whenever its bytes change.** The
+coprocessor rebuilds the package once a second and sends it when what it would
+say differs from what it last prepared — one rule rather than a trigger per
+field, so a field added later is announced without anything being taught about
+it. The first version instead marked a package due only when the measured rate
+moved, which left a correction sitting prepared and unsent: measured on the
+board on 2026-12-02, where the announcement's wrong `exchange_now` stood on the
+driver's side for the rest of the run because the rate had never been measured
+and so nothing ever marked a package due.
 
 | | |
 |---|---|

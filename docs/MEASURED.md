@@ -14899,3 +14899,163 @@ several layers away from where it is.
   which bitbake reads as a layer directory named `\` and refuses. A correct
   copy is kept at `~/bblayers.conf.good`, and the build script re-asserts it
   after sourcing, every time, because every sourcing clobbers it.
+
+---
+
+## 2026-12-02, later: the transport's own channel on hardware, and two defects it found in itself
+
+Both halves of the status package were installed on the board and the four
+checks written down for it were run. The channel works end to end. It also
+reported something false on its very first package, which is the part of this
+entry worth reading: the mechanism exists to stop one end acting on a stale
+belief about the other, and as built it told the operator to act on one.
+
+### What was installed, in the order the deploy script enforces
+
+Driver first, because the peripheral modules talk to the coprocessor as they
+unload, so that step needs the link it is about to break.
+
+| | |
+|---|---|
+| nine bridge modules | driver `x8h7_drv.ko` 47376 bytes, sha256 `211bba489ec5ef16`, all nine verified by digest against the staged copies after the install |
+| coprocessor firmware | `zephyr.bin` 43656 bytes, sha256 `c5328145c0de9fb8`, signed, staged, flashed with OpenOCD reporting `** Verified OK **`, gated and confirmed |
+| then a corrected firmware | 43864 bytes, sha256 `43519b6ec904c7ad`, for the two defects below |
+
+**The driver came up with the eight protocol parameters and the boot path's
+own arguments**, `crc_enable=Y link_hz=12500000 exchange_bytes=1024`. The
+clock is the drop-in's deliberate 12.5 MHz rather than the 25 MHz that had
+been written at runtime before the reload, so figures here are not comparable
+with the 25 MHz entries above.
+
+**Which driver came up was settled by measurement, not by path.** 32
+transfers carrying 32832 bytes is 1026 each, exactly the 1024 exchange plus
+the two check bytes. The controller's counters reset with the reload, which
+is also what explains the 3100 bytes per transfer read before it: that
+average spanned a driver life that included the 4096 and 8192 experiments.
+
+### The first three checks
+
+**Patch 0018 is installable alone, as claimed.** With the new driver running
+against firmware that predates the channel: `proto_packages 0`,
+`proto_status` empty, `proto_epoch 0`, and the link carrying traffic with
+`crc_errors 0`. The hook never fired because nothing sent on `0x0B`. The
+driver's own epoch was drawn at probe - `proto_self_epoch 1369397533` - and
+it announced once.
+
+**After the firmware, both ends hold each other's identity.** The driver
+reports the coprocessor's epoch and the coprocessor reports
+`peer_epoch 1369397533`, which is the driver's own figure read back across
+the wire rather than a second copy of it.
+
+**The boot counter survives a reset and keeps counting.** This is the one
+claim in the design that could not be checked by building, and it is now
+measured. A debug session was opened and the core reset with no flash
+written:
+
+```
+  before   epoch 2   restarts 1   packages 2
+  after    epoch 3   restarts 2   packages 4   epoch_valid 1
+```
+
+`epoch_valid 1` is the part that matters: the store was found intact and the
+count continued rather than restarting from one. So the backup registers do
+survive the reset that reflashing this core performs, and the `ramoops`
+finding above - that nothing in memory survives a reset here - is a fact
+about the application processor's own memory and was never true of this
+domain.
+
+**A flash through `m7load.py` advances the counter by two, not one.** Read
+off the tool rather than guessed at: `flash` runs OpenOCD twice, once to
+program and once for an independent read-back, and that second invocation
+ends `-c 'reset run'`. Both leave the new image executing. The first flash
+landed on `epoch 2` and the second on `epoch 5`, which is correct arithmetic
+for two boots each. An earlier explanation here blamed the release of the
+bit-banged debug pins; the single-reset measurement above falsifies it,
+because that session booted the core exactly once.
+
+### The defect the channel found in itself
+
+The fourth check was going to be a length disagreement provoked on purpose.
+It fired on its own first, and for the wrong reason.
+
+```
+x8h7: coprocessor epoch 3, so it has restarted since this end last heard
+      from it; anything cached about it is void
+x8h7: the coprocessor is clocking 0 bytes an exchange and this end is set
+      to 1024; set exchange_bytes to match or the link carries nothing
+```
+
+**The link was at that moment carrying 1026-byte transfers with no check
+errors.** Following that instruction is what would have broken it. Two
+causes, both in committed code:
+
+- **`status_build()` reads the exchange length before there is one.** It is
+  called before `x8h7_bus_start()` on purpose, so the announcement rides the
+  first exchange rather than waiting to be asked - but the exchange structure
+  is given its length inside that call, so the accessor returns 0 and the
+  announcement carries `exchange_now 0`.
+- **The corrected package was prepared and never sent.** The periodic build
+  runs every second and marked a package due only when the measured rate
+  moved. The rate had not been measured at all yet, so nothing marked it
+  due, and the driver held the wrong value for the rest of the run. Proved by
+  asking: a write to `proto_request` brought back the same package with
+  `exchange_now 1024`, so the bytes had been right on the coprocessor all
+  along and only the sending was missing.
+
+Both are fixed in the second firmware. The length key is **left out** while
+it is zero, which is what the format is for - an absent key says this end is
+not reporting a length yet, and the driver only compares the key when it is
+present, so no driver change was needed. And the periodic build now marks a
+package due **when its bytes differ from the ones last prepared**, one rule
+in place of a per-field trigger, so a correction leaves unasked.
+
+Measured after the corrected flash, with the predictions stated before it was
+written: `epoch 5`, `epoch_valid 1`, `restarts 3`, the held package carrying
+`exchange_now 1024` with nothing having asked for it, `crc_errors 0` over 193
+checked - and **no length warning after the restart line**, which is the
+proof the announcement no longer carries the key, since a zero would have
+warned again.
+
+### The second defect: a report that threw away the distinction it exists for
+
+The `proto` verb printed `peer_epoch_valid 0` about a driver that does not
+send that key at all, which reads as the far end declaring its own epoch
+untrustworthy. `struct links_peer` has carried a presence flag per field from
+the start and the verb was consulting only one of them, so `peer_crc_policy`
+said `unreported` while four numeric fields beside it said `0`. Now:
+
+```
+peer_epoch           1369397533
+peer_epoch_valid     unreported
+peer_rate_bps        unreported
+peer_rate_gen        unreported
+peer_exchange_max    65532
+peer_exchange_now    1024
+peer_crc_policy      unreported
+```
+
+Which is the truth: the driver sends three keys and not the other four.
+
+### What is still not exercised
+
+- **`rate_bps` has never appeared**, because it needs 4096 payload bytes
+  through the frame layer and this session put about 40 across. `tools/linkbench.py`
+  cannot drive it - it times the bridged converter, which this firmware does
+  not serve, and it refuses by name rather than reporting a zero. It belongs
+  with the bandwidth sweep that is owed anyway.
+- **A length disagreement set on purpose.** The warning has now been seen to
+  fire and to name both numbers, which is most of what that check was for,
+  but it has not been fired by a real mismatch.
+
+### And the deploy script reported failure on an install that worked
+
+`kernel/deploy_x8h7_modules.py` installed all nine modules, reloaded them and
+left the board correct, then **exited 1 with a traceback**. The channel read
+timed out at its 600 second limit: `board.sudo()` reads to end of file, so
+nothing at all is returned until the remote script exits, and a slow install
+and a wedged one look identical from the host. The install had in fact
+completed - digests on disk matched the staged copies and the loaded driver
+carried the new parameters - so the tool's own report was the only thing
+wrong. What a reader needs to know is that its failure is not evidence the
+install failed; check the digests and the loaded parameters before undoing
+anything.

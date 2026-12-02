@@ -85,6 +85,18 @@ V_CRCPOL = 0x14
 # wait optimized out reports that same zero, so reading it as "the line is
 # honored and never needed" is a conclusion the counter does not support.
 V_FLOWHOLD = 0x15
+# What this end of the transport says about itself, and what it has been told
+# about the other end: the restart epoch, the measured service rate, the check
+# policy and the exchange length, plus the prepared status package line by
+# line. Takes no argument and changes nothing.
+#
+# IT IS NOT THE ONLY WAY TO READ THE PACKAGE, AND THE OTHER WAY SEES LESS.
+# The driver publishes what it received in `proto_status`, which is the
+# coprocessor's view of itself as it crossed the wire. This verb reads the
+# same fields at the source, and it also reports what the coprocessor holds
+# about the driver - so a disagreement between the two ends shows up here and
+# cannot show up there.
+V_PROTO = 0x16
 
 S_OK = 0x00
 S_UNKNOWN = 0x01
@@ -457,7 +469,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Talk to the coprocessor.")
     ap.add_argument("verb", nargs="?", default="whoami",
                     choices=["whoami", "stats", "wire", "exch", "crcpol",
-                             "flowhold"])
+                             "flowhold", "proto"])
     ap.add_argument("length", nargs="?", type=int,
                     help="for exch: bytes per exchange, a multiple of four "
                          "from 256 to 65532. The host's own module parameter "
@@ -530,9 +542,10 @@ def main(argv=None):
     # The counter verbs emit text, so they are printed as they come rather
     # than parsed. Parsing them here would put a second definition of their
     # field names on this side, and the firmware already owns that list.
-    if args.verb in ("stats", "wire", "exch", "crcpol", "flowhold"):
+    if args.verb in ("stats", "wire", "exch", "crcpol", "flowhold", "proto"):
         verb = {"stats": V_STATS, "wire": V_WIRE, "exch": V_EXCH,
-                "crcpol": V_CRCPOL, "flowhold": V_FLOWHOLD}[args.verb]
+                "crcpol": V_CRCPOL, "flowhold": V_FLOWHOLD,
+                "proto": V_PROTO}[args.verb]
         payload = b""
 
         if args.verb in ("exch", "crcpol", "flowhold"):

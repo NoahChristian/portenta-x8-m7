@@ -394,14 +394,21 @@ static void status_due(void)
  * this would be a quarter of it; only this function writes it, and its two
  * callers cannot run at once (main runs before the work item is scheduled,
  * and the work queue serializes the rest).
+ *
+ * Returns true when what this end would say has changed since the last
+ * build, which is what the periodic caller uses to decide whether to say it
+ * again. Comparing the bytes rather than watching each field means a field
+ * added later is announced without anything else being taught about it.
  */
-static void status_build(void)
+static bool status_build(void)
 {
 	static char scratch[LINKS_MAX_PACKAGE];
 	struct links_builder b;
 	k_spinlock_key_t key;
 	uint32_t epoch = bootepoch_count();
+	uint16_t now = x8h7_exchange_bytes();
 	size_t len = 0u;
+	bool changed;
 
 	links_begin(&b, scratch, sizeof(scratch));
 
@@ -432,19 +439,39 @@ static void status_build(void)
 	                linkf_crc_policy_name(linkf_rx_crc_policy(&g_rx)));
 	(void)links_add_u32(&b, LINKS_KEY_EXCHANGE_MAX,
 	                    (uint32_t)X8H7X_EXCHANGE_MAX);
-	(void)links_add_u32(&b, LINKS_KEY_EXCHANGE_NOW,
-	                    (uint32_t)x8h7_exchange_bytes());
+
+	/*
+	 * LEFT OUT WHILE IT IS ZERO, which is its state at boot: the exchange
+	 * structure is given its length inside x8h7_bus_start(), and this
+	 * function runs before that so the announcement can ride the first
+	 * exchange. An absent key says this end is not reporting a length
+	 * yet, which is so; a zero says it is clocking no bytes at all.
+	 *
+	 * MEASURED ON THE BOARD 2026-12-02, before this guard existed. The
+	 * announcement went out carrying `exchange_now 0`, the driver
+	 * compared it against its own 1024 and logged "set exchange_bytes to
+	 * match or the link carries nothing" - about a link that was at that
+	 * moment carrying 1026-byte transfers with no check errors. Acting on
+	 * that instruction is what would have broken it.
+	 */
+	if (now != 0u) {
+		(void)links_add_u32(&b, LINKS_KEY_EXCHANGE_NOW, (uint32_t)now);
+	}
 
 	if (links_finish(&b, &len) != LINKS_OK) {
 		len = 0u;
 	}
 
 	key = k_spin_lock(&g_out_lock);
+	changed = (len != g_status_len) ||
+	          (len > 0u && memcmp(g_status_buf, scratch, len) != 0);
 	if (len > 0u) {
 		memcpy(g_status_buf, scratch, len);
 	}
 	g_status_len = len;
 	k_spin_unlock(&g_out_lock, key);
+
+	return changed;
 }
 
 /*
@@ -494,7 +521,6 @@ static void rate_sample(void)
 	if (g_rate_bps == 0u) {
 		g_rate_bps = moved;
 		g_rate_gen++;
-		status_due();
 		return;
 	}
 
@@ -510,7 +536,6 @@ static void rate_sample(void)
 
 	g_rate_bps = moved;
 	g_rate_gen++;
-	status_due();
 }
 
 static void status_work_fn(struct k_work *work);
@@ -520,11 +545,24 @@ static void status_work_fn(struct k_work *work)
 {
 	ARG_UNUSED(work);
 
-	/* Sampled before building, so a tick that moves the rate puts the new
-	 * figure into the package it just marked due rather than into the
-	 * one after it. */
+	/*
+	 * Sampled before building, so a tick that moves the rate puts the new
+	 * figure into the package this tick sends rather than into the one
+	 * after it.
+	 *
+	 * ONE RULE FOR WHEN TO SPEAK: the package goes out when its bytes
+	 * differ from the ones last prepared. That is what carries a
+	 * correction out unasked, which the rate's own threshold did not do -
+	 * MEASURED ON THE BOARD 2026-12-02, where the boot announcement's
+	 * `exchange_now 0` stood on the driver's side for the rest of the run
+	 * because the only thing that marked a package due was the rate
+	 * moving, and the rate had not yet been measured at all. The
+	 * corrected package was prepared every second and never sent.
+	 */
 	rate_sample();
-	status_build();
+	if (status_build()) {
+		status_due();
+	}
 	(void)k_work_schedule(&g_status_work, STATUS_PERIOD);
 }
 
@@ -986,6 +1024,30 @@ static uint8_t verb_crcpol(void *ctx, const uint8_t *args, uint16_t args_len,
 }
 
 /*
+ * A peer field as text, or the word for not having been told.
+ *
+ * `struct links_peer` carries a presence flag per field because an absent
+ * key and a zero are different claims - that distinction is the reason this
+ * format exists rather than a packed structure with sentinel values. A
+ * report that prints the held zero throws it away at the last step.
+ *
+ * MEASURED ON THE BOARD 2026-12-02: this verb printed `peer_epoch_valid 0`
+ * about a driver that does not send that key at all, which reads as the far
+ * end declaring its epoch untrustworthy. `peer_crc_policy` was already doing
+ * this correctly, so the two halves of one report disagreed about what an
+ * unreported field looks like.
+ */
+static const char *peer_u32(char *buf, size_t cap, int have, uint32_t value)
+{
+	if (!have) {
+		return "unreported";
+	}
+
+	(void)snprintk(buf, cap, "%u", (unsigned)value);
+	return buf;
+}
+
+/*
  * What this end would announce, and what it last heard announced at it.
  *
  * The package itself is echoed line by line under a `pkg` key, rather than
@@ -1002,6 +1064,12 @@ static uint8_t verb_crcpol(void *ctx, const uint8_t *args, uint16_t args_len,
 static uint8_t verb_proto(void *ctx, const uint8_t *args, uint16_t args_len,
                           uint8_t *out, size_t out_cap, size_t *out_len)
 {
+	char b_epoch[12];
+	char b_evalid[12];
+	char b_rate[12];
+	char b_gen[12];
+	char b_max[12];
+	char b_now[12];
 	size_t used = 0;
 	size_t i;
 	size_t line;
@@ -1014,10 +1082,10 @@ static uint8_t verb_proto(void *ctx, const uint8_t *args, uint16_t args_len,
 	n = snprintk((char *)out, out_cap,
 	             "epoch %u\nepoch_valid %u\nrate_bps %u\nrate_gen %u\n"
 	             "package_bytes %u\nsent %u\ndeferred %u\ndue %u\n"
-	             "received %u\npeer_packages %u\npeer_epoch %u\n"
-	             "peer_epoch_held %u\npeer_epoch_valid %u\n"
-	             "peer_restarts %u\npeer_rate_bps %u\npeer_rate_gen %u\n"
-	             "peer_exchange_max %u\npeer_exchange_now %u\n"
+	             "received %u\npeer_packages %u\npeer_epoch %s\n"
+	             "peer_epoch_held %u\npeer_epoch_valid %s\n"
+	             "peer_restarts %u\npeer_rate_bps %s\npeer_rate_gen %s\n"
+	             "peer_exchange_max %s\npeer_exchange_now %s\n"
 	             "peer_crc_policy %s\npeer_unknown_keys %u\n"
 	             "peer_malformed %u\n",
 	             (unsigned)bootepoch_count(),
@@ -1027,13 +1095,21 @@ static uint8_t verb_proto(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)g_status_deferred,
 	             (unsigned)(g_status_due ? 1 : 0),
 	             (unsigned)g_status_rx,
-	             (unsigned)g_peer.packages, (unsigned)g_peer.epoch,
+	             (unsigned)g_peer.packages,
+	             peer_u32(b_epoch, sizeof(b_epoch), g_peer.have_epoch,
+	                      g_peer.epoch),
 	             (unsigned)g_peer.have_epoch,
-	             (unsigned)g_peer.epoch_valid,
+	             peer_u32(b_evalid, sizeof(b_evalid),
+	                      g_peer.have_epoch_valid, g_peer.epoch_valid),
 	             (unsigned)g_peer.epoch_changes,
-	             (unsigned)g_peer.rate_bps, (unsigned)g_peer.rate_gen,
-	             (unsigned)g_peer.exchange_max,
-	             (unsigned)g_peer.exchange_now,
+	             peer_u32(b_rate, sizeof(b_rate), g_peer.have_rate_bps,
+	                      g_peer.rate_bps),
+	             peer_u32(b_gen, sizeof(b_gen), g_peer.have_rate_gen,
+	                      g_peer.rate_gen),
+	             peer_u32(b_max, sizeof(b_max), g_peer.have_exchange_max,
+	                      g_peer.exchange_max),
+	             peer_u32(b_now, sizeof(b_now), g_peer.have_exchange_now,
+	                      g_peer.exchange_now),
 	             g_peer.have_crc_policy ? g_peer.crc_policy : "unreported",
 	             (unsigned)g_peer.unknown_keys,
 	             (unsigned)g_peer.malformed);
@@ -1572,8 +1648,12 @@ int main(void)
 	 * announcement rides the FIRST exchange rather than waiting for
 	 * anything to ask. The far end sees an epoch it does not hold and
 	 * invalidates; that costs one subframe per restart and no polling.
+	 *
+	 * The price of being this early is that the exchange length is not in
+	 * force yet, so the announcement carries no `exchange_now` - see
+	 * status_build(). The periodic build sends it a second later.
 	 */
-	status_build();
+	(void)status_build();
 	status_due();
 	(void)k_work_schedule(&g_status_work, STATUS_PERIOD);
 
