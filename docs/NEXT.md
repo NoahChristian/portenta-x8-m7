@@ -586,3 +586,202 @@ and has nothing to demonstrate until one of those changes.
 
 Not brought out on this carrier. Wanted for firmware work, and the memory
 buffer instrument above is the way around it.
+
+## The transport has no way to say what it is or what changed
+
+**Decided 2026-12-02. This is the next piece of work.** Nothing is blocking
+it.
+
+Neither side announces a restart and neither side looks for one. Every
+reflash, module reload and silent revert leaves one end reasoning about an
+image that no longer exists, and it has bitten most days of this project -
+four firmware flashes and a driver reload in one day, with Linux holding a
+negotiated length and a half-finished handoff from a coprocessor that had
+been replaced underneath it.
+
+### What to build: a self-describing status package on peripheral 0x09
+
+Key-value text, in the SHAPE of `whoami` but not the `whoami` verb:
+
+    epoch 7
+    rate_bps 1100000
+    rate_gen 12
+    crc_policy mandatory
+    exchange_max 65532
+
+Both directions. The controller reports its own epoch so the coprocessor
+learns the driver was reloaded, which it currently cannot know.
+
+**Why this shape.** A reader ignores keys it does not know and an absent key
+means this end does not report that, so neither side needs a flag day to add
+a field. The alternative is a versioned binary layout with a table of
+sentinel values meaning things - `0xA5A55A5A` means one thing and
+`0xA5A5A5A5` another - kept in step across two repositories under two
+licenses.
+
+**Why 0x09 and not `whoami`.** `whoami` is an application verb on 0x0A,
+served by the verb table on top of the frame layer. The driver has no frame
+parser, no check field over frames and no verb dispatch - it dispatches
+subframes to peripheral hooks. Reading `whoami` to configure the transport
+would mean userspace reading an application verb and writing a transport
+parameter back down, which is the application telling the transport how to
+behave. Peripheral 0x09 is already the driver's own identity channel: it
+queries `X8H7_H7_OC_FW_GET` at probe, parses the reply and exposes
+`chip_uid` from it. `whoami` keeps version negotiation and the conformant
+refusal, and does not become load-bearing for the transport.
+
+**A new opcode, not a change to FW_GET.** The vendor's flashing script reads
+`/sys/kernel/x8h7_firmware/version`, fed by that reply, so its format stays
+byte-compatible.
+
+### `epoch` is identity, and must not track throttling
+
+It changes when that end RESTARTS, and nothing else. A core that throttles
+up and down would otherwise drive it without bound, and a reader cannot tell
+"everything I cached is void" from "the rate moved" if one field carries
+both. Capability changes bump `rate_gen`; `epoch` stays rare.
+
+Open question, deliberately left: a boot **counter** says how many times, which
+has diagnostic value given how often this has bitten, and needs storage that
+survives a reset - which this part does not have, see the `ramoops` entry
+above. A **random** per-session value needs no storage and cannot wrap or be
+reset misleadingly, and says only "different". Decide before building.
+
+### The metric is a measured rate, not a clock
+
+**`cpu_hz` is the wrong thing to report** and the first draft of this plan
+had it. It makes the reader compute capability from ingredients it has no
+business knowing: cycles per byte, what the check policy costs, cache state,
+the exchange length. The question the transport actually asks is "how many
+payload bytes a second can you service right now", and that is one number.
+
+The coprocessor already MEASURES it - `feed_us / feed_bytes`, which this
+project has been reading all day. Reporting the measurement rather than the
+clock is strictly better because it accounts for clock, check policy, length
+and anything else without modeling any of them.
+
+This removes three things from the plan: a `cycles_per_byte` constant in the
+repository, `cpu_hz` as the control input (it stays in `whoami` as
+diagnostics), and any driver-side estimate of the far end's speed.
+
+### Announcement, not discovery
+
+The coprocessor emits one 0x09 status subframe on its FIRST exchange after
+boot. The reader sees an epoch it does not hold and invalidates. That is the
+announcement, and it costs one subframe per boot rather than any polling.
+Because the package is small, re-reading it after a resync or a stall is
+cheap, so a missed announcement is self-healing.
+
+NOT in the superframe header: it is four bytes, a size and a check field,
+with no spare room, and widening it is a flag day on both sides for
+something a subframe carries.
+
+### Requesting a rate: the half to leave until the reporting half works
+
+Shape: one side asks for N bytes a second, the other replies with what it
+**will** do, and the asker adapts. Never request-causes-action - raising a clock
+costs power, heat and a voltage scale the asker cannot see, and a reboot is
+never something a far end should do to itself because it was asked.
+
+**And the coprocessor cannot change its core clock at run time today.**
+Zephyr exposes no system-clock `set_rate`, and every microsecond figure and
+every timeout in that image is compiled against
+`CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC` - change the clock underneath and the
+instrument and the stall bounds are wrong by the ratio. The levers it can
+actually offer are the check policy, the exchange length, and a declared
+rate so the other end stops asking for more. Core frequency and memory
+layout need the time-base problem solved first, which is work and not a
+flag.
+
+## The flow-control wait measures nominal time, not real time
+
+**Defect, located 2026-12-02, not fixed.** In driver patch 0015:
+
+    unsigned waited = 0;
+    while (gpiod_get_value(spidev->flow_ctrl_gpio)) {
+      if (waited >= X8H7_FLOW_WAIT_US_MAX) { ... break; }
+
+`waited` is a sum of **nominal** poll intervals. `usleep_range(5, ...)` does not
+sleep five microseconds - hrtimer granularity and scheduling make it tens -
+and `gpiod_get_value` is a memory-mapped input/output (MMIO) read of
+comparable cost. So:
+
+- **`flow_us` is fiction.** It is built from the same sum. 2558320 over
+  57134 waits reported 44.8 microseconds average; the real figure is
+  several times that.
+- **The bound has never been 2000 microseconds.** Four hundred iterations at
+  a real 30 to 60 microseconds each is 12 to 24 milliseconds. That is why
+  only 0.23% of waits expired while the framing needed 14 to 51
+  milliseconds: the bound was accidentally an order of magnitude more
+  generous than it claimed.
+- **It retracts a figure in `MEASURED.md`.** The 24 MHz collapse entry
+  reports "86 of 98 waits timing out, averaging 1778 microseconds". The
+  average was nominal. The CONCLUSION stands on the check fields arriving as
+  0000 and the request line freezing, but that number is wrong and anything
+  derived from `flow_us` needs re-reading.
+
+Fix, in order:
+
+1. **Measure real time** - `ktime_get` before, `ktime_us_delta` against the
+   bound. Then the bound means what it says.
+2. **Stop polling.** The flow line is a GPIO; make it edge-triggered and wait
+   on a completion with a timeout. The wake-up becomes exact and the bound a
+   real kernel timeout, which removes the quantization rather than tuning
+   around it.
+3. **Compute the bound** as `exchange_bytes / reported_rate * S`, the rate
+   coming from the status package above. No constants.
+
+## The receive buffer depth is why a bound has to exist at all
+
+**Structural, not scheduled.** Two receive buffers mean the exchange thread
+can be at most ONE exchange behind. The flow line and its fail-open bound
+exist to paper over that, and a fail-open bound is a choice to drop data
+when the guess is wrong - 36 drops in 19281 exchanges, measured.
+
+The arithmetic says where the guess stops being possible. At a measured ~60
+cycles a byte with a safety factor of two:
+
+| exchange | 480 MHz | 60 MHz | 4 MHz |
+|---:|---:|---:|---:|
+| 1024 B | 0.3 ms | 2 ms | 31 ms |
+| 65532 B | 16 ms | 131 ms | **2.0 s** |
+
+**This is a library and there is no production clock** - it could be 4 MHz.
+At that end a computed bound is seconds, which means a dead far end goes
+unnoticed for seconds. More depth, or a proper queue, makes the bound stop
+being load-bearing.
+
+## The bandwidth sweep is owed again, and every existing one predates the fix
+
+**Nothing blocking.** Payload only began scaling with exchange length on
+2026-12-02, so **every table in `sweeps/` was taken with ~1010 payload bytes
+an exchange whatever the length** - they measure wire overhead amortization,
+not capacity. What is needed:
+
+- the full six clocks by five lengths, with the writer filling exchanges
+- at two or more core clocks, because the core is the thing that saturates
+- **lengths chosen by how `length + 2` factorizes, not by roundness.** The
+  controller picks its DMA burst from the transfer length; 16384 gives a
+  six-byte burst and 16428 gives thirty-one, worth 22% of wire throughput.
+  256, 1024, 4096, 16384 and 65532 were all chosen before anyone had read
+  that loop.
+- payload and wire rates reported side by side, which is now meaningful
+
+## Still open, unchanged
+
+- **The single-cell (length by clock) peak**, three to eight times its
+  neighbors, reproducible, moving with the length. Ruled out by measurement:
+  the clock divider path, iteration count, sample size, payload volume, all
+  three memory layouts including everything in tightly-coupled memory, an
+  interrupt storm, resync churn, compaction, check failure, the stall path,
+  length renegotiation and the system tick. The instrument not yet used is
+  the core's own `DWT_LSUCNT`, which counts load and store stall cycles - one
+  firmware field, no probe.
+- **Driver patch 0017 is installed and untested.** `ui_rx_dropped` reads
+  zero, which proves only that nothing overflowed: the coprocessor still
+  builds replies into an 8 KB queue and emits subframes of at most 1020
+  bytes, so nothing has pushed the Linux receive side hard enough to
+  exercise either the queue or the partial-read fix.
+- **36 `rx_dropped` in 19281 exchanges** at a 60 MHz core with payload
+  scaling on. Expected to fall at a higher core clock; worth confirming
+  rather than assuming.
