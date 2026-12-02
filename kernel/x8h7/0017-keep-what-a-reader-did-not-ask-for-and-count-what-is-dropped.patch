@@ -1,0 +1,145 @@
+--- a/x8h7_ui.c
++++ b/x8h7_ui.c
+@@ -18,6 +18,8 @@
+ 
+ //#define DEBUG
+ #include <linux/mm.h>
++#include <linux/kfifo.h>
++#include <linux/mutex.h>
+ #include "debug.h"
+ 
+ // Peripheral code
+@@ -59,10 +61,42 @@ struct x8h7_ui_priv {
+   struct cdev         cdev;
+   struct class       *cl;
+ 
+-  uint8_t             rx_data[X8H7_UI_DATA_MAX];
+-  uint16_t            rx_len;
++  /*
++   * A QUEUE RATHER THAN A BUFFER AND A LENGTH, for two reasons that both
++   * arrived with the write side filling whole exchanges.
++   *
++   * The old pair was `rx_data[1024]` with `rx_len`, drained by setting
++   * rx_len to zero after every read. That discarded whatever the reader had
++   * not asked for: a reader taking 1024 bytes of a 4096-byte arrival threw
++   * the other 3072 away and nothing counted it. At a 1 KB buffer fed by 1 KB
++   * subframes the two were almost always equal and it hardly showed; once an
++   * exchange can deliver 64 KB it would happen on nearly every read.
++   *
++   * And a queue needs no shifting. Draining part of a plain buffer means
++   * moving the rest down, which with 64 KB would be a long memmove holding
++   * off the hook that fills it - and the hook runs in the transfer's own
++   * context, where that delay is charged to the link.
++   *
++   * SINGLE PRODUCER, SINGLE CONSUMER, which is what makes this need no lock
++   * of its own: the hook is the only writer and runs in one context, and
++   * `rx_mutex` below keeps concurrent readers from being a second consumer.
++   */
++  struct kfifo        rx;
++  struct mutex        rx_mutex;
+ };
+ 
++/*
++ * SUBFRAMES THE QUEUE HAD NO ROOM FOR. The old code dropped them with a
++ * bare `goto`, so a reader too slow for the link lost data and nothing
++ * anywhere said so. Read-only, in the same style as the transfer counters
++ * in x8h7_drv.c.
++ */
++static unsigned long x8h7_ui_rx_dropped;
++module_param_named(ui_rx_dropped, x8h7_ui_rx_dropped, ulong, 0444);
++MODULE_PARM_DESC(ui_rx_dropped,
++                 "payload bytes the byte pipe discarded because its queue "
++                 "was full, which means a reader slower than the link");
++
+ static DECLARE_WAIT_QUEUE_HEAD(wq);
+ 
+ struct x8h7_ui_priv *x8h7_ui;
+@@ -71,15 +105,16 @@ static void x8h7_ui_hook(void *prv, x8h7_pkt_t *pkt)
+ {
+   struct x8h7_ui_priv  *priv = (struct x8h7_ui_priv*)prv;
+ 
++  unsigned int took;
++
+   //DBG_PRINT("received %d bytes\n", pkt->size);
+-  if (priv->rx_len + pkt->size > X8H7_UI_DATA_MAX) {
+-    goto wake_read;
++  took = kfifo_in(&priv->rx, pkt->data, pkt->size);
++  if (took < pkt->size) {
++    /* Counted rather than merely dropped: a short write here is a reader
++     * that cannot keep up, and it is the only evidence of it. */
++    x8h7_ui_rx_dropped += pkt->size - took;
+   }
+ 
+-  memcpy(&priv->rx_data[priv->rx_len], pkt->data, pkt->size);
+-  priv->rx_len += pkt->size;
+-
+-wake_read:
+   wake_up_interruptible(&wq);
+ }
+ 
+@@ -107,17 +142,29 @@ static ssize_t x8h7_ui_read(struct file *file,
+                             char __user *buf, size_t count, loff_t *offset)
+ {
+   struct x8h7_ui_priv *priv = x8h7_ui;
+-  ssize_t ret;
++  unsigned int copied = 0;
++  int ret;
+ 
+   // call this only in case of O_BLOCK
+-  wait_event_interruptible(wq, priv->rx_len != 0);
++  ret = wait_event_interruptible(wq, !kfifo_is_empty(&priv->rx));
++  if (ret) {
++    return ret;
++  }
+ 
+-  *offset = 0;
+-  //DBG_PRINT("cpoy to user %d bytes\n", count);
+-  ret = simple_read_from_buffer(buf, count, offset, priv->rx_data, priv->rx_len);
+-  priv->rx_len = 0;
++  if (mutex_lock_interruptible(&priv->rx_mutex)) {
++    return -ERESTARTSYS;
++  }
++  /*
++   * TAKES ONLY WHAT IT RETURNS. The queue keeps the rest for the next read,
++   * where the previous version zeroed the length and lost it.
++   */
++  ret = kfifo_to_user(&priv->rx, buf, count, &copied);
++  mutex_unlock(&priv->rx_mutex);
+ 
+-  return ret;
++  if (ret) {
++    return ret;
++  }
++  return copied;
+ }
+ 
+ static ssize_t x8h7_ui_write(struct file *file,
+@@ -244,6 +291,17 @@ static int x8h7_ui_probe(struct platform_device *pdev)
+     DBG_ERROR("reading param from DTB failed, use default\n");
+   }
+ */
++  /*
++   * SIZED TO THE LARGEST EXCHANGE, because that is how much one exchange
++   * can now deliver. kfifo_alloc rounds up to a power of two, so this is
++   * 65536 bytes.
++   */
++  ret = kfifo_alloc(&priv->rx, X8H7_UI_WRITE_MAX, GFP_KERNEL);
++  if (ret) {
++    return ret;
++  }
++  mutex_init(&priv->rx_mutex);
++
+   x8h7_ui = priv;
+   platform_set_drvdata(pdev, priv);
+ 
+@@ -293,7 +351,10 @@ static int x8h7_ui_remove(struct platform_device *pdev)
+ {
+   struct x8h7_ui_priv *priv = platform_get_drvdata(pdev);
+ 
++  /* The hook is detached FIRST, so nothing can be filling the queue by the
++   * time it is freed. */
+   x8h7_hook_set(X8H7_UI_PERIPH, NULL, NULL);
++  kfifo_free(&priv->rx);
+   cdev_del(&priv->cdev);
+   device_destroy(priv->cl, priv->dev_num);
+   class_destroy(priv->cl);

@@ -163,6 +163,8 @@ SRC_URI = " \
     file://0013-make-the-link-clock-settable-at-runtime.patch \
     file://0014-negotiate-the-exchange-length-at-runtime.patch \
     file://0015-wait-for-the-coprocessor-before-each-transfer.patch \
+    file://0016-let-one-byte-pipe-write-fill-a-whole-exchange.patch \
+    file://0017-keep-what-a-reader-did-not-ask-for-and-count-what-is-dropped.patch \
 "
 SRCREV = "c0b3550691d234c043b5cd69b36275154cb19a8f"
 
