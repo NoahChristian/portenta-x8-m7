@@ -132,7 +132,16 @@
    x8h7_ui = priv;
    platform_set_drvdata(pdev, priv);
  
-@@ -293,7 +351,10 @@ static int x8h7_ui_remove(struct platform_device *pdev)
+@@ -282,8 +340,6 @@ static int x8h7_ui_probe(struct platform_device *pdev)
+     return -1;
+   }
+ 
+-  x8h7_ui->rx_len = 0;
+-
+   x8h7_hook_set(X8H7_UI_PERIPH, x8h7_ui_hook, priv);
+ 
+   return 0;
+@@ -293,7 +349,10 @@ static int x8h7_ui_remove(struct platform_device *pdev)
  {
    struct x8h7_ui_priv *priv = platform_get_drvdata(pdev);
  
