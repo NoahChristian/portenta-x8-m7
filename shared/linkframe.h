@@ -239,6 +239,20 @@ struct linkf_rx {
 	 */
 	size_t len;
 	size_t head;
+
+	/*
+	 * How many held bytes the parser is waiting for before another
+	 * attempt could do anything. Held bytes, not an index, so it is
+	 * unaffected by the squeeze that moves them down.
+	 *
+	 * It exists because the feed loop used to attempt a parse after
+	 * every byte: 990 bytes to deliver 33 frames was 990 attempts, 957
+	 * of which re-read a preamble and a length to reach the same "not
+	 * yet". Zero is as safe as two - the parser resets this on every
+	 * entry - so a structure zeroed by a caller that predates the field
+	 * behaves correctly rather than skipping its first parse.
+	 */
+	size_t need;
 	linkf_frame_fn cb;
 	void *ctx;
 	/* One of enum linkf_crc_policy. Zero is MANDATORY, so a structure

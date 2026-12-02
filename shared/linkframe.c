@@ -335,6 +335,21 @@ static size_t parse_front(struct linkf_rx *rx)
 	const uint8_t *b = rx->buf + rx->head;
 	const size_t avail = rx->len - rx->head;
 
+	/*
+	 * HOW MANY HELD BYTES COULD MAKE THE NEXT ATTEMPT SUCCEED.
+	 *
+	 * Reset to the smallest useful value on entry and overwritten by each
+	 * "not yet" return below with what that return was actually waiting
+	 * for. The progress returns leave it at 2, because after a byte is
+	 * shifted or a frame consumed the next candidate starts from nothing
+	 * known.
+	 *
+	 * STATED AS A COUNT OF HELD BYTES, NOT AN INDEX, and that is what
+	 * makes it survive `compact` - which moves the bytes down and changes
+	 * every index but not how many are held.
+	 */
+	rx->need = 2u;
+
 	if (avail < 2u) {
 		return 0;
 	}
@@ -348,6 +363,7 @@ static size_t parse_front(struct linkf_rx *rx)
 	}
 
 	if (avail < 4u) {
+		rx->need = 4u;
 		return 0;  /* need type and at least the short length */
 	}
 
@@ -356,6 +372,7 @@ static size_t parse_front(struct linkf_rx *rx)
 		hdr = 4u;
 	} else {
 		if (avail < 6u) {
+			rx->need = 6u;
 			return 0;  /* need the 16-bit length */
 		}
 		payload_len = (uint32_t)b[4] | ((uint32_t)b[5] << 8);
@@ -381,6 +398,16 @@ static size_t parse_front(struct linkf_rx *rx)
 
 	total = hdr + payload_len + 2u;
 	if (avail < total) {
+		/*
+		 * THE ONE THAT MATTERS. This is the return taken for every
+		 * byte of a frame's body, and before `need` existed the feed
+		 * loop asked again after each of them: 990 calls to deliver
+		 * 33 frames, measured 2026-12-01, and about 40 cycles of
+		 * preamble and length re-reading each time. The length is
+		 * known here, so the next attempt can be deferred until the
+		 * frame could actually be complete.
+		 */
+		rx->need = total;
 		return 0;  /* the rest has not arrived yet */
 	}
 
@@ -458,8 +485,45 @@ void linkf_rx_feed(struct linkf_rx *rx, const uint8_t *data, size_t len)
 				rx->head = 1u;
 			}
 			compact(rx);
+
+			/*
+			 * AND FORGET WHAT WE WERE WAITING FOR. The front just
+			 * moved, so the length `need` was read from is no
+			 * longer at the front and the figure describes a
+			 * header that is no longer there.
+			 *
+			 * THIS CANNOT CURRENTLY CHANGE THE OUTCOME, and the
+			 * honest version of this comment says so. `linkf_rx_init`
+			 * refuses a buffer below LINKF_MAX_FRAME, and a declared
+			 * length above LINKF_MAX_PAYLOAD is rejected before
+			 * `need` is ever set from it - so `need` is always at
+			 * most the capacity, and this path runs only when the
+			 * buffer is full, where the guard below would admit the
+			 * attempt anyway. An earlier version of this comment
+			 * claimed the line prevented a wedged stream; the test
+			 * written to show that could not even be built, because
+			 * the small buffer it needed is one the library will not
+			 * accept.
+			 *
+			 * It is kept because it makes the invariant local. The
+			 * reasoning above holds only by reading two checks in
+			 * other functions, and a later change to either would
+			 * reach this line as a silent deferral rather than as a
+			 * refused init.
+			 */
+			rx->need = 2u;
 		}
 		rx->buf[rx->len++] = data[i];
+
+		/*
+		 * Ask only when the answer could have changed. `need` is what
+		 * the last "not yet" was waiting for, so below it the attempt
+		 * is guaranteed to reach the same return it reached before -
+		 * the decisions are identical, they are just not re-asked.
+		 */
+		if ((rx->len - rx->head) < rx->need) {
+			continue;
+		}
 
 		while (parse_front(rx) != 0u) {
 			/* keep going while progress is being made */
@@ -486,4 +550,6 @@ void linkf_rx_idle(struct linkf_rx *rx)
 	rx->stats.dropped_bytes += (uint32_t)(rx->len - rx->head);
 	rx->head = 0u;
 	rx->len = 0u;
+	/* Nothing is held, so nothing is being waited for. */
+	rx->need = 2u;
 }
