@@ -420,6 +420,9 @@ def main():
         # read almost exactly half.
         co_isr = co_thread = co_ms = co_x = co_drop = co_over = -1
         co_temp = co_temp0 = -100000
+        co_cpu = -1
+        co_iters = co_consume = co_build = -1
+        co_feed = co_verb = -1
         if co0 is not None and co1 is not None:
             a_i, a_t = field(co0, "isr_us"), field(co0, "thread_us")
             b_i, b_t = field(co1, "isr_us"), field(co1, "thread_us")
@@ -443,6 +446,35 @@ def main():
             if t0 is not None:
                 co_temp0 = t0
 
+            # THE COPROCESSOR'S CORE CLOCK, carried so the results file can
+            # say which one a sweep was taken at. Every microsecond figure
+            # that side reports is converted with this rate, and the core
+            # clock is a build-time property of the image rather than
+            # something settable from here - so two sweeps taken at
+            # different core clocks are tables of different experiments, and
+            # a reader comparing them has no way to notice without this.
+            c = field(co1, "cpu_hz")
+            if c is not None:
+                co_cpu = c
+
+            # Loop iterations and the two work brackets. The iteration
+            # count is what says whether the thread figure is a cost per
+            # exchange at all; without it, that figure and the exchange
+            # period are the same number for two different reasons.
+            a_it, b_it = field(co0, "thread_iters"), field(co1,
+                                                           "thread_iters")
+            a_cu, b_cu = field(co0, "consume_us"), field(co1, "consume_us")
+            a_bu, b_bu = field(co0, "build_us"), field(co1, "build_us")
+            a_fu, b_fu = field(co0, "feed_us"), field(co1, "feed_us")
+            a_vu, b_vu = field(co0, "verb_us"), field(co1, "verb_us")
+            if None not in (a_it, b_it, a_cu, b_cu, a_bu, b_bu):
+                co_iters = b_it - a_it
+                co_consume = b_cu - a_cu
+                co_build = b_bu - a_bu
+            if None not in (a_fu, b_fu, a_vu, b_vu):
+                co_feed = b_fu - a_fu
+                co_verb = b_vu - a_vu
+
         # One line per field, so the host side parses rather than guesses and
         # nothing is computed twice.
         print("ROW %d %d writes=%d transfers=%d wall_s=%.6f wire_bytes=%d "
@@ -452,7 +484,8 @@ def main():
               "co_isr_us=%d co_thread_us=%d co_window_ms=%d "
               "co_exchanges=%d co_dropped=%d co_overruns=%d "
               "lin_temp_mc=%d lin_temp0_mc=%d co_temp_mc=%d "
-              "co_temp0_mc=%d size_after=%d"
+              "co_temp0_mc=%d co_cpu_hz=%d co_iters=%d co_consume_us=%d "
+              "co_build_us=%d co_feed_us=%d co_verb_us=%d size_after=%d"
               % (args.size, hz, n, d_x, d_t, d_b, n * pay_per, d_trxn,
                  d_trxs, d_chk, d_err, d_rev, d_cerr, d_cto,
                  after["cpu_ns"] - before["cpu_ns"],
@@ -465,7 +498,8 @@ def main():
                  else -100000,
                  before["lin_temp_mc"] if before["lin_temp_mc"] is not None
                  else -100000,
-                 co_temp, co_temp0, still))
+                 co_temp, co_temp0, co_cpu, co_iters, co_consume,
+                 co_build, co_feed, co_verb, still))
 
         write_param("link_hz", SAFE_HZ)
 

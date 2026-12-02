@@ -38,6 +38,7 @@ side re-establishes the length before the next group.
 import argparse
 import os
 import pathlib
+import re
 import sys
 import time
 
@@ -52,7 +53,20 @@ PARAM = "/sys/module/x8h7_drv/parameters"
 # Powers of two from the fallback to the ceiling. 65532 rather than 65536
 # because a length is a whole number of four-byte words, and rather than
 # 65535 because that is not one.
-SIZES = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65532]
+# THE REFERENCE SET, and a bare run produces it. Five lengths across the
+# whole range by the six clocks below is the thirty-point table every
+# comparison in docs/MEASURED.md is made against, so it is the default
+# rather than something a caller has to remember to ask for. It was not,
+# and the consequence is the paragraph in `write_results` about point
+# counts: a two-point smoke test replaced the reference table.
+SIZES = [256, 1024, 4096, 16384, 65532]
+
+# The finer list, reachable as `--sizes fine`. It exists for the unexplained
+# cost step at 512 and 32768 bytes, which only shows up with the
+# neighboring lengths measured either side of it, and it is kept named
+# rather than written out because a list spelled on the command line is a
+# list nobody can tell was the same one next time.
+SIZES_FINE = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65532]
 
 # The controller divides a 50 MHz root by an integer, so only 50/n exists and
 # there is nothing at all between 25 and 50. Each request is a little above
@@ -201,6 +215,40 @@ def derive(row):
         # overwritten and cost the thread nothing, so dividing by every
         # completion understates the per-iteration cost by exactly the drop
         # fraction - and that is why some cells read almost exactly half.
+        # ITERATIONS PER EXCHANGE, which is what makes the figures above
+        # readable. At 1.0 the thread services one exchange per pass and
+        # thread_us/exchanges is a cost. Above 1.0 that cost is overstated
+        # by this ratio, and the two cannot be told apart without it.
+        if row.get("co_iters", -1) >= 0:
+            row["co_iters_per_xchg"] = (row["co_iters"]
+                                        / row["co_exchanges"])
+            row["co_us_per_iter"] = (row["co_thread_us"] / row["co_iters"]
+                                     if row["co_iters"] else 0.0)
+            row["co_consume_per_iter"] = (row["co_consume_us"]
+                                          / row["co_iters"]
+                                          if row["co_iters"] else 0.0)
+            row["co_build_per_iter"] = (row["co_build_us"] / row["co_iters"]
+                                        if row["co_iters"] else 0.0)
+            # What the brackets did NOT account for: everything else in the
+            # pass. Reported rather than left as a remainder a reader has
+            # to compute, because its size is the whole question.
+            row["co_other_per_iter"] = (row["co_us_per_iter"]
+                                        - row["co_consume_per_iter"]
+                                        - row["co_build_per_iter"])
+
+        # INSIDE consume: the frame layer's feed, and the verb dispatch
+        # nested inside that. Reported as three disjoint parts so they add
+        # up: the superframe walk that reached the feed, the framer's own
+        # work, and the verb. A reader given feed and verb separately has
+        # to know which contains which, and would otherwise double count.
+        if row.get("co_feed_us", -1) >= 0 and row.get("co_iters", 0) > 0:
+            n = row["co_iters"]
+            row["co_verb_per_iter"] = row["co_verb_us"] / n
+            row["co_framer_per_iter"] = ((row["co_feed_us"]
+                                          - row["co_verb_us"]) / n)
+            row["co_walk_per_iter"] = ((row["co_consume_us"]
+                                        - row["co_feed_us"]) / n)
+
         drops = row.get("co_dropped", -1)
         if drops >= 0:
             serviced = row["co_exchanges"] - drops
@@ -268,7 +316,7 @@ def selftest():
             "co_thread_us=20000 co_window_ms=200 co_exchanges=200 "
             "co_dropped=100 co_overruns=0 lin_temp_mc=61000 "
             "lin_temp0_mc=60500 co_temp_mc=46706 co_temp0_mc=-100000 "
-            "size_after=1024")
+            "co_cpu_hz=480000000 size_after=1024")
     row = derive(parse_row(line))
     checks = [
         ("size", row["size"] == 1024),
@@ -330,6 +378,43 @@ def selftest():
     checks.append(("the fit finds the rate",
                    f is not None and abs(f["mbits"] - 8.0) < 1e-6))
     checks.append(("two points do not make a fit", fit(pts[:2]) is None))
+
+    # The core clock reaches the row, because the Conditions block is the
+    # only place a reader learns which one a sweep was taken at.
+    checks.append(("the coprocessor core clock parses",
+                   row.get("co_cpu_hz") == 480000000))
+    checks.append(("an image that does not report it leaves it absent",
+                   nos.get("co_cpu_hz") is None))
+
+    # THE OVERWRITE GUARD, in both directions. A guard that has only been
+    # seen to allow a write has not been tested.
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "r.md")
+        header = ("# Link sweep results\n\nTaken 2026-12-01 15:21. 30 points"
+                  " over 5 exchange length(s) and 6 requested clock(s).\n")
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(header)
+        checks.append(("the prior point count is read back",
+                       prior_points(p) == 30))
+        write_results(p, [dict(row)], [1024], [25000000])
+        with open(p, encoding="utf-8") as fh:
+            checks.append(("a 1-point run does not replace a 30-point file",
+                           fh.read() == header))
+        write_results(p, [dict(row)], [1024], [25000000], force=True)
+        with open(p, encoding="utf-8") as fh:
+            after = fh.read()
+        checks.append(("--force-results replaces it anyway",
+                       after != header and "1 points over" in after))
+        checks.append(("and the core clock is recorded in it",
+                       "| coprocessor core clock | 480 MHz |" in after))
+        # A file that is not there is nothing to protect, not an error.
+        q = os.path.join(td, "new.md")
+        checks.append(("a missing file has no prior count",
+                       prior_points(q) is None))
+        write_results(q, [dict(row)], [1024], [25000000])
+        checks.append(("so a short run still creates one",
+                       os.path.exists(q)))
 
     for name, ok in checks:
         if not ok:
@@ -437,7 +522,10 @@ def establish(board, client, x8link, size, verbose=True):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--host")
-    ap.add_argument("--sizes", help="comma-separated exchange lengths")
+    ap.add_argument("--sizes",
+                    help="comma-separated exchange lengths, or `fine` for "
+                         "the nine-length list that resolves the cost step "
+                         "at 512 and 32768 bytes")
     ap.add_argument("--clocks", help="comma-separated requested clocks in Hz")
     ap.add_argument("--seconds", type=float, default=1.5,
                     help="roughly how long each point drives traffic")
@@ -448,6 +536,9 @@ def main(argv=None):
                          "describes one run")
     ap.add_argument("--no-results", action="store_true",
                     help="do not write the markdown file")
+    ap.add_argument("--force-results", action="store_true",
+                    help="replace the markdown file even when it already "
+                         "describes more points than this run produced")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args(argv)
 
@@ -463,8 +554,12 @@ def main(argv=None):
         print("linktable: set X8_PASSWORD", file=sys.stderr)
         return 2
 
-    sizes = ([int(s) for s in args.sizes.split(",")] if args.sizes
-             else list(SIZES))
+    if not args.sizes:
+        sizes = list(SIZES)
+    elif args.sizes == "fine":
+        sizes = list(SIZES_FINE)
+    else:
+        sizes = [int(s) for s in args.sizes.split(",")]
     clocks = ([int(c) for c in args.clocks.split(",")] if args.clocks
               else list(CLOCKS))
     sizes.sort()
@@ -589,7 +684,7 @@ def main(argv=None):
 
     report(rows, sizes, clocks)
     if not args.no_results:
-        write_results(args.results, rows, sizes, clocks)
+        write_results(args.results, rows, sizes, clocks, args.force_results)
     return 0
 
 
@@ -612,7 +707,22 @@ def md_grid(fh, rows, sizes, clocks, key, fmt, absent="n/a"):
     fh.write("\n")
 
 
-def write_results(path, rows, sizes, clocks):
+def prior_points(path):
+    """How many points the results file already at `path` describes.
+
+    None if there is no file or its header cannot be read, which is treated
+    as nothing to protect rather than as an error.
+    """
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read(4096)
+    except OSError:
+        return None
+    m = re.search(r"(\d+) points over", text)
+    return int(m.group(1)) if m else None
+
+
+def write_results(path, rows, sizes, clocks, force=False):
     """Rewrite the markdown summary. Replaced, never appended.
 
     WHY REWRITTEN. This file answers "what is the link doing now", so a
@@ -632,11 +742,36 @@ def write_results(path, rows, sizes, clocks):
     lin = seen("lin_temp_c")
     co = seen("co_temp_c")
     hz_set = sorted({r["hz"] for r in good})
-    cpu_hz = None
-    for r in good:
-        if r.get("co_window_ms", 0) > 0:
-            cpu_hz = r.get("cpu_hz")
-    del cpu_hz
+
+    # THE COPROCESSOR'S CORE CLOCK, as the SET of values seen rather than
+    # one of them. It is a build-time property of the running image, so one
+    # sweep can only ever see one value; collecting a set is what makes a
+    # second value visible if that assumption is ever wrong, instead of
+    # whichever row happened to be read last silently standing for all of
+    # them. A -1 is the board reporting that it could not read the field.
+    cpu_set = sorted({r["co_cpu_hz"] for r in good
+                      if r.get("co_cpu_hz", -1) > 0})
+
+    # A SHORT RUN DOES NOT REPLACE A LONGER ONE unless it is told to.
+    #
+    # This file is a snapshot, rewritten whole, which is the right shape for
+    # answering "what is the link doing now" and the wrong shape for the way
+    # it gets used: a one-cell check after a firmware change is a run too,
+    # and it replaces the table. On 2026-12-01 a two-point verification of
+    # the receive-buffer fix overwrote the thirty-point reference sweep, and
+    # the only way back was to run the sweep again - about six minutes of
+    # bench time, and it would have been the whole afternoon if the board
+    # had since been reflashed with something else.
+    #
+    # The point count is read back out of the file rather than remembered
+    # anywhere, so the comparison is against what is actually there.
+    prior = prior_points(path)
+    if prior is not None and prior > len(good) and not force:
+        print("  %s already describes a %d-point sweep and this run "
+              "produced %d, so it was LEFT ALONE." % (path, prior, len(good)))
+        print("  Pass --force-results to replace it anyway, or "
+              "--no-results for a run that was never meant to.")
+        return
 
     with open(path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write("# Link sweep results\n\n")
@@ -657,6 +792,12 @@ def write_results(path, rows, sizes, clocks):
                  % ", ".join(NOMINAL.get(h, str(h)) for h in hz_set))
         fh.write("| check field | on; every cell below carries its error "
                  "count |\n")
+        if cpu_set:
+            fh.write("| coprocessor core clock | %s MHz |\n"
+                     % ", ".join("%.4g" % (c / 1e6) for c in cpu_set))
+        else:
+            fh.write("| coprocessor core clock | not reported by this "
+                     "image |\n")
         if lin:
             fh.write("| application processor die, range over the run | "
                      "%.1f to %.1f C |\n" % (min(lin), max(lin)))
@@ -829,6 +970,31 @@ def report(rows, sizes, clocks):
     print("")
     print("=== the completion interrupt alone, mostly inside the figure above")
     grid(rows, sizes, clocks, "co_isr_pct", "%.1f", 11)
+
+    print("")
+    print("=== thread loop iterations per exchange. 1.0 means the figures")
+    print("    above are a cost per exchange; above 1.0 they are not")
+    grid(rows, sizes, clocks, "co_iters_per_xchg", "%.2f", 11)
+
+    print("")
+    print("=== microseconds per THREAD PASS, and where they go")
+    print("    total")
+    grid(rows, sizes, clocks, "co_us_per_iter", "%.0f", 11)
+    print("    parsing what arrived")
+    grid(rows, sizes, clocks, "co_consume_per_iter", "%.0f", 11)
+    print("    building what goes back")
+    grid(rows, sizes, clocks, "co_build_per_iter", "%.0f", 11)
+    print("    everything else in the pass, which the brackets did not cover")
+    grid(rows, sizes, clocks, "co_other_per_iter", "%.0f", 11)
+
+    print("")
+    print("=== inside parsing, as three parts that add up to it")
+    print("    the superframe walk that reached the frame layer")
+    grid(rows, sizes, clocks, "co_walk_per_iter", "%.0f", 11)
+    print("    the frame layer itself, check field and all")
+    grid(rows, sizes, clocks, "co_framer_per_iter", "%.0f", 11)
+    print("    the verb dispatch, nested inside the frame layer")
+    grid(rows, sizes, clocks, "co_verb_per_iter", "%.0f", 11)
 
     print("")
     print("=== whole-chip load across all four Cortex-A53 cores, for context")
