@@ -249,6 +249,21 @@ def derive(row):
             row["co_walk_per_iter"] = ((row["co_consume_us"]
                                         - row["co_feed_us"]) / n)
 
+        # PAYLOAD PER EXCHANGE, AND COST PER BYTE. Every figure above is
+        # per exchange, and an exchange is not a fixed amount of work: the
+        # byte pipe caps one WRITE at 1024 bytes but nothing caps how many
+        # writes land in one longer exchange. Dividing by bytes is what
+        # makes two lengths comparable at all.
+        if row.get("co_feed_bytes", -1) >= 0 and row.get("co_iters", 0) > 0:
+            row["co_bytes_per_iter"] = (row["co_feed_bytes"]
+                                        / row["co_iters"])
+            row["co_frames_per_iter"] = (row["co_feed_frames"]
+                                         / row["co_iters"])
+            if row["co_feed_bytes"] > 0:
+                row["co_ns_per_feed_byte"] = (
+                    (row["co_feed_us"] - row["co_verb_us"])
+                    * 1000.0 / row["co_feed_bytes"])
+
         drops = row.get("co_dropped", -1)
         if drops >= 0:
             serviced = row["co_exchanges"] - drops
@@ -536,6 +551,11 @@ def main(argv=None):
                          "describes one run")
     ap.add_argument("--no-results", action="store_true",
                     help="do not write the markdown file")
+    ap.add_argument("--writers", type=int, default=1,
+                    help="concurrent writers on the board. More than one "
+                         "was measured to change nothing, because the "
+                         "driver transfers each write as its own exchange; "
+                         "see the note on WRITERS in linktable_board.py")
     ap.add_argument("--force-results", action="store_true",
                     help="replace the markdown file even when it already "
                          "describes more points than this run produced")
@@ -625,10 +645,11 @@ def main(argv=None):
             try:
                 out, rc = sudo(board, "python3 %s --size %d --clocks %s "
                                       "--seconds %.2f --wire-frame %s "
-                                      "--payload-hex %s"
+                                      "--payload-hex %s --writers %d"
                                % (REMOTE, size,
                                   ",".join(str(c) for c in clocks),
-                                  args.seconds, frame_hex, filler_hex),
+                                  args.seconds, frame_hex, filler_hex,
+                                  args.writers),
                                timeout=900)
             except Exception as exc:                        # noqa: BLE001
                 print("  the board-side run raised %s: %s"
@@ -995,6 +1016,16 @@ def report(rows, sizes, clocks):
     grid(rows, sizes, clocks, "co_framer_per_iter", "%.0f", 11)
     print("    the verb dispatch, nested inside the frame layer")
     grid(rows, sizes, clocks, "co_verb_per_iter", "%.0f", 11)
+
+    print("")
+    print("=== what there was to do, per exchange")
+    print("    payload bytes fed to the frame layer")
+    grid(rows, sizes, clocks, "co_bytes_per_iter", "%.0f", 11)
+    print("    frames delivered out of them")
+    grid(rows, sizes, clocks, "co_frames_per_iter", "%.1f", 11)
+    print("    and the frame layer's cost PER BYTE, in nanoseconds, which")
+    print("    is the only figure that compares across lengths")
+    grid(rows, sizes, clocks, "co_ns_per_feed_byte", "%.0f", 11)
 
     print("")
     print("=== whole-chip load across all four Cortex-A53 cores, for context")

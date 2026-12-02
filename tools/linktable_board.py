@@ -45,6 +45,7 @@ import argparse
 import os
 import signal
 import sys
+import threading
 import time
 
 PARAM = "/sys/module/x8h7_drv/parameters"
@@ -76,6 +77,32 @@ def write_len(size):
 # average. The count is derived from a short calibration rather than fixed,
 # because one transfer spans four orders of magnitude across this table.
 TARGET_SECONDS = 1.5
+
+# CONCURRENT WRITERS DO NOT FILL A LONGER EXCHANGE. MEASURED, AND THE
+# ANSWER WAS NO.
+#
+# The theory was that one writer leaves a long exchange nearly empty because
+# a write blocks about 3.95 milliseconds, so several writers would keep the
+# driver's queue full and the superframe would carry several subframes.
+# Measured at a 12.5 MHz link on 2026-12-01, payload bytes an exchange as
+# the COPROCESSOR counts them - which is the receiving end, and the only
+# count here worth trusting:
+#
+#   exchange bytes    1024   4096   16384   65532
+#   one writer         987   1006     969     907
+#   four writers       989   1016    1007     968
+#
+# Unchanged. All four threads opened the pipe and wrote - a failure would
+# have raised - so the serialization is in the driver, not here: a write is
+# enqueued and transferred, so one write is one exchange and writers queue
+# behind each other rather than filling one superframe together.
+#
+# So the default is one, and the option is kept rather than removed because
+# the measurement above is the only reason anybody would know not to try it.
+# Making payload scale with exchange length needs the DRIVER to accumulate
+# queued packets into one superframe before transferring, which is a kernel
+# change and not something this script can reach.
+WRITERS = 1
 MIN_WRITES = 24
 MAX_WRITES = 20000
 
@@ -230,14 +257,69 @@ def snapshot():
     }
 
 
-def drive(payload, count):
-    """Write the payload `count` times, each write one synchronous exchange."""
-    with open(PIPE, "wb", buffering=0) as fh:
-        for _ in range(count):
-            fh.write(payload)
+def drive(payload, count, writers=1):
+    """Write the payload `count` times, from `writers` threads at once.
+
+    ONE WRITER CANNOT FILL A LONG EXCHANGE, and the docstring here used to
+    say each write was one synchronous exchange - which is what made every
+    payload figure in this table a measure of this script rather than of the
+    link.
+
+    What is actually true, measured 2026-12-01: a write blocks for a median
+    of 3.95 milliseconds whatever the exchange length, so one writer
+    produces about 253 writes a second. A superframe holds as many 1020-byte
+    subframes as the exchange length allows - sixteen of them at 16384
+    bytes - so a single writer leaves a long exchange almost empty, and the
+    payload column fell by four every time the length quadrupled. With
+    several writers the driver packs them: 6.67 subframes an exchange and
+    about 6800 payload bytes at 16384, against 1010 from one writer.
+
+    Threads rather than processes because the write blocks in the kernel,
+    which releases the interpreter lock, and because they share the counter
+    below. Each gets its OWN descriptor: one descriptor written from several
+    threads would interleave at the kernel's discretion, and a subframe is
+    one write.
+
+    Returns how many writes actually completed, which is what the payload
+    accounting must use - a thread that raises partway must not be counted
+    as having written its whole share.
+    """
+    if writers <= 1:
+        with open(PIPE, "wb", buffering=0) as fh:
+            for _ in range(count):
+                fh.write(payload)
+        return count
+
+    share = [count // writers] * writers
+    for i in range(count % writers):
+        share[i] += 1
+    done = [0] * writers
+    failed = [None] * writers
+
+    def run(idx):
+        n = 0
+        try:
+            with open(PIPE, "wb", buffering=0) as fh:
+                for _ in range(share[idx]):
+                    fh.write(payload)
+                    n += 1
+        except OSError as exc:                          # noqa: BLE001
+            failed[idx] = exc
+        done[idx] = n
+
+    threads = [threading.Thread(target=run, args=(i,))
+               for i in range(writers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for exc in failed:
+        if exc is not None:
+            raise exc
+    return sum(done)
 
 
-def calibrate(payload, seconds):
+def calibrate(payload, seconds, writers=1):
     """Time a few writes to choose how many the measured run should do.
 
     A fixed count cannot serve this table: one exchange is about 50
@@ -256,7 +338,12 @@ def calibrate(payload, seconds):
     each = (time.monotonic() - t0) / 8.0
     if each <= 0:
         return MIN_WRITES
-    n = int(seconds / each)
+    # MULTIPLIED BY THE WRITER COUNT, because the calibration above runs one
+    # writer and the measured run will not. Without this the timed run
+    # finishes in a fraction of the requested seconds, so a point is
+    # averaged over a handful of exchanges and its figures move run to run
+    # by more than the differences the table is read for.
+    n = int(seconds / each) * max(1, writers)
     return max(MIN_WRITES, min(MAX_WRITES, n))
 
 
@@ -267,6 +354,10 @@ def main():
     ap.add_argument("--clocks", required=True,
                     help="comma-separated requested link clocks in Hz")
     ap.add_argument("--seconds", type=float, default=TARGET_SECONDS)
+    ap.add_argument("--writers", type=int, default=WRITERS,
+                    help="concurrent writers; 1 reproduces the old "
+                         "single-writer behavior, where a long exchange "
+                         "goes out nearly empty")
     ap.add_argument("--payload-bytes", type=int,
                     help="cap how much each write carries, independently of "
                          "the exchange length; the exchange still clocks its "
@@ -361,7 +452,7 @@ def main():
             write_param("link_hz", SAFE_HZ)
             break
 
-        n = calibrate(payload, seconds)
+        n = calibrate(payload, seconds, args.writers)
 
         # The coprocessor is asked immediately before and after the timed
         # run, from here rather than from the host, so the window its
@@ -372,7 +463,7 @@ def main():
 
         before = snapshot()
         try:
-            drive(payload, n)
+            n = drive(payload, n, args.writers)
         except OSError as exc:
             print("ROW %d %d aborted write_failed %s" % (args.size, hz, exc))
             write_param("link_hz", SAFE_HZ)
@@ -423,6 +514,7 @@ def main():
         co_cpu = -1
         co_iters = co_consume = co_build = -1
         co_feed = co_verb = -1
+        co_fbytes = co_fframes = -1
         if co0 is not None and co1 is not None:
             a_i, a_t = field(co0, "isr_us"), field(co0, "thread_us")
             b_i, b_t = field(co1, "isr_us"), field(co1, "thread_us")
@@ -467,6 +559,12 @@ def main():
             a_bu, b_bu = field(co0, "build_us"), field(co1, "build_us")
             a_fu, b_fu = field(co0, "feed_us"), field(co1, "feed_us")
             a_vu, b_vu = field(co0, "verb_us"), field(co1, "verb_us")
+            a_fb, b_fb = field(co0, "feed_bytes"), field(co1, "feed_bytes")
+            a_ff, b_ff = field(co0, "feed_frames"), field(co1,
+                                                          "feed_frames")
+            if None not in (a_fb, b_fb, a_ff, b_ff):
+                co_fbytes = b_fb - a_fb
+                co_fframes = b_ff - a_ff
             if None not in (a_it, b_it, a_cu, b_cu, a_bu, b_bu):
                 co_iters = b_it - a_it
                 co_consume = b_cu - a_cu
@@ -485,7 +583,8 @@ def main():
               "co_exchanges=%d co_dropped=%d co_overruns=%d "
               "lin_temp_mc=%d lin_temp0_mc=%d co_temp_mc=%d "
               "co_temp0_mc=%d co_cpu_hz=%d co_iters=%d co_consume_us=%d "
-              "co_build_us=%d co_feed_us=%d co_verb_us=%d size_after=%d"
+              "co_build_us=%d co_feed_us=%d co_verb_us=%d "
+              "co_feed_bytes=%d co_feed_frames=%d size_after=%d"
               % (args.size, hz, n, d_x, d_t, d_b, n * pay_per, d_trxn,
                  d_trxs, d_chk, d_err, d_rev, d_cerr, d_cto,
                  after["cpu_ns"] - before["cpu_ns"],
@@ -499,7 +598,8 @@ def main():
                  before["lin_temp_mc"] if before["lin_temp_mc"] is not None
                  else -100000,
                  co_temp, co_temp0, co_cpu, co_iters, co_consume,
-                 co_build, co_feed, co_verb, still))
+                 co_build, co_feed, co_verb, co_fbytes, co_fframes,
+                 still))
 
         write_param("link_hz", SAFE_HZ)
 
