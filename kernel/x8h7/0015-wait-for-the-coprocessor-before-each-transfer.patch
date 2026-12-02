@@ -1,0 +1,128 @@
+--- a/x8h7_drv.c
++++ b/x8h7_drv.c
+@@ -36,6 +36,7 @@
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/interrupt.h>
++#include <linux/delay.h>   /* usleep_range, for the flow-control wait */
+ 
+ #include <linux/spi/spi.h>
+ #include <linux/spi/spidev.h>
+@@ -131,6 +132,27 @@
+ static unsigned long x8h7_pre_n, x8h7_pre_sum, x8h7_pre_max;
+ static unsigned long x8h7_hard_n;
+ 
++/*
++ * BACK PRESSURE, COUNTED SO IT CAN BE TOLD FROM DOING NOTHING.
++ *
++ * flow_waits    transfers that found the line asserted and waited
++ * flow_timeouts waits that hit the bound and transferred anyway, which is
++ *               back pressure being overridden - a drop waiting to happen
++ * flow_us       total microseconds spent waiting, so the cost of honoring
++ *               the line is a number rather than an impression
++ *
++ * All three stay zero when the device tree names no flow-control pin, which
++ * is the stock configuration, so a zero here does not by itself mean the
++ * mechanism is idle - `flow control present` in the log is what says the pin
++ * was found at all.
++ */
++static unsigned long x8h7_flow_waits;
++static unsigned long x8h7_flow_timeouts;
++static unsigned long x8h7_flow_us;
++module_param_named(flow_waits,    x8h7_flow_waits,    ulong, 0444);
++module_param_named(flow_timeouts, x8h7_flow_timeouts, ulong, 0444);
++module_param_named(flow_us,       x8h7_flow_us,       ulong, 0444);
++
+ module_param_named(t_trx_n,    x8h7_trx_n,    ulong, 0444);
+ module_param_named(t_trx_sum,  x8h7_trx_sum,  ulong, 0444);
+ module_param_named(t_trx_min,  x8h7_trx_min,  ulong, 0444);
+@@ -994,6 +1016,52 @@
+  * moreover in this function we process received data
+  * and dispatch to corresponding peripheral
+  */
++/*
++ * Wait for the coprocessor to collect its last exchange.
++ *
++ * Returns the microseconds spent waiting. The caller does not act on it: the
++ * only two outcomes are "the line cleared" and "the bound expired", and both
++ * end in the transfer going ahead. See the note on failing open in the commit
++ * that added this.
++ */
++#define X8H7_FLOW_WAIT_US_MAX   2000u
++#define X8H7_FLOW_POLL_US       5u
++
++static unsigned x8h7_flow_wait(struct spidev_data *spidev)
++{
++  unsigned waited = 0;
++
++  if (!spidev->flow_ctrl_gpio) {
++    return 0;
++  }
++
++  /* The device tree declares the pin active low, so the framework's logical
++   * read is 1 when the coprocessor is asking this side to hold off.
++   */
++  if (!gpiod_get_value(spidev->flow_ctrl_gpio)) {
++    return 0;
++  }
++
++  x8h7_flow_waits++;
++  while (gpiod_get_value(spidev->flow_ctrl_gpio)) {
++    if (waited >= X8H7_FLOW_WAIT_US_MAX) {
++      x8h7_flow_timeouts++;
++      /* Rate limited, because a stuck line would otherwise fill the log
++       * at the transfer rate and bury whatever else is being debugged.
++       */
++      dev_warn_ratelimited(&spidev->spi->dev,
++                           "x8h7: flow control still asserted after %u us, "
++                           "transferring anyway\n", waited);
++      break;
++    }
++    usleep_range(X8H7_FLOW_POLL_US, X8H7_FLOW_POLL_US * 2u);
++    waited += X8H7_FLOW_POLL_US;
++  }
++
++  x8h7_flow_us += waited;
++  return waited;
++}
++
+ static int x8h7_pkt_send(void)
+ {
+   struct spidev_data   *spidev = x8h7_spidev;
+@@ -1062,6 +1130,11 @@
+ 
+   pkt_dump("Send", spidev->x8h7_txb);
+ 
++  /* Hold off while the coprocessor still has an uncollected exchange, so
++   * this transfer does not overwrite it.
++   */
++  x8h7_flow_wait(spidev);
++
+   /*
+    * THE RETURN IS CHECKED, and ignoring it was reachable in a new way.
+    *
+@@ -1417,11 +1490,21 @@
+     return (int)spidev->flow_ctrl_gpio;
+   }
+ 
+-  /* Example: read flow control pin */
++  /* Read once so the boot state is in the log: the line should be clear
++   * here, because the coprocessor configures it inactive before it arms its
++   * first exchange. Asserted at probe means either a coprocessor already
++   * mid-handoff or a pin nobody is driving.
++   */
+   if (spidev->flow_ctrl_gpio) {
+     value = gpiod_get_value_cansleep(spidev->flow_ctrl_gpio);
+-    DBG_PRINT("Flow control GPIO value: %d\n", value);
+-  }
++    dev_info(&spi->dev, "x8h7: flow control present, asserted=%d at probe\n",
++             value);
++  } else {
++    dev_info(&spi->dev, "x8h7: no flow-ctrl-gpios, so transfers never wait\n");
++  }
++  x8h7_flow_waits = 0;
++  x8h7_flow_timeouts = 0;
++  x8h7_flow_us = 0;
+ 
+   /* Configure interrupt request */
+   if (spi->irq > 0) {

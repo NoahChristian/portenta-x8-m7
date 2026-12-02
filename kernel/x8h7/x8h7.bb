@@ -162,6 +162,7 @@ SRC_URI = " \
     file://0012-compute-the-check-field-from-a-table.patch \
     file://0013-make-the-link-clock-settable-at-runtime.patch \
     file://0014-negotiate-the-exchange-length-at-runtime.patch \
+    file://0015-wait-for-the-coprocessor-before-each-transfer.patch \
 "
 SRCREV = "c0b3550691d234c043b5cd69b36275154cb19a8f"
 

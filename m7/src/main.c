@@ -66,6 +66,16 @@ static const char fw_version_string[] = "portenta-x8-m7 " FW_VERSION;
  * whether a second one is worth its cost is the application's decision.
  */
 #define V_CRCPOL 0x14u
+/*
+ * Hold the back-pressure line asserted for a commanded number of
+ * milliseconds, so the controller's half of the mechanism can be seen to
+ * fire. In normal running the line is asserted for microseconds between an
+ * exchange completing and the thread collecting it, and the controller looks
+ * only when it is about to start a transfer - so it has never found the line
+ * asserted, and a controller that cannot see the pin at all would look
+ * exactly the same from here.
+ */
+#define V_FLOWHOLD 0x15u
 
 static struct acq_slot g_slot;
 static struct acq_stats g_acq_stats;
@@ -170,6 +180,10 @@ uint16_t x8h7_exchange_bytes(void);
 int x8h7_command_exchange(uint16_t n);
 void x8h7_rx_counts(uint32_t *oversize, uint32_t *dropped);
 uint32_t x8h7_stalls(void);
+uint32_t x8h7_flow_asserts(void);
+int x8h7_flow_held(void);
+int x8h7_flow_hold(uint32_t ms);
+int x8h7_flow_hold_remaining(void);
 void x8h7_load_us(uint32_t *isr_us, uint32_t *thread_us);
 
 /*
@@ -327,6 +341,12 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             "exchange_max %u\nexchange_fallback %u\n"
 	             "sizes_taken %u\nsizes_refused %u\nsize_reverts %u\n"
 	             "rx_oversize %u\nrx_dropped %u\nstalls %u\n"
+	             /* Back pressure: how often this side asked the controller
+	              * to wait, and whether it is asking now. A nonzero count
+	              * beside a zero `rx_dropped` is the mechanism working;
+	              * a nonzero count beside a nonzero `rx_dropped` means the
+	              * controller is not reading the line. */
+	             "flow_asserts %u\nflow_held %d\n"
 	             "declared_cap %u\ncheck_field %d\ncheck_errors %u\n"
 	             "check_dropped %u\n"
 	             "isr_us %u\nthread_us %u\nuptime_ms %u\ncpu_hz %u\n"
@@ -338,7 +358,15 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	              * commanded.
 	              */
 	             "frame_crc %s\nframe_crc_accepted_bad %u\n"
-	             "frame_crc_unchecked %u\n",
+	             "frame_crc_unchecked %u\n"
+	             /* Times the framer squeezed its held bytes down to make
+	              * room. It replaced a move per frame delivered with a
+	              * move per bufferful, and this is the only place that
+	              * difference is observable - without it the counter
+	              * would be as unreadable as the controller's flow
+	              * counters were when they lived on its device
+	              * structure. */
+	             "frame_compactions %u\n",
 	             (unsigned)p->exchanges, (unsigned)p->short_exchanges,
 	             (unsigned)p->overruns, (unsigned)x8h7_arm_failures(),
 	             /*
@@ -360,6 +388,7 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)p->reverts,
 	             (unsigned)rx_oversize, (unsigned)rx_dropped,
 	             (unsigned)x8h7_stalls(),
+	             (unsigned)x8h7_flow_asserts(), x8h7_flow_held(),
 	             /*
 	              * THE BUILD'S ABSOLUTE CAP, not the payload region.
 	              *
@@ -381,7 +410,8 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (int)die_temp_millidegrees(),
 	             linkf_crc_policy_name(linkf_rx_crc_policy(&g_rx)),
 	             (unsigned)g_rx.stats.crc_accepted_bad,
-	             (unsigned)g_rx.stats.crc_unchecked);
+	             (unsigned)g_rx.stats.crc_unchecked,
+	             (unsigned)g_rx.stats.compactions);
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}
@@ -478,6 +508,61 @@ static uint8_t verb_exch(void *ctx, const uint8_t *args, uint16_t args_len,
  * therefore verified; a request to start checking is not. That asymmetry is
  * in the safe direction and is worth knowing rather than discovering.
  */
+/*
+ * flowhold <milliseconds>  -  assert the back-pressure line for that long.
+ *
+ * Zero releases it. The reply goes out before the hold takes effect in any
+ * meaningful sense, because the exchange carrying it is already armed - so a
+ * caller gets its acknowledgment and then the line stays down for the
+ * commanded time.
+ */
+static uint8_t verb_flowhold(void *ctx, const uint8_t *args, uint16_t args_len,
+                             uint8_t *out, size_t out_cap, size_t *out_len)
+{
+	uint32_t ms = 0u;
+	uint16_t i;
+	int digits = 0;
+	int n;
+
+	(void)ctx;
+
+	for (i = 0u; i < args_len; i++) {
+		uint8_t c = args[i];
+
+		if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+			if (digits > 0) {
+				break;
+			}
+			continue;
+		}
+		if (c < '0' || c > '9') {
+			return LINKV_S_BAD_ARGS;
+		}
+		ms = ms * 10u + (uint32_t)(c - '0');
+		digits++;
+		if (digits > 5 || ms > 5000u) {
+			return LINKV_S_BAD_ARGS;
+		}
+	}
+
+	if (digits == 0) {
+		return LINKV_S_BAD_ARGS;
+	}
+
+	if (!x8h7_flow_hold(ms)) {
+		return LINKV_S_BAD_ARGS;
+	}
+
+	n = snprintk((char *)out, out_cap,
+	             "flow_hold_ms %u\nflow_asserts %u\n",
+	             (unsigned)ms, (unsigned)x8h7_flow_asserts());
+	if (n < 0 || (size_t)n >= out_cap) {
+		return LINKV_S_TOO_BIG;
+	}
+	*out_len = (size_t)n;
+	return LINKV_S_OK;
+}
+
 static uint8_t verb_crcpol(void *ctx, const uint8_t *args, uint16_t args_len,
                            uint8_t *out, size_t out_cap, size_t *out_len)
 {
@@ -534,6 +619,7 @@ static const struct linkv_row verb_rows[] = {
 	{ V_WIRE,         LINKV_OPEN, "wire",   verb_wire },
 	{ V_EXCH,         LINKV_OPEN, "exch",   verb_exch },
 	{ V_CRCPOL,       LINKV_OPEN, "crcpol", verb_crcpol },
+	{ V_FLOWHOLD,     LINKV_OPEN, "flowhold", verb_flowhold },
 };
 
 static const struct linkv_table verb_table = {

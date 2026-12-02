@@ -92,7 +92,20 @@ def encode(frame_type, payload=b""):
 
 
 class Stats:
-    """Counters mirroring struct linkf_stats, name for name."""
+    """Counters mirroring struct linkf_stats, name for name.
+
+    ONE EXCEPTION, AND IT IS DELIBERATELY ABSENT RATHER THAN ZERO. The C
+    side carries `compactions`, which counts how often it squeezes its held
+    bytes down to make room - it keeps a read offset and moves the remainder
+    once per bufferful instead of once per frame. This decoder deletes from
+    the front of a bytearray, which has the same semantics in one operation,
+    so there is nothing here for that counter to count.
+
+    It is left out instead of present and always zero: reading it raises
+    rather than returning a number that would look like "no compactions
+    happened". A counter that cannot move is the trap `short_exchanges` fell
+    into on the firmware side.
+    """
 
     __slots__ = ("frames", "unknown_type", "crc_errors", "resyncs",
                  "bad_length", "timeouts", "dropped_bytes",

@@ -76,6 +76,15 @@ V_EXCH = 0x13
 # the two ends' policies are independent and all nine combinations carry
 # data. What it changes is only whether the far end checks what arrives.
 V_CRCPOL = 0x14
+# Hold the back-pressure line asserted for a commanded number of
+# milliseconds. It exists so the controller's half of the flow-control
+# mechanism can be observed firing: in normal running the line is asserted
+# for microseconds between an exchange completing and the coprocessor's
+# thread collecting it, so the controller never finds it asserted and its
+# wait counter stays at zero. A controller with the pin misrouted or the
+# wait optimized out reports that same zero, so reading it as "the line is
+# honored and never needed" is a conclusion the counter does not support.
+V_FLOWHOLD = 0x15
 
 S_OK = 0x00
 S_UNKNOWN = 0x01
@@ -447,7 +456,8 @@ def selftest():
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Talk to the coprocessor.")
     ap.add_argument("verb", nargs="?", default="whoami",
-                    choices=["whoami", "stats", "wire", "exch", "crcpol"])
+                    choices=["whoami", "stats", "wire", "exch", "crcpol",
+                             "flowhold"])
     ap.add_argument("length", nargs="?", type=int,
                     help="for exch: bytes per exchange, a multiple of four "
                          "from 256 to 65532. The host's own module parameter "
@@ -520,12 +530,12 @@ def main(argv=None):
     # The counter verbs emit text, so they are printed as they come rather
     # than parsed. Parsing them here would put a second definition of their
     # field names on this side, and the firmware already owns that list.
-    if args.verb in ("stats", "wire", "exch", "crcpol"):
+    if args.verb in ("stats", "wire", "exch", "crcpol", "flowhold"):
         verb = {"stats": V_STATS, "wire": V_WIRE, "exch": V_EXCH,
-                "crcpol": V_CRCPOL}[args.verb]
+                "crcpol": V_CRCPOL, "flowhold": V_FLOWHOLD}[args.verb]
         payload = b""
 
-        if args.verb in ("exch", "crcpol"):
+        if args.verb in ("exch", "crcpol", "flowhold"):
             payload = str(args.length).encode("ascii")
 
         try:

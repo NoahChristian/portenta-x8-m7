@@ -14230,3 +14230,146 @@ what the conclusions rest on instead.
 Also unestablished: whether the two-value deterministic corruption pattern
 captured at 50 MHz is identical at both kernel clocks. The log's rate limiter
 suppressed the values on the second run.
+
+## 2026-12-01, later: a read offset in the framer, and the flow-control line driven at last
+
+Two changes that do not depend on each other, and a third thing that was
+learned by getting the deployment order wrong.
+
+### The framer keeps a read offset instead of moving its remainder
+
+`linkf_rx` now holds its unparsed bytes between `head` and `len`, so
+consuming a frame is arithmetic. The buffer is squeezed down only when it
+fills, counted as `compactions` and reported by the `wire` verb as
+`frame_compactions`.
+
+**It is not a ring buffer, deliberately.** A frame that wraps is not
+contiguous, and `parse_front` hands the callback a plain pointer into the
+payload - every caller relies on that. Wrapping would mean either copying
+each payload out, which reintroduces the copy, or changing the callback to
+take two segments, which breaks every user. A read offset removes the same
+moves and keeps frames contiguous.
+
+**What it is measured to have done: nothing, in this traffic, and that is
+the honest answer.** `frame_compactions` read **0** after 4252 exchanges, and
+the 30-point sweep repeated afterwards is identical to the one before it
+within noise - 0.644 against 0.639 MB/s at the 65532-byte ceiling and
+12.5 MHz. So the change costs nothing.
+
+**The saving it was built for is not exercised by this test.** The old code
+moved the remainder only when bytes were left after a frame; the bench
+traffic sends one frame per exchange and consumes it whole, so neither the
+old path nor the new one moves anything. The case that mattered - a payload
+holding around 33 frames, where the old code moved the remainder after each
+of the first 32 - needs a sender that batches frames, which nothing here
+does yet. **Do not credit the earlier 934 to 94 microsecond improvement to
+this change**; that was the check-field table, measured separately.
+
+Correctness is covered rather than assumed: the selftest grew cases that
+reach the three new paths, because nothing else in it fills the buffer, and
+two deliberate breaks in a copy were both refused - a `consume` that never
+resets both ends, and a `compact` that moves the bytes without moving the
+offset. The second refused by crashing on a reparse loop, which is a
+refusal and worth recording as the shape it took.
+
+### The flow-control line is driven, and both ends were made to prove it
+
+`PE5` on the coprocessor, `GPIO1_IO14` on the controller - both ends named in
+documents, which is why it could be wired without a probe to find it. The
+coprocessor asserts it while a finished exchange is waiting for the thread,
+which is exactly the window in which another completing exchange overwrites
+the handoff and increments `rx_dropped`. Driver patch 0015 waits for the line
+to clear before each transfer.
+
+**Fail open, on a 2000 microsecond bound.** A line stuck asserted would
+otherwise stop the link permanently and look exactly like a dead bus. The
+expiry is counted separately from the waits, so back pressure being overridden
+is visible rather than silent.
+
+**The counters had to be moved before they were worth anything.** They were
+first put on the driver's device structure, where nothing can read them: the
+only observable was a rate-limited warning, so "the wait never fired" and
+"the wait fired and always cleared" were indistinguishable. They are now
+read-only module parameters - `flow_waits`, `flow_timeouts`, `flow_us` -
+following the pattern the driver's existing timing counters already use.
+
+**In service the wait never fires, and that needed proving rather than
+assuming.** `flow_waits` stayed at 0 while the coprocessor reported
+`flow_asserts` rising on every exchange, because the coprocessor collects its
+buffer in microseconds and the controller looks only when it is about to start
+a transfer, roughly 1425 microseconds later. Zero is also what a driver that
+cannot read the pin would report.
+
+So a `flowhold <ms>` verb was added to assert the line on command, and both
+branches were then observed:
+
+| held | `flow_waits` | `flow_timeouts` | `flow_us` | what it shows |
+|---|---:|---:|---:|---|
+| 1500 ms | +74 | +74 | +148000 | every wait hit the bound and transferred anyway: fail open works, and the link kept running with `rx_dropped 0` and no check error |
+| 1 ms | +12 | 0 | +2285 | the ordinary branch: the line cleared on its own, 190 microseconds average |
+
+The kernel logged `flow control still asserted after 2000 us, transferring
+anyway` for the first case, which is the warning doing its job.
+
+**The short branch could not happen until the hold moved to a timer.** It was
+first released from the thread loop, which runs when an exchange completes or
+a 50 ms stall wait expires - and a held line is what stops exchanges
+completing. So a 1 ms hold stayed asserted until the controller's own bound
+expired, and every short hold was recorded as a timeout. **The mechanism being
+tested never had that circularity**: its release comes from the thread
+collecting a buffer that has already arrived, which needs no further exchange.
+The test instrument had the bug, not the thing under test - but a test that
+can only ever show one branch is not evidence about the other.
+
+### Replacing the driver failed the coprocessor image's trial
+
+The order these were deployed in cost a reflash, and the interaction is worth
+recording because nothing in the design anticipated it.
+
+The coprocessor image was flashed and its gate passed, and it was left on
+trial rather than confirmed. The driver modules were then replaced, which
+unloads the bridge and takes the link away. The trial's health check needs the
+link, so it failed, wrote `failed.json`, and the board reverted to the
+previous image and rebooted - which is the rollback design working exactly as
+intended, on a deployment that was not actually broken.
+
+**Either half runs safely without the other**, which was true and still is:
+the coprocessor can drive a line the controller ignores, and the controller
+can read a line nothing drives. What was missed is that **an image on trial is
+counting on the link staying up, and replacing the driver is the one thing
+that takes it down.** So the order is flash, gate, confirm, and only then
+touch the driver.
+
+### Two tooling notes from the same session
+
+**`deploy_x8h7_modules.py` must be run with `python -u`.** Piped into `tail`
+it produced no output at all and the pipeline reported `tail`'s exit status,
+so a deploy that had actually succeeded looked like it had done nothing; then
+a run redirected to a file produced an empty file for 580 seconds and was
+killed, while the install had in fact completed. Python block-buffers stdout
+when it is not a terminal.
+
+**The flow-control edit was first applied to the wrong source tree.**
+`~/x8h7src` is the unmodified vendor source - none of patches 0001 to 0014 in
+it - so a patch generated from it would have been against the wrong base. The
+tree carrying the series is the one the earlier patches were cut from, and the
+generator now refuses a source with no `exchange_bytes` in it rather than
+producing a patch nobody could apply.
+
+### Where the link stands after all of it
+
+12.5 MHz, 1024-byte exchanges, check field mandatory on both ends, flow
+control driven and honored.
+
+| | |
+|---|---|
+| exchanges since the last reflash | 4252 |
+| check errors | 0 |
+| dropped unserviced | 0 |
+| overruns | 1 |
+| framer compactions | 0 |
+| flow asserts / controller waits | 4252 / 0 |
+
+The 30-point sweep across five lengths and six clocks: **43729 exchanges,
+zero check errors and zero drops in every cell**, and throughput unchanged
+from before these two changes.

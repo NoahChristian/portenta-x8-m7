@@ -266,14 +266,55 @@ int linkf_rx_init(struct linkf_rx *rx, uint8_t *buf, size_t cap,
 
 /* Drop the first n bytes, keeping the rest. Used for both the one-byte
  * resynchronization shift and for consuming a delivered frame. */
-static void consume(struct linkf_rx *rx, size_t n)
+/*
+ * ==========================================================================
+ * A READ OFFSET RATHER THAN A MOVE. Why this is not a ring buffer.
+ * ==========================================================================
+ *
+ * This used to `memmove` the remainder down on every consume - once per
+ * resynchronization shift and once per frame delivered. With a payload
+ * holding 33 frames that is 33 moves averaging half the buffer, measured as
+ * roughly a sixth of the whole receive path.
+ *
+ * A ring buffer is the usual answer and was NOT taken, for one reason: a
+ * frame that wraps is not contiguous, and `parse_front` hands the callback a
+ * plain pointer into the payload. Every caller relies on that, so wrapping
+ * would mean either copying each payload out or changing the callback to
+ * take two segments. One reintroduces the copy; the other breaks every user.
+ *
+ * A read offset removes the same moves and keeps frames contiguous. `head`
+ * is where the unparsed bytes begin and `len` is where they end, so
+ * consuming is arithmetic. The buffer is squeezed down only when it fills,
+ * which is once per bufferful rather than once per frame, and `compactions`
+ * counts those so the saving is visible rather than asserted.
+ */
+static void compact(struct linkf_rx *rx)
 {
-	if (n >= rx->len) {
-		rx->len = 0;
+	if (rx->head == 0u) {
 		return;
 	}
-	memmove(rx->buf, rx->buf + n, rx->len - n);
-	rx->len -= n;
+	if (rx->len > rx->head) {
+		memmove(rx->buf, rx->buf + rx->head, rx->len - rx->head);
+		rx->len -= rx->head;
+	} else {
+		rx->len = 0u;
+	}
+	rx->head = 0u;
+	rx->stats.compactions++;
+}
+
+static void consume(struct linkf_rx *rx, size_t n)
+{
+	size_t avail = rx->len - rx->head;
+
+	if (n >= avail) {
+		/* Nothing held: reset both ends rather than leaving a head
+		 * part way up a buffer with no bytes after it. */
+		rx->head = 0u;
+		rx->len = 0u;
+		return;
+	}
+	rx->head += n;
 }
 
 /*
@@ -289,9 +330,12 @@ static size_t parse_front(struct linkf_rx *rx)
 	uint32_t payload_len;
 	uint16_t want;
 	uint16_t got;
-	const uint8_t *b = rx->buf;
+	/* Both relative to the read offset: the unparsed bytes begin at `head`,
+	 * so every index below is from there rather than from the allocation. */
+	const uint8_t *b = rx->buf + rx->head;
+	const size_t avail = rx->len - rx->head;
 
-	if (rx->len < 2u) {
+	if (avail < 2u) {
 		return 0;
 	}
 
@@ -303,7 +347,7 @@ static size_t parse_front(struct linkf_rx *rx)
 		return (size_t)1u; /* progress was made; keep going */
 	}
 
-	if (rx->len < 4u) {
+	if (avail < 4u) {
 		return 0;  /* need type and at least the short length */
 	}
 
@@ -311,7 +355,7 @@ static size_t parse_front(struct linkf_rx *rx)
 		payload_len = b[3];
 		hdr = 4u;
 	} else {
-		if (rx->len < 6u) {
+		if (avail < 6u) {
 			return 0;  /* need the 16-bit length */
 		}
 		payload_len = (uint32_t)b[4] | ((uint32_t)b[5] << 8);
@@ -336,7 +380,7 @@ static size_t parse_front(struct linkf_rx *rx)
 	}
 
 	total = hdr + payload_len + 2u;
-	if (rx->len < total) {
+	if (avail < total) {
 		return 0;  /* the rest has not arrived yet */
 	}
 
@@ -398,12 +442,22 @@ void linkf_rx_feed(struct linkf_rx *rx, const uint8_t *data, size_t len)
 
 	for (i = 0; i < len; i++) {
 		if (rx->len == rx->cap) {
-			/* The buffer is full and the front still does not hold
-			 * a complete valid frame, so the front cannot be one.
-			 * Shift by one rather than flushing, for the same
-			 * reason as every other rejection here. */
-			rx->stats.resyncs++;
-			consume(rx, 1);
+			/*
+			 * No room at the back. Squeeze down whatever the front
+			 * has already released; that is the only move left in
+			 * this path and it happens once per bufferful.
+			 *
+			 * With nothing released, the buffer is full of one
+			 * candidate that cannot be a frame, so the front is
+			 * shifted by one - rather than flushed, for the same
+			 * reason as every other rejection here - and the
+			 * squeeze then frees exactly that byte.
+			 */
+			if (rx->head == 0u) {
+				rx->stats.resyncs++;
+				rx->head = 1u;
+			}
+			compact(rx);
 		}
 		rx->buf[rx->len++] = data[i];
 
@@ -418,7 +472,10 @@ void linkf_rx_idle(struct linkf_rx *rx)
 	if (rx == NULL) {
 		return;
 	}
-	if (rx->len == 0u) {
+	/* Held bytes are those between the read offset and the end, not the
+	 * whole allocation in use - the bytes below `head` were already given
+	 * up and must not be counted as dropped a second time. */
+	if (rx->len - rx->head == 0u) {
 		return;
 	}
 
@@ -426,6 +483,7 @@ void linkf_rx_idle(struct linkf_rx *rx)
 	 * sender stopped mid-frame, so what is held is stale by definition and
 	 * keeping it only delays the next good frame. */
 	rx->stats.timeouts++;
-	rx->stats.dropped_bytes += (uint32_t)rx->len;
-	rx->len = 0;
+	rx->stats.dropped_bytes += (uint32_t)(rx->len - rx->head);
+	rx->head = 0u;
+	rx->len = 0u;
 }

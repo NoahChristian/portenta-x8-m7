@@ -109,6 +109,40 @@
 
 		/*
 		 * ==========================================================
+		 * THE FLOW-CONTROL LINE, PE5, WHICH SAYS "DO NOT SEND YET".
+		 * ==========================================================
+		 *
+		 * The second of the two lines this side drives. The request
+		 * line above asks for an exchange; this one asks for the next
+		 * one to wait.
+		 *
+		 * WHERE THE PIN COMES FROM. `ABX00049-full-pinout.pdf` page 5
+		 * maps PE5 to the controller's GPIO 14, and the controller's
+		 * own device tree carries `flow-ctrl-gpios = <&gpio1 14>` on
+		 * the bridge node - so both ends of this wire are named in
+		 * documents, which is why it can be driven without a probe to
+		 * find it. The pinout marks the pin SPARE; the bridge protocol
+		 * uses it anyway, and that discrepancy is recorded in
+		 * docs/HARDWARE_FROM_MANUAL.md.
+		 *
+		 * WHAT IT IS FOR. The receive handoff is one buffer deep: the
+		 * interrupt leaves a finished exchange for the thread, and if
+		 * another finishes before the thread has taken it, the earlier
+		 * one is overwritten and counted in `rx_dropped`. Asserting
+		 * this line while a buffer is uncollected is what lets the
+		 * controller wait instead, so a payload that arrives intact
+		 * is also a payload that is kept.
+		 *
+		 * ACTIVE LOW, matching the controller's device tree. The
+		 * inversion note on the slave-select pin below does not apply
+		 * here: it is specific to interrupt triggers, and this pin is
+		 * an output driven through `gpio_pin_set_dt`, which does apply
+		 * the polarity from this cell.
+		 */
+		x8h7-flow-gpios = <&gpioe 5 GPIO_ACTIVE_LOW>;
+
+		/*
+		 * ==========================================================
 		 * THE SLAVE-SELECT PIN, NAMED A SECOND TIME ON PURPOSE.
 		 * ==========================================================
 		 *

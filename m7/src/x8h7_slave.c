@@ -134,6 +134,36 @@ static const struct gpio_dt_spec nss = GPIO_DT_SPEC_GET(USER_NODE, x8h7_nss_gpio
 #define HAVE_REQ_LINE 1
 static const struct gpio_dt_spec req_line =
 	GPIO_DT_SPEC_GET(USER_NODE, x8h7_req_gpios);
+
+/*
+ * The back-pressure line. Asserted while a finished exchange is waiting for
+ * the thread, so the controller holds off starting the next one rather than
+ * overwriting the handoff - the path that produces `rx_dropped`.
+ *
+ * IT IS ONLY HALF THE MECHANISM, AND THE HALF THAT IS SAFE ALONE. Driving
+ * this line costs nothing if the controller ignores it, which the running
+ * driver does today: the bridge claims the pin at probe and never reads it.
+ * So this firmware can ship before the driver patch, and the driver patch can
+ * ship before this firmware, and neither order breaks the link - unlike the
+ * exchange length, where both ends must change together or the peripheral
+ * stalls mid-transfer.
+ */
+static const struct gpio_dt_spec flow_line =
+	GPIO_DT_SPEC_GET(USER_NODE, x8h7_flow_gpios);
+
+/* How long the line has been held, and how often, so the effect of the
+ * mechanism is a measurement rather than a claim. */
+static uint32_t flow_asserts_n;
+static volatile uint8_t flow_held;
+
+/* A deliberate hold, commanded over the link so the controller's side of the
+ * mechanism can be seen to fire. Declared here rather than beside
+ * `x8h7_flow_hold` below because the thread's release path has to check it:
+ * releasing on handoff while a commanded hold is in force would drop the line
+ * the test is waiting to observe. */
+static uint32_t flow_hold_until;
+static uint8_t flow_hold_active;
+
 #else
 #define HAVE_REQ_LINE 0
 #endif
@@ -677,6 +707,18 @@ static void x8h7_spi_isr_body(const void *arg)
 		 * change what it reports. */
 		completed_len = armed;
 		completed_pending = 1u;
+		/*
+		 * Ask the controller to wait, because from here until the
+		 * thread takes this buffer another finished exchange would
+		 * overwrite it. Set before the arming below and before the
+		 * wake, so the line is already low if the controller starts
+		 * looking immediately.
+		 */
+		if (!flow_held) {
+			flow_held = 1u;
+			flow_asserts_n++;
+			gpio_pin_set_dt(&flow_line, 1);
+		}
 		/* That set's payload has been clocked out, so it is no longer
 		 * waiting for anything. */
 		tx_payload[finished_buf] = 0u;
@@ -1000,6 +1042,7 @@ static void slave_loop(void *a, void *b, void *c)
 		uint16_t their_payload = 0;
 		uint32_t work_started;
 
+
 		/*
 		 * A BOUNDED WAIT, not K_FOREVER, so a link whose exchanges
 		 * have stopped is something this thread can notice. See the
@@ -1078,6 +1121,28 @@ static void slave_loop(void *a, void *b, void *c)
 		bad = completed_bad;
 		done_len = completed_len;
 		completed_pending = 0u;
+
+		/*
+		 * The handoff is free again, so let the controller proceed.
+		 *
+		 * RELEASED HERE RATHER THAN AFTER THE PARSE BELOW, and that is
+		 * the deliberate part: the buffer is what the next exchange
+		 * would overwrite, and it has just been taken out of the way.
+		 * Holding the line through the parse as well would idle the
+		 * link for the whole of this thread's work - which at the
+		 * 65532-byte ceiling is around 640 microseconds - to protect a
+		 * buffer that is no longer in danger.
+		 */
+		if (flow_held) {
+			flow_held = 0u;
+			/* NOT WHILE A COMMANDED HOLD IS IN FORCE. The handoff
+			 * is free either way, but dropping the line here would
+			 * end a deliberate hold early and the test watching
+			 * for it would see nothing. */
+			if (!flow_hold_active) {
+				gpio_pin_set_dt(&flow_line, 0);
+			}
+		}
 
 		request_release();
 
@@ -1395,6 +1460,17 @@ int x8h7_bus_start(void)
 	if (!gpio_is_ready_dt(&req_line)) {
 		return -ENODEV;
 	}
+	/* Refused rather than skipped: a flow-control line that was never
+	 * configured reads as "always clear to send" at the controller, so a
+	 * silent failure here would remove the back pressure and leave the
+	 * drop path exactly as it was, with nothing said. */
+	if (!gpio_is_ready_dt(&flow_line)) {
+		return -ENODEV;
+	}
+	if (gpio_pin_configure_dt(&flow_line, GPIO_OUTPUT_INACTIVE) < 0) {
+		return -EIO;
+	}
+
 	if (gpio_pin_configure_dt(&req_line, GPIO_OUTPUT_INACTIVE) < 0) {
 		return -EIO;
 	}
@@ -1530,6 +1606,114 @@ void x8h7_rx_counts(uint32_t *oversize, uint32_t *dropped)
 uint32_t x8h7_stalls(void)
 {
 	return stalls_n;
+}
+
+/*
+ * Times the back-pressure line was asserted, and whether it is asserted now.
+ *
+ * REPORTED BECAUSE A LINE NOBODY READS LOOKS EXACTLY LIKE A LINE NOBODY
+ * DRIVES. The controller's driver ignores this pin today, so without a
+ * counter the only observable effect of the mechanism would be the drop count
+ * staying at zero - which it already does, for a different reason. This
+ * number says the firmware asserted back pressure N times; comparing it
+ * against the controller's behavior is what shows whether the other half is
+ * listening.
+ */
+uint32_t x8h7_flow_asserts(void)
+{
+	return flow_asserts_n;
+}
+
+int x8h7_flow_held(void)
+{
+	return (int)flow_held;
+}
+
+/*
+ * Hold the back-pressure line asserted for a while, on command.
+ *
+ * THIS EXISTS BECAUSE THE MECHANISM IS OTHERWISE UNTESTABLE FROM OUTSIDE.
+ * In normal running the line is asserted between an exchange completing and
+ * the thread collecting it, which at 480 MHz is a few microseconds against a
+ * transfer roughly 1425 microseconds away - so the controller has never once
+ * found it asserted, and its `flow_waits` counter has stayed at zero.
+ *
+ * A reader of that zero would conclude the controller honors the line and
+ * has simply never needed to wait. A controller with the pin misrouted, the
+ * polarity inverted, or the wait optimized out reports the same zero, so
+ * nothing in it supports that conclusion.
+ *
+ * Holding the line deliberately for longer than one transfer interval forces
+ * the question: the controller must either count a wait or start a transfer
+ * with the line still asserted.
+ *
+ * IT DOES NOT TOUCH THE HANDOFF, so no data is at risk while it is held -
+ * this asks the controller to wait, it does not make this side unready. If
+ * the controller ignores the line the link simply runs as it does today,
+ * which is why this is safe to leave in a shipped image.
+ *
+ * Bounded at five seconds, so a command that is never followed up cannot
+ * wedge the link for longer than a person waits before looking.
+ */
+#define X8H7_FLOW_HOLD_MS_MAX   5000u
+
+/*
+ * A TIMER, NOT A POLL IN THE THREAD LOOP, and the first version got this
+ * wrong in a way that made the test instrument lie.
+ *
+ * Releasing the hold from the thread's own loop cannot work, because the
+ * thread runs when an exchange completes or when its 50 ms stall wait
+ * expires - and a held line is precisely what stops exchanges completing. So
+ * a commanded hold of 1 ms stayed asserted until the controller's own 2 ms
+ * bound expired, and every short hold was recorded as a timeout. The branch
+ * the test existed to demonstrate, a wait the line clears on its own, could
+ * not happen at all.
+ *
+ * The mechanism being tested never had that circularity: its release comes
+ * from the thread collecting a buffer that has already arrived, which needs
+ * no further exchange.
+ */
+static void flow_hold_expired(struct k_timer *t)
+{
+	ARG_UNUSED(t);
+
+	flow_hold_active = 0u;
+	flow_hold_until = 0u;
+	/* Only if the handoff is not itself holding the line, or this would
+	 * release back pressure that is doing its real job. */
+	if (!flow_held) {
+		gpio_pin_set_dt(&flow_line, 0);
+	}
+}
+
+static K_TIMER_DEFINE(flow_hold_timer, flow_hold_expired, NULL);
+
+int x8h7_flow_hold(uint32_t ms)
+{
+	if (ms > X8H7_FLOW_HOLD_MS_MAX) {
+		return 0;
+	}
+
+	if (ms == 0u) {
+		k_timer_stop(&flow_hold_timer);
+		flow_hold_expired(NULL);
+		return 1;
+	}
+
+	flow_hold_until = k_uptime_get_32() + ms;
+	flow_hold_active = 1u;
+	flow_asserts_n++;
+	gpio_pin_set_dt(&flow_line, 1);
+	k_timer_start(&flow_hold_timer, K_MSEC(ms), K_NO_WAIT);
+	return 1;
+}
+
+int x8h7_flow_hold_remaining(void)
+{
+	if (!flow_hold_active) {
+		return 0;
+	}
+	return (int)(flow_hold_until - k_uptime_get_32());
 }
 
 /*

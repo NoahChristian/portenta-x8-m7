@@ -72,6 +72,75 @@ int linkf_selftest(void)
 
 	linkf_selftest_failed_case = NULL;
 
+	/*
+	 * ---- the read offset, at the boundaries that exercise it -------
+	 *
+	 * THESE EXIST BECAUSE THE REST OF THIS SELFTEST DOES NOT REACH THE
+	 * NEW CODE. Replacing the per-consume move with a read offset put
+	 * three paths in: squeezing the buffer down when it fills, resyncing
+	 * when it fills with nothing released, and resetting both ends when
+	 * the last held byte is consumed. None of them runs until the buffer
+	 * actually fills, which no other case here does - so a pass without
+	 * them would be a statement about the cases, not the change.
+	 */
+	{
+		static uint8_t obuf[LINKF_MAX_FRAME];
+		struct linkf_rx orx;
+		uint8_t frame[LINKF_MAX_FRAME];
+		uint8_t junk[LINKF_MAX_FRAME];
+		size_t flen;
+		size_t k;
+
+		CHECK(linkf_encode(0x01u, "after", 5, frame, sizeof(frame),
+				   &flen) == LINKF_OK,
+		      "offset: a frame to find encodes");
+
+		/* Bytes that contain no preamble anywhere, so the parser can
+		 * never match and the buffer must fill. */
+		for (k = 0; k < sizeof(junk); k++) {
+			junk[k] = 0x11u;
+		}
+
+		CHECK(linkf_rx_init(&orx, obuf, sizeof(obuf), NULL, NULL) ==
+		      LINKF_OK, "offset: state initializes");
+		CHECK(orx.head == 0u, "offset: the read offset starts at zero");
+
+		/* More than a bufferful, so the full path runs many times. */
+		linkf_rx_feed(&orx, junk, sizeof(junk));
+		linkf_rx_feed(&orx, junk, sizeof(junk) / 2u);
+		CHECK(orx.stats.resyncs > 0u,
+		      "offset: a buffer full of unparseable bytes resyncs");
+		CHECK(orx.stats.compactions > 0u,
+		      "offset: and squeezes the held bytes down to make room");
+		CHECK(orx.len <= orx.cap,
+		      "offset: the write end never passes the allocation");
+		CHECK(orx.head <= orx.len,
+		      "offset: and the read offset never passes the write end");
+
+		/* The frame must still be found after all of that. */
+		linkf_rx_feed(&orx, frame, flen);
+		CHECK(orx.stats.frames == 1u,
+		      "offset: a frame after a bufferful of junk is found");
+
+		/* Consuming the last held byte must reset both ends, or the
+		 * offset walks up a buffer with nothing after it. */
+		CHECK(orx.head == 0u && orx.len == 0u,
+		      "offset: taking the last byte resets both ends");
+
+		/* Many frames back to back in one feed: this is the case the
+		 * change exists for, where the old code moved the remainder
+		 * once per frame. */
+		CHECK(linkf_rx_init(&orx, obuf, sizeof(obuf), NULL, NULL) ==
+		      LINKF_OK, "offset: state re-initializes");
+		for (k = 0; k < 20u; k++) {
+			linkf_rx_feed(&orx, frame, flen);
+		}
+		CHECK(orx.stats.frames == 20u,
+		      "offset: twenty frames in a row are all delivered");
+		CHECK(orx.stats.compactions == 0u,
+		      "offset: and none of them needed the buffer squeezed");
+	}
+
 	/* ---- the check-field policy, all three, both ways -------------- */
 	{
 		static uint8_t pbuf[LINKF_MAX_FRAME];

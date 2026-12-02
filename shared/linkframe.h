@@ -220,12 +220,25 @@ struct linkf_stats {
 	 * look" and "we looked and accepted it anyway" are different numbers.
 	 */
 	uint32_t crc_unchecked;
+	/* Times the held bytes were squeezed down to make room at the back.
+	 * Before 2026-12-01 the remainder was moved on every consume - once
+	 * per frame delivered and once per resynchronization shift - and a
+	 * read offset replaced that with this, which happens once per
+	 * bufferful. Counted so the difference is visible in a capture rather
+	 * than only in the commit that made it.
+	 */
+	uint32_t compactions;
 };
 
 struct linkf_rx {
 	uint8_t *buf;
 	size_t cap;
+	/* The unparsed bytes are buf[head .. len). `head` exists so consuming
+	 * a frame is arithmetic rather than a move; see the note above
+	 * `compact` in linkframe.c for why this is not a ring buffer.
+	 */
 	size_t len;
+	size_t head;
 	linkf_frame_fn cb;
 	void *ctx;
 	/* One of enum linkf_crc_policy. Zero is MANDATORY, so a structure
