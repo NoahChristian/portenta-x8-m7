@@ -54,7 +54,19 @@ PIPE = "/dev/x8h7_ui"
 
 # The byte pipe clamps one write to this, whatever the exchange length
 # (X8H7_UI_DATA_MAX in x8h7_ui.c).
-PIPE_MAX = 1024
+# WHAT ONE WRITE MAY CARRY, which stopped being 1024 with driver patch 0016.
+#
+# This mirrored `X8H7_UI_DATA_MAX` in the byte pipe's driver, where one write
+# was one subframe was one exchange - so a long exchange went out carrying
+# about 1010 payload bytes and the rest of the wire was padding, and no
+# number of concurrent writers changed that.
+#
+# Patch 0016 splits one write across as many subframes as it needs and sends
+# them in a single superframe, so the write may now be as large as the
+# exchange. Leaving this at 1024 would have left the sweep measuring the old
+# ceiling against the new driver and reporting that nothing had changed -
+# which it did, once, before this constant was found.
+PIPE_MAX = 65532
 
 # How much a single write may carry at a given exchange length. The driver
 # packs a subframe only while
@@ -69,8 +81,39 @@ PIPE_MAX = 1024
 # the driver, the write reports success, and no exchange happens. The first
 # run of this script asked for 1024 bytes at a 256-byte exchange and reported
 # "no transfers", which is true and says nothing about why.
+# The subframe the driver splits a long write into, from X8H7_SUBPKT_MAX in
+# its own header, and the four bytes of subframe header each one costs.
+SUBPKT_MAX = 1020
+SUBHDR = 4
+SUPERHDR = 4
+
+
 def write_len(size):
-    return max(1, min(PIPE_MAX, size - 9))
+    """The largest write that still fits ONE exchange, headers included.
+
+    A write sized to the exchange does not fit in it. The driver splits it
+    into subframes of at most SUBPKT_MAX and each carries a four-byte
+    header, so the payload plus those headers has to fit the superframe's
+    payload region. Ask for the whole exchange and the enqueue refuses
+    partway, sends what it has and carries the rest into the NEXT exchange -
+    which measured as 8107 payload bytes in a 16428-byte exchange, about
+    half of it padding, and read as patch 0016 only half working.
+
+    Solved by walking down from the budget rather than algebraically: the
+    subframe count changes as the payload does, so the closed form has a
+    discontinuity at every multiple of SUBPKT_MAX and is easy to get wrong
+    by one subframe in the direction that overflows.
+    """
+    budget = size - SUPERHDR
+    if budget <= SUBHDR:
+        return 1
+    p = min(PIPE_MAX, budget)
+    while p > 1:
+        nsub = (p + SUBPKT_MAX - 1) // SUBPKT_MAX
+        if p + nsub * SUBHDR <= budget:
+            return p
+        p -= 1
+    return 1
 
 # A point runs for about this long, so a slow clock at the ceiling does not
 # take minutes and a fast clock at 256 bytes still gets enough transfers to
