@@ -14710,3 +14710,192 @@ has not found one.**
   as many points, and the Conditions block records the coprocessor's core
   clock so two sweeps taken at different ones cannot be read as one
   experiment.
+
+## 2026-12-02: the framer's remaining cost, and what a teardown must not be able to touch
+
+Continues the entry above. Three things were settled: where the frame
+layer's time was going, how much of the link's throughput was being thrown
+away by a number chosen for roundness, and how to run work that a torn-down
+session cannot take with it.
+
+### Stalling, not looping: the parser entry count
+
+The frame layer cost three to eight times more in one (length, clock) cell
+than in its neighbors, for the same bytes and the same frames. Two
+explanations remained and nothing measured so far separated them: the loop
+executing more iterations, or the same iterations taking longer.
+
+`parse_calls` counts entries to the parser. **It reads exactly 4.00 per
+frame in every cell**, the anomalous one included. Identical control flow,
+different time. So it is stall, not work - which is what justified going
+after the one buffer that cannot move.
+
+### The one buffer that cannot leave the bus-side memory
+
+`rx_buf` is addressed by the memory-access engine, so it stays in the AXI
+static memory whatever else moves - and the framer was reading it **one byte**
+**at a time** while that engine streamed the next exchange into the same
+memory. That is why putting the code, the table, the framer state and the
+stack in tightly-coupled memory changed nothing: everything moved except
+the thing being contended for.
+
+`need` already says how many bytes must arrive before the parser could
+possibly succeed, so the bytes up to that point can be copied in one block
+and the parser asked once. Same decisions, same order, questions it cannot
+answer left unasked.
+
+Frame layer nanoseconds per byte on a 60 MHz core, byte copy then block
+copy:
+
+| length | 6.25 | 8.33 | 10.0 | 12.5 | 16.67 | 25.0 |
+|---|---:|---:|---:|---:|---:|---:|
+| 16384 before | 3651 | 1420 | 1992 | 17943 | 3239 | 2142 |
+| 16384 after | 1923 | 862 | 1153 | 11630 | 1851 | 1279 |
+| 16428 before | 3961 | 1996 | 7359 | 3504 | 2090 | 1334 |
+| 16428 after | 2147 | 1221 | 3750 | 2065 | 1259 | 893 |
+
+**1.5 to 2.0 times faster in all twelve cells**, zero check errors, and the
+parser still entered 4.00 times per frame - the control flow is unchanged,
+which is what the deferral invariant guarantees. The best cell is now 893
+nanoseconds a byte, about 54 core cycles, against 157 at the start of the
+previous entry.
+
+**The anomaly scaled down with everything else** rather than disappearing.
+That is informative on its own: the excess is proportional to the **number** of
+accesses, which is what contention would do and not what a fixed-cost stall
+would.
+
+### The controller's DMA burst size is an accident of arithmetic
+
+From the controller's own driver, `spi-imx.c`:
+
+    /* Get the right burst length from the last sg to ensure no tail data */
+    for (i = spi_imx->devtype_data->fifo_size / 2; i > 0; i--)
+            if (!(sg_dma_len(last_sg) % (i * bytes_per_word)))
+                    break;
+
+The engine's water mark level - its burst threshold - is the largest value
+from 32 down that **divides** the transfer length. The buffers are
+`devm_kzalloc`, so physically contiguous and one segment, which makes this
+deterministic per length:
+
+| exchange | total bytes | factors | water mark | bursts an exchange |
+|---:|---:|---|---:|---:|
+| 256 | 258 | 2·3·43 | 6 | 43 |
+| 1024 | 1026 | 2·3³·19 | 27 | 38 |
+| 4096 | 4098 | 2·3·683 | 6 | 683 |
+| 16384 | 16386 | 2·3·2731 | 6 | 2731 |
+| 65532 | 65534 | 2·7·31·151 | 31 | 2114 |
+| 512 | 514 | 2·257 | **2** | 257 |
+
+**That explains the 512-byte transfer anomaly** that had been open in this
+project since the link was first measured: 514 is twice a prime, so the
+only divisors under 32 are 1 and 2, and the engine runs with a **two-byte**
+burst. Worst possible case, arrived at by factorization rather than by any
+decision.
+
+Changing the exchange length by 44 bytes, at one clock, measured:
+
+| | 16384 | 16428 |
+|---|---:|---:|
+| frame layer | 18229 us | 3452 us |
+| exchange period | 25742 us | 21209 us |
+| wire rate | 0.637 MB/s | 0.775 MB/s |
+| payload an exchange | 1010 B | 1012 B |
+
+A 5.3-fold drop in the frame layer and 22% more throughput, for a length
+chosen so that 16430 = 2·5·31·53 gives a water mark of 31 instead of 6.
+
+**And every exchange length in use was chosen for roundness.** 256,
+1024, 4096, 16384, 65532 are powers of two and the ceiling; none was picked
+for how it factorizes, because nothing had read this loop. The protocol
+requires a length that is a whole number of words, so length+2 is always
+two more than a multiple of four and the water mark can NEVER reach 32 -
+the best reachable is an odd divisor or twice one, and it has to be chosen
+deliberately.
+
+The peak also MOVES with the length - 12.5 MHz at 16384, 10.0 MHz at 16428 -
+reproducibly, two runs agreeing within half a percent. So it is a (length
+by clock) interaction and not a property of any clock. What it is not, each
+by measurement: the clock divider path, which resolves every one of the six
+rates exactly through one pre-divider; the iteration count; the sample size;
+the payload volume; the caches, wait states or bus contention on anything
+that could be moved; an interrupt storm, the one handler being fully
+bracketed at 0.1%; resync churn, compaction or check failure, all counters
+zero; and the system tick, at 100 microseconds against a 25.8 millisecond
+period.
+
+What would settle it is the core's own `DWT_LSUCNT`, which counts load and
+store stall cycles directly - one firmware field, no probe, no debug
+connector.
+
+### Work that a torn-down session cannot take with it
+
+A `bitbake` run was lost twice, and the second loss was expensive because
+nothing survived to resume from.
+
+**What happened.** The build was a child of the `wsl.exe` client. The
+harness moved the command to the background on its own timeout, that task
+later ended, the client went away and the build went with it. Two choices
+made it unrecoverable rather than merely interrupted: its output was piped
+into `tail`, so nothing was ever written to disk and a dead build looked
+exactly like a working one; and it had been given `cleansstate` first, so
+there was nothing part-built to continue from.
+
+**What to do instead**, and this is now how the build is launched:
+
+    setsid nohup bash <script> > <log> 2>&1 < /dev/null &
+
+Its own session, no controlling terminal, stdio on files. The launching call
+returns in under a second, so it never reaches a timeout and nothing is ever
+moved anywhere; the build then survives the session ending, the harness
+restarting and the conversation being summarized, because its whole state is
+two files - a log and a one-line state file saying started or finished with
+a code.
+
+- **Never `cleansstate` before a run that might be interrupted.** Bitbake
+  resumes; cleaning is what takes that away.
+- **Progress goes to a file, never to a pipe.** `tail` on a long-running
+  command writes nothing until it exits, so an interrupted run and a
+  working one are the same empty file.
+- The virtual machine can still be stopped underneath a detached process.
+  `vmIdleTimeout` in `.wslconfig` governs that, and it needs a shutdown to
+  take effect, so it is set when nothing is running.
+
+**What this does NOT need to protect, and why.** Flashing the coprocessor is
+already safe against an interruption by construction: stage, flash, gate,
+confirm, with the pending state on disk, so a teardown between the flash and
+the confirm reverts on the next boot with no code of ours needing to run.
+The debug port works from Linux whatever the coprocessor is doing, so its
+image is always replaceable. **The class that can actually destroy a board
+is the one where Linux is both the tool and the target** - bootloader,
+kernel, root filesystem, partitioning - because interrupting one of those
+breaks the thing that performs the recovery. Those are the operations that
+must never be started from a session that can be torn down, and each
+board-modifying step is kept short, atomic, and preceded by a copy kept
+aside.
+
+### Two traps in the image build's own setup
+
+Both were hit while getting the module built, and both report their cause
+several layers away from where it is.
+
+- **`setup-environment` **prompts** for a machine.** With none set it opens an
+  interactive chooser; detached, with no terminal, the dialog is canceled
+  and `MACHINE` becomes the literal string `Failed`. Bitbake then looks for
+  `conf/machine/Failed` and reports "not a BitBake file". Nothing in that
+  mentions a machine not having been chosen. Pin `MACHINE=portenta-x8`.
+- **Sourcing it **replaces** `bblayers.conf` with a symlink** to the manifest's
+  template, and that template adds the partner layers through
+  `include bblayers-partner.inc` - a file which does not exist in this
+  checkout. `include` is silent about a missing target, so
+  `meta-partner-arduino` vanishes from `BBLAYERS`, taking both the
+  `portenta-x8` machine and the `x8h7` recipe with it. What that looks like
+  is `MACHINE=portenta-x8 is invalid` while `portenta-x8.conf` sits in the
+  layer that is no longer listed.
+
+  The `bblayers.conf.bak` the setup script leaves behind is **not** a usable
+  copy: it spells the layer path out followed by a stray second backslash,
+  which bitbake reads as a layer directory named `\` and refuses. A correct
+  copy is kept at `~/bblayers.conf.good`, and the build script re-asserts it
+  after sourcing, every time, because every sourcing clobbers it.
