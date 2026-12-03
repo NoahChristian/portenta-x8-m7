@@ -460,54 +460,12 @@ static inline void add_cycles(uint64_t *acc, uint32_t started)
 #define RATE_MIN_BYTES 4096u    /* below this the average is noise */
 #define STATUS_PERIOD  K_SECONDS(1)
 
-/*
- * THE HEARTBEAT, AND WHY A CHANGE-DRIVEN ANNOUNCEMENT IS NOT ENOUGH.
- *
- * The package goes out when its bytes differ from the ones last prepared,
- * which carries a correction out unasked and is what this channel was built
- * for. On a link that has settled, nothing differs - so the channel goes
- * quiet, and a quiet channel says nothing about whether this end is alive.
- *
- * That is the shape of defect this project has already recorded as a pattern:
- * liveness is a continuous frame, never a field in a greeting. Identity asked
- * for once and answered once goes stale and is believed afterwards.
- *
- * MEASURED, AND THIS IS WHY TEN SECONDS IS WORTH THE WIRE TIME. On 2026-12-02
- * the link stopped carrying verb replies and byte-pipe traffic at a 32 MHz
- * core clock and a 25 MHz bus, and packages on THIS channel were the only
- * thing that still crossed - the application processor's own counter for them
- * kept moving while every other channel was silent. Working out that the
- * coprocessor was alive took most of a day by other means. A package every
- * ten seconds would have said so at once.
- *
- * It costs one subframe of a few dozen bytes per ten seconds, and it needs no
- * change on the application processor: that end already accepts unsolicited
- * packages on this channel and counts them.
- *
- * Timed from when a package last WENT OUT rather than from when one was last
- * marked due, so an announcement that found no room in its exchange does not
- * reset the clock and claim a heartbeat that never left.
- */
-#define STATUS_HEARTBEAT_MS 10000
-
 static struct links_peer g_peer;
 static char g_status_buf[LINKS_MAX_PACKAGE];
 static size_t g_status_len;
 static bool g_status_due;
 static uint32_t g_status_sent;
 static uint32_t g_status_deferred;
-/* When a package last left, and how many left because the heartbeat was due
- * rather than because the figures had moved. The two counts separate "the
- * link is idle and this end is alive" from "something changed". */
-static int64_t g_status_out_ms;
-static uint32_t g_status_beats;
-/* Set when the heartbeat is what marked a package due, cleared when that
- * package leaves. The count is taken at the send, not here: the work item
- * runs every second and the overdue test stays true until something goes
- * out, so counting where it is noticed reported one beat per second rather
- * than one per interval - 61 of them against a single interval's wait,
- * measured 2026-12-03. */
-static bool g_beat_pending;
 static uint32_t g_status_rx;
 static uint32_t g_rate_bps;
 static uint32_t g_rate_gen;
@@ -518,26 +476,6 @@ static void status_due(void)
 
 	g_status_due = true;
 	k_spin_unlock(&g_out_lock, key);
-
-	/*
-	 * MARKING A PACKAGE DUE IS NOT SENDING IT, and nothing here asks for
-	 * the wire - which is a known limit rather than an oversight.
-	 *
-	 * The builder runs in the consumer thread, and that thread runs a
-	 * pass only when an exchange has arrived. So on a link with no
-	 * traffic at all a due package waits. Measured 2026-12-03: 61 marked
-	 * due, 2 sent, none deferred for lack of room, and no transfer at the
-	 * other end across 44 seconds.
-	 *
-	 * ASKING FROM HERE WAS TRIED AND REVERTED THE SAME DAY. It made the
-	 * heartbeat arrive on an idle link, and it came with a due package
-	 * counting as pending so the request line was held until the package
-	 * left - and with that in place, commanding a length above the
-	 * fallback stopped working at a rung where it had worked hours
-	 * earlier. The heartbeat is worth having; buying it by changing when
-	 * the request line is asserted is not, until the length negotiation
-	 * is understood.
-	 */
 }
 
 /*
@@ -715,19 +653,6 @@ static void status_work_fn(struct k_work *work)
 	 */
 	rate_sample();
 	if (status_build()) {
-		status_due();
-	} else if (k_uptime_get() - g_status_out_ms >= STATUS_HEARTBEAT_MS) {
-		/*
-		 * Nothing has moved, so this is the heartbeat. Counted
-		 * separately before it is marked due: a reader comparing the
-		 * two counts can tell a link that is idle and alive from one
-		 * that is being corrected.
-		 *
-		 * `status_build` has already refreshed the buffer, so what
-		 * goes out is current rather than a repeat of whatever was
-		 * last prepared - it simply happens to be identical.
-		 */
-		g_beat_pending = true;
 		status_due();
 	}
 	(void)k_work_schedule(&g_status_work, STATUS_PERIOD);
@@ -1446,7 +1371,6 @@ static uint8_t verb_proto(void *ctx, const uint8_t *args, uint16_t args_len,
 	n = snprintk((char *)out, out_cap,
 	             "epoch %u\nepoch_valid %u\nrate_bps %u\nrate_gen %u\n"
 	             "package_bytes %u\nsent %u\ndeferred %u\ndue %u\n"
-	             "beats %u\nsince_out_ms %u\n"
 	             "received %u\npeer_packages %u\npeer_epoch %s\n"
 	             "peer_epoch_held %u\npeer_epoch_valid %s\n"
 	             "peer_restarts %u\npeer_rate_bps %s\npeer_rate_gen %s\n"
@@ -1459,8 +1383,6 @@ static uint8_t verb_proto(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)g_status_len, (unsigned)g_status_sent,
 	             (unsigned)g_status_deferred,
 	             (unsigned)(g_status_due ? 1 : 0),
-	             (unsigned)g_status_beats,
-	             (unsigned)(k_uptime_get() - g_status_out_ms),
 	             (unsigned)g_status_rx,
 	             (unsigned)g_peer.packages,
 	             peer_u32(b_epoch, sizeof(b_epoch), g_peer.have_epoch,
@@ -1787,16 +1709,6 @@ size_t x8h7_build_outgoing(uint8_t *buf, size_t cap)
 		    == X8H7_OK) {
 			g_status_due = false;
 			g_status_sent++;
-			/* Stamped where the package is actually handed to the
-			 * superframe, which is the only point that means it
-			 * left. Marking it due does not, and neither does
-			 * preparing it: both happen for packages that are
-			 * then deferred. */
-			g_status_out_ms = k_uptime_get();
-			if (g_beat_pending) {
-				g_status_beats++;
-				g_beat_pending = false;
-			}
 		} else {
 			/* No room in this exchange. It stays due, so the
 			 * announcement is late rather than lost, and the
@@ -1951,18 +1863,6 @@ int x8h7_bus_pending(void)
 	 * would otherwise sit unsent until the application processor happened
 	 * to start an exchange of its own, and the thing waiting for it gives
 	 * up after two seconds.
-	 */
-	/*
-	 * A DUE STATUS PACKAGE DELIBERATELY DOES NOT COUNT, after being added
-	 * and reverted on 2026-12-03.
-	 *
-	 * Counting it made the request line stay asserted until the package
-	 * left, because the release is tested against this. That got the
-	 * heartbeat out on an idle link and, in the same image, stopped a
-	 * commanded length above the fallback from taking at a rung where it
-	 * had worked hours before. The two cannot be separated from here:
-	 * this is the test the release consults, so widening it changes the
-	 * line's behavior during a length switch.
 	 */
 	pending = (g_out_len > 0u) || g_h7_reply_pending;
 	k_spin_unlock(&g_out_lock, key);
