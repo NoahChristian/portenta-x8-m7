@@ -139,6 +139,37 @@ static const struct gpio_dt_spec req_line =
 	GPIO_DT_SPEC_GET(USER_NODE, x8h7_req_gpios);
 
 /*
+ * WHICH END DRIVES THE SECOND LINE.
+ *
+ * 0 - this end drives it, pulsing a falling edge to ask the controller for an
+ *     exchange. That is what the vendor's bridge does and what every
+ *     measurement before 2026-12-02 was taken against.
+ *
+ * 1 - the CONTROLLER drives it, asserting it to announce that it has data or
+ *     a status probe for this end. This side listens and makes sure it is
+ *     armed before the clock starts, instead of re-arming after each
+ *     completion and racing the next exchange.
+ *
+ * The two arrangements cannot both be in force: the line has one driver, and
+ * two outputs on it would fight. So this switch has to be flipped in the same
+ * step as the controller's own, which is why it is a switch rather than an
+ * edit - and why it defaults to the arrangement that is known to work.
+ *
+ * It is left at 0 here deliberately. The controller still waits on its
+ * interrupt from this line, and at idle it starts only about 1.26 exchanges a
+ * second on its own - so a reply with nothing to announce it would miss the
+ * driver's reply timeout by an order of magnitude, and every verb would fail
+ * at every clock rate. Flip this and the controller's parameter together.
+ */
+#define X8H7_LINE2_MASTER_DRIVEN 0
+
+/* How many announcements the controller has made on the second line, and how
+ * many of them found the engine parked and were able to re-arm it. Both stay
+ * zero while this end drives the line. */
+static uint32_t line2_notices;
+static uint32_t line2_rearms;
+
+/*
  * The back-pressure line. Asserted while the receive ring has no free slot
  * for the completion AFTER the one the engine is armed for, so the controller
  * stops starting exchanges before one arrives that could not be parsed.
@@ -1231,14 +1262,14 @@ static void nss_rising(const struct device *port, struct gpio_callback *cb,
 
 static void request_release(void)
 {
-#if HAVE_REQ_LINE
+#if HAVE_REQ_LINE && !X8H7_LINE2_MASTER_DRIVEN
 	gpio_pin_set_dt(&req_line, 0);
 #endif
 }
 
 static void request_assert(void)
 {
-#if HAVE_REQ_LINE
+#if HAVE_REQ_LINE && !X8H7_LINE2_MASTER_DRIVEN
 	/*
 	 * A deliberate falling edge. The controller's interrupt is edge
 	 * triggered - `/proc/interrupts` reports `Edge` for it, overriding
@@ -1249,7 +1280,52 @@ static void request_assert(void)
 	k_busy_wait(1);
 	gpio_pin_set_dt(&req_line, 1);
 #endif
+	/* Nothing to do when the controller owns the line: it announces its
+	 * own exchanges, and this end has no way to ask for one. What this end
+	 * has to say rides the next exchange the controller starts, which the
+	 * readiness line above is what permits. */
 }
+
+#if HAVE_REQ_LINE && X8H7_LINE2_MASTER_DRIVEN
+static struct gpio_callback req_cb;
+
+/*
+ * The controller has announced an exchange. Make sure something is armed for
+ * it before the clock starts.
+ *
+ * NORMALLY THERE IS NOTHING TO DO, and that is the point: the completion
+ * handler arms the next exchange as soon as one finishes, so the engine is
+ * already waiting. This closes the one case it cannot - the engine parked
+ * because the ring had no free slot, where only a consumer pass re-arms it.
+ * If a slot has since been freed, the announcement is the moment to use it.
+ *
+ * A PARK WITH NO FREE SLOT IS LEFT ALONE. That is back pressure doing its
+ * job, and the readiness line is asserted while it holds, so the controller
+ * should not be announcing at all - but if it does, arming into a ring with
+ * nowhere to put the bytes is the one thing this must not do.
+ */
+static void line2_asserted(const struct device *port,
+			   struct gpio_callback *cb, gpio_port_pins_t pins)
+{
+	unsigned int key;
+
+	ARG_UNUSED(port);
+	ARG_UNUSED(cb);
+	ARG_UNUSED(pins);
+
+	line2_notices++;
+
+	key = irq_lock();
+	if (rx_parked && x8h7x_rx_free(&xchg) > 0u) {
+		struct x8h7x_arm again;
+
+		x8h7x_rearm(&xchg, &again);
+		arm_or_park(&again);
+		line2_rearms++;
+	}
+	irq_unlock(key);
+}
+#endif
 
 /* ------------------------------------------------------------- the thread */
 
@@ -2234,9 +2310,35 @@ int x8h7_bus_start(void)
 		return -EIO;
 	}
 
+#if X8H7_LINE2_MASTER_DRIVEN
+	/*
+	 * AN INPUT, BECAUSE THE CONTROLLER DRIVES IT NOW. Configured before
+	 * the interrupt is attached, so an announcement arriving in between
+	 * finds a pin whose direction is already settled.
+	 */
+	if (gpio_pin_configure_dt(&req_line, GPIO_INPUT) < 0) {
+		return -EIO;
+	}
+	gpio_init_callback(&req_cb, line2_asserted, BIT(req_line.pin));
+	if (gpio_add_callback(req_line.port, &req_cb) < 0) {
+		return -EIO;
+	}
+	/*
+	 * THE PHYSICAL FALLING EDGE, which is the controller asserting an
+	 * active-low line. `GPIO_INT_EDGE_FALLING` carries no logical-level
+	 * bit, so the device tree's active-low flag does not invert it - the
+	 * same correction the slave-select edge above needed, and recorded
+	 * there against the silicon's own edge registers.
+	 */
+	if (gpio_pin_interrupt_configure_dt(&req_line,
+					    GPIO_INT_EDGE_FALLING) < 0) {
+		return -EIO;
+	}
+#else
 	if (gpio_pin_configure_dt(&req_line, GPIO_OUTPUT_INACTIVE) < 0) {
 		return -EIO;
 	}
+#endif
 #endif
 
 	/*
