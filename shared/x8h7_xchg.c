@@ -734,6 +734,30 @@ int x8h7x_selftest(void)
 	rc = done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
 	CHECK(rc == 1, "the second swap completes");
 	CHECK(a.tx_buf == 0u, "the slots alternate");
+
+	/* A PASS THAT FINDS NOTHING TO SEND MUST LEAVE THE RING ALONE.
+	 *
+	 * This end having nothing to say is ordinary rather than exceptional:
+	 * the exchange is full duplex and the far end may be streaming into a
+	 * side with no reply to make. What goes out then is an empty frame,
+	 * which the completion handler already leaves in the armed slot, so
+	 * the producer has nothing to declare.
+	 *
+	 * Declaring one anyway is what stopped the board at a 32 MHz core
+	 * clock: at the minimum depth the ring has a single spare slot, one
+	 * payload-free frame counted as occupancy filled it, and the firmware
+	 * asks whether a slot holds payload before requesting a clock - so
+	 * nothing was requested, nothing was clocked, no completion freed the
+	 * slot, and the consumer never ran again. The ring must be unchanged
+	 * by a claim that is not declared. */
+	CHECK(x.tx_full == 0u, "nothing is waiting to go");
+	CHECK(x8h7x_tx_free(&x) == 1u, "and one slot is free to build into");
+	CHECK(x8h7x_tx_claim(&x, &slot) == 1, "which the producer may claim");
+	CHECK(x8h7x_tx_free(&x) == 1u,
+	      "a claim that is never declared leaves the ring as it was");
+	CHECK(x8h7x_tx_claim(&x, &slot) == 1,
+	      "so the pass after it can claim the same slot again");
+	CHECK(x.tx_full == 0u, "with nothing counted as waiting behind it");
 	/* Three exchanges have been handed up, so the receive set has flipped
 	 * three times from 0: it must be back on 1, and it must have got
 	 * there independently of the outgoing side, which spent one of those

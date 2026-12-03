@@ -1886,9 +1886,43 @@ parsed:
 				built = build_into(fill);
 				cyc_add(&build_cycles, t0);
 
-				key = irq_lock();
-				x8h7x_tx_built(&xchg);
-				irq_unlock(key);
+				/*
+				 * Declared only when there is payload, because
+				 * an empty frame is not an item of traffic.
+				 *
+				 * This end having nothing to say is ordinary:
+				 * the exchange is full duplex and the far end
+				 * may be streaming into a side that has no
+				 * reply to make. The right content for this
+				 * side is then an empty frame - a header
+				 * declaring no payload, which the far end reads
+				 * as nothing to take - and that is already what
+				 * the armed slot holds, because the completion
+				 * handler zeroes the header of every slot it
+				 * finishes clocking. So leaving it undeclared
+				 * loses nothing: the next exchange still clocks
+				 * a well-formed empty frame, and the slot stays
+				 * available to the producer.
+				 *
+				 * Declaring it cost the link instead. At the
+				 * minimum depth the ring has one spare slot, so
+				 * one undeclared-payload frame counted as
+				 * occupancy filled it; `tx_waiting` asks
+				 * whether any slot holds PAYLOAD, so it then
+				 * reported nothing waiting and no request for a
+				 * clock went out. With nothing clocked, no
+				 * completion freed the slot and no exchange
+				 * published a receive slot, so this thread ran
+				 * no further pass - measured on the board at a
+				 * 32 MHz core clock and a 25 MHz bus, where the
+				 * link stopped with both rings idle, the flow
+				 * line clear and the request interrupt frozen.
+				 */
+				if (built > 0u) {
+					key = irq_lock();
+					x8h7x_tx_built(&xchg);
+					irq_unlock(key);
+				}
 			} else {
 				/* Nothing built this pass. `built` must say so,
 				 * or the request line would be asserted for a
