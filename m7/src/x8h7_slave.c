@@ -620,6 +620,13 @@ void x8h7_work_us(uint32_t *iters, uint32_t *consume_us, uint32_t *build_us)
  */
 static volatile uint16_t tx_payload[X8H7X_RX_DEPTH_MAX];
 
+/*
+ * Declared ahead of their definitions because the completion handler asks for
+ * a clock while anything is still loaded, and it appears above both.
+ */
+static inline int tx_waiting(void);
+static void request_assert(void);
+
 /* ----------------------------------------------------------------- DMA */
 
 static const struct device *dma_tx_dev =
@@ -1110,6 +1117,29 @@ static void x8h7_spi_isr_body(const void *arg)
 	 * longer waiting for anything.
 	 */
 	tx_payload[finished_tx] = 0u;
+
+	/*
+	 * AND IF ANOTHER SUPERFRAME IS STILL LOADED, ASK AGAIN HERE.
+	 *
+	 * One exchange clocks one buffer set, so a reply built behind the set
+	 * that just went out is still unclocked - and at this depth it has
+	 * only just been armed by the state machine below. Asking from here
+	 * makes the request follow the state rather than the thread: every
+	 * completion re-asks while anything remains loaded, and stops asking
+	 * the moment the last payload has gone out, because the clear above
+	 * is what makes `tx_waiting` false.
+	 *
+	 * This is where the quiet link is covered. The thread can only
+	 * announce a payload at the bottom of a pass, and a pass needs an
+	 * exchange to start it, so a payload that becomes ready while nothing
+	 * is being clocked had nothing to announce it.
+	 *
+	 * It cannot run away: the controller clocks, this clears the slot it
+	 * clocked, and when nothing is left the asking stops.
+	 */
+	if (tx_waiting()) {
+		request_assert();
+	}
 
 	/*
 	 * AND THE SLOT IT CAME OUT OF NOW DECLARES NOTHING.
@@ -1747,7 +1777,30 @@ static void slave_loop(void *a, void *b, void *c)
 		 * off only when the ring is actually short of one - so at any
 		 * depth above the minimum the link is not idled at all.
 		 */
-		request_release();
+		/*
+		 * RELEASED ONLY WHEN NOTHING IS LOADED AND UNCLOCKED.
+		 *
+		 * The line says "this end has payload to send", so it belongs
+		 * to that state and not to the arrival of an exchange. It used
+		 * to be dropped here unconditionally, at the top of every
+		 * pass, which drops it while a superframe is still loaded and
+		 * waiting for a clock. Getting it back then needs this pass to
+		 * reach its own bottom and re-assert, and the pass after that
+		 * needs another exchange to start it - and the only thing that
+		 * asks for one is the line that was just dropped.
+		 *
+		 * There is no line running the other way: both handshake
+		 * signals go from here to the application processor, which is
+		 * the master and starts every exchange. So a reply this end
+		 * has built and cannot announce waits for the thread's bounded
+		 * wait to expire instead. Measured on the board at a 32 MHz
+		 * core clock and a 12.5 MHz bus: an identity round trip took
+		 * 486 milliseconds, about ten of those waits, while the same
+		 * request at a faster bus never completed at all.
+		 */
+		if (!tx_waiting() && x8h7_bus_pending() == 0) {
+			request_release();
+		}
 
 		/*
 		 * A FAILED CHECK FIELD IS COUNTED AND THE PAYLOAD DROPPED.
