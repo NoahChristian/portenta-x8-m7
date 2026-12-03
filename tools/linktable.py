@@ -520,8 +520,10 @@ def selftest():
         import csv as _csv
 
         c = os.path.join(td, "log.csv")
-        write_csv(c, [dict(row)])
-        write_csv(c, [dict(row)])
+        ident = {"fw": "0.1.5",
+                 "image_sha256": "48b451674aff65c4" + "0" * 48}
+        write_csv(c, [dict(row)], ident)
+        write_csv(c, [dict(row)], ident)
         with open(c, encoding="utf-8", newline="") as fh:
             got = list(_csv.reader(fh))
         checks.append(("the csv is created with one header",
@@ -536,6 +538,27 @@ def selftest():
                        len(byname["stamp"]) >= 19))
         checks.append(("and the core clock it was taken at",
                        byname["core_mhz"] == "480"))
+        # WHICH IMAGE TOOK IT, which is what 360 rows of the first file could
+        # not say. Both halves, because they fail apart: the version is read
+        # over the link and the digest out of the board's journal.
+        checks.append(("the firmware version is in the row",
+                       byname["fw"] == "0.1.5"))
+        checks.append(("and the image digest, in full rather than shortened",
+                       len(byname["image_sha256"]) == 64
+                       and byname["image_sha256"].startswith("48b45167")))
+        # AN IDENTITY THAT COULD NOT BE READ IS EMPTY, NOT INVENTED. A
+        # placeholder in these two columns would claim a build for a row.
+        e = os.path.join(td, "noident.csv")
+        write_csv(e, [dict(row)])
+        with open(e, encoding="utf-8", newline="") as fh:
+            anon = dict(zip(CSV_COLUMNS, list(_csv.reader(fh))[1]))
+        checks.append(("an unreadable firmware version is left empty",
+                       anon["fw"] == ""))
+        checks.append(("an unreadable image digest is left empty",
+                       anon["image_sha256"] == ""))
+        checks.append(("and the rest of that row is still a measurement",
+                       anon["core_mhz"] == "480"
+                       and anon["wire_bytes"] == "1026"))
         # BOTH DIES, which is what the whole file is for comparing against.
         checks.append(("the application processor die is in the row",
                        byname["lin_temp_c"] == "61.000"))
@@ -762,6 +785,11 @@ def main(argv=None):
     client = x8link.Client(transport)
 
     rows = []
+    # GATHERED INSIDE THE TRY BELOW, BUT DECLARED HERE, because the csv is
+    # written after the link has been closed and a sweep that aborted partway
+    # still has rows worth keeping. Empty is the honest value if the run
+    # never got far enough to ask.
+    ident = {}
     # OPENED BEFORE THE FIRST MEASUREMENT AND FLUSHED PER LINE. The first
     # full run of this tool threw on the group after the 50 MHz column and
     # lost every row it had already taken, because the file was written after
@@ -787,6 +815,11 @@ def main(argv=None):
             return 2
         board.put(blob, REMOTE, 0o755)
         print("  %s, compiles here before it is sent" % REMOTE)
+
+        print("")
+        print("=== which image is taking this sweep")
+        ident = run_identity(board, client, m7load)
+
         frame_hex = wire_frame_hex(x8link)
         filler_hex = filler_frame_hex()
         print("  the coprocessor's load is sampled from the board, with a "
@@ -879,7 +912,7 @@ def main(argv=None):
     # to the record whatever else happens, so a run whose markdown was held
     # back is still in the history.
     if args.csv:
-        write_csv(args.csv, rows)
+        write_csv(args.csv, rows, ident)
 
     if not args.no_results:
         write_results(results_path(args.results, rows), rows, sizes, clocks,
@@ -945,6 +978,20 @@ CSV_COLUMNS = [
     # a row can be placed against a bench note without knowing which machine
     # wrote it; the run id groups the rows of one sweep.
     "stamp", "run_id",
+    # WHICH IMAGE TOOK THE MEASUREMENT. Added 2026-12-02, after the first
+    # file had grown to 360 rows in which nothing identified the firmware: a
+    # rung swept before a transport fix and the same rung swept after it sat
+    # under identical column values, separable only by their timestamps and
+    # only by someone who remembered when the fix landed. A reader comparing
+    # two rungs would have compared two firmwares without being told.
+    #
+    # `fw` is the version the running image reports of itself over the link.
+    # `image_sha256` is the digest the board's own journal holds for what is
+    # running, which is the column that still separates two builds carrying
+    # the SAME version - the case the version field cannot cover, and the one
+    # this bench now creates deliberately by not bumping the number per
+    # diagnostic build.
+    "fw", "image_sha256",
     # What was under test.
     "core_mhz", "exchange_bytes", "wire_bytes", "burst", "clock_req_hz",
     # What it did. `us_per_exchange` is the wall time one exchange cost;
@@ -969,15 +1016,72 @@ CSV_COLUMNS = [
 ]
 
 
-def csv_row(row, run_id, mhz, stamp):
+def run_identity(board, client, m7load):
+    """Which image is taking this sweep: its version and its digest.
+
+    GATHERED ONCE PER RUN, not per point, because it cannot change under a
+    sweep - the board is not reflashed mid-run, and a column that could
+    disagree between two rows of one run would be describing something this
+    does not measure.
+
+    AND EACH HALF IS LEFT EMPTY RATHER THAN GUESSED. A sweep whose digest
+    could not be read is still a sweep worth keeping; writing a placeholder
+    where the journal said nothing would put a value in the one column whose
+    whole job is to say which build produced the row.
+    """
+    ident = {"fw": "", "image_sha256": ""}
+
+    # THE VERSION COMES FROM THE RUNNING IMAGE, over the link, rather than
+    # from the build directory on this machine. What was compiled here and
+    # what is executing there are different claims, and the second is the one
+    # the row is about.
+    try:
+        report = client.whoami()
+        appid = (report or {}).get("appid", "")
+        # `fw <version>` is last in the appid by the emitter's own design, so
+        # the final whitespace-separated field is the version whether or not
+        # a unit number was present.
+        if appid:
+            ident["fw"] = appid.split()[-1]
+    except Exception as exc:                      # noqa: BLE001
+        print("  the running image did not report its version (%s); the "
+              "column is left empty" % exc)
+
+    # THE DIGEST COMES FROM THE BOARD'S JOURNAL, which is what the staging
+    # path writes when an image is confirmed. `pending` wins when both are
+    # present: that is an image on trial, and an image on trial is the one
+    # executing.
+    try:
+        pending = board.read_json(m7load.PENDING) or {}
+        current = board.read_json(m7load.CURRENT) or {}
+        digest = pending.get("sha256") or current.get("sha256") or ""
+        ident["image_sha256"] = digest
+        if digest and pending.get("sha256"):
+            print("  the running image is ON TRIAL, digest %s"
+                  % digest[:16])
+    except Exception as exc:                      # noqa: BLE001
+        print("  the board's journal did not give a digest (%s); the column "
+              "is left empty" % exc)
+
+    print("  this run is firmware %s, image %s"
+          % (ident["fw"] or "(unreported)",
+             (ident["image_sha256"][:16] + "...")
+             if ident["image_sha256"] else "(unknown)"))
+    return ident
+
+
+def csv_row(row, run_id, mhz, stamp, ident=None):
     size = row.get("size", 0)
     wire = size + WIRE_EXTRA
     wall = row.get("wall_s", 0.0) or 0.0
     xfers = row.get("transfers", 0) or 0
     us_per = (wall * 1e6 / xfers) if xfers else 0.0
+    ident = ident or {}
     out = {
         "stamp": stamp,
         "run_id": run_id,
+        "fw": ident.get("fw", ""),
+        "image_sha256": ident.get("image_sha256", ""),
         "core_mhz": mhz if mhz is not None else "",
         "exchange_bytes": size,
         "wire_bytes": wire,
@@ -1018,7 +1122,7 @@ def csv_row(row, run_id, mhz, stamp):
     return out
 
 
-def write_csv(path, rows):
+def write_csv(path, rows, ident=None):
     import csv as _csv
 
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
@@ -1057,7 +1161,7 @@ def write_csv(path, rows):
             w.writeheader()
         for r in sorted(rows, key=lambda r: (r.get("size", 0),
                                              r.get("hz", 0))):
-            w.writerow(csv_row(r, run_id, mhz, stamp))
+            w.writerow(csv_row(r, run_id, mhz, stamp, ident))
 
     print("  %d row(s) appended to %s%s"
           % (len(rows), path, " (new file)" if new else ""))
