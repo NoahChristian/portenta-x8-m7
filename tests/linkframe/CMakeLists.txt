@@ -30,6 +30,13 @@ target_sources(app PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/x8h7_selftest.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/x8h7_phase.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/x8h7_phase_selftest.c
+	# ADDED 2026-12-02, AND IT HAD NEVER BEEN RUN. x8h7_xchg.c carries its
+	# own selftest and nothing anywhere called it: the two-phase machine
+	# beside it was in this list and the single-phase one that replaced it
+	# was not. So the exchange state machine - the length in force, the
+	# fallback, the buffer alternation and now the receive ring - was
+	# tested only by running it on hardware.
+	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/x8h7_xchg.c
 )
 
 # The emulated target is neither Cortex-M core, so it has no token of its own.

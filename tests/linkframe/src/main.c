@@ -19,6 +19,7 @@
 #include "acq.h"
 #include "x8h7.h"
 #include "x8h7_phase.h"
+#include "x8h7_xchg.h"
 
 /*
  * Emit encoded frames as hexadecimal so another implementation of this format
@@ -145,9 +146,10 @@ int main(void)
 	int acq_fails = acq_selftest();
 	int x8h7_fails = x8h7_selftest();
 	int phase_fails = x8h7p_selftest();
+	int xchg_fails = x8h7x_selftest();
 	int status_fails = links_selftest();
 	int fails = frame_fails + verb_fails + whoami_fails + acq_fails + x8h7_fails +
-		    phase_fails + status_fails;
+		    phase_fails + xchg_fails + status_fails;
 
 	dump_vectors();
 	dump_block_vectors();
@@ -216,6 +218,26 @@ int main(void)
 	if (phase_fails != 0) {
 		printk("  first failing case: %s\n",
 		       x8h7p_selftest_failed_case ? x8h7p_selftest_failed_case
+						  : "(not recorded)");
+	}
+
+	/* The single-phase exchange machine, which is what the firmware
+	 * actually runs - unlike the two-phase one above it, which is kept
+	 * for a driver revision that may require it. Its receive depth is
+	 * reported as a range rather than a number, because the depth is
+	 * carved at the length in force and this build is not carving
+	 * anything. */
+	printk("x8h7_xchg selftest\n");
+	printk("  exchange     %u bytes at boot, %u max, %u fallback\n",
+	       (unsigned)X8H7X_EXCHANGE_BYTES, (unsigned)X8H7X_EXCHANGE_MAX,
+	       (unsigned)X8H7X_EXCHANGE_FALLBACK);
+	printk("  rx depth     %u wanted, %u..%u served\n",
+	       (unsigned)X8H7X_RX_DEPTH_WANT, (unsigned)X8H7X_RX_DEPTH_MIN,
+	       (unsigned)X8H7X_RX_DEPTH_MAX);
+	printk("  failures     %d\n", xchg_fails);
+	if (xchg_fails != 0) {
+		printk("  first failing case: %s\n",
+		       x8h7x_selftest_failed_case ? x8h7x_selftest_failed_case
 						  : "(not recorded)");
 	}
 

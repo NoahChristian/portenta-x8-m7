@@ -50,7 +50,22 @@
 #include "whoami_app.h"
 #include "x8h7.h"
 
-#define FW_VERSION "0.1.0"
+/*
+ * 0.1.1 since 2026-12-02, when the receive path gained depth.
+ *
+ * WHY IT MOVED HERE AND NOT BEFORE. Every change up to this point was to a
+ * link that had never answered anyone but this bench, so one version covered
+ * the whole of bring-up. This one changes what the OTHER END can observe:
+ * `wire` reports fields that did not exist, `flow_holdoff` stops firing once
+ * per exchange and starts firing only under load, and an exchange is held off
+ * rather than taken in and discarded. A capture from before and one from
+ * after are not comparable, and the version is what says so.
+ *
+ * `docs/MEASURED.md` carries captures that read 0.1.0 and they stay that way:
+ * each records what the board said on the day, which is the only thing a
+ * measurement is good for.
+ */
+#define FW_VERSION "0.1.1"
 
 /*
  * The string the vendor's flashing script compares against what is in the
@@ -86,6 +101,39 @@ static const char fw_version_string[] = "portenta-x8-m7 " FW_VERSION;
  * announcement mechanism works is to watch the wire at the moment it fires.
  */
 #define V_PROTO    0x16u
+
+/*
+ * ==========================================================================
+ * THE SIZED RETURN PATH, which is a measuring instrument and nothing else.
+ * ==========================================================================
+ *
+ * WHY THE LINK CANNOT BE MEASURED WITHOUT IT. One exchange carries both
+ * directions at once, and everything this firmware sends unprompted is tiny:
+ * a status package of a few dozen bytes, and verb replies, each of which is
+ * an answer to a question the other end asked. So every throughput figure
+ * this project has ever taken filled the controller-to-coprocessor direction
+ * and left the return direction nearly empty - which on a full-duplex
+ * exchange is not a smaller measurement, it is a different one. A link that
+ * is wire-limited and a link that is limited by whichever side's consumer
+ * saturates first look identical until both directions carry payload.
+ *
+ * WHAT IT SENDS: a continuous counting pattern on the byte pipe, so many
+ * payload bytes per exchange, until it is told zero.
+ *
+ * A COUNTER AND NOT A CONSTANT, because the pattern has to be checkable. A
+ * block of one repeated byte proves bytes arrived; a counter that steps by
+ * one and never restarts proves they arrived ONCE, IN ORDER and WITHOUT
+ * REPETITION. That is the only instrument that would have caught what this
+ * transport was doing until today: re-arming a slot whose contents had
+ * already gone out, so the far end was handed the same subframes twice.
+ * Against a counter a duplicate is a step backwards and a loss is a jump.
+ *
+ * IT CANNOT WEDGE THE LINK, unlike the flow-control hold: it adds payload to
+ * exchanges that are happening anyway. If nothing reads the byte pipe the
+ * controller's own queue fills and its driver counts the overflow, which is
+ * that end's business and is reported there.
+ */
+#define V_TXFILL   0x17u
 
 static struct acq_slot g_slot;
 static struct acq_stats g_acq_stats;
@@ -208,6 +256,25 @@ static uint32_t g_out_dropped;
 static struct k_spinlock g_out_lock;
 
 /*
+ * The return-path generator's state. See the note beside V_TXFILL.
+ *
+ * `g_fill_bytes` is how many payload bytes to add per exchange, and zero is
+ * off. `g_fill_next` is the next byte of the counting pattern and is NOT
+ * reset between exchanges - that continuity is the whole point, because it is
+ * what makes a duplicate or a gap visible at the far end.
+ *
+ * ONE PAGE OF SCRATCH, STATIC. The pattern is written into it and handed to
+ * the builder, which copies. A buffer this size on the bus thread's stack
+ * would be 1020 bytes of a stack that also carries the parse, and the
+ * generator is not worth that risk; filling it costs the same writes a copy
+ * would.
+ */
+static uint32_t g_fill_bytes;
+static uint8_t g_fill_next;
+static uint64_t g_fill_total;
+static uint8_t g_fill_page[X8H7_PEER_SUBPKT_MAX];
+
+/*
  * ONE PENDING REPLY FOR THE IDENTITY PERIPHERAL.
  *
  * Separate from the byte pipe's queue above, because the two are different
@@ -280,7 +347,13 @@ void x8h7_check_counts(uint32_t *errors, uint32_t *dropped);
 int x8h7_check_field(void);
 uint16_t x8h7_exchange_bytes(void);
 int x8h7_command_exchange(uint16_t n);
-void x8h7_rx_counts(uint32_t *oversize, uint32_t *dropped);
+void x8h7_rx_counts(uint32_t *oversize, uint32_t *dropped, uint32_t *parked);
+void x8h7_rx_ring(uint32_t *depth, uint32_t *stride, uint32_t *free_slots,
+                  uint32_t *high);
+void x8h7_tx_ring(uint32_t *depth, uint32_t *full, uint32_t *free_slots,
+                  uint32_t *high, uint32_t *empty, uint32_t *blocked);
+void x8h7_m4_state(int *bcm4, int *released);
+uint32_t x8h7_rx_arena_bytes(void);
 uint32_t x8h7_stalls(void);
 uint32_t x8h7_flow_holdoff(void);
 int x8h7_flow_held(void);
@@ -669,9 +742,11 @@ static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
  *   short_payload  the controller skipped or truncated the payload phase,
  *                  which it does deliberately when it has nothing to send and
  *                  accidentally when it rejected our header's checksum.
- *   overruns       an exchange finished before the next outgoing superframe
- *                  was built, so the previous one was clocked again. Harmless
- *                  once, and a sign the thread is starved if it accumulates.
+ *   tx_empty       an exchange was armed with nothing built, so it carried an
+ *                  empty superframe. It was called `overruns` and the
+ *                  previous superframe was clocked AGAIN instead, which
+ *                  delivered every subframe in it twice - described in that
+ *                  comment as "harmless once".
  *   arm_failures   the engine refused a reload. This side's fault, not the
  *                  bus's, and it is counted separately for that reason.
  */
@@ -683,6 +758,19 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	uint32_t check_dropped = 0;
 	uint32_t rx_oversize = 0;
 	uint32_t rx_dropped = 0;
+	uint32_t rx_parked = 0;
+	uint32_t rx_depth = 0;
+	uint32_t rx_stride = 0;
+	uint32_t rx_free = 0;
+	uint32_t rx_high = 0;
+	uint32_t tx_depth = 0;
+	uint32_t tx_full = 0;
+	uint32_t tx_free = 0;
+	uint32_t tx_high = 0;
+	uint32_t tx_empty = 0;
+	uint32_t tx_blocked = 0;
+	int m4_bcm4 = 0;
+	int m4_released = 0;
 	uint32_t isr_us = 0;
 	uint32_t thread_us = 0;
 	uint32_t thread_iters = 0;
@@ -707,7 +795,11 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	 * faults.
 	 */
 	x8h7_check_counts(&check_errors, &check_dropped);
-	x8h7_rx_counts(&rx_oversize, &rx_dropped);
+	x8h7_rx_counts(&rx_oversize, &rx_dropped, &rx_parked);
+	x8h7_rx_ring(&rx_depth, &rx_stride, &rx_free, &rx_high);
+	x8h7_tx_ring(&tx_depth, &tx_full, &tx_free, &tx_high, &tx_empty,
+	             &tx_blocked);
+	x8h7_m4_state(&m4_bcm4, &m4_released);
 	/*
 	 * THE LOAD FIGURES ARE RUNNING TOTALS, NOT A PERCENTAGE, and that is
 	 * deliberate. A percentage needs a window, and this side has no way to
@@ -720,23 +812,90 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	x8h7_load_us(&isr_us, &thread_us);
 	x8h7_work_us(&thread_iters, &consume_us, &build_us);
 	n = snprintk((char *)out, out_cap,
-	             "exchanges %u\nshort_exchanges %u\noverruns %u\n"
+	             "exchanges %u\nshort_exchanges %u\ntx_empty %u\n"
 	             "arm_failures %u\nexchange_bytes %u\npayload_bytes %u\n"
 	             "exchange_max %u\nexchange_fallback %u\n"
 	             "sizes_taken %u\nsizes_refused %u\nsize_reverts %u\n"
+	             /* `rx_dropped` IS A TRAP, NOT A RATE. No packet is
+	              * dropped: with no free slot the receive engine is not
+	              * armed, so the exchange does not happen rather than
+	              * happening and being discarded. Zero is the only value
+	              * this has, and a nonzero one means the peripheral
+	              * completed a transfer this side never armed - a defect
+	              * here, not a busy link. `rx_parked` below is the figure
+	              * that moves when the consumer is the limit. */
 	             "rx_oversize %u\nrx_dropped %u\nstalls %u\n"
+	             /* THE RECEIVE RING, which is what makes that zero
+	              * structural rather than lucky.
+	              *
+	              * `rx_depth` is slots, `rx_slot_bytes` what each one
+	              * spans, and `rx_arena_bytes` the fixed memory they are
+	              * carved out of - so the depth can be checked against
+	              * the memory that produced it rather than taken on
+	              * trust. The depth is the arena divided by the length in
+	              * force, so it CHANGES WITH THAT LENGTH and cannot be
+	              * derived from any build constant a reader has.
+	              *
+	              * `rx_high` is the most slots ever in use at once. It is
+	              * the field that says whether the depth is doing
+	              * anything: at 1 the consumer never fell behind, and at
+	              * `rx_depth` the next increment of load is where
+	              * exchanges start being held off - which is the warning
+	              * that arrives before a drop would have. */
+	             /* `rx_parked` is times the engine was left unarmed
+	              * because the consumer had not caught up. It is the
+	              * receive side of the controller's `flow_pause` and it
+	              * measures the mechanism working: the link was paced by
+	              * this side's consumer, and nothing was lost doing it.
+	              *
+	              * `rx_ring_bytes` IS WHAT THE RING USES; `rx_arena_bytes`
+	              * is what is reserved for it. They differ by a lot and
+	              * are both worth printing: the reserve is sized so that
+	              * the LARGEST negotiable exchange still divides into two
+	              * slots, so at the length in force most of it is idle. A
+	              * reader who saw only the reserve would think this
+	              * transport spends 128 KB on a 4 KB ring; one who saw
+	              * only the ring would not know why a longer exchange is
+	              * accepted at all.
+	              *
+	              * AND NEITHER IS COMPARABLE TO THE CONTROLLER'S
+	              * `ui_rx_bytes`. These hold whole exchanges that have
+	              * arrived and not yet been parsed, on this side, in
+	              * static memory. That one holds payload the controller
+	              * has ALREADY parsed out of exchanges and queued for a
+	              * userspace reader. Different stage, different side, and
+	              * the two numbers answer different questions. */
+	             "rx_depth %u\nrx_slot_bytes %u\nrx_free %u\nrx_high %u\n"
+	             "rx_parked %u\nrx_ring_bytes %u\nrx_arena_bytes %u\n"
+	             /* THE OTHER DIRECTION, in the same shape, because one
+	              * exchange carries both at once and whichever side runs
+	              * out of slots first stops the other. A report with five
+	              * `rx_` fields and no `tx_` ones invites the conclusion
+	              * that the link is understood.
+	              *
+	              * `tx_blocked` is the producer's twin of `rx_parked`:
+	              * passes on which every outgoing slot was already built,
+	              * so this side was ready to send faster than the wire
+	              * would carry it. Nothing is lost - the payload waits a
+	              * pass - so it is the signature of a saturated return
+	              * direction rather than a fault. */
+	             "tx_depth %u\ntx_full %u\ntx_free %u\ntx_high %u\n"
+	             "tx_blocked %u\n"
+	             /* Whether the other core was started by hardware, and so
+	              * whether anything else is executing on this part while
+	              * these figures are taken. It cannot be settled by this
+	              * build - see prj.conf - so it is reported. */
+	             "m4_bcm4 %d\nm4_released %d\n"
 	             /* Back pressure: how often this side told the controller it
 	              * was not ready, and whether it is saying so now.
 	              *
-	              * READ THEM AGAINST `rx_dropped` ABOVE, which is the
-	              * invariant rather than a statistic. `rx_dropped` is to be
-	              * zero at every clock rate, not small at fast ones: a
-	              * hold-off that is honored costs throughput, while one that
-	              * is overridden costs a whole exchange of payload that
-	              * nothing ever parsed. So a climbing `flow_holdoff` beside a
-	              * zero `rx_dropped` is the mechanism doing its job, and any
-	              * nonzero `rx_dropped` says an exchange was clocked at this
-	              * side while it was saying do not. */
+	              * READ THEM AGAINST `rx_parked` AND `rx_high` BELOW, which
+	              * are the same mechanism one step further on: the line is
+	              * asserted while the ring has one slot left, and the engine
+	              * is left unarmed when it has none. A climbing
+	              * `flow_holdoff` is this side pacing the link, and it costs
+	              * throughput and nothing else - no exchange is taken in
+	              * that cannot be parsed. */
 	             "flow_holdoff %u\nflow_held %d\n"
 	             "declared_cap %u\ncheck_field %d\ncheck_errors %u\n"
 	             "check_dropped %u\n"
@@ -780,7 +939,7 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	              * structure. */
 	             "frame_compactions %u\nframe_parse_calls %u\n",
 	             (unsigned)p->exchanges, (unsigned)p->short_exchanges,
-	             (unsigned)p->overruns, (unsigned)x8h7_arm_failures(),
+	             (unsigned)p->tx_empty, (unsigned)x8h7_arm_failures(),
 	             /*
 	              * THE LENGTH IN FORCE, read from the transport rather
 	              * than from the constant it booted with, and read ONCE
@@ -800,6 +959,13 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)p->reverts,
 	             (unsigned)rx_oversize, (unsigned)rx_dropped,
 	             (unsigned)x8h7_stalls(),
+	             (unsigned)rx_depth, (unsigned)rx_stride,
+	             (unsigned)rx_free, (unsigned)rx_high,
+	             (unsigned)rx_parked, (unsigned)(rx_depth * rx_stride),
+	             (unsigned)x8h7_rx_arena_bytes(),
+	             (unsigned)tx_depth, (unsigned)tx_full, (unsigned)tx_free,
+	             (unsigned)tx_high, (unsigned)tx_blocked,
+	             m4_bcm4, m4_released,
 	             (unsigned)x8h7_flow_holdoff(), x8h7_flow_held(),
 	             /*
 	              * THE BUILD'S ABSOLUTE CAP, not the payload region.
@@ -934,6 +1100,87 @@ static uint8_t verb_exch(void *ctx, const uint8_t *args, uint16_t args_len,
  * caller gets its acknowledgment and then the line stays down for the
  * commanded time.
  */
+/*
+ * Arm or disarm the return-path generator. The argument is payload bytes per
+ * exchange in decimal; zero stops it.
+ *
+ * BOUNDED BY THE EXCHANGE LENGTH IN FORCE, not by a constant, because asking
+ * for more than an exchange can carry is asking for something this cannot do:
+ * the builder would add what fits and the rest would be silently absent from
+ * the figure the caller thinks it set. Refused instead, with the length in
+ * force reported back so the caller can ask again.
+ */
+static uint8_t verb_txfill(void *ctx, const uint8_t *args, uint16_t args_len,
+                           uint8_t *out, size_t out_cap, size_t *out_len)
+{
+	uint32_t want = 0u;
+	uint16_t i;
+	int digits = 0;
+	int n;
+	uint16_t in_force = x8h7_exchange_bytes();
+	uint16_t region = (uint16_t)(in_force - X8H7_HDR_BYTES);
+	uint64_t total_now = 0;
+
+	(void)ctx;
+
+	for (i = 0u; i < args_len; i++) {
+		uint8_t c = args[i];
+
+		if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+			if (digits > 0) {
+				break;
+			}
+			continue;
+		}
+		if (c < '0' || c > '9') {
+			return LINKV_S_BAD_ARGS;
+		}
+		want = want * 10u + (uint32_t)(c - '0');
+		digits++;
+		if (digits > 5 || want > (uint32_t)X8H7_MAX_SUPERFRAME) {
+			return LINKV_S_BAD_ARGS;
+		}
+	}
+
+	if (digits == 0) {
+		return LINKV_S_BAD_ARGS;
+	}
+	if (want > region) {
+		return LINKV_S_BAD_ARGS;
+	}
+
+	{
+		k_spinlock_key_t key = k_spin_lock(&g_out_lock);
+
+		g_fill_bytes = want;
+		/* Taken under the lock with it: the builder adds to it from
+		 * the same thread but inside its own critical section, and a
+		 * 64-bit read torn across an update prints a figure that was
+		 * never the total. */
+		total_now = g_fill_total;
+		/*
+		 * THE PATTERN IS NOT RESTARTED HERE. A reader that was already
+		 * following it would see the restart as a jump backwards,
+		 * which is exactly the signature of a duplicated exchange -
+		 * so arming or re-arming would look like the defect this is
+		 * meant to detect. The counter runs from boot, and the reader
+		 * synchronizes on whatever value it first sees.
+		 */
+		k_spin_unlock(&g_out_lock, key);
+	}
+
+	n = snprintk((char *)out, out_cap,
+	             "fill_bytes %u\nexchange_bytes %u\npayload_bytes %u\n"
+	             "fill_total %u\n",
+	             (unsigned)want, (unsigned)in_force, (unsigned)region,
+	             (unsigned)total_now);
+	if (n < 0 || (size_t)n >= out_cap) {
+		return LINKV_S_TOO_BIG;
+	}
+	*out_len = (size_t)n;
+	return LINKV_S_OK;
+}
+
 static uint8_t verb_flowhold(void *ctx, const uint8_t *args, uint16_t args_len,
                              uint8_t *out, size_t out_cap, size_t *out_len)
 {
@@ -1154,6 +1401,7 @@ static const struct linkv_row verb_rows[] = {
 	{ V_EXCH,         LINKV_OPEN, "exch",   verb_exch },
 	{ V_CRCPOL,       LINKV_OPEN, "crcpol", verb_crcpol },
 	{ V_FLOWHOLD,     LINKV_OPEN, "flowhold", verb_flowhold },
+	{ V_TXFILL,       LINKV_OPEN, "txfill", verb_txfill },
 	{ V_PROTO,        LINKV_OPEN, "proto",  verb_proto },
 };
 
@@ -1489,6 +1737,50 @@ size_t x8h7_build_outgoing(uint8_t *buf, size_t cap)
 			if (g_out_len > 0u) {
 				memmove(g_out, &g_out[off], g_out_len);
 			}
+		}
+	}
+
+	/*
+	 * THE RETURN-PATH GENERATOR, LAST, so it fills what is left rather
+	 * than displacing anything real. A verb reply or a status package
+	 * has a reader waiting; this has a measurement waiting, which can
+	 * afford to take the room nobody else wanted.
+	 */
+	if (g_fill_bytes > 0u) {
+		uint32_t want = g_fill_bytes;
+
+		while (want > 0u) {
+			size_t room = x8h7_room(&b);
+			size_t take = want;
+			size_t i;
+
+			if (take > room) {
+				take = room;
+			}
+			if (take > X8H7_PEER_SUBPKT_MAX) {
+				take = X8H7_PEER_SUBPKT_MAX;
+			}
+			if (take == 0u) {
+				break;
+			}
+			for (i = 0u; i < take; i++) {
+				g_fill_page[i] = g_fill_next++;
+			}
+			if (x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA,
+			             g_fill_page, (uint16_t)take) != X8H7_OK) {
+				/*
+				 * The counter has already advanced over bytes
+				 * that are not going out, so wind it back. A
+				 * generator that skips values would show at
+				 * the far end as a gap, and a gap is what a
+				 * LOST exchange looks like - the one thing
+				 * this pattern exists to detect.
+				 */
+				g_fill_next = (uint8_t)(g_fill_next - take);
+				break;
+			}
+			g_fill_total += take;
+			want -= (uint32_t)take;
 		}
 	}
 	k_spin_unlock(&g_out_lock, key);

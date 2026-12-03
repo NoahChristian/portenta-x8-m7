@@ -1,0 +1,183 @@
+From 3caf43be19a7e029ce0dad520bf376fe14678d2a Mon Sep 17 00:00:00 2001
+From: x8 <x8@localhost>
+Date: Wed, 2 Dec 2026 14:29:27 -0800
+Subject: [PATCH] patch 0020
+
+---
+ x8h7_ui.c | 123 ++++++++++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 116 insertions(+), 7 deletions(-)
+
+diff --git a/x8h7_ui.c b/x8h7_ui.c
+index 9290860..ab1933b 100644
+--- a/x8h7_ui.c
++++ b/x8h7_ui.c
+@@ -19,7 +19,12 @@
+ //#define DEBUG
+ #include <linux/mm.h>
+ #include <linux/kfifo.h>
++/* roundup_pow_of_two, which kfifo_init requires of the size it is given. */
++#include <linux/log2.h>
+ #include <linux/mutex.h>
++/* kvmalloc and kvfree, for a receive queue too large to want a contiguous
++ * allocation - see rx_buf. */
++#include <linux/vmalloc.h>
+ #include "debug.h"
+ 
+ // Peripheral code
+@@ -55,6 +60,52 @@
+  */
+ #define X8H7_UI_WRITE_MAX   (65532)
+ 
++/*
++ * ==========================================================================
++ * HOW MANY EXCHANGES DEEP THE RECEIVE QUEUE IS.
++ * ==========================================================================
++ *
++ * WHAT IT WAS: one. The queue held X8H7_UI_WRITE_MAX bytes, which is exactly
++ * one maximal exchange, so at the top of the negotiable range a single
++ * exchange could fill it and the next byte to arrive before a reader ran was
++ * discarded. At the 1024 bytes this link runs at today the same queue is 64
++ * exchanges deep, which is why that has never been seen - the depth was an
++ * accident of the length in force rather than a decision.
++ *
++ * The coprocessor had the same defect in its own receive path and it cost an
++ * exchange of payload there. Depth is the fix at both ends.
++ *
++ * WHY THIS END SIZES FOR THE CEILING AND THE COPROCESSOR DOES NOT. The queue
++ * is created when this module probes, before either end has negotiated
++ * anything, so the only length it can size against is the largest the
++ * protocol allows. That costs 256 KB of kernel memory at the default depth,
++ * which on this application processor is not a constraint; the coprocessor
++ * divides a fixed 128 KB arena at the length actually in force, because there
++ * it is static memory on a part with 512 KB of it. Same problem, different
++ * instrument, because the memory is different.
++ *
++ * A PARAMETER RATHER THAN A CONSTANT, so the depth can be changed on a board
++ * without a kernel rebuild - which is what a figure that depends on how fast
++ * the reader is scheduled needs to be. Clamped rather than refused: it is a
++ * local knob and not something the two ends have to agree on, and the size
++ * actually allocated is reported below so a clamp is visible rather than
++ * silent.
++ */
++#define X8H7_UI_RX_DEPTH_DEFAULT  (4)
++#define X8H7_UI_RX_DEPTH_MAX      (64)
++
++static unsigned int x8h7_ui_rx_depth = X8H7_UI_RX_DEPTH_DEFAULT;
++module_param_named(ui_rx_depth, x8h7_ui_rx_depth, uint, 0444);
++MODULE_PARM_DESC(ui_rx_depth,
++                 "maximal exchanges the byte pipe's receive queue holds, "
++                 "clamped to 1..64; read ui_rx_bytes for what was allocated");
++
++static unsigned long x8h7_ui_rx_bytes;
++module_param_named(ui_rx_bytes, x8h7_ui_rx_bytes, ulong, 0444);
++MODULE_PARM_DESC(ui_rx_bytes,
++                 "bytes the receive queue actually holds, which is the depth "
++                 "times the largest exchange rounded up to a power of two");
++
+ struct x8h7_ui_priv {
+   struct device      *dev;
+   dev_t               dev_num;
+@@ -83,6 +134,18 @@ struct x8h7_ui_priv {
+    */
+   struct kfifo        rx;
+   struct mutex        rx_mutex;
++  /*
++   * The queue's own memory, held because this is kfifo_init over a buffer
++   * allocated here rather than kfifo_alloc. kvmalloc is what makes the depth
++   * affordable: a 256 KB contiguous allocation can fail under fragmentation
++   * while a virtual one will not, and nothing here hands the queue to a
++   * memory-access engine, so virtual contiguity is all it needs.
++   *
++   * IT MUST BE FREED WITH kvfree AND NOT kfifo_free. kfifo_free calls kfree
++   * on a buffer kfifo_alloc owned; this one is not that buffer, and freeing
++   * a kvmalloc allocation with kfree is a corruption rather than a leak.
++   */
++  void               *rx_buf;
+ };
+ 
+ /*
+@@ -97,6 +160,30 @@ MODULE_PARM_DESC(ui_rx_dropped,
+                  "payload bytes the byte pipe discarded because its queue "
+                  "was full, which means a reader slower than the link");
+ 
++/*
++ * AND WHY THIS END STILL HAS A DROP AT ALL, WHEN THE COPROCESSOR NOW HAS
++ * NONE. The asymmetry is deliberate and it is about who the consumer is.
++ *
++ * On the coprocessor the consumer is a thread that always runs, so refusing
++ * to take an exchange in is safe: it stops the link for as long as the
++ * consumer is behind and not one exchange longer. Here the consumer is a
++ * userspace process that may not exist - nothing need ever open this device -
++ * and the queue fills whether or not anyone is reading. Declining to transfer
++ * on a full queue would therefore let an unopened character device stop the
++ * link for every peripheral on it.
++ *
++ * So depth is what this end buys, and what is left over is counted. A
++ * nonzero figure here is a statement about a reader rather than about the
++ * transport: the link delivered the bytes and nothing was reading them.
++ *
++ * WHAT WOULD CLOSE IT, and it is not done here: back pressure conditional on
++ * the device being open, so an open reader paces the link the way the
++ * coprocessor's consumer does while a closed one cannot wedge it. That needs
++ * this module to tell the transfer path when it is short of room, which is a
++ * decision about the boundary between the two modules rather than a change of
++ * size.
++ */
++
+ static DECLARE_WAIT_QUEUE_HEAD(wq);
+ 
+ struct x8h7_ui_priv *x8h7_ui;
+@@ -292,13 +379,33 @@ static int x8h7_ui_probe(struct platform_device *pdev)
+   }
+ */
+   /*
+-   * SIZED TO THE LARGEST EXCHANGE, because that is how much one exchange
+-   * can now deliver. kfifo_alloc rounds up to a power of two, so this is
+-   * 65536 bytes.
++   * SIZED TO SEVERAL OF THE LARGEST EXCHANGE, because one of them was the
++   * depth this queue used to have - see the parameter's own comment.
++   *
++   * A POWER OF TWO BECAUSE kfifo_init DEMANDS ONE: it masks rather than
++   * divides. kfifo_alloc rounded up for us and could not be told how deep to
++   * be, so the rounding is done here and the result reported, which also
++   * means the depth asked for and the depth obtained are two readable
++   * numbers instead of one assumed one.
+    */
+-  ret = kfifo_alloc(&priv->rx, X8H7_UI_WRITE_MAX, GFP_KERNEL);
+-  if (ret) {
+-    return ret;
++  {
++    unsigned int depth = x8h7_ui_rx_depth;
++    size_t want;
++
++    if (depth < 1u) {
++      depth = 1u;
++    }
++    if (depth > X8H7_UI_RX_DEPTH_MAX) {
++      depth = X8H7_UI_RX_DEPTH_MAX;
++    }
++    want = roundup_pow_of_two((size_t)depth * (size_t)X8H7_UI_WRITE_MAX);
++
++    priv->rx_buf = kvmalloc(want, GFP_KERNEL);
++    if (!priv->rx_buf) {
++      return -ENOMEM;
++    }
++    kfifo_init(&priv->rx, priv->rx_buf, want);
++    x8h7_ui_rx_bytes = want;
+   }
+   mutex_init(&priv->rx_mutex);
+ 
+@@ -352,7 +459,9 @@ static int x8h7_ui_remove(struct platform_device *pdev)
+   /* The hook is detached FIRST, so nothing can be filling the queue by the
+    * time it is freed. */
+   x8h7_hook_set(X8H7_UI_PERIPH, NULL, NULL);
+-  kfifo_free(&priv->rx);
++  /* kvfree, not kfifo_free: the queue was initialized over a buffer this
++   * module allocated, so kfifo does not own it. */
++  kvfree(priv->rx_buf);
+   cdev_del(&priv->cdev);
+   device_destroy(priv->cl, priv->dev_num);
+   class_destroy(priv->cl);
+-- 
+2.34.1
+

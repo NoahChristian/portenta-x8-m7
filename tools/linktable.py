@@ -61,12 +61,84 @@ PARAM = "/sys/module/x8h7_drv/parameters"
 # counts: a two-point smoke test replaced the reference table.
 SIZES = [256, 1024, 4096, 16384, 65532]
 
-# The finer list, reachable as `--sizes fine`. It exists for the unexplained
-# cost step at 512 and 32768 bytes, which only shows up with the
-# neighboring lengths measured either side of it, and it is kept named
-# rather than written out because a list spelled on the command line is a
-# list nobody can tell was the same one next time.
+# The finer list, reachable as `--sizes fine`. It exists for the cost step at
+# 512 and 32768 bytes, which only shows up with the neighboring lengths
+# measured either side of it, and it is kept named rather than written out
+# because a list spelled on the command line is a list nobody can tell was
+# the same one next time.
+#
+# THE STEP AT 512 IS NO LONGER UNEXPLAINED, which is what this comment used
+# to call it. See SIZES_BURST below: the controller picks its transfer burst
+# from the wire length, and 512 is the worst length in this list - a burst of
+# two bytes against 27 at 1024 and 25 at 2048. The step is the burst, not the
+# length.
 SIZES_FINE = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65532]
+
+# ===========================================================================
+# THE BURST-MATCHED LIST, reachable as `--sizes burst`, and the reason the
+# reference table above cannot answer the question it looks like it answers.
+# ===========================================================================
+#
+# THE CONTROLLER CHOOSES ITS BURST FROM THE WIRE LENGTH, not from anything
+# configured. In spi-imx.c, per transfer:
+#
+#     for (i = fifo_size / 2; i > 0; i--)
+#         if (!(sg_dma_len(last_sg) % (i * bytes_per_word)))
+#             break;
+#     spi_imx->wml = i ? i : 1;
+#
+# which at a 64-entry queue and one byte per word is: the largest divisor of
+# the wire length that is 32 or less. The comment above it says what it is
+# for - "to ensure no tail data" - so a length that factorizes badly is
+# served in small bursts and the queue is refilled that many more times.
+#
+# THE WIRE LENGTH IS THE EXCHANGE PLUS THE TWO CHECK BYTES, and the exchange
+# must be a multiple of four, so the wire length is always twice an odd
+# number. 32 is therefore never reachable and 31 is the practical best.
+#
+# WHAT THE REFERENCE LENGTHS ACTUALLY GET, which is the problem:
+#
+#     exchange   wire    burst
+#        256      258      6
+#       1024     1026     27
+#       4096     4098      6
+#      16384    16386      6
+#      65532    65534     31
+#
+# Those are three different bursts across five lengths, so a row-to-row
+# comparison in any existing table mixes the length being varied with a
+# burst that varied with it. The lengths below hold the burst at 31
+# throughout - each is the nearest multiple of four to the round number whose
+# wire length divides by 31 - so the length axis is the only thing moving.
+#
+# KEEP BOTH. The round list is what every figure in docs/MEASURED.md was
+# taken against and is how a new run is compared to an old one; this list is
+# how the length's own cost is measured. Neither replaces the other.
+SIZES_BURST = [308, 1052, 4152, 16428, 65532]
+
+# The controller's queue depth, from `fifo_size` for this part in spi-imx.c.
+# The burst search starts at half of it.
+CTRL_FIFO = 64
+
+# Two bytes of check field ride outside the exchange length, so the wire
+# carries this much more than the exchange. The burst is chosen from the WIRE
+# length, which is why it cannot be worked out from the exchange alone.
+WIRE_EXTRA = 2
+
+
+def transfer_burst(size, fifo=CTRL_FIFO, bytes_per_word=1):
+    """The burst the controller will use for an exchange of `size` bytes.
+
+    Transcribed from spi-imx.c's per-transfer loop rather than measured, so
+    this is a restatement of the controller's rule and not an opinion about
+    it. One byte per word, because the transfer leaves bits_per_word at the
+    device default of eight.
+    """
+    length = size + WIRE_EXTRA
+    for i in range(fifo // 2, 0, -1):
+        if length % (i * bytes_per_word) == 0:
+            return i
+    return 1
 
 # The controller divides a 50 MHz root by an integer, so only 50/n exists and
 # there is nothing at all between 25 and 50. Each request is a little above
@@ -442,6 +514,77 @@ def selftest():
         checks.append(("so a short run still creates one",
                        os.path.exists(q)))
 
+        # ===============================================================
+        # THE APPENDING RECORD, and the three things that would ruin it.
+        # ===============================================================
+        import csv as _csv
+
+        c = os.path.join(td, "log.csv")
+        write_csv(c, [dict(row)])
+        write_csv(c, [dict(row)])
+        with open(c, encoding="utf-8", newline="") as fh:
+            got = list(_csv.reader(fh))
+        checks.append(("the csv is created with one header",
+                       got[0] == CSV_COLUMNS))
+        checks.append(("and APPENDS rather than replacing",
+                       len(got) == 3))
+        checks.append(("with no second header in the middle",
+                       got[1] != CSV_COLUMNS and got[2] != CSV_COLUMNS))
+
+        byname = dict(zip(CSV_COLUMNS, got[1]))
+        checks.append(("every row carries a timestamp",
+                       len(byname["stamp"]) >= 19))
+        checks.append(("and the core clock it was taken at",
+                       byname["core_mhz"] == "480"))
+        # BOTH DIES, which is what the whole file is for comparing against.
+        checks.append(("the application processor die is in the row",
+                       byname["lin_temp_c"] == "61.000"))
+        checks.append(("the coprocessor die is in the row",
+                       byname["co_temp_c"] == "46.706"))
+        checks.append(("a sensor that could not be read is left EMPTY, not "
+                       "written as a temperature",
+                       byname["co_temp0_c"] == ""))
+        # The burst is derived, so it is checked against the one number
+        # this file states independently.
+        checks.append(("the controller burst is recorded per row",
+                       byname["burst"] == str(transfer_burst(1024))))
+        checks.append(("and the wire length, which is what the burst comes "
+                       "from",
+                       byname["wire_bytes"] == "1026"))
+
+        # A COLUMN ORDER THAT NO LONGER MATCHES MUST REFUSE. Appending under
+        # a stale header is the one failure that makes the whole file lie,
+        # and it would do it silently.
+        d = os.path.join(td, "stale.csv")
+        with open(d, "w", encoding="utf-8", newline="") as fh:
+            fh.write("stamp,run_id\n")
+        write_csv(d, [dict(row)])
+        with open(d, encoding="utf-8", newline="") as fh:
+            stale = list(_csv.reader(fh))
+        checks.append(("a csv with a different column order is NOT appended",
+                       len(stale) == 1))
+
+        # And the per-rung name, which is what stops nine runs leaving one
+        # table.
+        checks.append(("the markdown is named for the core clock",
+                       results_path(None, [dict(row)]) == "measured_480MHz.md"))
+        checks.append(("an explicit --results still wins",
+                       results_path("x.md", [dict(row)]) == "x.md"))
+        # A ROW THAT DOES NOT REPORT THE CLOCK IS NOT A ROW THAT DISAGREES.
+        # An older image answers no `cpu_hz` at all, and the rest of the
+        # sweep still knows what it ran at, so the file is still named.
+        checks.append(("a row with the field absent does not spoil the name",
+                       results_path(None, [dict(row), dict(nos)])
+                       == "measured_480MHz.md"))
+        # TWO DIFFERENT CLOCKS IN ONE FILE IS THE REAL CASE, and it only
+        # happens if the sweep spanned a reflash - which makes every
+        # comparison in the file wrong, so it is not named for either.
+        other = dict(row)
+        other["co_cpu_hz"] = 240000000
+        checks.append(("but two different clocks are not named for either",
+                       results_path(None, [dict(row), other])
+                       == "measured_unknown-clock.md"))
+
     for name, ok in checks:
         if not ok:
             print("  FAILED: %s" % name)
@@ -551,15 +694,28 @@ def main(argv=None):
     ap.add_argument("--sizes",
                     help="comma-separated exchange lengths, or `fine` for "
                          "the nine-length list that resolves the cost step "
-                         "at 512 and 32768 bytes")
+                         "at 512 and 32768 bytes, or `burst` for five "
+                         "lengths that all take the controller's largest "
+                         "transfer burst, so the length is the only thing "
+                         "varying")
     ap.add_argument("--clocks", help="comma-separated requested clocks in Hz")
     ap.add_argument("--seconds", type=float, default=1.5,
                     help="roughly how long each point drives traffic")
     ap.add_argument("--raw", help="write every board line to this file")
-    ap.add_argument("--results", default="sweep_results.md",
+    ap.add_argument("--results", default=None,
                     help="markdown file to REWRITE with the tables; it is "
                          "replaced rather than appended, so it always "
-                         "describes one run")
+                         "describes one run. The default is named for the "
+                         "coprocessor core clock the run was taken at - "
+                         "measured_480MHz.md and so on - so a sweep across "
+                         "clocks leaves one file per rung instead of eight "
+                         "lost ones")
+    ap.add_argument("--csv", default="sweep_log.csv",
+                    help="comma-separated file that is ALWAYS APPENDED, one "
+                         "row per point, with a timestamp and both die "
+                         "temperatures. This is the record across runs; the "
+                         "markdown above is one run. Pass an empty string to "
+                         "write none")
     ap.add_argument("--no-results", action="store_true",
                     help="do not write the markdown file")
     ap.add_argument("--writers", type=int, default=1,
@@ -589,6 +745,8 @@ def main(argv=None):
         sizes = list(SIZES)
     elif args.sizes == "fine":
         sizes = list(SIZES_FINE)
+    elif args.sizes == "burst":
+        sizes = list(SIZES_BURST)
     else:
         sizes = [int(s) for s in args.sizes.split(",")]
     clocks = ([int(c) for c in args.clocks.split(",")] if args.clocks
@@ -715,9 +873,188 @@ def main(argv=None):
             board.close()
 
     report(rows, sizes, clocks)
+
+    # THE CSV FIRST, because it appends and therefore cannot be refused.
+    # The markdown file can decline to overwrite a fuller run; this one adds
+    # to the record whatever else happens, so a run whose markdown was held
+    # back is still in the history.
+    if args.csv:
+        write_csv(args.csv, rows)
+
     if not args.no_results:
-        write_results(args.results, rows, sizes, clocks, args.force_results)
+        write_results(results_path(args.results, rows), rows, sizes, clocks,
+                      args.force_results)
     return 0
+
+
+def core_mhz(rows):
+    """The coprocessor core clock these rows were taken at, or None.
+
+    REFUSED RATHER THAN GUESSED when the rows disagree. Two core clocks in
+    one file would make every per-rung name and every comparison in it wrong,
+    and the only way that happens is a sweep that spanned a reflash - which
+    is a thing worth stopping rather than naming.
+    """
+    seen = {r.get("co_cpu_hz") for r in rows if r.get("co_cpu_hz")}
+    if len(seen) != 1:
+        return None
+    return round(seen.pop() / 1e6)
+
+
+def results_path(given, rows):
+    """Where the markdown goes: one file per core clock.
+
+    WHY NOT ONE FILE. It is rewritten on every run, so a nine-rung sweep
+    would leave one table and eight lost ones. Naming it for the rung means
+    the nine runs sit beside each other and can be read as a series, which is
+    the whole point of sweeping the clock.
+    """
+    if given:
+        return given
+    mhz = core_mhz(rows)
+    if mhz is None:
+        # Named for what is known rather than for a guess, so a file like
+        # this is obviously a run whose clock could not be established.
+        return "measured_unknown-clock.md"
+    return "measured_%dMHz.md" % mhz
+
+
+# ===========================================================================
+# THE APPENDING RECORD.
+# ===========================================================================
+#
+# WHY A SECOND OUTPUT AT ALL. The markdown is one run, rewritten, and it is
+# for reading. This is every run, appended, and it is for comparing - across
+# clocks, across lengths, across firmware versions, across days. Nine rungs
+# by five lengths by six clocks is 270 points that no amount of reading
+# nine markdown files will plot.
+#
+# IT NEVER REWRITES AND NEVER REFUSES. The markdown file protects itself
+# against a two-point smoke test replacing a thirty-point reference table;
+# that protection cannot apply here, because the whole value is that
+# everything lands. A short run adds three rows and takes nothing away.
+#
+# THE COLUMN LIST IS FIXED AND ORDERED, and that is what makes an appending
+# file usable: a column added in the middle later would silently shift every
+# earlier row's meaning. New fields go on the END, and a reader that does not
+# know them ignores them. The header is written only when the file is new, so
+# an existing file keeps the column order it was started with - and if that
+# order no longer matches, the mismatch is reported rather than papered over.
+CSV_COLUMNS = [
+    # When, and which run. The stamp is local time with the offset in it, so
+    # a row can be placed against a bench note without knowing which machine
+    # wrote it; the run id groups the rows of one sweep.
+    "stamp", "run_id",
+    # What was under test.
+    "core_mhz", "exchange_bytes", "wire_bytes", "burst", "clock_req_hz",
+    # What it did. `us_per_exchange` is the wall time one exchange cost;
+    # the two rates are the wire and the payload, which differ by the
+    # subframe headers and are both reported because the gap is the
+    # measurement.
+    "us_per_exchange", "wire_bytes_per_s", "payload_bytes_per_s",
+    "writes", "transfers", "wall_s",
+    # Whether it was CORRECT, which no rate means anything without.
+    "crc_checked", "crc_errors", "reverts", "ctl_errors", "ctl_timeouts",
+    "co_exchanges", "co_iters", "co_dropped", "co_empty",
+    # BOTH DIES, start and end of the point. A rate taken while a part was
+    # climbing toward a throttle is a different measurement from the same
+    # rate at a steady temperature, and only these four say which it was.
+    "lin_temp_c", "lin_temp0_c", "co_temp_c", "co_temp0_c",
+    # Where the coprocessor's time went, per exchange.
+    "co_isr_us", "co_thread_us", "co_consume_us", "co_build_us",
+    "co_feed_bytes", "co_feed_frames",
+    # And what the length did under the point: a group that fell back to the
+    # fallback length is a group whose later rows are at another length.
+    "size_after",
+]
+
+
+def csv_row(row, run_id, mhz, stamp):
+    size = row.get("size", 0)
+    wire = size + WIRE_EXTRA
+    wall = row.get("wall_s", 0.0) or 0.0
+    xfers = row.get("transfers", 0) or 0
+    us_per = (wall * 1e6 / xfers) if xfers else 0.0
+    out = {
+        "stamp": stamp,
+        "run_id": run_id,
+        "core_mhz": mhz if mhz is not None else "",
+        "exchange_bytes": size,
+        "wire_bytes": wire,
+        "burst": transfer_burst(size),
+        "clock_req_hz": row.get("hz", ""),
+        "us_per_exchange": "%.3f" % us_per,
+        "wire_bytes_per_s": ("%.1f" % (row["wire_bytes"] / wall)
+                             if wall else ""),
+        "payload_bytes_per_s": ("%.1f" % (row["payload_bytes"] / wall)
+                                if wall else ""),
+        "wall_s": "%.6f" % wall,
+    }
+    for name, key in (("writes", "writes"), ("transfers", "transfers"),
+                      ("crc_checked", "crc_checked"),
+                      ("crc_errors", "crc_errors"),
+                      ("reverts", "reverts"),
+                      ("ctl_errors", "ctl_errors"),
+                      ("ctl_timeouts", "ctl_timeouts"),
+                      ("co_exchanges", "co_exchanges"),
+                      ("co_iters", "co_iters"),
+                      ("co_dropped", "co_dropped"),
+                      ("co_empty", "co_overruns"),
+                      ("co_isr_us", "co_isr_us"),
+                      ("co_thread_us", "co_thread_us"),
+                      ("co_consume_us", "co_consume_us"),
+                      ("co_build_us", "co_build_us"),
+                      ("co_feed_bytes", "co_feed_bytes"),
+                      ("co_feed_frames", "co_feed_frames"),
+                      ("size_after", "size_after")):
+        v = row.get(key)
+        # A SENTINEL IS NOT A MEASUREMENT. The board reports -1 for a field
+        # the coprocessor did not answer; writing that into a column of
+        # counts would be read as a count.
+        out[name] = "" if v is None or v == -1 else v
+    for name in ("lin_temp_c", "lin_temp0_c", "co_temp_c", "co_temp0_c"):
+        v = row.get(name)
+        out[name] = "" if v is None else "%.3f" % v
+    return out
+
+
+def write_csv(path, rows):
+    import csv as _csv
+
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    mhz = core_mhz(rows)
+    run_id = "%s-%s" % (time.strftime("%Y%m%d-%H%M%S"),
+                        ("%dMHz" % mhz) if mhz is not None else "unknown")
+
+    existing = None
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        with open(path, "r", encoding="utf-8", newline="") as fh:
+            existing = next(_csv.reader(fh), None)
+
+    if existing is not None and existing != CSV_COLUMNS:
+        # SAID RATHER THAN SILENTLY FIXED. Appending rows in a new order
+        # under an old header produces a file whose columns mean two
+        # different things depending on how far down you read, and nothing
+        # in it would say so.
+        print("  THE CSV AT %s HAS A DIFFERENT COLUMN ORDER" % path)
+        print("  it has %d columns and this run writes %d; the rows were "
+              "NOT appended." % (len(existing), len(CSV_COLUMNS)))
+        print("  Move that file aside to start a new one, or append to it "
+              "with --csv <other path>.")
+        return
+
+    new = existing is None
+    with open(path, "a", encoding="utf-8", newline="") as fh:
+        w = _csv.DictWriter(fh, fieldnames=CSV_COLUMNS,
+                            extrasaction="ignore")
+        if new:
+            w.writeheader()
+        for r in sorted(rows, key=lambda r: (r.get("size", 0),
+                                             r.get("hz", 0))):
+            w.writerow(csv_row(r, run_id, mhz, stamp))
+
+    print("  %d row(s) appended to %s%s"
+          % (len(rows), path, " (new file)" if new else ""))
 
 
 def md_grid(fh, rows, sizes, clocks, key, fmt, absent="n/a"):
@@ -820,6 +1157,12 @@ def write_results(path, rows, sizes, clocks, force=False):
         fh.write("| | |\n|---|---|\n")
         fh.write("| exchange lengths | %s |\n"
                  % ", ".join(str(s) for s in sizes))
+        # THE BURST IS A PROPERTY OF THE LENGTH, so it is reported beside the
+        # lengths rather than left to be rediscovered. A table whose bursts
+        # differ from row to row is not measuring the length alone, and
+        # without this line nothing in the file says which kind it is.
+        fh.write("| controller burst per length | %s |\n"
+                 % ", ".join("%d:%d" % (s, transfer_burst(s)) for s in sizes))
         fh.write("| requested clocks | %s MHz |\n"
                  % ", ".join(NOMINAL.get(h, str(h)) for h in hz_set))
         fh.write("| check field | on; every cell below carries its error "
@@ -870,9 +1213,14 @@ def write_results(path, rows, sizes, clocks, force=False):
         md_grid(fh, rows, sizes, clocks, "co_idle", "%.1f")
 
         fh.write("## Packet size: payload a second through the byte pipe\n\n")
-        fh.write("The byte pipe clamps one write to 1024 bytes whatever the "
-                 "exchange length, so above a 1024-byte exchange the rest "
-                 "of the wire is padding and this falls away.\n\n")
+        fh.write("One write now fills the exchange, so this should track "
+                 "the wire rate at every length rather than falling away "
+                 "above 1024 bytes. **A table where it does fall away is a "
+                 "table taken before 2026-12-02**, when the byte pipe "
+                 "clamped a write to 1024 bytes whatever the exchange "
+                 "length and the rest of the wire was padding - those "
+                 "figures measure how well the per-exchange overhead "
+                 "amortizes, not what the link carries.\n\n")
         md_grid(fh, rows, sizes, clocks, "payload_mbs", "%.3f")
 
         fh.write("## Packet size: exchanges the coprocessor dropped\n\n")

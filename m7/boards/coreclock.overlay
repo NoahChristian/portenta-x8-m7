@@ -25,11 +25,49 @@
  *     * CORE_MUL_N = loop output, which must land in 192 .. 960 MHz
  *     / CORE_DIV_P = system clock, and div-p must be EVEN for this output
  *
- * Rungs used on this bench, all with div-m 8 unchanged from production:
+ * ==========================================================================
+ * THE NINE RUNGS, all with div-m 8 unchanged from production, and only TWO
+ * loop operating points between them.
+ * ==========================================================================
  *
- *   mul-n 120 (loop 960 MHz): div-p 2 = 480, 4 = 240, 8 = 120, 16 = 60,
- *                             32 = 30 MHz
- *   mul-n  48 (loop 384 MHz): div-p 16 = 24 MHz
+ *   mul-n 120, loop 960 MHz        mul-n 32, loop 256 MHz
+ *     div-p   2 = 480 MHz            div-p  4 = 64 MHz
+ *     div-p   4 = 240                div-p 64 =  4
+ *     div-p   8 = 120
+ *     div-p  30 =  32
+ *     div-p  40 =  24
+ *     div-p  60 =  16
+ *     div-p 120 =   8
+ *
+ * SEVEN OF THE NINE SHARE THE PRODUCTION LOOP, so across most of the sweep
+ * the only thing that moves is one divider - same source, same reference,
+ * same loop frequency. That is what makes the rungs comparable as a series
+ * rather than as nine separate configurations.
+ *
+ * THE TWO THAT CANNOT, and each for a stated reason rather than for want of
+ * trying: 4 MHz off the 960 MHz loop would need div-p 240, past the 128 the
+ * binding allows, and 64 MHz would need div-p 15, which is odd while PLL1's
+ * P output must be 1 or even. They happen to share a 256 MHz loop, so the
+ * count of operating points stays at two.
+ *
+ * EVERY RUNG WAS CHECKED AGAINST THE THREE DECLARED LIMITS, not assumed:
+ * the reference is 8 MHz and the band is 2 to 16 (`st,stm32h7-pll-clock`
+ * requires 1 to 16, and the driver's VCOH mode 2 to 16); the loop output is
+ * inside the 192 to 960 MHz `st,vcoh-frequency-range` this part declares in
+ * stm32h7_dualcore.dtsi; and every div-p above is even and no greater than
+ * 128.
+ *
+ * AND EVERY RUNG DIVIDES THE TICK EXACTLY. CONFIG_SYS_CLOCK_TICKS_PER_SEC is
+ * 10000, so a rung whose frequency is not a multiple of it would round the
+ * kernel's whole sense of time; 4, 8, 16, 24, 32, 64, 120, 240 and 480 MHz
+ * give 400, 800, 1600, 2400, 3200, 6400, 12000, 24000 and 48000 cycles a
+ * tick, all exact.
+ *
+ * 24 MHz IS THE ONE WITH A BEFORE. The collapse this transport's receive
+ * depth exists to fix was measured at exactly that rung - 58140 overruns in
+ * 92135 exchanges, check fields arriving as 0000, the request line frozen -
+ * so it is the only rung where the change can be compared against a prior
+ * capture of the same link failing rather than only against expectation.
  *
  * THE BUSES FOLLOW THE CORE DOWN and cannot be held up: on this part the
  * bus clock derives from the core clock, so a bus faster than the core is

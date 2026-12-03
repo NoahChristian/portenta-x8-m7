@@ -12,8 +12,43 @@
 
 const char *x8h7x_selftest_failed_case;
 
+/*
+ * Slots the engine may not be armed into: completed and unclaimed, plus the
+ * one the consumer is holding. They are contiguous and end just before
+ * `rx_slot`, so `rx_slot` is free exactly while this is below the depth.
+ */
+static uint8_t rx_in_use(const struct x8h7x *x)
+{
+	return (uint8_t)(x->rx_filled + x->rx_parsing);
+}
+
+/*
+ * The next slot round the ring.
+ *
+ * A COMPARISON RATHER THAN A REMAINDER, because this runs in the completion
+ * interrupt and the depth is a variable - so `%` would be a hardware divide
+ * on the arming path, which is the one path in this transport that must not
+ * grow. The two are identical for any index already below the depth, which
+ * every index here is.
+ */
+static uint8_t rx_next(const struct x8h7x *x, uint8_t slot)
+{
+	uint8_t n = (uint8_t)(slot + 1u);
+
+	return (n >= x->rx_depth) ? 0u : n;
+}
+
+static uint8_t tx_next(const struct x8h7x *x, uint8_t slot)
+{
+	uint8_t n = (uint8_t)(slot + 1u);
+
+	return (n >= x->tx_depth) ? 0u : n;
+}
+
 static void arm_active(struct x8h7x *x, struct x8h7x_arm *arm)
 {
+	uint8_t wait_for_rise = 0u;
+
 	/*
 	 * A staged length comes into force HERE and nowhere else. This is the
 	 * one instant at which no transfer is in flight, so it is the only
@@ -30,6 +65,49 @@ static void arm_active(struct x8h7x *x, struct x8h7x_arm *arm)
 			 * be received at all.
 			 */
 			x->pending_delay--;
+		} else if (x->pending_bytes > x->exchange_bytes &&
+			   rx_in_use(x) != 0u) {
+			/*
+			 * ==========================================
+			 * A RISE WAITS FOR THE RING TO EMPTY, WITH
+			 * NOTHING ARMED WHILE IT WAITS.
+			 * ==========================================
+			 *
+			 * The transport divides one fixed arena into slots at
+			 * the length in force, so a longer length means fewer
+			 * and larger slots and every slot's address moves. It
+			 * cannot move one that holds an exchange nobody has
+			 * parsed yet, or one being parsed.
+			 *
+			 * AND THE RING IS NEVER EMPTY AT A COMPLETION - the
+			 * slot just filled is in use by definition - so this
+			 * cannot be a matter of waiting for a better
+			 * completion. It has to be the consumer that applies
+			 * it, at the arming it does when it frees the last
+			 * slot, and for that to be an arming boundary at all
+			 * nothing may be armed in the meantime. Hence the park:
+			 * the link stops for the length change, which is what a
+			 * reconfiguration is, and the controller is already
+			 * being held off while it happens.
+			 *
+			 * A FALL NEVER WAITS, because it leaves the slots
+			 * larger than the length needs, which is the safe
+			 * direction - so the fallback and the idle-run revert
+			 * take effect at once and a link that has lost
+			 * agreement does not wait on a consumer to get back to
+			 * a length both ends know. Its division is corrected
+			 * at the next arming where the ring happens to be
+			 * empty; until then the only cost is depth, and only
+			 * at lengths where the arena is what limits the depth.
+			 *
+			 * WHAT A RISE COSTS: a few more exchanges before it is
+			 * in force than the two armings the procedure
+			 * describes. The reply has already gone out by then -
+			 * clocked at the old length, on the arming the delay
+			 * above protects - so what the operator reads is
+			 * unaffected.
+			 */
+			wait_for_rise = 1u;
 		} else {
 			x->exchange_bytes = x->pending_bytes;
 			x->pending_bytes = 0u;
@@ -43,8 +121,27 @@ static void arm_active(struct x8h7x *x, struct x8h7x_arm *arm)
 
 	arm->offset = 0u;
 	arm->len = x->exchange_bytes;
-	arm->tx_buf = x->active;
-	arm->rx_buf = x->rx_active;
+	arm->tx_buf = x->tx_slot;
+	arm->rx_buf = x->rx_slot;
+	/*
+	 * THE LADDER, AND ALL THREE RUNGS COME FROM THE SAME NUMBER:
+	 *
+	 *   two or more slots free   run; the controller is not held off
+	 *   exactly one free         held off, but still armed - so an
+	 *                            exchange already in flight has somewhere
+	 *                            to land, which is the one thing back
+	 *                            pressure cannot prevent
+	 *   none free                parked; nothing is armed, so no bytes
+	 *                            can arrive at all
+	 *
+	 * The middle rung is why depth is needed for the hold-off to work and
+	 * the bottom one is why no packet is ever dropped.
+	 *
+	 * A LENGTH RISE WAITING TO BE APPLIED PARKS IT TOO, for the reason
+	 * above: the slot addresses are about to move, so nothing may be
+	 * armed at the old ones.
+	 */
+	arm->park = (wait_for_rise || x8h7x_rx_free(x) == 0u) ? 1u : 0u;
 }
 
 void x8h7x_init(struct x8h7x *x, struct x8h7x_arm *arm)
@@ -53,21 +150,45 @@ void x8h7x_init(struct x8h7x *x, struct x8h7x_arm *arm)
 		return;
 	}
 
-	x->active = 0u;
-	/* The incoming set starts where the outgoing one does; they diverge
+	/*
+	 * SLOT 0 IS ARMED, AND IT IS WHAT THE CALLER BUILT INTO. There is no
+	 * instant at which this side is armed with nothing to send, because
+	 * the controller may clock an exchange at any moment - so the slot the
+	 * caller filled is the slot armed, and nothing is left waiting behind
+	 * it.
+	 */
+	x->tx_slot = 0u;
+	x->tx_send = 1u;
+	x->tx_fill = 1u;
+	x->tx_full = 0u;
+	x->tx_depth = (uint8_t)X8H7X_RX_DEPTH_MIN;
+	/* The incoming ring starts where the outgoing one does; they diverge
 	 * from the first exchange that is handed up. */
-	x->rx_active = 0u;
-	x->ready = 0u;
+	x->rx_slot = 0u;
+	x->rx_take = 0u;
+	x->rx_filled = 0u;
+	x->rx_parsing = 0u;
+	/*
+	 * THE FLOOR, NOT THE WANT, until the transport says what it carved.
+	 * The transport owns the memory, so it is the only thing that knows
+	 * how many slots the length in force leaves room for - but this struct
+	 * must never hold a depth of zero, because every index here advances
+	 * against it and a zero would wrap `rx_next` to a slot that does not
+	 * exist. Two is the depth every length can serve.
+	 */
+	x->rx_depth = (uint8_t)X8H7X_RX_DEPTH_MIN;
 	x->exchange_bytes = (uint16_t)X8H7X_EXCHANGE_BYTES;
 	x->pending_bytes = 0u;
 	x->pending_delay = 0u;
 	x->idle_run = 0u;
 	x->stats.exchanges = 0u;
 	x->stats.short_exchanges = 0u;
-	x->stats.overruns = 0u;
 	x->stats.sizes_taken = 0u;
 	x->stats.sizes_refused = 0u;
 	x->stats.reverts = 0u;
+	x->stats.rx_high = 0u;
+	x->stats.tx_empty = 0u;
+	x->stats.tx_high = 0u;
 
 	if (arm != NULL) {
 		arm_active(x, arm);
@@ -231,61 +352,277 @@ int x8h7x_exchange_done(struct x8h7x *x, uint16_t moved, struct x8h7x_arm *arm)
 		 */
 		x->stats.short_exchanges++;
 		arm_active(x, arm);
-		return 0;
+		return X8H7X_SHORT;
 	}
 
 	x->stats.exchanges++;
 
-	if (x->ready) {
-		/* The other set holds a built superframe: swap to it. */
-		x->active = (uint8_t)(x->active ^ 1u);
-		x->ready = 0u;
+	/*
+	 * ==================================================================
+	 * THE OUTGOING SLOT HAS BEEN CLOCKED, so it is free.
+	 * ==================================================================
+	 *
+	 * The transport zeroes its header when it sees this return, which is
+	 * what turns a freed slot into an empty superframe rather than a
+	 * repeat of the one just sent. This layer cannot do it: it writes no
+	 * bytes.
+	 */
+	if (x->tx_full != 0u) {
+		/* Something is built and waiting: arm the oldest of them, so
+		 * superframes leave in the order they were built. */
+		x->tx_slot = x->tx_send;
+		x->tx_send = tx_next(x, x->tx_send);
+		x->tx_full--;
 	} else {
 		/*
-		 * Nothing new to send. The same buffer is re-armed rather
-		 * than a half-built one being clocked - see the note in the
-		 * header about the duplicate that implies.
+		 * NOTHING BUILT, SO THE NEXT EXCHANGE GOES OUT EMPTY. The
+		 * same slot is armed again, carrying the zeroed header the
+		 * transport wrote - a superframe declaring no payload, which
+		 * the protocol allows and the far end parses as nothing.
+		 *
+		 * THIS IS WHERE THE DUPLICATE USED TO HAPPEN. The same slot
+		 * was re-armed with its CONTENTS intact, so every subframe in
+		 * it was delivered a second time, and the count was described
+		 * as harmless.
 		 */
-		x->stats.overruns++;
+		x->stats.tx_empty++;
 	}
 
 	/*
-	 * THE INCOMING SET FLIPS HERE, OUTSIDE THAT DECISION, and putting it
+	 * ==================================================================
+	 * THE RING ADVANCES HERE, OUTSIDE THAT DECISION, and putting it
 	 * inside was the defect.
+	 * ==================================================================
 	 *
-	 * This return hands the finished exchange to the thread, so from this
-	 * instant the thread owns the buffer that was just filled. The next
-	 * transfer must fill the other one. While the flip lived in the
+	 * This return hands the finished exchange to the consumer, so from
+	 * this instant the consumer owns the slot that was just filled and the
+	 * next transfer must fill another. While the advance lived in the
 	 * `ready` branch above, an exchange with nothing new to send left both
-	 * indices alone and the receive engine was re-armed into the buffer
-	 * the thread had just been handed - the hardware writing one end of a
+	 * indices alone and the receive engine was re-armed into the slot the
+	 * consumer had just been handed - the hardware writing one end of a
 	 * buffer while the parser read the other.
 	 *
-	 * It could not be seen in a passing run. `overruns` counts exactly the
-	 * exchanges where it happened, and the check field would not catch it
-	 * either, because the field is computed over the bytes the engine
-	 * delivered and the corruption arrives after that.
+	 * It could not be seen in a passing run, and the check field would not
+	 * catch it either, because the field is computed over the bytes the
+	 * engine delivered and the corruption arrives after that.
 	 */
-	x->rx_active = (uint8_t)(x->rx_active ^ 1u);
+
+	/*
+	 * ==================================================================
+	 * UNREACHABLE BY CONSTRUCTION, and kept as the trap that says so.
+	 * ==================================================================
+	 *
+	 * Bytes can only arrive in a slot the engine was armed into, and the
+	 * engine is never armed with no slot free: `arm->park` above leaves it
+	 * idle instead. So a completion always finds somewhere to put what it
+	 * received, and the exchange that would have been dropped never
+	 * happens on the wire at all.
+	 *
+	 * Reaching here would mean the peripheral completed a transfer this
+	 * side never armed. NOTHING IS PUBLISHED AND NO INDEX MOVES, so the
+	 * queue keeps what it holds, in order - the alternative, publishing
+	 * over a slot the consumer owns, is the defect this ring was built to
+	 * remove, and the corruption would arrive after the check field had
+	 * already passed over it.
+	 *
+	 * The transport counts this return, and that count is to read zero
+	 * forever rather than small: it is a claim about the design, not a
+	 * measurement of it.
+	 */
+	if (rx_in_use(x) >= x->rx_depth) {
+		arm_active(x, arm);
+		return X8H7X_NO_SLOT;
+	}
+
+	x->rx_filled++;
+	if (rx_in_use(x) > x->stats.rx_high) {
+		x->stats.rx_high = rx_in_use(x);
+	}
+	x->rx_slot = rx_next(x, x->rx_slot);
 
 	arm_active(x, arm);
+	return X8H7X_TAKEN;
+}
+
+int x8h7x_rx_depth(struct x8h7x *x, uint8_t depth)
+{
+	if (x == NULL) {
+		return 0;
+	}
+	if (depth < X8H7X_RX_DEPTH_MIN || depth > X8H7X_RX_DEPTH_MAX) {
+		return 0;
+	}
+	/* Nothing may be outstanding: this resets the indices, and the slot
+	 * addresses behind them are about to change. */
+	if (rx_in_use(x) != 0u) {
+		return 0;
+	}
+
+	x->rx_depth = depth;
+	x->rx_slot = 0u;
+	x->rx_take = 0u;
+	x->rx_filled = 0u;
+	x->rx_parsing = 0u;
 	return 1;
 }
 
-void x8h7x_buffer_ready(struct x8h7x *x)
-{
-	if (x != NULL) {
-		x->ready = 1u;
-	}
-}
-
-uint8_t x8h7x_build_target(const struct x8h7x *x)
+uint8_t x8h7x_rx_free(const struct x8h7x *x)
 {
 	if (x == NULL) {
 		return 0u;
 	}
+	if (rx_in_use(x) >= x->rx_depth) {
+		return 0u;
+	}
+	return (uint8_t)(x->rx_depth - rx_in_use(x));
+}
 
-	return (uint8_t)(x->active ^ 1u);
+int x8h7x_rx_hold(const struct x8h7x *x)
+{
+	/*
+	 * TWO, NOT ONE. One free slot is the slot the engine is armed into,
+	 * which an exchange already in flight is entitled to fill. The
+	 * hold-off has to be in force before that, or it arrives after the
+	 * transfer it was meant to stop has begun.
+	 */
+	return (x8h7x_rx_free(x) < 2u) ? 1 : 0;
+}
+
+int x8h7x_rx_pending(const struct x8h7x *x)
+{
+	if (x == NULL) {
+		return 0;
+	}
+	return (x->rx_filled != 0u) ? 1 : 0;
+}
+
+int x8h7x_rx_take(struct x8h7x *x, uint8_t *slot)
+{
+	if (x == NULL || slot == NULL) {
+		return 0;
+	}
+	if (x->rx_filled == 0u) {
+		return 0;
+	}
+	/*
+	 * ONE AT A TIME. The consumer parses in place, so a second take
+	 * before the first is released would hand out a slot while still
+	 * counting only one as held - and the arithmetic that keeps the engine
+	 * off the slot being parsed would be wrong by one.
+	 */
+	if (x->rx_parsing != 0u) {
+		return 0;
+	}
+
+	*slot = x->rx_take;
+	x->rx_take = rx_next(x, x->rx_take);
+	x->rx_filled--;
+	x->rx_parsing = 1u;
+	return 1;
+}
+
+void x8h7x_rx_release(struct x8h7x *x)
+{
+	if (x == NULL) {
+		return;
+	}
+	x->rx_parsing = 0u;
+}
+
+int x8h7x_tx_depth(struct x8h7x *x, uint8_t depth)
+{
+	if (x == NULL) {
+		return 0;
+	}
+	if (depth < X8H7X_RX_DEPTH_MIN || depth > X8H7X_RX_DEPTH_MAX) {
+		return 0;
+	}
+	/* Nothing built and waiting: the slot addresses are about to move,
+	 * and a built superframe would be left at an address nothing arms. */
+	if (x->tx_full != 0u) {
+		return 0;
+	}
+
+	x->tx_depth = depth;
+	/*
+	 * THE ARMED SLOT BECOMES SLOT 0, AND ITS CONTENTS ARE FORFEIT.
+	 *
+	 * Slot 0 is the base of the arena at every division, so it is the one
+	 * slot whose address a carve does not move - but the superframe that
+	 * was armed may have been in slot N, whose bytes are now somewhere
+	 * else entirely. There is nothing to copy them to safely while the
+	 * engine may be reading, so the transport zeroes slot 0's header
+	 * after a carve and the next exchange goes out EMPTY. One empty
+	 * exchange at a length change is nothing beside what a length change
+	 * already costs, and the alternative is clocking a stale header over
+	 * a slot the producer never wrote.
+	 */
+	x->tx_slot = 0u;
+	x->tx_send = 1u;
+	x->tx_fill = 1u;
+	return 1;
+}
+
+uint8_t x8h7x_tx_free(const struct x8h7x *x)
+{
+	uint8_t used;
+
+	if (x == NULL) {
+		return 0u;
+	}
+	/* The armed slot is never available, hence the plus one. */
+	used = (uint8_t)(x->tx_full + 1u);
+	if (used >= x->tx_depth) {
+		return 0u;
+	}
+	return (uint8_t)(x->tx_depth - used);
+}
+
+int x8h7x_tx_claim(struct x8h7x *x, uint8_t *slot)
+{
+	if (x == NULL || slot == NULL) {
+		return 0;
+	}
+	if (x8h7x_tx_free(x) == 0u) {
+		return 0;
+	}
+
+	/*
+	 * `tx_fill` IS ONLY SAFE TO HAND OUT BECAUSE OF THE CHECK ABOVE. With
+	 * no free slot it can be the armed one - the indices meet there - so
+	 * returning it unconditionally would have the producer build into the
+	 * buffer the engine is clocking.
+	 *
+	 * NOT ADVANCED HERE, so a claim that is not followed by a build can be
+	 * repeated without losing a slot. The advance is in `x8h7x_tx_built`,
+	 * where the slot's contents actually exist.
+	 */
+	*slot = x->tx_fill;
+	return 1;
+}
+
+void x8h7x_tx_built(struct x8h7x *x)
+{
+	if (x == NULL) {
+		return;
+	}
+	/*
+	 * REFUSED IF NOTHING WAS CLAIMABLE. The contract is claim then build
+	 * then declare, and a declare without a claim would count a slot that
+	 * holds nothing - which puts `tx_full` above what the ring has and
+	 * sends the engine to a slot the producer never wrote. The producer
+	 * checks the claim; this is what makes a producer that does not fail
+	 * safely rather than silently.
+	 */
+	if (x8h7x_tx_free(x) == 0u) {
+		return;
+	}
+
+	x->tx_fill = tx_next(x, x->tx_fill);
+	x->tx_full++;
+	if (x->tx_full > x->stats.tx_high) {
+		x->stats.tx_high = x->tx_full;
+	}
 }
 
 /* ------------------------------------------------------------- selftest */
@@ -298,10 +635,37 @@ uint8_t x8h7x_build_target(const struct x8h7x *x)
 		}                                                             \
 	} while (0)
 
+/*
+ * A completion followed by a consumer that keeps up.
+ *
+ * WHY THE CASES BELOW GO THROUGH THIS RATHER THAN CALLING THE COMPLETION
+ * DIRECTLY. Most of them are about the outgoing side or the length in force,
+ * and the receive ring is incidental to them - but it is not inert: at the
+ * minimum depth two undrained completions fill it and the third is correctly
+ * refused. Without a consumer, every such case would fail at its third
+ * exchange for a reason that has nothing to do with what it is testing, and
+ * the obvious repair - raising the depth - would mean none of them ever ran
+ * at the depth the transport uses at the largest exchange it can serve.
+ *
+ * The ring's own cases below call the completion directly, because for them
+ * the consumer falling behind is the subject.
+ */
+static int done_drained(struct x8h7x *x, uint16_t moved, struct x8h7x_arm *arm)
+{
+	int rc = x8h7x_exchange_done(x, moved, arm);
+	uint8_t slot;
+
+	if (rc == X8H7X_TAKEN && x8h7x_rx_take(x, &slot)) {
+		x8h7x_rx_release(x);
+	}
+	return rc;
+}
+
 int x8h7x_selftest(void)
 {
 	struct x8h7x x;
 	struct x8h7x_arm a;
+	uint8_t slot;
 	int rc;
 
 	x8h7x_selftest_failed_case = NULL;
@@ -311,16 +675,24 @@ int x8h7x_selftest(void)
 	CHECK(a.tx_buf == 0u, "init arms set 0");
 	CHECK(a.offset == 0u, "init arms offset 0");
 	CHECK(a.len == X8H7X_EXCHANGE_BYTES, "init arms the full length");
-	CHECK(x8h7x_build_target(&x) == 1u, "build into the set not armed");
+	CHECK(x8h7x_tx_claim(&x, &slot) == 1, "a slot is free to build into");
+	CHECK(slot == 1u, "and it is not the one being clocked");
 
-	/* A full exchange with nothing new built: completes, counts an
-	 * overrun, and stays on the same set rather than clocking a
-	 * half-built one. This is the case the duplicate note is about. */
-	rc = x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a);
+	/*
+	 * A full exchange with nothing new built: completes, goes out EMPTY
+	 * next time, and says so.
+	 *
+	 * THIS IS THE DUPLICATE CASE. The same slot is armed again - there is
+	 * nothing else to arm - and what makes that safe is the transport
+	 * zeroing its header, so an empty superframe goes out rather than the
+	 * previous one a second time.
+	 */
+	rc = done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
 	CHECK(rc == 1, "a full exchange completes");
 	CHECK(x.stats.exchanges == 1u, "a completed exchange is counted");
-	CHECK(x.stats.overruns == 1u, "no built buffer is an overrun");
-	CHECK(a.tx_buf == 0u, "without a built buffer the same set is re-armed");
+	CHECK(x.stats.tx_empty == 1u,
+	      "nothing built means the next exchange carries nothing");
+	CHECK(a.tx_buf == 0u, "and the same slot is armed to carry it");
 	/*
 	 * ==================================================================
 	 * AND THE RECEIVE SET MOVES ANYWAY. This is the case the split
@@ -341,20 +713,27 @@ int x8h7x_selftest(void)
 	CHECK(a.rx_buf != a.tx_buf,
 	      "so the two engines are on different sets");
 
-	/* Declare the other set built, then a full exchange swaps to it. */
-	x8h7x_buffer_ready(&x);
-	CHECK(x8h7x_build_target(&x) == 1u, "target unchanged until the swap");
-	rc = x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a);
+	/* Claim a slot, declare it built, and the next exchange carries it. */
+	CHECK(x8h7x_tx_claim(&x, &slot) == 1, "a slot is free");
+	CHECK(slot == 1u, "the one after the armed one");
+	x8h7x_tx_built(&x);
+	CHECK(x.tx_full == 1u, "which is now built and waiting");
+	CHECK(x8h7x_tx_free(&x) == 0u,
+	      "and at the minimum depth that leaves nothing free, because the "
+	      "armed slot is never available");
+	rc = done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
 	CHECK(rc == 1, "a full exchange completes after a build");
-	CHECK(a.tx_buf == 1u, "the swap arms the built set");
-	CHECK(x.stats.overruns == 1u, "a built buffer is not an overrun");
-	CHECK(x8h7x_build_target(&x) == 0u, "the target follows the swap");
+	CHECK(a.tx_buf == 1u, "the built slot is what gets armed");
+	CHECK(x.stats.tx_empty == 1u, "and nothing went out empty for it");
+	CHECK(x.tx_full == 0u, "with nothing left waiting behind it");
 
 	/* And back again, so the alternation is not a one-off. */
-	x8h7x_buffer_ready(&x);
-	rc = x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a);
+	CHECK(x8h7x_tx_claim(&x, &slot) == 1, "the clocked slot is free again");
+	CHECK(slot == 0u, "which at this depth is the one just freed");
+	x8h7x_tx_built(&x);
+	rc = done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
 	CHECK(rc == 1, "the second swap completes");
-	CHECK(a.tx_buf == 0u, "the sets alternate");
+	CHECK(a.tx_buf == 0u, "the slots alternate");
 	/* Three exchanges have been handed up, so the receive set has flipped
 	 * three times from 0: it must be back on 1, and it must have got
 	 * there independently of the outgoing side, which spent one of those
@@ -368,7 +747,7 @@ int x8h7x_selftest(void)
 	 * nothing - the two-phase version's bug was reporting a clean
 	 * exchange of truncated data. */
 	x8h7x_init(&x, &a);
-	rc = x8h7x_exchange_done(&x, 3u, &a);
+	rc = done_drained(&x, 3u, &a);
 	CHECK(rc == 0, "a short exchange is not handed up");
 	CHECK(x.stats.short_exchanges == 1u, "a short exchange is counted");
 	CHECK(x.stats.exchanges == 0u, "a short exchange is not a completion");
@@ -383,25 +762,31 @@ int x8h7x_selftest(void)
 
 	/* Zero bytes is short, not a completion - the case where the
 	 * controller asserted and released without clocking. */
-	rc = x8h7x_exchange_done(&x, 0u, &a);
+	rc = done_drained(&x, 0u, &a);
 	CHECK(rc == 0, "zero bytes is short");
 	CHECK(x.stats.short_exchanges == 2u, "zero bytes is counted short");
 
 	/* One byte MORE than agreed cannot happen with a fixed transfer size,
 	 * and is treated as short rather than silently accepted, because the
 	 * alternative is trusting a length the peripheral contradicts. */
-	rc = x8h7x_exchange_done(&x, (uint16_t)(X8H7X_EXCHANGE_BYTES + 1u), &a);
+	rc = done_drained(&x, (uint16_t)(X8H7X_EXCHANGE_BYTES + 1u), &a);
 	CHECK(rc == 0, "over-length is not a completion");
 	CHECK(x.stats.short_exchanges == 3u, "over-length is counted");
 
-	/* A short exchange must not lose a buffer that was already built. */
+	/* A short exchange must not lose a superframe that was already built,
+	 * and must not count it as having gone out. */
 	x8h7x_init(&x, &a);
-	x8h7x_buffer_ready(&x);
-	rc = x8h7x_exchange_done(&x, 10u, &a);
-	CHECK(rc == 0, "short with a built buffer is still short");
-	CHECK(x.ready == 1u, "a short exchange keeps the built buffer");
-	rc = x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a);
-	CHECK(a.tx_buf == 1u, "and the next full exchange still swaps to it");
+	CHECK(x8h7x_tx_claim(&x, &slot) == 1, "claim a slot");
+	x8h7x_tx_built(&x);
+	rc = done_drained(&x, 10u, &a);
+	CHECK(rc == 0, "short with a built superframe is still short");
+	CHECK(x.tx_full == 1u, "a short exchange keeps it waiting");
+	CHECK(x.stats.tx_empty == 0u, "and nothing is counted as empty");
+	CHECK(a.tx_buf == 0u,
+	      "with the same slot re-armed, because nothing was clocked out of "
+	      "it either");
+	rc = done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	CHECK(a.tx_buf == 1u, "and the next full exchange arms the built one");
 
 	/* ------------------------------------------- a negotiated length */
 
@@ -423,7 +808,7 @@ int x8h7x_selftest(void)
 	/* The in-flight transfer still completes against the OLD length. Had
 	 * the command applied at once this would be counted short, and eight
 	 * of those would revert a link that is working. */
-	rc = x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a);
+	rc = done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
 	CHECK(rc == 1, "the in-flight transfer completes at the old length");
 	CHECK(x.stats.short_exchanges == 0u, "and is not counted short");
 
@@ -440,18 +825,38 @@ int x8h7x_selftest(void)
 	CHECK(a.len == X8H7X_EXCHANGE_BYTES, "so the reply is armed at the old length");
 	CHECK(x.stats.sizes_taken == 0u, "and nothing is counted taken yet");
 
-	/* The arming after THAT applies it, the reply having been clocked. */
-	rc = x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a);
+	/*
+	 * The arming after THAT would apply it, the reply having been clocked
+	 * - but it is an arming at a completion, so the slot that completion
+	 * filled is in use and the arena cannot be re-divided yet. The engine
+	 * is parked instead, and the length is still the old one.
+	 */
+	rc = done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
 	CHECK(rc == 1, "the reply exchange completes at the old length");
-	CHECK(x8h7x_exchange_size(&x) == 2048u, "the new length is now in force");
+	CHECK(a.park == 1u,
+	      "and parks, because a rise cannot be applied while a slot is in "
+	      "use and at a completion one always is");
+	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_BYTES,
+	      "so the old length is still in force");
+	CHECK(x.stats.sizes_taken == 0u, "and nothing is counted taken yet");
+
+	/*
+	 * THE CONSUMER IS WHAT APPLIES IT. `done_drained` above emptied the
+	 * ring, so this is the arming the consumer does when it frees its last
+	 * slot - the only arming boundary at which every slot can move.
+	 */
+	x8h7x_rearm(&x, &a);
+	CHECK(x8h7x_exchange_size(&x) == 2048u,
+	      "the new length comes into force once the ring is empty");
 	CHECK(a.len == 2048u, "and the arming uses it");
+	CHECK(a.park == 0u, "with the engine armed again");
 	CHECK(x.stats.sizes_taken == 1u, "taking a length is counted once");
 
 	/* Now the old length is what counts short, which is the other half of
 	 * the comparison following the length in force. */
-	rc = x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a);
+	rc = done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
 	CHECK(rc == 0, "the old length is short once the new one is in force");
-	rc = x8h7x_exchange_done(&x, 2048u, &a);
+	rc = done_drained(&x, 2048u, &a);
 	CHECK(rc == 1, "and the new length completes");
 
 	/* REFUSED, NOT CLAMPED - and each refusal leaves the length in force
@@ -488,10 +893,14 @@ int x8h7x_selftest(void)
 	 * few mismatched exchanges and must not be mistaken for a dead link. */
 	x8h7x_init(&x, &a);
 	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command a larger length");
-	(void)x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a);
-	(void)x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	/* Two armings carry the reply out and park; the consumer's arming on
+	 * an empty ring is what puts a rise in force. */
+	x8h7x_rearm(&x, &a);
 	CHECK(x8h7x_exchange_size(&x) == 4096u,
-	      "which comes into force two armings later");
+	      "which comes into force once the reply is out and the ring is "
+	      "empty");
 
 	for (unsigned i = 0u; i < (unsigned)X8H7X_IDLE_LIMIT - 1u; i++) {
 		CHECK(x8h7x_note_invalid(&x) == 0, "below the limit does not revert");
@@ -507,7 +916,7 @@ int x8h7x_selftest(void)
 	 * length is. There is no reply to protect, and a second exchange at a
 	 * length already shown not to work buys nothing.
 	 */
-	(void)x8h7x_exchange_done(&x, 4096u, &a);
+	(void)done_drained(&x, 4096u, &a);
 	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_FALLBACK,
 	      "a fallback is in force after ONE arming");
 	CHECK(a.len == X8H7X_EXCHANGE_FALLBACK, "which is what gets armed");
@@ -522,7 +931,7 @@ int x8h7x_selftest(void)
 	}
 	CHECK(x.pending_bytes == X8H7X_EXCHANGE_FALLBACK,
 	      "the fallback replaces the staged command");
-	(void)x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
 	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_FALLBACK,
 	      "and it is the fallback that comes into force");
 
@@ -562,8 +971,8 @@ int x8h7x_selftest(void)
 	x8h7x_init(&x, &a);
 	CHECK(x8h7x_set_exchange(&x, X8H7X_EXCHANGE_FALLBACK) == 1,
 	      "sit at the fallback");
-	(void)x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a);
-	(void)x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
 	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_FALLBACK, "in force");
 	for (unsigned i = 0u; i < (unsigned)X8H7X_IDLE_LIMIT * 3u; i++) {
 		(void)x8h7x_note_invalid(&x);
@@ -578,6 +987,175 @@ int x8h7x_selftest(void)
 	      "the current length is accepted");
 	CHECK(x.pending_bytes == 0u, "and stages nothing");
 
+	/* ------------------------------------------------ the receive ring */
+
+	/*
+	 * THE MINIMUM IS WHAT INIT TAKES, and it is not a placeholder: it is
+	 * also what the largest negotiable exchange leaves room for, so these
+	 * first cases describe the transport at its ceiling.
+	 */
+	x8h7x_init(&x, &a);
+	CHECK(x.rx_depth == (uint8_t)X8H7X_RX_DEPTH_MIN,
+	      "init takes the minimum depth, never zero");
+	CHECK(x8h7x_rx_free(&x) == (uint8_t)X8H7X_RX_DEPTH_MIN,
+	      "and every slot of it is free");
+	CHECK(x8h7x_rx_pending(&x) == 0, "with nothing waiting to be parsed");
+	CHECK(x8h7x_rx_hold(&x) == 0, "so nothing is held off");
+	CHECK(x8h7x_rx_take(&x, &slot) == 0, "and there is nothing to take");
+
+	/* REFUSED, NOT CLAMPED. A depth the ring does not believe in would
+	 * leave the transport indexing slots that are not there. */
+	CHECK(x8h7x_rx_depth(&x, 1u) == 0,
+	      "depth one is refused: the engine would be armed into the slot "
+	      "being parsed");
+	CHECK(x8h7x_rx_depth(&x, (uint8_t)(X8H7X_RX_DEPTH_MAX + 1u)) == 0,
+	      "a depth past the slot array is refused");
+	CHECK(x.rx_depth == (uint8_t)X8H7X_RX_DEPTH_MIN,
+	      "and a refused depth leaves the one in force alone");
+	CHECK(x8h7x_rx_depth(&x, 4u) == 1, "a depth in range is taken");
+	CHECK(x8h7x_rx_free(&x) == 4u, "and all four slots are free");
+
+	/*
+	 * ==================================================================
+	 * THE HOLD-OFF LEADS BY ONE EXCHANGE. This is the case the depth
+	 * exists for, and the one no amount of processor speed can pass.
+	 * ==================================================================
+	 *
+	 * Filling with no consumer, the line has to come on while a slot is
+	 * still free - because back pressure cannot retract an exchange the
+	 * controller has already begun, and that exchange is entitled to land
+	 * somewhere.
+	 */
+	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a) == X8H7X_TAKEN,
+	      "the first completion is taken");
+	CHECK(a.rx_buf == 1u, "and the engine moves on to the next slot");
+	CHECK(x8h7x_rx_free(&x) == 3u, "three left");
+	CHECK(x8h7x_rx_hold(&x) == 0, "no hold-off with three free");
+	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a) == X8H7X_TAKEN,
+	      "the second completion is taken");
+	CHECK(x8h7x_rx_hold(&x) == 0, "nor with two");
+	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a) == X8H7X_TAKEN,
+	      "the third completion is taken");
+	CHECK(x8h7x_rx_free(&x) == 1u, "one slot left");
+	CHECK(x8h7x_rx_hold(&x) == 1,
+	      "and THAT is where the hold-off comes on: one free slot, for the "
+	      "exchange that may already be in flight");
+	CHECK(a.park == 0u,
+	      "and it is still armed for, because a hold-off cannot retract a "
+	      "transfer the controller has already begun");
+	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a) == X8H7X_TAKEN,
+	      "the exchange already in flight still has somewhere to land");
+	CHECK(x8h7x_rx_free(&x) == 0u, "which fills the ring");
+	CHECK(x.stats.rx_high == 4u, "the high-water mark reaches the depth");
+
+	/*
+	 * ==================================================================
+	 * AND NOW NOTHING IS ARMED, which is what makes no packet being
+	 * dropped a property of the code rather than a hope.
+	 * ==================================================================
+	 *
+	 * With the ring full, arming would mean taking in bytes that would
+	 * have to be thrown away on arrival. The engine is left idle instead:
+	 * the controller is already held off, it waits, and the exchange does
+	 * not happen until the consumer has made room.
+	 */
+	CHECK(a.park == 1u,
+	      "a full ring parks the engine rather than arming it at a slot in "
+	      "use");
+
+	/*
+	 * A COMPLETION INTO A FULL RING PUBLISHES NOTHING. Getting here needs
+	 * the controller to transfer while held off, which it does not do -
+	 * this case exists so that the code path which would otherwise
+	 * overwrite a slot in use is covered rather than merely argued about.
+	 */
+	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a) == X8H7X_NO_SLOT,
+	      "a completion into a full ring publishes nothing");
+	CHECK(x.rx_filled == 4u,
+	      "and the queue still holds exactly what it held");
+	CHECK(x.stats.exchanges == 5u,
+	      "the exchange still happened on the wire, so it is still counted "
+	      "as one - which is what leaves `exchanges` ahead of the "
+	      "consumer's passes and makes the loss visible without a counter "
+	      "for it");
+	CHECK(a.rx_buf == 0u,
+	      "the engine is re-armed into the same slot, so the next loss is "
+	      "counted again rather than being absorbed");
+	CHECK(x8h7x_rx_depth(&x, 2u) == 0,
+	      "and the depth cannot be changed while slots are outstanding");
+
+	/* The queue survived the loss intact and in order: four exchanges
+	 * went in, four come out, oldest first. */
+	for (unsigned i = 0u; i < 4u; i++) {
+		CHECK(x8h7x_rx_take(&x, &slot) == 1, "a filled slot is taken");
+		CHECK(slot == (uint8_t)i, "in the order they arrived");
+		CHECK(x8h7x_rx_take(&x, &slot) == 0,
+		      "and only one at a time, because the consumer parses in "
+		      "place");
+		x8h7x_rx_release(&x);
+	}
+	CHECK(x8h7x_rx_pending(&x) == 0, "which empties the ring");
+	CHECK(x8h7x_rx_free(&x) == 4u, "and frees every slot");
+	CHECK(x8h7x_rx_hold(&x) == 0, "so the hold-off clears");
+
+	/* And the engine can be armed again, which is what the consumer does
+	 * the moment it frees a slot - the other half of the park, and the
+	 * reason an unarmed engine is back pressure rather than a wedge. */
+	x8h7x_rearm(&x, &a);
+	CHECK(a.park == 0u, "a drained ring arms rather than parks");
+	CHECK(a.rx_buf == 0u, "at the slot the engine was left pointing at");
+
+	/*
+	 * A SLOT BEING PARSED IS STILL IN USE. Counting it free is what would
+	 * let the engine be armed into the buffer the parser is reading, and
+	 * the corruption would arrive after the check field was computed over
+	 * it - so nothing on the wire would be wrong and the subframes handed
+	 * up would be nonsense.
+	 */
+	x8h7x_init(&x, &a);
+	CHECK(x8h7x_rx_depth(&x, 2u) == 1, "at the minimum depth");
+	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a) == X8H7X_TAKEN,
+	      "one exchange arrives");
+	CHECK(x8h7x_rx_take(&x, &slot) == 1, "the consumer takes it");
+	CHECK(x8h7x_rx_free(&x) == 1u,
+	      "and the slot it is parsing is still counted in use");
+	CHECK(x8h7x_rx_hold(&x) == 1, "so the controller is held off");
+	/* AT THE MINIMUM DEPTH THE HOLD-OFF AND THE PARK ARRIVE TOGETHER, and
+	 * that is the honest cost of running at the ceiling: one exchange may
+	 * be in flight, the slot being parsed is the only other one, so the
+	 * link is paced by the consumer every single exchange. Depth is what
+	 * buys the slack, and the arena gives more of it at every length below
+	 * the largest. */
+	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a) == X8H7X_TAKEN,
+	      "the in-flight exchange lands");
+	CHECK(a.park == 1u, "and leaves nothing armed");
+	x8h7x_rx_release(&x);
+	CHECK(x8h7x_rx_free(&x) == 1u, "releasing the parsed slot frees it");
+	x8h7x_rearm(&x, &a);
+	CHECK(a.park == 0u, "which is enough to arm again");
+	CHECK(x8h7x_rx_hold(&x) == 1,
+	      "while still holding the controller off, because one free slot is "
+	      "the one the armed exchange will use");
+
+	/* A short exchange touches the ring not at all: nothing was handed
+	 * up, so no slot was consumed and none is waiting. */
+	x8h7x_init(&x, &a);
+	CHECK(x8h7x_exchange_done(&x, 7u, &a) == X8H7X_SHORT, "short");
+	CHECK(x8h7x_rx_pending(&x) == 0, "a short exchange fills no slot");
+	CHECK(a.rx_buf == 0u, "and leaves the engine on the same one");
+	CHECK(x8h7x_rx_free(&x) == (uint8_t)X8H7X_RX_DEPTH_MIN,
+	      "so every slot is still free");
+
+	CHECK(x8h7x_rx_depth(NULL, 4u) == 0, "a null machine takes no depth");
+	CHECK(x8h7x_rx_free(NULL) == 0u, "and has no free slots");
+	CHECK(x8h7x_rx_hold(NULL) == 1,
+	      "and holds off, because a machine that cannot be asked is not a "
+	      "machine with room");
+	CHECK(x8h7x_rx_pending(NULL) == 0, "and nothing pending");
+	CHECK(x8h7x_rx_take(NULL, &slot) == 0, "and nothing to take");
+	CHECK(x8h7x_rx_take(&x, NULL) == 0, "nor anywhere to report it");
+	x8h7x_rx_release(NULL);
+
 	CHECK(x8h7x_set_exchange(NULL, 1024u) == 0, "a null machine refuses");
 	CHECK(x8h7x_exchange_size(NULL) == 0u, "a null machine has no length");
 	CHECK(x8h7x_note_invalid(NULL) == 0, "a null machine does not revert");
@@ -588,7 +1166,11 @@ int x8h7x_selftest(void)
 	      "a null machine returns 0");
 	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, NULL) == 0,
 	      "a null arm returns 0");
-	CHECK(x8h7x_build_target(NULL) == 0u, "a null machine has target 0");
+	CHECK(x8h7x_tx_claim(NULL, &slot) == 0, "a null machine claims nothing");
+	CHECK(x8h7x_tx_claim(&x, NULL) == 0, "nor anywhere to report it");
+	CHECK(x8h7x_tx_free(NULL) == 0u, "and has no free outgoing slots");
+	CHECK(x8h7x_tx_depth(NULL, 4u) == 0, "and takes no depth");
+	x8h7x_tx_built(NULL);
 
 	return 0;
 }

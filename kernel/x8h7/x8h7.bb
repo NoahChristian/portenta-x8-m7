@@ -167,6 +167,7 @@ SRC_URI = " \
     file://0017-keep-what-a-reader-did-not-ask-for-and-count-what-is-dropped.patch \
     file://0018-let-each-end-say-what-it-is-and-when-it-restarted.patch \
     file://0019-do-not-transfer-into-a-coprocessor-that-is-not-ready.patch \
+    file://0020-give-the-byte-pipes-receive-queue-more-than-one-exchange-of-depth.patch \
 "
 SRCREV = "c0b3550691d234c043b5cd69b36275154cb19a8f"
 

@@ -97,6 +97,21 @@ V_FLOWHOLD = 0x15
 # about the driver - so a disagreement between the two ends shows up here and
 # cannot show up there.
 V_PROTO = 0x16
+# Arm the coprocessor's return-path generator: so many payload bytes per
+# exchange, on the byte pipe, as a continuous counting pattern, until told 0.
+#
+# IT IS THE ONLY WAY TO FILL THE RETURN DIRECTION. One exchange carries both
+# directions at once, and everything the coprocessor sends unprompted is a few
+# dozen bytes, so every throughput figure this project has taken loaded one
+# direction and left the other nearly empty. A link that is wire-limited and
+# one limited by a consumer look identical until both directions carry
+# payload.
+#
+# THE PATTERN IS A COUNTER so that what arrives can be CHECKED rather than
+# merely counted: a step of one that never restarts proves the bytes arrived
+# once, in order, and without repetition. A duplicate reads as a step
+# backwards and a lost exchange as a jump forwards.
+V_TXFILL = 0x17
 
 S_OK = 0x00
 S_UNKNOWN = 0x01
@@ -469,7 +484,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Talk to the coprocessor.")
     ap.add_argument("verb", nargs="?", default="whoami",
                     choices=["whoami", "stats", "wire", "exch", "crcpol",
-                             "flowhold", "proto"])
+                             "flowhold", "proto", "txfill"])
     ap.add_argument("length", nargs="?", type=int,
                     help="for exch: bytes per exchange, a multiple of four "
                          "from 256 to 65532. The host's own module parameter "
@@ -542,13 +557,14 @@ def main(argv=None):
     # The counter verbs emit text, so they are printed as they come rather
     # than parsed. Parsing them here would put a second definition of their
     # field names on this side, and the firmware already owns that list.
-    if args.verb in ("stats", "wire", "exch", "crcpol", "flowhold", "proto"):
+    if args.verb in ("stats", "wire", "exch", "crcpol", "flowhold", "proto",
+                     "txfill"):
         verb = {"stats": V_STATS, "wire": V_WIRE, "exch": V_EXCH,
                 "crcpol": V_CRCPOL, "flowhold": V_FLOWHOLD,
-                "proto": V_PROTO}[args.verb]
+                "proto": V_PROTO, "txfill": V_TXFILL}[args.verb]
         payload = b""
 
-        if args.verb in ("exch", "crcpol", "flowhold"):
+        if args.verb in ("exch", "crcpol", "flowhold", "txfill"):
             payload = str(args.length).encode("ascii")
 
         try:

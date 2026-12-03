@@ -107,22 +107,81 @@ extern "C" {
 
 /*
  * THE LARGEST EXCHANGE THIS BUILD CAN BE ASKED FOR, and therefore the size of
- * the buffers. Four are reserved - two each direction - so this costs four
- * times itself in non-cached memory, permanently, whatever size is in force.
+ * the OUTGOING buffers. Two are reserved, so this costs twice itself in
+ * non-cached memory, permanently, whatever size is in force.
  *
  * Taken from the wire format's own ceiling rather than restated here, so the
  * buffers cannot be sized for one bound while the parser enforces another.
  *
- * On this coprocessor that reserves about 256 KB of the 512 KB the core has,
- * against roughly 22 KB used by everything else. Lowering it is one line and
- * costs only the top of the range - and the bound check in
- * `x8h7x_set_exchange` becomes REACHABLE when it does. At the present value
- * that check is compiled, because 65532 is below what a 16-bit argument can
- * hold, but it can never fire: the only larger values are 65533, 65534 and
- * 65535, and each fails the multiple-of-four test before the bound is
- * reached.
+ * THE INCOMING SIDE NO LONGER WORKS THIS WAY. It used to reserve two more of
+ * these, which is where the "four, two each direction" this comment described
+ * came from. The receive side is now a ring whose slots are carved at the
+ * length in force rather than at this ceiling, so its memory is a fixed arena
+ * and its DEPTH is what varies - see X8H7X_RX_DEPTH_WANT below. Lowering this
+ * constant now costs only the top of the negotiable range and the outgoing
+ * pair; the bound check in `x8h7x_set_exchange` becomes REACHABLE when it
+ * does. At the present value that check is compiled, because 65532 is below
+ * what a 16-bit argument can hold, but it can never fire: the only larger
+ * values are 65533, 65534 and 65535, and each fails the multiple-of-four test
+ * before the bound is reached.
  */
 #define X8H7X_EXCHANGE_MAX   X8H7_MAX_SUPERFRAME
+
+/*
+ * ==========================================================================
+ * THE RECEIVE RING, which is here because two buffers were not depth.
+ * ==========================================================================
+ *
+ * WHAT TWO BUFFERS COULD NOT DO. One set is being filled by the engine while
+ * the other holds a completed exchange, and the handoff to the thread was one
+ * deep - so the thread could be at most ONE exchange behind. A second
+ * completion before the thread took the first overwrote it, and up to a whole
+ * exchange of payload, holding any number of subframes for any peripherals,
+ * was never parsed.
+ *
+ * AND BACK PRESSURE ALONE CANNOT CLOSE IT. The flow-control line stops the
+ * controller STARTING an exchange; it cannot retract one already begun. This
+ * side learns a slot is occupied at the completion that occupies it, which is
+ * the earliest it can know, and by then the controller may already be
+ * clocking the next. So the line has to be asserted while there is no free
+ * slot for the NEXT completion rather than when the current one arrives, and
+ * that needs somewhere for the next completion to go - which is depth.
+ *
+ * DEPTH IS NOT A SPEED FIX. A faster consumer moves the rate at which this
+ * starts losing; it does not remove the loss. NO PACKET IS DROPPED AT ANY
+ * CLOCK RATE, and what makes that true is structural: a completion always has
+ * a free slot, because the controller is held off before the last one is
+ * taken. Depth is what buys the lead that the hold-off needs.
+ *
+ * WHY THE WANTED DEPTH IS A WANT RATHER THAN THE DEPTH. The slots are carved
+ * out of one fixed arena at the length in force, so the number that fits
+ * depends on that length: at 1024 bytes there is room for far more than this,
+ * and at the 65532-byte ceiling there is room for exactly two, which is where
+ * this transport started. The depth achieved is reported rather than assumed,
+ * because a reader who derives it from this constant would be wrong at every
+ * length where the arena binds first.
+ *
+ * TWO IS THE FLOOR AND IT IS A REAL BOUND, not a formality: at depth one the
+ * engine would be re-armed into the slot the thread is parsing, so there is
+ * no length this side can serve with less than two.
+ */
+#define X8H7X_RX_DEPTH_WANT 4u
+#define X8H7X_RX_DEPTH_MAX  8u
+#define X8H7X_RX_DEPTH_MIN  2u
+
+/*
+ * What `x8h7x_exchange_done` reports.
+ *
+ * X8H7X_NO_SLOT IS UNREACHABLE BY CONSTRUCTION and exists to stay that way.
+ * An exchange can only land in a slot the engine was armed into, and the
+ * engine is never armed with no slot free - see `park` below. So it is not a
+ * drop path: it is the answer no completion can produce, kept so that the
+ * line of code which would otherwise overwrite a slot in use cannot be
+ * written by accident.
+ */
+#define X8H7X_SHORT   0
+#define X8H7X_TAKEN   1
+#define X8H7X_NO_SLOT 2
 
 /*
  * WHERE BOTH SIDES GO WHEN THEY LOSE EACH OTHER, and why it is a constant
@@ -219,6 +278,25 @@ struct x8h7x_arm {
 	uint16_t len;
 	uint8_t tx_buf;
 	uint8_t rx_buf;
+	/*
+	 * ARM NOTHING. The ring has no free slot, so the engine must be left
+	 * idle until the consumer frees one.
+	 *
+	 * THIS IS WHAT MAKES "NO PACKET IS DROPPED" STRUCTURAL RATHER THAN
+	 * MEASURED. The alternative was to arm anyway and decide at the next
+	 * completion what to do with bytes that had nowhere to go - which is
+	 * taking data in and then discarding it, however carefully the
+	 * discard is counted. An unarmed engine takes nothing in: the
+	 * controller is held off, it waits without a bound, and the exchange
+	 * does not happen until this side is ready for it.
+	 *
+	 * IT CANNOT WEDGE THE LINK, because the only thing that parks the
+	 * engine is the consumer being behind and the only thing the consumer
+	 * does is catch up: it frees a slot at the end of every pass and arms
+	 * the engine there and then. A parked engine therefore lasts from one
+	 * completion to the end of the pass servicing it.
+	 */
+	uint8_t park;
 };
 
 struct x8h7x_stats {
@@ -233,52 +311,165 @@ struct x8h7x_stats {
 	 */
 	uint32_t short_exchanges;
 	/*
-	 * Exchanges that completed with nothing newly built to send, so the
-	 * previous outgoing superframe was clocked a second time.
+	 * Exchanges that went out carrying an EMPTY superframe, because the
+	 * producer had nothing built when the exchange was armed.
 	 *
-	 * WHAT THIS NUMBER STOPPED MEANING ON 2026-12-01. It used to mark two
-	 * things at once, because one index served both engines: no new
-	 * superframe to send, AND the receive engine re-armed into the buffer
-	 * just handed to the thread. The second is gone - the incoming set
-	 * now flips on every handed-up exchange - so this counts only the
-	 * duplicate send, which is harmless and expected on an idle link.
+	 * IT USED TO COUNT SOMETHING ELSE AND CALL IT HARMLESS. As `overruns`
+	 * it counted exchanges where the previous superframe was clocked a
+	 * second time, and its own comment said that was "harmless and
+	 * expected on an idle link". It was not harmless: the far end cannot
+	 * tell a repeat from a fresh superframe, so every subframe in it was
+	 * delivered twice. Now a freed slot declares zero payload, so the
+	 * same situation sends nothing instead of sending it again, and this
+	 * is the count of the wire time that cost.
 	 *
-	 * Captures from before that date read differently: 58140 of 92135 on
-	 * the morning of 2026-12-01, when the coprocessor ran at 64 MHz and
-	 * the thread could not keep up, every one of which was also an
-	 * exchange received into a buffer being parsed. After the core went
-	 * to 480 MHz it fell to 1 in 5785. The hazard was removed structurally
-	 * rather than by the processor being fast enough, because the next
-	 * tenant - more payload, more processing - makes the thread lag again.
+	 * Captures from before 2026-12-02 read against the old meaning:
+	 * 58140 of 92135 on the morning of 2026-12-01, when the coprocessor
+	 * ran at 64 MHz and the thread could not keep up, every one of which
+	 * was also a duplicate delivery. After the core went to 480 MHz it
+	 * fell to 1 in 5785 - which is the measurement that made it look
+	 * harmless, because a fast enough processor hides it rather than
+	 * fixing it.
 	 */
-	uint32_t overruns;
+	uint32_t tx_empty;
+	/*
+	 * The most outgoing slots ever built and waiting at once, which is the
+	 * transmit twin of `rx_high` and is read the same way: at 1 the
+	 * producer never got ahead and the depth is idle, and at `tx_depth`
+	 * the producer is limited by the wire rather than by itself.
+	 */
+	uint8_t tx_high;
 	uint32_t sizes_taken;      /* commanded sizes accepted and put in force */
 	uint32_t sizes_refused;    /* commanded sizes outside what this build allows */
 	uint32_t reverts;          /* times the idle run drove us to the fallback */
+	/*
+	 * THE DROP COUNT IS NOT HERE, because there is no drop path in this
+	 * layer for it to count. An exchange with nowhere to go does not
+	 * happen: the engine is left unarmed instead, so the bytes never
+	 * arrive. The transport keeps one counter on the unreachable return,
+	 * where its job is to stay at zero rather than to be read as a rate.
+	 */
+	/*
+	 * The most slots ever in use at once: completed and unparsed, plus the
+	 * one the consumer is holding.
+	 *
+	 * WHAT IT IS FOR. The depth needed is a property of the load, and
+	 * nothing in a passing run otherwise says how much of it was used. A
+	 * high-water mark that sits at 1 says the consumer never fell behind
+	 * and the depth is costing memory for nothing; one that reaches the
+	 * depth says the next increment of load is where exchanges start being
+	 * held off, which is the warning that arrives before a drop would
+	 * have.
+	 */
+	uint8_t rx_high;
 };
 
 struct x8h7x {
-	uint8_t active;            /* OUTGOING set currently armed */
 	/*
-	 * The INCOMING set currently armed, which moves on its own.
+	 * ------------------------------------------------------------------
+	 * THE OUTGOING RING, and it is a ring for the same reason the
+	 * incoming one is - plus one the incoming one does not have.
+	 * ------------------------------------------------------------------
 	 *
-	 * IT FLIPS ON EVERY EXCHANGE THAT IS HANDED UP, whatever the outgoing
-	 * side does. That is the whole point of it being a separate field:
-	 * once a completed exchange has been handed to the thread, the thread
-	 * owns that buffer until it says otherwise, so the next transfer has
-	 * to fill the other one.
+	 * WHAT TWO BUFFERS AND A FLAG DID. One set was armed and the other
+	 * was built into, swapping when the build was declared complete. If a
+	 * completion arrived before the producer had finished, there was
+	 * nothing new to arm, so THE SAME BUFFER WAS ARMED AGAIN - and its
+	 * bytes went out a second time. The far end has no way to tell a
+	 * repeat from a fresh superframe: it parses the subframes and hands
+	 * them to the peripherals again. On a byte pipe that is duplicated
+	 * bytes in the stream. The count for it was called `overruns` and was
+	 * documented as "harmless and expected on an idle link".
 	 *
-	 * TWO BUFFERS ARE ENOUGH ONLY BECAUSE SOMETHING ELSE HOLDS THE
-	 * CONTROLLER BACK. Flipping gives the thread one exchange period to
-	 * finish reading; the exchange after that would fill the buffer it was
-	 * given. What stops it is the one-deep handoff refusing to be
-	 * overwritten and the flow-control line asserted while it is occupied,
-	 * so the controller waits. That line fails open on a bound, by
-	 * decision, so a thread stalled longer than the bound can still be
-	 * read from underneath - and `rx_dropped` is what counts it.
+	 * SO A FREED SLOT NOW DECLARES ZERO PAYLOAD, which the protocol
+	 * allows - a side with nothing to say still clocks the other side's
+	 * bytes. Arming it sends an empty superframe instead of a repeat, and
+	 * `tx_empty` counts that rather than pretending a duplicate is
+	 * nothing.
+	 *
+	 * THE FOUR FIELDS ARE THE MIRROR OF THE INCOMING RING'S, with the two
+	 * parties swapped: there the hardware fills and software consumes,
+	 * here software fills and the hardware consumes.
+	 *
+	 *   tx_fill   the next slot the producer will build into
+	 *   tx_send   the oldest built slot not yet armed
+	 *   tx_full   how many are built and waiting to be armed
+	 *   tx_slot   what is armed NOW, which the engine is reading
+	 *
+	 * THE ARMED SLOT IS NEVER AVAILABLE TO THE PRODUCER, which is why the
+	 * free count is `depth - tx_full - 1` and not `depth - tx_full`. The
+	 * engine is reading it, so building into it is the same mistake as
+	 * receiving into a slot being parsed - and on this side it would clock
+	 * out half a superframe whose header describes the other half.
+	 *
+	 * The depth is the arena divided at the length in force, exactly as on
+	 * the incoming side, and the two are independent numbers because the
+	 * two arenas are.
+	 *
+	 * WHY DEPTH HELPS HERE AT ALL, since something can always be armed:
+	 * it is the producer that gains. With one spare slot the producer can
+	 * only ever be one superframe ahead, so every exchange it is late for
+	 * goes out empty and the payload waits a whole exchange. With depth it
+	 * builds ahead, and an exchange finds something to carry even when the
+	 * producer was busy. That is the whole of what fills the return
+	 * direction.
 	 */
-	uint8_t rx_active;
-	uint8_t ready;             /* 1 if the other set holds a built superframe */
+	uint8_t tx_slot;
+	uint8_t tx_send;
+	uint8_t tx_fill;
+	uint8_t tx_full;
+	uint8_t tx_depth;
+	/*
+	 * ------------------------------------------------------------------
+	 * THE INCOMING RING. Four fields, and each one is a different party's
+	 * view of the same slots.
+	 * ------------------------------------------------------------------
+	 *
+	 * `rx_slot` is what the receive engine is armed into, so it is the
+	 * slot the NEXT completion will have filled. It advances by one per
+	 * exchange handed up, whatever the outgoing side does - which is why
+	 * it is a field of its own and not the outgoing index. While one index
+	 * served both engines, an exchange with nothing new to send left both
+	 * alone and the engine was re-armed into the slot just handed to the
+	 * consumer: the hardware writing one end of a buffer while the parser
+	 * read the other.
+	 *
+	 * `rx_take` is the oldest slot the consumer has not taken yet, so the
+	 * ring delivers exchanges in the order they arrived.
+	 *
+	 * `rx_filled` is how many are completed and unclaimed. `rx_parsing` is
+	 * 1 while the consumer holds one. THE SUM IS WHAT THE ENGINE MUST NOT
+	 * REACH: slots in use are contiguous and end just before `rx_slot`, so
+	 * `rx_slot` is free exactly while that sum is below the depth. That
+	 * one sentence is the whole safety argument, and every function below
+	 * is written to keep it true.
+	 *
+	 * WHY `rx_parsing` IS COUNTED AS IN USE EVEN THOUGH THE SLOT IS NO
+	 * LONGER FILLED. The consumer parses in place rather than copying out,
+	 * so the slot is still being read. Dropping it from the count would
+	 * make the engine free to be armed into the slot being parsed, which
+	 * is the exact hazard depth exists to remove, and the corruption would
+	 * arrive after the check field was computed and so be invisible.
+	 */
+	uint8_t rx_slot;
+	uint8_t rx_take;
+	uint8_t rx_filled;
+	uint8_t rx_parsing;
+	/*
+	 * How many slots the arena was carved into, which is a property of the
+	 * length in force rather than of the build. Set by the transport when
+	 * it carves, because the memory is the transport's; bounded here.
+	 */
+	uint8_t rx_depth;
+	/*
+	 * THERE IS NO `ready` FLAG ANY MORE. It said "the other set holds a
+	 * built superframe", which is a count of one expressed as a boolean -
+	 * and with a ring the count is `tx_full` above. A flag could not say
+	 * how many were waiting, so it could not tell a producer that was one
+	 * ahead from one that was three ahead, and the arming decision it
+	 * drove had nothing to fall back on when it was clear except the
+	 * buffer that had just been clocked.
+	 */
 	/*
 	 * The length in force, and a length commanded but not yet armed.
 	 *
@@ -323,10 +514,18 @@ void x8h7x_init(struct x8h7x *x, struct x8h7x_arm *arm);
 /*
  * A slave-select rising edge ended an exchange that moved `moved` bytes.
  *
- * Returns 1 if that was a complete exchange - meaning the caller should hand
- * the received buffer to the protocol layer and build the next outgoing one -
- * and 0 if it was short. Either way `*arm` is filled with what to arm before
- * the next falling edge, so the transport always has something to do.
+ * Returns X8H7X_TAKEN if that was a complete exchange AND the ring had a free
+ * slot for it, so the caller should publish the slot it just filled and build
+ * the next outgoing superframe; X8H7X_NO_SLOT if it completed with nowhere to
+ * go, which is counted here and must not be published; X8H7X_SHORT if it was
+ * short. In every case `*arm` is filled with what to arm before the next
+ * falling edge, so the transport always has something to do.
+ *
+ * THE SLOT JUST FILLED IS THE CALLER'S `rx_slot` AS IT WAS BEFORE THIS CALL,
+ * which is why the transport reads it first. On X8H7X_TAKEN this call has
+ * advanced it, so reading it afterwards names the slot the next exchange will
+ * fill instead - a one-exchange-late descriptor, which is the kind of mistake
+ * that delivers one exchange's length with another's bytes.
  *
  * A SHORT EXCHANGE IS RECOVERED, NOT FATAL. The same buffer is re-armed at
  * offset zero and full length, and the count is what says it happened. The
@@ -341,14 +540,106 @@ void x8h7x_init(struct x8h7x *x, struct x8h7x_arm *arm);
 int x8h7x_exchange_done(struct x8h7x *x, uint16_t moved, struct x8h7x_arm *arm);
 
 /*
- * The protocol layer has finished building the next outgoing superframe into
- * the set that is not active. Until this is called, a completed exchange
- * re-arms the same buffer rather than clocking a half-built one.
+ * ---------------------------------------------------------------- the ring
+ *
+ * SAFE TO CALL FROM AN INTERRUPT, like everything else here, and the three
+ * consumer-side calls must be called with the completion interrupt LOCKED -
+ * they mutate the same indices it does. The transport has locked wrappers for
+ * exactly this reason: unlocked, a take racing a completion could leave the
+ * engine armed into the slot being parsed, which is the one thing the depth
+ * exists to prevent.
  */
-void x8h7x_buffer_ready(struct x8h7x *x);
 
-/* Which buffer set the protocol layer should build into. */
-uint8_t x8h7x_build_target(const struct x8h7x *x);
+/*
+ * Tell the ring how many slots the transport carved. Returns 1 if it took.
+ *
+ * REFUSED WHILE ANYTHING IS OUTSTANDING, because this resets the indices and
+ * a filled slot's address is about to change underneath it. The transport
+ * drains the ring before carving; this refusal is what stops a carve that
+ * skipped that step from silently discarding received exchanges.
+ *
+ * A depth outside X8H7X_RX_DEPTH_MIN..X8H7X_RX_DEPTH_MAX is refused rather
+ * than clamped: it means the arena and the length in force disagree about
+ * what is possible, and clamping would leave the transport indexing slots the
+ * ring does not believe in.
+ */
+int x8h7x_rx_depth(struct x8h7x *x, uint8_t depth);
+
+/*
+ * The same for the outgoing ring, refused on the same terms: nothing built
+ * and waiting, and a depth inside the bounds.
+ *
+ * THE TWO DEPTHS ARE SET SEPARATELY because the two arenas are separate - one
+ * is cached and one is not, for reasons measured on this part - and because
+ * nothing says a link needs the same slack in both directions. They are
+ * reported separately for the same reason.
+ */
+int x8h7x_tx_depth(struct x8h7x *x, uint8_t depth);
+
+/*
+ * 1 while the controller should be held off: there is no free slot for the
+ * completion AFTER the one the engine is armed for.
+ *
+ * IT LEADS BY ONE EXCHANGE, and that is the whole point. Asserting when the
+ * last slot is taken would be too late - back pressure cannot retract an
+ * exchange the controller has already begun, so the hold-off has to be in
+ * force before the slot that exchange will land in is the last one.
+ */
+int x8h7x_rx_hold(const struct x8h7x *x);
+
+/*
+ * Take the oldest completed slot for parsing. Returns 1 and writes the slot
+ * number, or 0 if nothing is waiting.
+ *
+ * The slot stays counted as in use until `x8h7x_rx_release`, because the
+ * consumer parses it in place.
+ */
+int x8h7x_rx_take(struct x8h7x *x, uint8_t *slot);
+
+/* The consumer has finished with the slot it took, so the engine may be
+ * armed into it again. */
+void x8h7x_rx_release(struct x8h7x *x);
+
+/* Slots neither filled nor being parsed, which is what the engine has left to
+ * be armed into. Reported so the depth in use is readable rather than
+ * inferred from a hold-off that may never have fired. */
+uint8_t x8h7x_rx_free(const struct x8h7x *x);
+
+/* 1 if a completed exchange is waiting to be taken, so the consumer can tell
+ * an empty ring from a ring it has not drained - which is what lets it wait
+ * for a completion only when there is genuinely nothing to do. */
+int x8h7x_rx_pending(const struct x8h7x *x);
+
+/*
+ * -------------------------------------------------------- the outgoing ring
+ *
+ * The producer's two calls, and they are a pair: claim a slot, build into it,
+ * declare it built. Until it is declared, a completed exchange will not arm
+ * it, so a half-built superframe cannot be clocked.
+ *
+ * LOCKED AGAINST THE COMPLETION HANDLER, like the incoming side's, because
+ * both touch `tx_full`.
+ */
+
+/*
+ * Claim a free slot to build into. Returns 1 and writes the slot number, or 0
+ * when every slot is built and waiting.
+ *
+ * A ZERO IS BACK PRESSURE, NOT AN ERROR, and the producer's correct response
+ * is to build nothing this pass and leave its data queued where it is. The
+ * layers above hold it - the frame queues, the acquisition slot - and the
+ * next completion frees a slot. Treating it as a failure, or building
+ * anyway into a slot that is waiting to be clocked, is the transmit twin of
+ * overwriting a received exchange that has not been parsed.
+ */
+int x8h7x_tx_claim(struct x8h7x *x, uint8_t *slot);
+
+/* The slot claimed above is built and may be clocked. */
+void x8h7x_tx_built(struct x8h7x *x);
+
+/* Slots neither built-and-waiting nor armed, so what the producer has left to
+ * build into. Reported so the depth in use is readable. */
+uint8_t x8h7x_tx_free(const struct x8h7x *x);
 
 /*
  * Command a new exchange length. Returns 1 if it was staged, 0 if refused.

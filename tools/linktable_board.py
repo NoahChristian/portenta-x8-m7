@@ -21,11 +21,17 @@ WHAT IT MEASURES, AND THE TWO FIGURES ARE DIFFERENT ON PURPOSE.
   wire bytes      every byte the controller clocked, which is the exchange
                   length plus the two check bytes, times the transfers. This
                   is the link's rate.
-  payload bytes   what the byte pipe actually carried. That device clamps a
-                  single write to 1024 bytes (X8H7_UI_DATA_MAX in
-                  x8h7_ui.c), so above a 1024-byte exchange the rest of the
-                  wire is padding and the two figures separate. The gap is a
-                  property of that channel, not of the link.
+  payload bytes   what the byte pipe actually carried.
+
+THE GAP BETWEEN THEM USED TO BE ENORMOUS AND IS NOW FOUR BYTES PER SUBFRAME.
+This note said the byte pipe "clamps a single write to 1024 bytes
+(X8H7_UI_DATA_MAX)", so that above a 1024-byte exchange the rest of the wire
+was padding - true when it was written and false since patch 0016, which
+raised the clamp to the protocol's own ceiling and splits one write across as
+many subframes as it needs. What remains is the subframe headers and the one
+byte the enqueue's strict bound leaves over, so payload is now within a
+fraction of a percent of the region at every length. A reader comparing a new
+table against an old one is comparing capacity against overhead amortization.
 
 CLOCKS ARE SWEPT FROM SLOW TO FAST, which is not a style choice. A clock the
 link cannot carry makes every exchange fail the check, and eight consecutive
@@ -89,15 +95,34 @@ SUPERHDR = 4
 
 
 def write_len(size):
-    """The largest write that still fits ONE exchange, headers included.
+    """The largest write the driver will actually pack into ONE exchange.
 
-    A write sized to the exchange does not fit in it. The driver splits it
-    into subframes of at most SUBPKT_MAX and each carries a four-byte
+    A write sized to the exchange does not fit in it. The driver splits one
+    write into subframes of at most SUBPKT_MAX and each carries a four-byte
     header, so the payload plus those headers has to fit the superframe's
-    payload region. Ask for the whole exchange and the enqueue refuses
-    partway, sends what it has and carries the rest into the NEXT exchange -
-    which measured as 8107 payload bytes in a 16428-byte exchange, about
-    half of it padding, and read as patch 0016 only half working.
+    payload region. Ask for more and the enqueue refuses partway, sends what
+    it has and carries the rest into the NEXT exchange - which measured as
+    8107 payload bytes in a 16428-byte exchange, about half of it padding,
+    and read as patch 0016 only half working.
+
+    THE TEST IS STRICT, AND IT IS STRICT BECAUSE THE DRIVER'S IS. Corrected
+    2026-12-02, and this one character is what kept payload from scaling with
+    the exchange length. `x8h7_pkt_enq` accepts a subframe only when
+
+        packed + SUBHDR + size  <  region
+
+    so a packing that comes out EXACTLY equal to the region is refused. This
+    function asked for that exact fit, the last subframe of every write was
+    turned away, and what had been packed was sent short: at a 4096-byte
+    exchange, three subframes of 1020 where the arithmetic said four, so 3060
+    payload bytes in a region of 4092 with the rest of the wire padding. The
+    shortfall grew with the length, which is why the tables it produced look
+    like per-exchange overhead amortizing rather than capacity scaling.
+
+    So this mirrors the driver's bound instead of the geometry. One byte of
+    every region therefore goes unused - a property of that strict test, not
+    of the wire - and it is left alone here: this file measures the transport
+    it is given rather than changing it to suit the measurement.
 
     Solved by walking down from the budget rather than algebraically: the
     subframe count changes as the payload does, so the closed form has a
@@ -110,7 +135,7 @@ def write_len(size):
     p = min(PIPE_MAX, budget)
     while p > 1:
         nsub = (p + SUBPKT_MAX - 1) // SUBPKT_MAX
-        if p + nsub * SUBHDR <= budget:
+        if p + nsub * SUBHDR < budget:
             return p
         p -= 1
     return 1
@@ -142,9 +167,21 @@ TARGET_SECONDS = 1.5
 #
 # So the default is one, and the option is kept rather than removed because
 # the measurement above is the only reason anybody would know not to try it.
-# Making payload scale with exchange length needs the DRIVER to accumulate
+#
+# AND THE CONCLUSION THIS NOTE DREW FROM IT WAS WRONG. It said that making
+# payload scale with the exchange length "needs the DRIVER to accumulate
 # queued packets into one superframe before transferring, which is a kernel
-# change and not something this script can reach.
+# change and not something this script can reach." The kernel change already
+# existed - patch 0016 splits ONE write across as many subframes as the
+# exchange holds, so a single writer can fill it - and what was still
+# capping payload at roughly a thousand bytes was this script asking for one
+# byte more than the enqueue would accept, so the last subframe of every
+# write was refused and the exchange went out short. See write_len.
+#
+# The numbers in the table above were taken with that off-by-one in place,
+# which is why they sit near 1000 at every length and why four writers
+# appeared to help slightly: a second thread's write filled some of the room
+# the first one's refusal had left.
 WRITERS = 1
 MIN_WRITES = 24
 MAX_WRITES = 20000
@@ -565,7 +602,17 @@ def main():
             a_m, b_m = field(co0, "uptime_ms"), field(co1, "uptime_ms")
             a_x, b_x = field(co0, "exchanges"), field(co1, "exchanges")
             a_d, b_d = field(co0, "rx_dropped"), field(co1, "rx_dropped")
-            a_o, b_o = field(co0, "overruns"), field(co1, "overruns")
+            # RENAMED ON THE COPROCESSOR 2026-12-02, and the old name is
+            # accepted so a run against an older image still produces a
+            # table instead of a column of -1. It counted the previous
+            # superframe being clocked AGAIN; it now counts an exchange
+            # going out EMPTY, which is what replaced the duplicate. The
+            # two are not comparable and the firmware version in the
+            # conditions is what tells them apart.
+            a_o = field(co0, "tx_empty")
+            b_o = field(co1, "tx_empty")
+            if a_o is None or b_o is None:
+                a_o, b_o = field(co0, "overruns"), field(co1, "overruns")
             if None not in (a_i, a_t, b_i, b_t, a_m, b_m, a_x, b_x,
                             a_d, b_d, a_o, b_o):
                 co_isr, co_thread, co_ms = b_i - a_i, b_t - a_t, b_m - a_m

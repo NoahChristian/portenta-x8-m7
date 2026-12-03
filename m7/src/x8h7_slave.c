@@ -139,9 +139,22 @@ static const struct gpio_dt_spec req_line =
 	GPIO_DT_SPEC_GET(USER_NODE, x8h7_req_gpios);
 
 /*
- * The back-pressure line. Asserted while a finished exchange is waiting for
- * the thread, so the controller holds off starting the next one rather than
- * overwriting the handoff - the path that produces `rx_dropped`.
+ * The back-pressure line. Asserted while the receive ring has no free slot
+ * for the completion AFTER the one the engine is armed for, so the controller
+ * stops starting exchanges before one arrives that could not be parsed.
+ *
+ * IT LEADS BY ONE EXCHANGE RATHER THAN BY ZERO, which is what the ring is
+ * for. Asserting it when a finished exchange is waiting for the thread, which
+ * is what this did while the handoff was one deep, is as early as a two-buffer
+ * transport can manage and still too late: the line cannot retract an exchange
+ * the controller has already begun, so the slot that exchange will fill has to
+ * be spare already.
+ *
+ * AND IT IS NOT THE LAST DEFENSE. If the consumer falls far enough behind
+ * that the ring fills anyway, the engine is left unarmed - see `arm_or_park` -
+ * so there is no case in which bytes are taken in and then discarded. The
+ * line asks the controller to wait; the park makes waiting the only thing it
+ * can do.
  *
  * IT IS ONLY HALF THE MECHANISM, AND THE HALF THAT IS SAFE ALONE. Driving
  * this line costs nothing if the controller ignores it, which the running
@@ -249,8 +262,125 @@ PINCTRL_DT_DEFINE(BUS_NODE);
  * So the outgoing buffer stays uncached and needs no maintenance, and the
  * incoming one is cached and is invalidated before each read.
  */
-static uint8_t tx_buf[2][X8H7X_EXCHANGE_MAX] __nocache __aligned(4);
-static uint8_t rx_buf[2][XCHG_STRIDE] __aligned(XCHG_LINE);
+/*
+ * ==========================================================================
+ * THE RECEIVE ARENA, carved into slots at the length in force.
+ * ==========================================================================
+ *
+ * WHAT THIS REPLACES: `rx_buf[2][XCHG_STRIDE]`, two buffers sized for the
+ * ceiling whatever length was running. That gave the consumer exactly one
+ * exchange of slack, and one was not enough - see the ring's own reasoning in
+ * x8h7_xchg.h.
+ *
+ * IT IS THE SAME MEMORY. The arena is two ceiling-sized slots, which is what
+ * the pair it replaces cost, so depth is bought with arithmetic rather than
+ * with RAM: at the 65532-byte ceiling it still divides into exactly two, and
+ * at the 1024 bytes this link runs at it divides into as many as the ring will
+ * use.
+ *
+ * STATIC AND CARVED BY HAND, NOT TAKEN FROM A HEAP, and that is a decision
+ * rather than an omission. There is exactly one allocation in the life of
+ * this firmware and it changes only when the exchange length does, so an
+ * allocator would add a failure path, a fragmentation question and a
+ * footprint that cannot be read off the link map - and it would buy nothing,
+ * because nothing else on this core wants the memory back. The controller end
+ * does allocate at runtime, because there the memory really is shared with
+ * the rest of a system.
+ *
+ * THE INVARIANT THE CARVE RESTS ON: A SLOT MAY BE LARGER THAN THE LENGTH IN
+ * FORCE, NEVER SMALLER. So a carve that enlarges slots must happen BEFORE the
+ * length rises, and one that shrinks them only AFTER it falls. Every
+ * uncommanded length change is a fall - the fallback and the idle-run revert
+ * both go down - so the only rise is a commanded one, which is why
+ * `x8h7_command_exchange` is where the enlargement is arranged and refused.
+ */
+#define RX_ARENA_BYTES (X8H7X_RX_DEPTH_MIN * XCHG_STRIDE)
+#define TX_ARENA_BYTES (X8H7X_RX_DEPTH_MIN * XCHG_STRIDE)
+
+/*
+ * TWO ARENAS, NOT ONE, and they are not interchangeable.
+ *
+ * The outgoing one is UNCACHED and the incoming one is CACHED, which was
+ * measured rather than chosen - see the note above. So they cannot be one
+ * region divided in two, and their depths are separate numbers reported
+ * separately.
+ *
+ * Each is two ceiling-sized slots, which is what the pair of buffers it
+ * replaces cost, so the whole change is depth for free: 256 KB in total,
+ * exactly as before, dividing into more slots at every length below the
+ * ceiling.
+ */
+static uint8_t tx_arena[TX_ARENA_BYTES] __nocache __aligned(XCHG_LINE);
+static uint8_t rx_arena[RX_ARENA_BYTES] __aligned(XCHG_LINE);
+
+static uint8_t *tx_slot_at[X8H7X_RX_DEPTH_MAX];
+
+/* Where each slot starts, and how the arena was divided to get there. The
+ * length it was divided FOR is kept so a change can be noticed: the length in
+ * force is the state machine's, and these are the transport's view of it. */
+static uint8_t *rx_slot_at[X8H7X_RX_DEPTH_MAX];
+static uint32_t rx_stride;
+static uint16_t rx_carved_for;
+static uint8_t rx_slots;
+
+/*
+ * How many slots a given length would leave room for, with no side effects.
+ *
+ * SEPARATE FROM APPLYING IT, because the ring refuses a depth change while
+ * any slot is outstanding and the pointers must not move unless it accepted.
+ * Planning first means the refusal is seen before anything has been altered.
+ *
+ * Returns 0 if the arena cannot serve that length at the minimum depth, which
+ * is the only reason a commanded length inside the protocol's own bounds can
+ * be refused by this end.
+ */
+static uint8_t rx_carve_plan(uint16_t len, uint32_t *stride_out)
+{
+	uint32_t stride = ROUND_UP((uint32_t)len, XCHG_LINE);
+	uint32_t fits;
+
+	if (stride == 0u) {
+		return 0u;
+	}
+	fits = (uint32_t)RX_ARENA_BYTES / stride;
+	if (fits < X8H7X_RX_DEPTH_MIN) {
+		return 0u;
+	}
+	if (fits > X8H7X_RX_DEPTH_WANT) {
+		fits = X8H7X_RX_DEPTH_WANT;
+	}
+	if (stride_out != NULL) {
+		*stride_out = stride;
+	}
+	return (uint8_t)fits;
+}
+
+/* Divide both arenas. The caller has already had the depth accepted by both
+ * rings, which is what guarantees no slot is outstanding while the addresses
+ * underneath them change. */
+static void rx_carve_apply(uint16_t len, uint8_t depth, uint32_t stride)
+{
+	uint8_t i;
+
+	for (i = 0u; i < depth; i++) {
+		rx_slot_at[i] = &rx_arena[(uint32_t)i * stride];
+		tx_slot_at[i] = &tx_arena[(uint32_t)i * stride];
+	}
+	rx_stride = stride;
+	rx_slots = depth;
+	rx_carved_for = len;
+
+	/*
+	 * THE OUTGOING SLOT NOW ARMED DECLARES NOTHING. Its address survived
+	 * the division - slot 0 is the base of the arena at every depth - but
+	 * the superframe that had been armed may have been built into a slot
+	 * that has moved, so what is at slot 0 is no longer a superframe
+	 * anybody wrote. Four bytes of header saying zero payload makes the
+	 * next exchange go out empty instead of clocking a stale length over
+	 * stale bytes. See the matching note in `x8h7x_tx_depth`.
+	 */
+	x8h7_write_header(tx_slot_at[0], 0u);
+}
 
 static struct x8h7x xchg;
 static struct x8h7_stats bus_stats;
@@ -281,50 +411,85 @@ static uint32_t spi_spurious_n;
 static uint32_t check_errors_n;
 static uint32_t check_dropped_n;
 
-/* Raised by the interrupt when an exchange finished; consumed by the thread. */
+/*
+ * Raised by the interrupt when an exchange finished; consumed by the thread.
+ *
+ * IT IS NOT THE RECORD OF WHAT IS WAITING, and it never could be: its limit
+ * is one, so a second completion before the thread runs is absorbed. That is
+ * what made the old one-deep handoff lose exchanges silently. The ring is the
+ * record now, and this is only a doorbell - the thread drains the ring and
+ * waits here only when the ring is empty, so an absorbed give costs nothing.
+ */
 static K_SEM_DEFINE(exchange_done, 0, 1);
 
-/* Which buffer set the completed exchange landed in, for the thread to read.
- * Written in the interrupt, read on the thread, one word, so it needs no
- * lock - but it does need to not be cached in a register across the wait. */
-static volatile uint8_t completed_buf;
-
-/* Whether that buffer's check field disagreed, handed over with it so the
- * thread never has to read a flag belonging to a later transfer. */
-static volatile uint8_t completed_bad;
-
 /*
- * How many bytes that buffer was armed for, handed over for the same reason
- * as the flag above and for a sharper one.
+ * PER SLOT, because the slot is what the thread is handed.
+ *
+ * `rx_len_of` is how many bytes that slot was armed for, and `rx_bad_of`
+ * whether its check field disagreed. Both travel with the slot so the thread
+ * never reads a figure belonging to a later transfer.
  *
  * THE LENGTH IN FORCE IS NOT THIS LENGTH once a size change is staged. The
- * completion handler applies a staged length and then releases the
- * semaphore, so by the time the thread looks, `x8h7x_exchange_size` reports
- * the length the NEXT exchange will use. A thread that bounds the buffer it
- * is holding by that number bounds it by the wrong one, in the unsafe
- * direction on every increase. Read from the peripheral's own transfer-size
- * register so it is what the hardware was told to move.
+ * completion handler applies a staged length and then wakes the thread, so by
+ * the time the thread looks, `x8h7x_exchange_size` reports the length the NEXT
+ * exchange will use. A thread that bounds the buffer it is holding by that
+ * number bounds it by the wrong one, in the unsafe direction on every
+ * increase. It is read from the peripheral's own transfer-size register, so it
+ * is what the hardware was told to move.
+ *
+ * WRITTEN IN THE INTERRUPT, READ ON THE THREAD, and the ordering needs no
+ * barrier: this core takes the completion interrupt at a priority the thread
+ * cannot preempt, so the thread does not run between the ring accepting a
+ * slot and these two stores. The thread's own reads are taken with interrupts
+ * locked, which is what the wrappers below are for.
  */
-static volatile uint16_t completed_len;
+static volatile uint16_t rx_len_of[X8H7X_RX_DEPTH_MAX];
+static volatile uint8_t rx_bad_of[X8H7X_RX_DEPTH_MAX];
 
 /*
- * Set when a completed exchange is waiting for the thread, cleared once the
- * thread has taken it.
+ * THE ENGINE IS IDLE BECAUSE THERE IS NOWHERE TO PUT AN EXCHANGE, and how
+ * often that has happened.
  *
- * WHAT IT IS FOR: counting what the semaphore hides. `exchange_done` has a
- * limit of one, so when two exchanges complete before the thread runs the
- * second `k_sem_give` is absorbed - but the handoff variables are overwritten,
- * so the first buffer is never parsed and, before this, nothing said so. The
- * run-of-invalid detector counts exchanges the thread SAMPLED rather than
- * exchanges that happened, so a dropped buffer silently widens the window the
- * fallback is measuring over.
+ * This is the receive side of what the controller's `flow_pause` counts, and
+ * it is a measurement of the mechanism working rather than of anything going
+ * wrong: the consumer fell behind, so this side stopped being ready, so the
+ * controller stopped transferring. Nothing was lost in the process, which is
+ * the whole difference between back pressure and a drop.
  *
- * It is diagnostic and approximate: the clear on the thread races the set in
- * the interrupt, so a drop at that instant may be missed. It is read to find
- * out whether drops happen at all, which it answers, rather than to account
- * for every one.
+ * READ IT AGAINST `rx_high`. A `rx_parked` that stays at zero while
+ * `rx_high` sits below the depth says the depth was never needed; one that
+ * climbs says the consumer is the limit and the link is being paced by it.
  */
-static volatile uint8_t completed_pending;
+static uint8_t rx_parked;
+static uint32_t rx_parks_n;
+
+/*
+ * Passes on which the producer had nothing to build into, because every
+ * outgoing slot was already built and waiting for the wire.
+ *
+ * THE TRANSMIT TWIN OF `rx_parked`, and it means the same thing from the
+ * other direction: this side is ready to send faster than the link will carry
+ * it. Nothing is lost - the payload stays queued in the layers above and goes
+ * out a pass later - so a climbing figure here is the producer being paced by
+ * the wire, which is what a saturated return direction looks like.
+ *
+ * READ IT AGAINST `tx_high`. A `tx_blocked` that climbs while `tx_high` sits
+ * below the depth would be a contradiction worth investigating; the two
+ * should reach their limits together.
+ */
+static uint32_t tx_blocked_n;
+
+/*
+ * Completions the ring had no slot for, which is a state nothing either end
+ * can now produce.
+ *
+ * IT IS A TRAP, NOT A STATISTIC. The engine is never armed with no free slot,
+ * so bytes cannot arrive with nowhere to go; this counts the return that says
+ * they did anyway, which would mean the peripheral completed a transfer this
+ * side never armed. It is to read ZERO FOREVER - not small, not small at fast
+ * clocks - and the moment it is not, the design is wrong rather than the link
+ * being busy.
+ */
 static uint32_t rx_dropped_n;
 
 /*
@@ -453,7 +618,7 @@ void x8h7_work_us(uint32_t *iters, uint32_t *consume_us, uint32_t *build_us)
  * reply out two attempts in three. Asserting on what is actually armed is
  * what closes the third.
  */
-static volatile uint16_t tx_payload[2];
+static volatile uint16_t tx_payload[X8H7X_RX_DEPTH_MAX];
 
 /* ----------------------------------------------------------------- DMA */
 
@@ -532,7 +697,7 @@ static struct dma_config rx_cfg;
 static void arm_exchange(const struct x8h7x_arm *a)
 {
 	SPI_TypeDef *spi = SPI_REG;
-	const uint8_t *src = &tx_buf[a->tx_buf][a->offset];
+	const uint8_t *src = tx_slot_at[a->tx_buf] + a->offset;
 	int rc;
 
 	/*
@@ -579,7 +744,7 @@ static void arm_exchange(const struct x8h7x_arm *a)
 	 * the first byte arrives on the same edge as the first one sent. */
 	rc = dma_reload(dma_rx_dev, DMA_RX_CHANNEL,
 			(uint32_t)LL_SPI_DMA_GetRxRegAddr(spi),
-			(uint32_t)&rx_buf[a->rx_buf][a->offset], a->len);
+			(uint32_t)(rx_slot_at[a->rx_buf] + a->offset), a->len);
 	if (rc < 0) {
 		arm_failures++;
 		return;
@@ -628,6 +793,86 @@ static void arm_exchange(const struct x8h7x_arm *a)
 	 */
 	LL_SPI_Enable(spi);
 	barrier_dsync_fence_full();
+}
+
+/*
+ * ==========================================================================
+ * ARM, OR LEAVE THE ENGINE IDLE BECAUSE THERE IS NOWHERE TO PUT AN EXCHANGE.
+ * ==========================================================================
+ *
+ * EVERY ARMING GOES THROUGH HERE, from the completion handler, from the
+ * consumer when it frees a slot, and from the stall recovery - so the two
+ * things that must happen at an arming boundary and nowhere else both happen
+ * in one place.
+ *
+ * THE FIRST IS THE PARK, and it is what makes "no packet is dropped" a
+ * property of the code rather than a hope. An exchange can only arrive in a
+ * slot the engine was armed into; armed with no slot free, the bytes would
+ * have to be thrown away on arrival. So nothing is armed: the controller is
+ * already being held off, it waits without a bound, and the transfer does not
+ * happen until this side has room for it.
+ *
+ * THE SECOND IS THE CARVE. The length in force may have changed in the arming
+ * just computed, and the arena has to be divided for it before anything is
+ * armed at it. Only a FALL can arrive here unarranged - the fallback and the
+ * idle-run revert both go down, and a slot larger than the length in force is
+ * safe, so a division that cannot be made now is simply retried at the next
+ * arming. A RISE is arranged in `x8h7_command_exchange`, which refuses a
+ * length the arena cannot serve, and the state machine holds the rise back
+ * until the ring is empty - so when one arrives here the division is free to
+ * move every slot.
+ *
+ * CALLED WITH INTERRUPTS OFF, always: from the completion handler, which has
+ * them off by being it, and from the consumer under its own lock. Two armings
+ * of one peripheral at once tear down a transfer that is still running, which
+ * leaves the engines reloaded under a live exchange and nothing crossing
+ * afterwards in either direction.
+ */
+static void arm_or_park(struct x8h7x_arm *a)
+{
+	if (x8h7x_exchange_size(&xchg) != rx_carved_for) {
+		uint16_t want = x8h7x_exchange_size(&xchg);
+		uint32_t stride = 0;
+		uint8_t depth = rx_carve_plan(want, &stride);
+
+		/*
+		 * BOTH RINGS ARE ASKED BEFORE EITHER IS CHANGED, and that is
+		 * not fussiness. Applying the incoming depth and then having
+		 * the outgoing one refuse would leave one ring indexing slots
+		 * at addresses the carve had not moved yet - a half-applied
+		 * division, which is the state neither ring can detect.
+		 *
+		 * The condition each refuses on is the same one: nothing
+		 * outstanding. Checked here directly so the two answers are
+		 * known before anything is committed.
+		 */
+		if (depth != 0u && xchg.tx_full == 0u &&
+		    x8h7x_rx_free(&xchg) == xchg.rx_depth) {
+			(void)x8h7x_rx_depth(&xchg, depth);
+			(void)x8h7x_tx_depth(&xchg, depth);
+			rx_carve_apply(want, depth, stride);
+			/* Both rings reset their indices, so the arming
+			 * computed before the carve names slots that are no
+			 * longer the right ones. */
+			a->rx_buf = 0u;
+			a->tx_buf = 0u;
+			a->park = 0u;
+		}
+	}
+
+	if (a->park) {
+		/* Counted on the transition, so the figure is times the
+		 * consumer was the limit rather than exchanges that did not
+		 * happen - which would be a number with no ceiling. */
+		if (!rx_parked) {
+			rx_parked = 1u;
+			rx_parks_n++;
+		}
+		return;
+	}
+
+	rx_parked = 0u;
+	arm_exchange(a);
 }
 
 /* ------------------------------------------------ the exchange boundary */
@@ -749,6 +994,7 @@ static void x8h7_spi_isr_body(const void *arg)
 	uint8_t finished_tx;
 	uint8_t finished_rx;
 	uint8_t check_bad = 0u;
+	int rc;
 
 	ARG_UNUSED(arg);
 
@@ -804,48 +1050,78 @@ static void x8h7_spi_isr_body(const void *arg)
 	moved = (remaining > armed) ? 0u : (uint16_t)(armed - remaining);
 
 	/* Both read BEFORE the call below, which is what advances them. */
-	finished_tx = xchg.active;
-	finished_rx = xchg.rx_active;
+	finished_tx = xchg.tx_slot;
+	finished_rx = xchg.rx_slot;
 
-	if (x8h7x_exchange_done(&xchg, moved, &next)) {
-		/* The thread has not taken the previous one, so overwriting
-		 * the handoff below discards it. Counted rather than silent. */
-		if (completed_pending) {
-			rx_dropped_n++;
-		}
-		/* The set the receive engine filled, not the one the transmit
-		 * engine emptied. Those were the same number until the two
-		 * were separated, which is why the race this closes was
-		 * invisible in the handoff itself. */
-		completed_buf = finished_rx;
-		completed_bad = check_bad;
-		/* Taken from the peripheral, before the arming below can
-		 * change what it reports. */
-		completed_len = armed;
-		completed_pending = 1u;
-		/*
-		 * Ask the controller to wait, because from here until the
-		 * thread takes this buffer another finished exchange would
-		 * overwrite it. Set before the arming below and before the
-		 * wake, so the line is already low if the controller starts
-		 * looking immediately.
-		 */
-		if (!flow_held) {
-			flow_held = 1u;
-			flow_holdoff_n++;
-			gpio_pin_set_dt(&flow_line, 1);
-		}
-		/* That set's payload has been clocked out, so it is no longer
-		 * waiting for anything. */
-		tx_payload[finished_tx] = 0u;
-		/* Arm before waking anyone: the controller may start the next
-		 * exchange immediately and does not wait for a thread. */
-		arm_exchange(&next);
-		k_sem_give(&exchange_done);
+	rc = x8h7x_exchange_done(&xchg, moved, &next);
+
+	if (rc == X8H7X_SHORT) {
+		arm_or_park(&next);
 		return;
 	}
 
-	arm_exchange(&next);
+	/*
+	 * The exchange happened on the wire, so the outgoing superframe has
+	 * been clocked out whatever became of the incoming one. It is no
+	 * longer waiting for anything.
+	 */
+	tx_payload[finished_tx] = 0u;
+
+	/*
+	 * AND THE SLOT IT CAME OUT OF NOW DECLARES NOTHING.
+	 *
+	 * Four bytes, and they are what stops a duplicate. If the producer has
+	 * nothing built, the state machine arms this same slot again - so
+	 * without this write its subframes would be clocked a second time and
+	 * delivered a second time, which on a byte pipe is duplicated bytes in
+	 * the stream. With it, the exchange goes out empty and `tx_empty`
+	 * counts the wire time rather than a counter calling the duplicate
+	 * harmless.
+	 *
+	 * Written BEFORE the arming below, because the arming may be of this
+	 * very slot.
+	 */
+	x8h7_write_header(tx_slot_at[finished_tx], 0u);
+
+	if (rc == X8H7X_TAKEN) {
+		/* The slot the receive engine filled, which is the index read
+		 * BEFORE the call above advanced it. The descriptor and the
+		 * bytes have to name the same exchange, and reading the index
+		 * afterwards would name the one about to arrive. */
+		rx_len_of[finished_rx] = armed;
+		rx_bad_of[finished_rx] = check_bad;
+	}
+
+	if (rc == X8H7X_NO_SLOT) {
+		/* The trap, not a path: see the counter's own declaration. */
+		rx_dropped_n++;
+	}
+
+	/*
+	 * Ask the controller to wait while the ring has no slot spare for the
+	 * exchange after the one now armed. Set before the arming below and
+	 * before the wake, so the line is already asserted if the controller
+	 * starts looking immediately.
+	 */
+	if (x8h7x_rx_hold(&xchg) && !flow_held) {
+		flow_held = 1u;
+		flow_holdoff_n++;
+		gpio_pin_set_dt(&flow_line, 1);
+	}
+
+	/* Arm before waking anyone: the controller may start the next
+	 * exchange immediately and does not wait for a thread. */
+	arm_or_park(&next);
+
+	/*
+	 * NOT WOKEN FOR AN EXCHANGE THAT WAS NOT PUBLISHED. There would be
+	 * nothing for the thread to take, and a full ring means it already has
+	 * work queued - so a wake here would only have it find nothing and go
+	 * back to waiting.
+	 */
+	if (rc == X8H7X_TAKEN) {
+		k_sem_give(&exchange_done);
+	}
 }
 
 static void nss_rising(const struct device *port, struct gpio_callback *cb,
@@ -955,7 +1231,7 @@ static uint16_t build_into(uint8_t which)
 	 * declared cap is now the build's ceiling and is therefore the looser
 	 * of the two. See the minimum taken in x8h7_room.
 	 */
-	total = x8h7_build_outgoing(tx_buf[which], in_force);
+	total = x8h7_build_outgoing(tx_slot_at[which], in_force);
 	if (total < X8H7_HDR_BYTES) {
 		total = X8H7_HDR_BYTES;
 	}
@@ -973,7 +1249,7 @@ static uint16_t build_into(uint8_t which)
 	 * reach the other side.
 	 */
 	if (payload < region) {
-		memset(&tx_buf[which][X8H7_HDR_BYTES + payload], 0,
+		memset(tx_slot_at[which] + X8H7_HDR_BYTES + payload, 0,
 		       (size_t)(region - payload));
 	}
 
@@ -1003,7 +1279,7 @@ static uint16_t build_into(uint8_t which)
 	 * Declaring the real length also means the other end parses only the
 	 * subframes that exist instead of walking the whole region.
 	 */
-	x8h7_write_header(tx_buf[which], payload);
+	x8h7_write_header(tx_slot_at[which], payload);
 
 	/* NO FLUSH: the outgoing buffer is uncached, for the measured reason
 	 * beside its declaration. */
@@ -1014,10 +1290,25 @@ static uint16_t build_into(uint8_t which)
 	return payload;
 }
 
-/* Is any buffer set still holding payload that has not been clocked out? */
+/*
+ * Is any outgoing slot still holding payload that has not been clocked out?
+ *
+ * EVERY SLOT, NOT THE TWO THERE USED TO BE. With a ring the producer can be
+ * several superframes ahead, and the request line has to stay asserted until
+ * the LAST of them has gone out - not until the first has. Asking about two
+ * slots on a ring of four would drop the line with payload still queued, and
+ * the reader waiting for it would time out on a link that was working.
+ */
 static inline int tx_waiting(void)
 {
-	return (tx_payload[0] != 0u) || (tx_payload[1] != 0u);
+	uint8_t i;
+
+	for (i = 0u; i < X8H7X_RX_DEPTH_MAX; i++) {
+		if (tx_payload[i] != 0u) {
+			return 1;
+		}
+	}
+	return 0;
 }
 
 /*
@@ -1064,6 +1355,87 @@ static int xchg_set_exchange(uint16_t n)
 
 	irq_unlock(key);
 	return rc;
+}
+
+/*
+ * ==========================================================================
+ * THE CONSUMER'S SIDE OF THE RING, locked against the completion handler.
+ * ==========================================================================
+ *
+ * THE LOCK IS WHAT MAKES THE DEPTH REAL. These three touch the same indices
+ * the completion handler does; unlocked, a take racing a completion could
+ * leave the engine armed into the slot being parsed, which is the hazard the
+ * ring exists to remove. The handoff this replaces needed no lock and bought
+ * that with a counter it admitted was approximate.
+ */
+static int xchg_rx_pending(void)
+{
+	unsigned int key = irq_lock();
+	int n = x8h7x_rx_pending(&xchg);
+
+	irq_unlock(key);
+	return n;
+}
+
+static int xchg_rx_take(uint8_t *slot, uint16_t *len, uint8_t *bad)
+{
+	unsigned int key = irq_lock();
+	int got = x8h7x_rx_take(&xchg, slot);
+
+	if (got) {
+		/* Read under the same lock as the take, so the descriptor
+		 * cannot be the next exchange's by the time it is used. */
+		*len = rx_len_of[*slot];
+		*bad = rx_bad_of[*slot];
+	}
+	irq_unlock(key);
+	return got;
+}
+
+static void xchg_rx_release(void)
+{
+	unsigned int key = irq_lock();
+
+	x8h7x_rx_release(&xchg);
+
+	/*
+	 * ARM THE ENGINE IF IT WAS PARKED, and this is the other half of the
+	 * park: the consumer is what makes a slot free, so the consumer is
+	 * what starts the link again.
+	 *
+	 * WITHOUT THIS THE LINK WOULD STOP FOR GOOD. Nothing else arms the
+	 * engine, because the only thing that does is a completion and there
+	 * can be no completion while nothing is armed. That is the one way an
+	 * unarmed engine could be a wedge rather than back pressure, and it is
+	 * closed here rather than by the stall timeout - a recovery that takes
+	 * 50 milliseconds to notice is not back pressure, it is an outage.
+	 */
+	if (rx_parked) {
+		struct x8h7x_arm again;
+
+		x8h7x_rearm(&xchg, &again);
+		arm_or_park(&again);
+	}
+
+	/*
+	 * AND LET THE CONTROLLER GO, if the slot just freed was the one the
+	 * ring was short of. Held under the same lock as the release because
+	 * the completion handler asserts the same line: clearing it outside
+	 * the lock could drop a hold-off that a completion raised in between,
+	 * and the exchange it was meant to stop would be the one that arrives
+	 * with nowhere to go.
+	 */
+	if (flow_held && !x8h7x_rx_hold(&xchg)) {
+		flow_held = 0u;
+		/* NOT WHILE A COMMANDED HOLD IS IN FORCE. The ring has room
+		 * either way, but dropping the line here would end a
+		 * deliberate hold early and the test watching for it would
+		 * see nothing. */
+		if (!flow_hold_active) {
+			gpio_pin_set_dt(&flow_line, 0);
+		}
+	}
+	irq_unlock(key);
 }
 
 /*
@@ -1138,6 +1510,23 @@ static enum stall_reason stall_reason(void)
 	uint16_t second;
 
 	/*
+	 * A PARKED ENGINE IS NOT A FAULT, AND MUST NOT BE RECOVERED FROM.
+	 * Nothing is armed because this side chose not to arm it, so the test
+	 * below would read it as an arming that failed and re-arm - into the
+	 * slot the consumer is holding, which is the exact hazard the park
+	 * exists to prevent. The consumer arms it when it frees a slot.
+	 *
+	 * It is also a state this thread should not be able to observe: the
+	 * consumer unparks at the end of every pass, so a park lasts from one
+	 * completion to the end of the pass servicing it. The check is here
+	 * because being wrong about that costs a corrupted buffer rather than
+	 * a missed diagnosis.
+	 */
+	if (rx_parked) {
+		return STALL_NONE;
+	}
+
+	/*
 	 * Nothing armed, and the thread has not been woken for the whole
 	 * timeout. In normal running a transfer size is always programmed,
 	 * because the completion handler arms the next exchange before it
@@ -1190,8 +1579,18 @@ static void slave_loop(void *a, void *b, void *c)
 		 * have stopped is something this thread can notice. See the
 		 * stall path above for why no counter of completed exchanges
 		 * can see it.
+		 *
+		 * AND ONLY WHEN THE RING IS EMPTY. The semaphore's limit is
+		 * one, so two completions before this thread runs leave one
+		 * give absorbed - the ring holds both exchanges and the
+		 * doorbell has only rung once. Waiting unconditionally would
+		 * leave the second one sitting there until a third exchange
+		 * arrived to ring the bell again, which on a link that then
+		 * went quiet is a parse that never happens. The ring is the
+		 * record; this is only the doorbell.
 		 */
-		if (k_sem_take(&exchange_done, K_MSEC(X8H7_STALL_MS)) != 0) {
+		if (!xchg_rx_pending() &&
+		    k_sem_take(&exchange_done, K_MSEC(X8H7_STALL_MS)) != 0) {
 			unsigned int key;
 			struct x8h7x_arm again;
 			enum stall_reason why = stall_reason();
@@ -1235,7 +1634,7 @@ static void slave_loop(void *a, void *b, void *c)
 				(void)x8h7x_fallback(&xchg);
 			}
 			x8h7x_rearm(&xchg, &again);
-			arm_exchange(&again);
+			arm_or_park(&again);
 			irq_unlock(key);
 
 			/*
@@ -1257,13 +1656,19 @@ static void slave_loop(void *a, void *b, void *c)
 		 * nothing is not counted as work - which is the distinction
 		 * that makes the figure a load rather than an uptime.
 		 */
+		/*
+		 * TAKE A SLOT, OR GO ROUND AGAIN. The doorbell can be left set
+		 * after the ring was already drained - a give absorbed by the
+		 * limit, or a wake for a slot an earlier pass took - and in
+		 * that case there is no work, so this must not be counted as a
+		 * pass that serviced an exchange.
+		 */
+		if (!xchg_rx_take(&done, &done_len, &bad)) {
+			continue;
+		}
+
 		work_started = k_cycle_get_32();
 		thread_iters++;
-
-		done = completed_buf;
-		bad = completed_bad;
-		done_len = completed_len;
-		completed_pending = 0u;
 
 		/*
 		 * INVALIDATE WHAT THE ENGINE JUST WROTE, before this core
@@ -1277,33 +1682,27 @@ static void slave_loop(void *a, void *b, void *c)
 		 * added to save.
 		 */
 		if (done_len > 0u) {
-			sys_cache_data_invd_range(rx_buf[done],
+			sys_cache_data_invd_range(rx_slot_at[done],
 						  ROUND_UP(done_len,
 							   XCHG_LINE));
 		}
 
 		/*
-		 * The handoff is free again, so let the controller proceed.
+		 * THE SLOT IS NOT FREED UNTIL THE PARSE IS DONE, which is at
+		 * the bottom of this pass, and that is a change from what this
+		 * transport used to do.
 		 *
-		 * RELEASED HERE RATHER THAN AFTER THE PARSE BELOW, and that is
-		 * the deliberate part: the buffer is what the next exchange
-		 * would overwrite, and it has just been taken out of the way.
-		 * Holding the line through the parse as well would idle the
-		 * link for the whole of this thread's work - which at the
-		 * 65532-byte ceiling is around 640 microseconds - to protect a
-		 * buffer that is no longer in danger.
+		 * With two buffers the line was dropped HERE, before the
+		 * parse, because holding it through the parse would have idled
+		 * the link for the whole of this thread's work. That was safe
+		 * only through an ordering nobody had written down: the release
+		 * happened as a pass STARTED, so it also meant the previous
+		 * pass had finished reading the buffer the engine was by then
+		 * armed into. Depth makes the rule sayable instead - a slot is
+		 * in use while it is being parsed, and the controller is held
+		 * off only when the ring is actually short of one - so at any
+		 * depth above the minimum the link is not idled at all.
 		 */
-		if (flow_held) {
-			flow_held = 0u;
-			/* NOT WHILE A COMMANDED HOLD IS IN FORCE. The handoff
-			 * is free either way, but dropping the line here would
-			 * end a deliberate hold early and the test watching
-			 * for it would see nothing. */
-			if (!flow_hold_active) {
-				gpio_pin_set_dt(&flow_line, 0);
-			}
-		}
-
 		request_release();
 
 		/*
@@ -1326,11 +1725,11 @@ static void slave_loop(void *a, void *b, void *c)
 			 * different number of them.
 			 */
 			xchg_note_invalid();
-			goto build;
+			goto parsed;
 		}
 
 		/* Parse the header AFTER the fact, off the arming path. */
-		if (x8h7_parse_header(rx_buf[done], &their_payload,
+		if (x8h7_parse_header(rx_slot_at[done], &their_payload,
 				      &bus_stats) == X8H7_OK) {
 			/*
 			 * THE LENGTH THIS EXCHANGE WAS ARMED AT, handed over
@@ -1371,7 +1770,7 @@ static void slave_loop(void *a, void *b, void *c)
 				 */
 				rx_oversize_n++;
 				xchg_note_invalid();
-				goto build;
+				goto parsed;
 			}
 
 			/*
@@ -1394,7 +1793,7 @@ static void slave_loop(void *a, void *b, void *c)
 				uint32_t t0 = k_cycle_get_32();
 
 				x8h7_consume_incoming(
-					&rx_buf[done][X8H7_HDR_BYTES],
+					rx_slot_at[done] + X8H7_HDR_BYTES,
 					their_payload);
 				cyc_add(&consume_cycles, t0);
 			}
@@ -1402,15 +1801,58 @@ static void slave_loop(void *a, void *b, void *c)
 			xchg_note_invalid();
 		}
 
-build:
-		/* Fill the set that is not being clocked, then publish it. */
-		{
-			uint32_t t0 = k_cycle_get_32();
+parsed:
+		/*
+		 * THE SLOT IS FREE FROM HERE, and this is the one place that
+		 * says so - which is why the paths that skip the parse jump to
+		 * this label rather than past it. A failed check field and an
+		 * oversize header both abandon the payload, and a slot
+		 * abandoned is as free as one parsed; leaving either of them to
+		 * return without releasing would retire a slot permanently and
+		 * the ring would run at a lower depth with nothing saying so.
+		 *
+		 * It also lets the controller go if this was the slot the ring
+		 * was short of - see `xchg_rx_release`, which does both under
+		 * one lock.
+		 */
+		xchg_rx_release();
 
-			built = build_into(x8h7x_build_target(&xchg));
-			cyc_add(&build_cycles, t0);
+		/*
+		 * BUILD INTO A SLOT THE RING GIVES, and build nothing when it
+		 * gives none.
+		 *
+		 * A refusal here is back pressure on this side's own producer,
+		 * and the correct response is to leave the payload queued in
+		 * the layers above - the frame queues and the acquisition slot
+		 * hold it - and come back next pass. Building anyway, into a
+		 * slot that is waiting to be clocked or into the one the engine
+		 * is reading, is the transmit twin of receiving into a slot
+		 * that has not been parsed.
+		 */
+		{
+			uint8_t fill;
+			unsigned int key = irq_lock();
+			int got = x8h7x_tx_claim(&xchg, &fill);
+
+			irq_unlock(key);
+
+			if (got) {
+				uint32_t t0 = k_cycle_get_32();
+
+				built = build_into(fill);
+				cyc_add(&build_cycles, t0);
+
+				key = irq_lock();
+				x8h7x_tx_built(&xchg);
+				irq_unlock(key);
+			} else {
+				/* Nothing built this pass. `built` must say so,
+				 * or the request line would be asserted for a
+				 * payload that does not exist yet. */
+				built = 0u;
+				tx_blocked_n++;
+			}
 		}
-		x8h7x_buffer_ready(&xchg);
 
 		/*
 		 * ASK FOR AN EXCHANGE WHILE ANYTHING IS STILL WAITING TO GO.
@@ -1565,7 +2007,7 @@ static int configure_dma(void)
 	 * controller's next falling edge, so the exchange after it opens with
 	 * an unarmed engine.
 	 */
-	tx_block.source_address = (uint32_t)&tx_buf[0][0];
+	tx_block.source_address = (uint32_t)&tx_arena[0];
 	tx_block.dest_address = (uint32_t)LL_SPI_DMA_GetTxRegAddr(SPI_REG);
 	tx_block.block_size = X8H7_HDR_BYTES;
 	tx_block.source_addr_adj = DMA_ADDR_ADJ_INCREMENT;
@@ -1582,7 +2024,7 @@ static int configure_dma(void)
 	tx_cfg.complete_callback_en = 0;
 
 	rx_block.source_address = (uint32_t)LL_SPI_DMA_GetRxRegAddr(SPI_REG);
-	rx_block.dest_address = (uint32_t)&rx_buf[0][0];
+	rx_block.dest_address = (uint32_t)&rx_arena[0];
 	rx_block.block_size = X8H7_HDR_BYTES;
 	rx_block.source_addr_adj = DMA_ADDR_ADJ_NO_CHANGE;
 	rx_block.dest_addr_adj = DMA_ADDR_ADJ_INCREMENT;
@@ -1609,7 +2051,22 @@ static int configure_dma(void)
 int x8h7_bus_start(void)
 {
 	struct x8h7x_arm first;
+	uint32_t stride = 0;
+	uint8_t depth;
 	int rc;
+
+	/*
+	 * CARVE BEFORE ANYTHING ELSE, because `configure_dma` below hands the
+	 * engine an address out of the arena and the first arming hands it a
+	 * slot. A build whose arena cannot hold two slots at the boot length
+	 * is a build that cannot run at all, so it is refused here rather than
+	 * left to arm a null pointer.
+	 */
+	depth = rx_carve_plan((uint16_t)X8H7X_EXCHANGE_BYTES, &stride);
+	if (depth == 0u) {
+		return -ENOMEM;
+	}
+	rx_carve_apply((uint16_t)X8H7X_EXCHANGE_BYTES, depth, stride);
 
 	rc = configure_peripheral();
 	if (rc < 0) {
@@ -1654,6 +2111,18 @@ int x8h7_bus_start(void)
 	 * go out, and at startup there is none. */
 	(void)build_into(0);
 	x8h7x_init(&xchg, &first);
+	/*
+	 * The ring takes the minimum at init, because it owns no memory and
+	 * cannot know what the carve above produced. Told here, before the
+	 * first arming, so the depth in force and the slots that exist are the
+	 * same number from the first exchange onward.
+	 */
+	if (x8h7x_rx_depth(&xchg, rx_slots) != 1) {
+		return -EINVAL;
+	}
+	if (x8h7x_tx_depth(&xchg, rx_slots) != 1) {
+		return -EINVAL;
+	}
 
 	/*
 	 * The edge, configured WITHOUT touching the pin's mode. Note there is
@@ -1691,7 +2160,7 @@ int x8h7_bus_start(void)
 		    x8h7_spi_isr, NULL, 0);
 	irq_enable(DT_IRQN(BUS_NODE));
 
-	arm_exchange(&first);
+	arm_or_park(&first);
 
 	k_thread_create(&slave_thread, slave_stack,
 			K_THREAD_STACK_SIZEOF(slave_stack), slave_loop,
@@ -1747,11 +2216,22 @@ uint16_t x8h7_exchange_bytes(void)
  * the link merely being noisy.
  *
  * `oversize` is a header declaring more than its exchange carried, which with
- * the check field off is the only evidence of a mismatch this side can get.
- * `dropped` is completed exchanges the thread never sampled, which widens the
- * window every other detector measures over and is otherwise invisible.
+ * the check field off is the only evidence of a length mismatch this side can
+ * get.
+ *
+ * `dropped` IS NO LONGER A MEASUREMENT AND IS NOT TO BE READ AS ONE. It used
+ * to count completed exchanges whose payload was overwritten before anything
+ * parsed it, which was a real path with a real rate - and the receive ring
+ * closed it by not arming the engine when there is nowhere to put an
+ * exchange, so the bytes are never taken in at all. What is left is a trap on
+ * a return no completion can produce. ZERO IS THE ONLY VALUE IT HAS, and a
+ * nonzero one is a defect in this transport rather than a busy link.
+ *
+ * `parked` is the honest figure beside it: times the consumer was the limit
+ * and this side stopped being ready, which is back pressure working and costs
+ * throughput rather than data.
  */
-void x8h7_rx_counts(uint32_t *oversize, uint32_t *dropped)
+void x8h7_rx_counts(uint32_t *oversize, uint32_t *dropped, uint32_t *parked)
 {
 	if (oversize != NULL) {
 		*oversize = rx_oversize_n;
@@ -1759,6 +2239,133 @@ void x8h7_rx_counts(uint32_t *oversize, uint32_t *dropped)
 	if (dropped != NULL) {
 		*dropped = rx_dropped_n;
 	}
+	if (parked != NULL) {
+		*parked = rx_parks_n;
+	}
+}
+
+/*
+ * The outgoing ring, reported in the same shape as the incoming one so the
+ * two directions can be read side by side.
+ *
+ * THE DIRECTIONS ARE NOT INDEPENDENT, which is what these numbers are for.
+ * One exchange carries both at once, so whichever side runs out of slots
+ * first stops the other: a receive consumer that falls behind parks the
+ * engine and then this side cannot send either, and a producer with every
+ * slot built waits on the same wire. Reading one direction's figures alone
+ * says nothing about which of the two was the limit.
+ */
+void x8h7_tx_ring(uint32_t *depth, uint32_t *full, uint32_t *free_slots,
+		  uint32_t *high, uint32_t *empty, uint32_t *blocked)
+{
+	if (depth != NULL) {
+		*depth = xchg.tx_depth;
+	}
+	if (full != NULL) {
+		*full = xchg.tx_full;
+	}
+	if (free_slots != NULL) {
+		unsigned int key = irq_lock();
+
+		*free_slots = x8h7x_tx_free(&xchg);
+		irq_unlock(key);
+	}
+	if (high != NULL) {
+		*high = xchg.stats.tx_high;
+	}
+	if (empty != NULL) {
+		*empty = xchg.stats.tx_empty;
+	}
+	if (blocked != NULL) {
+		*blocked = tx_blocked_n;
+	}
+}
+
+/*
+ * Whether the other core was started by hardware, and whether this build
+ * released it.
+ *
+ * REPORTED BECAUSE THE CONFIGURATION CANNOT SETTLE IT. Zephyr's own
+ * initialization releases the other core whenever the BCM4 option byte is
+ * set, regardless of CONFIG_STM32H7_BOOT_M4_AT_INIT, which governs only the
+ * case where hardware did NOT start it. So "the other core is halted" is a
+ * claim about an option byte, and an option byte is not something a build can
+ * assert - see the long note in prj.conf.
+ */
+void x8h7_m4_state(int *bcm4, int *released)
+{
+	int set = (SYSCFG->UR1 & SYSCFG_UR1_BCM4) ? 1 : 0;
+
+	if (bcm4 != NULL) {
+		*bcm4 = set;
+	}
+	if (released != NULL) {
+		/*
+		 * Zephyr locks the stop-mode semaphore to release the other
+		 * core when BCM4 is set. If it is clear, this build does not
+		 * force a boot - CONFIG_STM32H7_BOOT_M4_AT_INIT is off - so
+		 * nothing started it.
+		 */
+		*released = set;
+	}
+}
+
+/*
+ * How the receive ring is divided and how much of it has ever been needed.
+ *
+ * REPORTED RATHER THAN DERIVED, because a reader cannot compute it. The depth
+ * is the arena divided by the length in force and capped by what the ring will
+ * use, so it changes when the length does - and anyone working it out from
+ * X8H7X_RX_DEPTH_WANT would be wrong at every length where the arena binds
+ * first.
+ *
+ * `high` IS THE ONE TO WATCH. A passing run says nothing about how much of
+ * the depth was used; a high-water mark that sits at 1 says the consumer never
+ * fell behind, and one that reaches `depth` says the next increment of load is
+ * where exchanges start being held off - which is the warning that arrives
+ * before a drop would have.
+ */
+void x8h7_rx_ring(uint32_t *depth, uint32_t *stride, uint32_t *free_slots,
+		  uint32_t *high)
+{
+	if (depth != NULL) {
+		*depth = rx_slots;
+	}
+	if (stride != NULL) {
+		*stride = rx_stride;
+	}
+	if (free_slots != NULL) {
+		unsigned int key = irq_lock();
+
+		*free_slots = x8h7x_rx_free(&xchg);
+		irq_unlock(key);
+	}
+	if (high != NULL) {
+		*high = xchg.stats.rx_high;
+	}
+}
+
+/*
+ * The arena: the memory RESERVED for the ring, not the memory it uses.
+ *
+ * It is sized so that the largest negotiable exchange still divides into the
+ * minimum depth, so at any shorter length most of it is idle - 4 KB of ring
+ * inside 128 KB of reserve at the 1024 bytes this link runs. That is not
+ * waste being reported as a figure of merit: it is the price of the exchange
+ * length being negotiable at all, and it is exactly what the two
+ * ceiling-sized buffers it replaces cost.
+ *
+ * NOT COMPARABLE TO THE CONTROLLER'S `ui_rx_bytes`, and the report says so
+ * where a reader meets both. This is whole exchanges on their way INTO this
+ * side's parser; that is payload the controller has already parsed OUT of
+ * exchanges and queued for a userspace reader.
+ *
+ * BOTH ARENAS ARE THIS SIZE and are divided identically, so one figure
+ * describes the memory each direction has.
+ */
+uint32_t x8h7_rx_arena_bytes(void)
+{
+	return (uint32_t)RX_ARENA_BYTES;
 }
 
 /*
@@ -1901,6 +2508,30 @@ int x8h7_flow_hold_remaining(void)
  */
 int x8h7_command_exchange(uint16_t n)
 {
+	/*
+	 * A LENGTH THE ARENA CANNOT SERVE IS REFUSED HERE, and this is the
+	 * only end of the negotiation that can refuse it for this reason.
+	 *
+	 * The arena divides into at least two slots at every length the
+	 * protocol itself allows, so today this refuses nothing - 65532 rounds
+	 * to 65536 and the arena is two of those. It becomes reachable the
+	 * moment the arena is made smaller or the minimum depth larger, and
+	 * then it is the difference between a refusal the operator reads and
+	 * an exchange armed at a length its slot cannot hold.
+	 *
+	 * IT IS A REFUSAL AND NOT A CARVE. Carving cannot happen here: this
+	 * runs inside the verb dispatch, which runs inside the parse of the
+	 * exchange that carried the command, so a slot is being held at this
+	 * instant and the ring would rightly refuse to have its addresses
+	 * moved. The carve happens in the completion handler, at the arming
+	 * where the new length comes into force - and the state machine holds
+	 * a RISE back until the ring is empty, so that arming is one where
+	 * every slot can be moved.
+	 */
+	if (n > rx_carved_for && rx_carve_plan(n, NULL) == 0u) {
+		return 0;
+	}
+
 	/* Through the locked wrapper: this runs on the thread, and the
 	 * completion handler can clear the staging it is about to write. */
 	return xchg_set_exchange(n);
