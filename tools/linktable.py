@@ -1045,8 +1045,14 @@ def write_csv(path, rows):
 
     new = existing is None
     with open(path, "a", encoding="utf-8", newline="") as fh:
+        # LINE FEED, NOT THE MODULE'S DEFAULT. Python's csv writer ends every
+        # row with a carriage return and a line feed, which is what the
+        # format specifies - but this file is tracked in a tree that is line
+        # feed only, so the normalizer rewrites it and the NEXT append puts
+        # carriage returns back. A file alternating between the two is one
+        # whose later rows a strict reader drops, and nothing would say so.
         w = _csv.DictWriter(fh, fieldnames=CSV_COLUMNS,
-                            extrasaction="ignore")
+                            extrasaction="ignore", lineterminator="\n")
         if new:
             w.writeheader()
         for r in sorted(rows, key=lambda r: (r.get("size", 0),

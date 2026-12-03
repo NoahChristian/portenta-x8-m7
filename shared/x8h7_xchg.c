@@ -47,7 +47,6 @@ static uint8_t tx_next(const struct x8h7x *x, uint8_t slot)
 
 static void arm_active(struct x8h7x *x, struct x8h7x_arm *arm)
 {
-	uint8_t wait_for_rise = 0u;
 
 	/*
 	 * A staged length comes into force HERE and nowhere else. This is the
@@ -65,50 +64,43 @@ static void arm_active(struct x8h7x *x, struct x8h7x_arm *arm)
 			 * be received at all.
 			 */
 			x->pending_delay--;
-		} else if (x->pending_bytes > x->exchange_bytes &&
-			   rx_in_use(x) != 0u) {
+		} else {
 			/*
 			 * ==========================================
-			 * A RISE WAITS FOR THE RING TO EMPTY, WITH
-			 * NOTHING ARMED WHILE IT WAITS.
+			 * NOTHING GATES THE LENGTH HERE, and three
+			 * attempts to gate it cost two rungs of a
+			 * sweep.
 			 * ==========================================
 			 *
-			 * The transport divides one fixed arena into slots at
-			 * the length in force, so a longer length means fewer
-			 * and larger slots and every slot's address moves. It
-			 * cannot move one that holds an exchange nobody has
-			 * parsed yet, or one being parsed.
+			 * The length applies at this arming, two after the
+			 * command, exactly as it did before the rings existed.
+			 * It was briefly held back until both rings were idle,
+			 * so that the arena could be re-divided for the new
+			 * length - and every version of that was wrong:
 			 *
-			 * AND THE RING IS NEVER EMPTY AT A COMPLETION - the
-			 * slot just filled is in use by definition - so this
-			 * cannot be a matter of waiting for a better
-			 * completion. It has to be the consumer that applies
-			 * it, at the arming it does when it frees the last
-			 * slot, and for that to be an arming boundary at all
-			 * nothing may be armed in the meantime. Hence the park:
-			 * the link stops for the length change, which is what a
-			 * reconfiguration is, and the controller is already
-			 * being held off while it happens.
+			 *   waiting on the incoming ring alone let the length
+			 *   rise while the division did not, so the engines
+			 *   were armed for more bytes than a slot holds;
 			 *
-			 * A FALL NEVER WAITS, because it leaves the slots
-			 * larger than the length needs, which is the safe
-			 * direction - so the fallback and the idle-run revert
-			 * take effect at once and a link that has lost
-			 * agreement does not wait on a consumer to get back to
-			 * a length both ends know. Its division is corrected
-			 * at the next arming where the ring happens to be
-			 * empty; until then the only cost is depth, and only
-			 * at lengths where the arena is what limits the depth.
+			 *   parking while it waited deadlocked, because the
+			 *   wait needed the outgoing ring to drain and draining
+			 *   needs exchanges to complete;
 			 *
-			 * WHAT A RISE COSTS: a few more exchanges before it is
-			 * in force than the two armings the procedure
-			 * describes. The reply has already gone out by then -
-			 * clocked at the old length, on the arming the delay
-			 * above protects - so what the operator reads is
-			 * unaffected.
+			 *   refusing the producer to force the drain still took
+			 *   several exchanges, and MEASURED AT 120 MHz the
+			 *   coprocessor's own idle run reached eight invalid
+			 *   exchanges first and replaced the staged rise with
+			 *   the fallback - so no length above 256 could ever be
+			 *   established. At 480 MHz the same code worked,
+			 *   because the apply beat the controller's switch.
+			 *
+			 * THE LESSON, AND IT IS ABOUT WHAT MAY DEPEND ON WHAT:
+			 * the division of the arena cannot depend on the length
+			 * in force, because the length is being negotiated with
+			 * another processor on a deadline neither end controls.
+			 * The arena is divided once, for the largest length the
+			 * build allows, and never again - see `x8h7x_rx_depth`.
 			 */
-			wait_for_rise = 1u;
-		} else {
 			x->exchange_bytes = x->pending_bytes;
 			x->pending_bytes = 0u;
 			x->stats.sizes_taken++;
@@ -137,11 +129,11 @@ static void arm_active(struct x8h7x *x, struct x8h7x_arm *arm)
 	 * The middle rung is why depth is needed for the hold-off to work and
 	 * the bottom one is why no packet is ever dropped.
 	 *
-	 * A LENGTH RISE WAITING TO BE APPLIED PARKS IT TOO, for the reason
-	 * above: the slot addresses are about to move, so nothing may be
-	 * armed at the old ones.
+	 * A LENGTH CHANGE DOES NOT PARK IT. The slots are sized for the
+	 * largest length this build allows, so they hold any length that can
+	 * come into force and nothing about a change needs the engine idle.
 	 */
-	arm->park = (wait_for_rise || x8h7x_rx_free(x) == 0u) ? 1u : 0u;
+	arm->park = (x8h7x_rx_free(x) == 0u) ? 1u : 0u;
 }
 
 void x8h7x_init(struct x8h7x *x, struct x8h7x_arm *arm)
@@ -583,6 +575,14 @@ int x8h7x_tx_claim(struct x8h7x *x, uint8_t *slot)
 	if (x == NULL || slot == NULL) {
 		return 0;
 	}
+	/*
+	 * NOTHING HERE GATES ON A STAGED LENGTH. A version of this refused a
+	 * claim while a rise was staged, to drain the outgoing ring so the
+	 * arena could be re-divided - and the drain took long enough that the
+	 * idle run replaced the staged rise with the fallback before it ever
+	 * applied. The arena is not re-divided any more, so there is nothing
+	 * to drain for.
+	 */
 	if (x8h7x_tx_free(x) == 0u) {
 		return 0;
 	}
@@ -826,30 +826,18 @@ int x8h7x_selftest(void)
 	CHECK(x.stats.sizes_taken == 0u, "and nothing is counted taken yet");
 
 	/*
-	 * The arming after THAT would apply it, the reply having been clocked
-	 * - but it is an arming at a completion, so the slot that completion
-	 * filled is in use and the arena cannot be re-divided yet. The engine
-	 * is parked instead, and the length is still the old one.
+	 * The arming after THAT applies it, the reply having been clocked.
+	 *
+	 * TWO ARMINGS AND NOTHING ELSE WAITED ON, which is what it was before
+	 * the rings existed and what it is again. Holding a rise back until
+	 * the rings were idle made it miss the far end's deadline - see the
+	 * note in `arm_active`.
 	 */
 	rc = done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
 	CHECK(rc == 1, "the reply exchange completes at the old length");
-	CHECK(a.park == 1u,
-	      "and parks, because a rise cannot be applied while a slot is in "
-	      "use and at a completion one always is");
-	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_BYTES,
-	      "so the old length is still in force");
-	CHECK(x.stats.sizes_taken == 0u, "and nothing is counted taken yet");
-
-	/*
-	 * THE CONSUMER IS WHAT APPLIES IT. `done_drained` above emptied the
-	 * ring, so this is the arming the consumer does when it frees its last
-	 * slot - the only arming boundary at which every slot can move.
-	 */
-	x8h7x_rearm(&x, &a);
-	CHECK(x8h7x_exchange_size(&x) == 2048u,
-	      "the new length comes into force once the ring is empty");
+	CHECK(x8h7x_exchange_size(&x) == 2048u, "the new length is now in force");
 	CHECK(a.len == 2048u, "and the arming uses it");
-	CHECK(a.park == 0u, "with the engine armed again");
+	CHECK(a.park == 0u, "with nothing parked on account of it");
 	CHECK(x.stats.sizes_taken == 1u, "taking a length is counted once");
 
 	/* Now the old length is what counts short, which is the other half of
@@ -895,12 +883,8 @@ int x8h7x_selftest(void)
 	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command a larger length");
 	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
 	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
-	/* Two armings carry the reply out and park; the consumer's arming on
-	 * an empty ring is what puts a rise in force. */
-	x8h7x_rearm(&x, &a);
 	CHECK(x8h7x_exchange_size(&x) == 4096u,
-	      "which comes into force once the reply is out and the ring is "
-	      "empty");
+	      "which comes into force two armings later");
 
 	for (unsigned i = 0u; i < (unsigned)X8H7X_IDLE_LIMIT - 1u; i++) {
 		CHECK(x8h7x_note_invalid(&x) == 0, "below the limit does not revert");
@@ -986,6 +970,46 @@ int x8h7x_selftest(void)
 	CHECK(x8h7x_set_exchange(&x, X8H7X_EXCHANGE_BYTES) == 1,
 	      "the current length is accepted");
 	CHECK(x.pending_bytes == 0u, "and stages nothing");
+
+	/*
+	 * ==================================================================
+	 * A RISE WAITS FOR THE OUTGOING RING TOO, and this case exists
+	 * because the selftest passed while hardware did not.
+	 * ==================================================================
+	 *
+	 * Every other case here drains the incoming ring and never builds
+	 * into the outgoing one, so `tx_full` was always zero and a rise
+	 * always applied. On the board a reply is built on nearly every pass,
+	 * so `tx_full` was one - the rise applied, the transport declined to
+	 * re-divide the arena because IT requires both rings idle, and the
+	 * engines were armed for more bytes than a slot holds.
+	 */
+	x8h7x_init(&x, &a);
+	CHECK(x8h7x_rx_depth(&x, 4u) == 1, "at a depth of four");
+	CHECK(x8h7x_tx_depth(&x, 4u) == 1, "on both sides");
+	/* A PRODUCER THAT BUILDS ON EVERY PASS, which is what the firmware
+	 * does and what no other case here models. Fill the outgoing ring. */
+	while (x8h7x_tx_claim(&x, &slot)) {
+		x8h7x_tx_built(&x);
+	}
+	CHECK(x.tx_full == 3u, "the outgoing ring fills to depth less one");
+	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command a longer length");
+	CHECK(x8h7x_tx_claim(&x, &slot) == 0,
+	      "the ring is full, so the producer is refused - by the RING, "
+	      "not by the staged length");
+	/* TWO ARMINGS AND THE RISE IS IN FORCE, with three superframes still
+	 * built and waiting behind the armed one. This is the case that made
+	 * the gated version fail: a busy producer means the outgoing ring is
+	 * never idle, so anything that waited for it waited forever. */
+	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	CHECK(x.tx_full != 0u, "superframes are still waiting to be clocked");
+	CHECK(x8h7x_exchange_size(&x) == 4096u,
+	      "and the rise is in force anyway, because the slot addresses do "
+	      "not depend on the length");
+	CHECK(a.len == 4096u, "so that is what gets armed");
+	CHECK(a.park == 0u, "and nothing is parked for it");
+	CHECK(x.pending_bytes == 0u, "with nothing left staged");
 
 	/* ------------------------------------------------ the receive ring */
 

@@ -65,7 +65,26 @@
  * each records what the board said on the day, which is the only thing a
  * measurement is good for.
  */
-#define FW_VERSION "0.1.1"
+/*
+ * 0.1.3, the same day and the third version in it, because each one changes
+ * what the other end sees.
+ *
+ *   0.1.1  both directions given depth; the duplicate send replaced by an
+ *          empty superframe; the sized return path added.
+ *   0.1.2  a parked receive engine holds the controller off, so a park is
+ *          not a window in which this side is simply deaf.
+ *   0.1.3  a length RISE waits for both rings to be idle, not just the
+ *          incoming one. Without this a rise applied while a reply sat in
+ *          the outgoing ring, the arena was then not re-divided, and the
+ *          engines were armed for more bytes than a slot holds - which
+ *          reached the controller as a check field of 0000 and refused
+ *          every exchange length above the fallback at the 120 MHz rung.
+ *
+ * CAPTURES ARE NOT COMPARABLE ACROSS THESE. 0.1.1 and 0.1.2 could not
+ * establish a length above 256 at low core clocks, so any table from them
+ * covers one length; and `flow_holdoff` counts differently in each.
+ */
+#define FW_VERSION "0.1.5"
 
 /*
  * The string the vendor's flashing script compares against what is in the
@@ -756,6 +775,7 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	const struct x8h7x_stats *p = x8h7_xchg_stats();
 	uint32_t check_errors = 0;
 	uint32_t check_dropped = 0;
+	uint32_t exchanges = 0;
 	uint32_t rx_oversize = 0;
 	uint32_t rx_dropped = 0;
 	uint32_t rx_parked = 0;
@@ -811,6 +831,21 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	 */
 	x8h7_load_us(&isr_us, &thread_us);
 	x8h7_work_us(&thread_iters, &consume_us, &build_us);
+	/*
+	 * SAMPLED HERE, BESIDE `thread_iters`, AND NOT IN THE ARGUMENT LIST
+	 * BELOW - because the two are a matched pair and the whole point of
+	 * them is that they are equal.
+	 *
+	 * Reading `exchanges` from the statistics during the format put
+	 * several exchanges' worth of time between the two samples, so on a
+	 * busy link the later one was always the larger: 18280 against 18273
+	 * at the 120 MHz rung, read as seven exchanges nobody serviced. The
+	 * detector that cannot miss was reporting a loss that had not
+	 * happened, which sends a reader looking for a defect in the receive
+	 * path that is not there - the same mistake the length field made
+	 * when it was read once per line.
+	 */
+	exchanges = p->exchanges;
 	n = snprintk((char *)out, out_cap,
 	             "exchanges %u\nshort_exchanges %u\ntx_empty %u\n"
 	             "arm_failures %u\nexchange_bytes %u\npayload_bytes %u\n"
@@ -938,7 +973,7 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	              * counters were when they lived on its device
 	              * structure. */
 	             "frame_compactions %u\nframe_parse_calls %u\n",
-	             (unsigned)p->exchanges, (unsigned)p->short_exchanges,
+	             (unsigned)exchanges, (unsigned)p->short_exchanges,
 	             (unsigned)p->tx_empty, (unsigned)x8h7_arm_failures(),
 	             /*
 	              * THE LENGTH IN FORCE, read from the transport rather

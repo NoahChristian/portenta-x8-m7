@@ -98,9 +98,11 @@ tree not), both probe transports, the recovery path proved by using it, the
 link's cadence and its cost broken into four measured intervals, the
 coprocessor's clock set, and the driver's silent-failure defects fixed.
 
-Open and now dependent on Stage 2: **bytes per second at a filled frame.** It
-cannot be measured while every transfer is 256 bytes, because there is no
-size to sweep.
+~~Open and now dependent on Stage 2: **bytes per second at a filled frame.**~~
+**Measured 2026-12-02**, once each write filled its exchange: flat at about
+1.04 megabytes per second from 1024 bytes upward, 99.6% of the wire at 65532.
+The figure that replaces it is not a single number but an envelope - see step
+9 of Stage 2.
 
 Also open and independent: the converter's own pin assignment on the 112-pin
 package, and the second converter board.
@@ -272,6 +274,54 @@ one cost and taught is in `docs/MEASURED.md`.
    clock and input paths; if the firmware stops answering those peripherals,
    those patches stay correct and stop mattering, which argues for
    reimplementing the handlers actually used rather than none.
+
+9. **Descend the core clock, and map an envelope rather than chase a peak.**
+   Nine rungs from one divider table in `m7/boards/coreclock.overlay` - 480,
+   240, 120, 64, 32, 24, 16, 8 and 4 MHz - each built from the overlay and
+   swept over the fine length list at every bus clock the divider can make.
+
+   **The deliverable is the set of workable triples**, core clock by bus clock
+   by exchange length, **and it is not a full rectangle.** A slow rung may
+   carry 4 kilobytes at a 6 MHz bus and nothing above it; that is a limit of
+   the part at that clock. The fields the coprocessor sends ahead of the
+   traffic - the length in force, the epoch, the rate it can service - exist
+   to declare exactly that, so a rung that answers and refuses a size has
+   declared its limit and the mechanism has worked. **A refused combination is
+   an entry in the table, not a defect to debug.**
+
+   **A rung that stops answering is the other kind of failure**, and the
+   distinction is the one to hold on to: it has declared nothing. Check that a
+   refusal was clean - announcement intact, counters moving, flow control
+   behaving - before treating anything as broken, and do not read this step as
+   permission to leave a silent rung alone.
+
+   **What has to hold at every rung is the real success criterion: the link
+   does not race.** The handshake says only that nothing more can be received
+   at this moment, and it carries no promise about when. Release may come a
+   second, a minute or an hour later. So no timeout, no run of invalid
+   exchanges and no idle limit may fire while the flow line is asserted, and a
+   park held for longer than every deadline in the transport has to end in the
+   link resuming. That is a test to run deliberately, because a park that has
+   only ever lasted microseconds because the processor was fast enough is
+   untested. Mismatch recovery is the one timeout that is wanted here, and it
+   fires on a wire that cannot be decoded - never on a far end that said "not
+   now".
+
+   **Where this stands, 2026-12-02.** 480, 240, 120 and 64 MHz swept, 54
+   points each, appended to `sweep_log.csv` with both die temperatures and the
+   burst per length, one `measured_<N>MHz.md` per rung. 32 MHz and below are
+   not swept. **32 MHz is the second kind of failure:** the wire is healthy -
+   one exchange clocked per request, no check errors, status packages crossing
+   - while verb replies and the byte-pipe stream do not arrive, so nothing is
+   declared. Open, with the depth-2 claim refusal as the suspect and no
+   evidence yet that confirms it.
+
+   **The version number stops moving per build at this point.** It went 0.1.0
+   to 0.1.5 in one afternoon and four of those steps were wrong diagnoses of a
+   single failure, each flashed and disproved. The trial-and-confirm path
+   already identifies every image by its own hash - that is what refused a
+   stale image by name that same afternoon - so a diagnostic build needs no
+   number. The next bump belongs to the image that carries the slow rungs.
 
 **Order matters and each step is verified alone**, because a dead link gives
 the same symptom whatever caused it.

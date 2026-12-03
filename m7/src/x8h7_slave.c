@@ -830,34 +830,48 @@ static void arm_exchange(const struct x8h7x_arm *a)
  */
 static void arm_or_park(struct x8h7x_arm *a)
 {
-	if (x8h7x_exchange_size(&xchg) != rx_carved_for) {
-		uint16_t want = x8h7x_exchange_size(&xchg);
-		uint32_t stride = 0;
-		uint8_t depth = rx_carve_plan(want, &stride);
+	/*
+	 * ==================================================================
+	 * THE ARENA IS NOT RE-DIVIDED HERE, AND THAT IS THE WHOLE POINT.
+	 * ==================================================================
+	 *
+	 * This used to re-divide both arenas whenever the length in force
+	 * changed, so that a short exchange got more slots out of the same
+	 * memory. It cost two rungs of a sweep and three wrong explanations,
+	 * and the reason it cannot work is one sentence: THE DIVISION OF THE
+	 * ARENA CANNOT DEPEND ON THE LENGTH IN FORCE, because that length is
+	 * being negotiated with another processor against a deadline neither
+	 * end controls - the other end's idle limit. Every way of making the
+	 * division safe needed the rings idle, every way of waiting for that
+	 * took exchanges, and the far end gave up first.
+	 *
+	 * So the division is fixed at startup for the largest length this
+	 * build allows, and the depth it yields is the depth at every length.
+	 * The cost is the depth that a shorter exchange could have had; what
+	 * is kept is that a length change touches nothing but a number.
+	 */
 
-		/*
-		 * BOTH RINGS ARE ASKED BEFORE EITHER IS CHANGED, and that is
-		 * not fussiness. Applying the incoming depth and then having
-		 * the outgoing one refuse would leave one ring indexing slots
-		 * at addresses the carve had not moved yet - a half-applied
-		 * division, which is the state neither ring can detect.
-		 *
-		 * The condition each refuses on is the same one: nothing
-		 * outstanding. Checked here directly so the two answers are
-		 * known before anything is committed.
-		 */
-		if (depth != 0u && xchg.tx_full == 0u &&
-		    x8h7x_rx_free(&xchg) == xchg.rx_depth) {
-			(void)x8h7x_rx_depth(&xchg, depth);
-			(void)x8h7x_tx_depth(&xchg, depth);
-			rx_carve_apply(want, depth, stride);
-			/* Both rings reset their indices, so the arming
-			 * computed before the carve names slots that are no
-			 * longer the right ones. */
-			a->rx_buf = 0u;
-			a->tx_buf = 0u;
-			a->park = 0u;
-		}
+	/*
+	 * ==================================================================
+	 * A SLOT TOO SMALL FOR THE LENGTH IN FORCE IS NEVER ARMED.
+	 * ==================================================================
+	 *
+	 * The invariant this transport rests on is that a slot may be LARGER
+	 * than the length in force and never smaller. If it is ever smaller,
+	 * the receive engine writes past its slot into the next one and the
+	 * transmit engine clocks the next slot's bytes out onto the wire -
+	 * silently, with the check field at the far end as the only sign.
+	 *
+	 * The state machine now holds a rise until both rings are idle, which
+	 * is exactly when the division can be changed, so this cannot happen.
+	 * It is checked anyway because the cost of being wrong is corruption
+	 * that looks like a bad cable: parked instead, which stops the link
+	 * and says so in `rx_parked` rather than putting stale bytes on the
+	 * wire. MEASURED on 2026-12-02: eight exchanges of check field 0000
+	 * and both ends at the fallback, from exactly this.
+	 */
+	if (x8h7x_exchange_size(&xchg) > rx_carved_for) {
+		a->park = 1u;
 	}
 
 	if (a->park) {
@@ -867,6 +881,36 @@ static void arm_or_park(struct x8h7x_arm *a)
 		if (!rx_parked) {
 			rx_parked = 1u;
 			rx_parks_n++;
+		}
+		/*
+		 * ==========================================================
+		 * AND THE CONTROLLER IS TOLD, which the park did not do and
+		 * which cost a sweep to find.
+		 * ==========================================================
+		 *
+		 * A park leaves nothing armed. A controller that has not been
+		 * held off clocks an exchange into a peripheral with no engine
+		 * behind it, gets nothing back, and counts a bad exchange -
+		 * eight of those and its own idle run drives it to the
+		 * fallback length, which is the one state neither end can
+		 * recover from by itself.
+		 *
+		 * MEASURED 2026-12-02 at the 120 MHz rung: every length above
+		 * 256 was refused with "this end reads 256 after being set to
+		 * 512", because the park taken to re-divide the arena for a
+		 * longer exchange made this side deaf for exactly the window
+		 * in which the controller was switching to it. At 480 MHz the
+		 * same window existed and was short enough to survive, which
+		 * is how a nine-length sweep passed over it.
+		 *
+		 * The line is honored without a bound since driver patch
+		 * 0019, so a controller told to wait does wait, and the window
+		 * stops being visible to it at all.
+		 */
+		if (!flow_held) {
+			flow_held = 1u;
+			flow_holdoff_n++;
+			gpio_pin_set_dt(&flow_line, 1);
 		}
 		return;
 	}
@@ -2062,11 +2106,18 @@ int x8h7_bus_start(void)
 	 * is a build that cannot run at all, so it is refused here rather than
 	 * left to arm a null pointer.
 	 */
-	depth = rx_carve_plan((uint16_t)X8H7X_EXCHANGE_BYTES, &stride);
+	/*
+	 * CARVED FOR THE CEILING, NOT FOR THE LENGTH AT BOOT, so that the
+	 * division holds for every length that can ever come into force. A
+	 * division made for the boot length would have to change when the
+	 * length did, and that is the thing that cannot be made safe - see
+	 * the note in `arm_or_park`.
+	 */
+	depth = rx_carve_plan((uint16_t)X8H7X_EXCHANGE_MAX, &stride);
 	if (depth == 0u) {
 		return -ENOMEM;
 	}
-	rx_carve_apply((uint16_t)X8H7X_EXCHANGE_BYTES, depth, stride);
+	rx_carve_apply((uint16_t)X8H7X_EXCHANGE_MAX, depth, stride);
 
 	rc = configure_peripheral();
 	if (rc < 0) {
