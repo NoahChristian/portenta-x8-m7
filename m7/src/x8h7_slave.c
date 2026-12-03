@@ -1286,6 +1286,29 @@ static void request_assert(void)
 	 * readiness line above is what permits. */
 }
 
+/*
+ * Ask for an exchange from OUTSIDE the consumer thread.
+ *
+ * WHY THIS HAS TO EXIST. Every other call that asks for a clock sits at the
+ * bottom of a consumer pass, and a pass only runs when an exchange has
+ * arrived. So anything that becomes ready to send while the link is quiet
+ * cannot announce itself: no request, so no exchange, so no pass, so no
+ * request. The loop closes and the payload waits indefinitely.
+ *
+ * MEASURED 2026-12-03, which is what this is for. With a package marked due
+ * every ten seconds on a settled link, the coprocessor marked 61 of them and
+ * sent 2, deferring none for lack of room, while the application processor
+ * recorded no transfer at all across 44 seconds. The payload was ready the
+ * whole time and nothing could ask for the wire.
+ *
+ * Callable from a work item or any thread. It touches one pin and busy-waits
+ * a microsecond, so it holds no lock and must not be called holding one.
+ */
+void x8h7_bus_wake(void)
+{
+	request_assert();
+}
+
 #if HAVE_REQ_LINE && X8H7_LINE2_MASTER_DRIVEN
 static struct gpio_callback req_cb;
 
