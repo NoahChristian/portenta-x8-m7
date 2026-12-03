@@ -269,7 +269,28 @@ one cost and taught is in `docs/MEASURED.md`.
    used, then a command deliberately dropped and both ends observed to reach
    256 on their own with no reset.
 8. **Decide which bridged peripherals to answer**, and write up what was given
-   up. `0x09` is not optional - the vendor's update script reads it. Note that
+   up.
+
+   **~~`0x09` is not optional - the vendor's update script reads it.~~
+   Corrected 2026-12-03, by measuring it.** The claim had been repeated here
+   and in the reasoning built on it, and was never tested. On the running
+   image exactly one installed file names the identity file,
+   `/usr/arduino/extra/program-h7.sh`, and **no service unit names it at
+   all** - the units mentioning the coprocessor are the Cortex-M4 ELF watcher
+   and its forwarder, plus this project's own two. Nothing polls it, and the
+   file's last access matches a read made by hand from this bench rather than
+   any automated reader.
+
+   So the accurate statement is that **`0x09` is optional unless that one
+   script is run, and this project never runs it**: `tools/m7load.py` stages,
+   flashes, gates and confirms over the debug port and never reads the
+   identity file. Answering `0x09` is a compatibility courtesy that costs a
+   few lines and keeps the vendor's manual path working. It is not a
+   constraint on the identifier space, and it is not a reason to treat the
+   vendor's assignment of meaning as binding on a channel this project
+   defines.
+
+   Note that
    four of the seven driver patches fix silent-failure defects in the analog,
    clock and input paths; if the firmware stops answering those peripherals,
    those patches stay correct and stop mattering, which argues for

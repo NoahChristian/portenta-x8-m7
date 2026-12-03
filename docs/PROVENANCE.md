@@ -16,6 +16,7 @@ driver, so a register-level question goes to ST first.
 | ST hardware abstraction and low-level drivers in the Zephyr tree | BSD-3-Clause, `Copyright 2021 STMicroelectronics` | preferred |
 | the published inter-chip protocol document | a wire format, not copyrightable | the basis of `shared/x8h7.{c,h}` |
 | Arduino's coprocessor firmware, `portentax8-stm32h7-fw` | **GPL-3.0-or-later** | read as a working reference; see below |
+| Arduino's Linux kernel modules, the `x8h7` family | **GPL-2.0-or-later** | read for protocol constants and the far end's limits; see below |
 
 ## Facts taken, and from where
 
@@ -42,6 +43,39 @@ It was also independently confirmed on hardware here rather than taken on
 trust: with hardware slave-select the peripheral counted 24 slave-select edges
 and never shifted a frame in either direction, which is recorded in
 `docs/MEASURED.md` with the register dumps.
+
+## The kernel modules, added to this record 2026-12-03
+
+**This file named Arduino's GPL-3.0 firmware and not its GPL-2.0 Linux
+modules, and the modules are the work that has been read most.** They are a
+separate work under a separate license, so leaving them out left the record
+silent about the largest part of what was consulted - which defeats the
+purpose of keeping a record at all.
+
+What was taken from them, and all of it is interface fact rather than
+expression:
+
+| fact | where it is used |
+|---|---|
+| the peripheral identifier values, `0x01` through `0x0A` | `shared/x8h7.h`, which already attributes them to the vendor's driver family |
+| the opcode values on the identity and byte-pipe peripherals | `shared/x8h7.h` |
+| `X8H7_BUF_SIZE` and `X8H7_PKT_SIZE`, and the 248-byte subframe cap they imply | the length arithmetic, and the correction that the cap was 248 rather than 1024 |
+| the strict bound the enqueue path applies to a declared payload | `tools/linktable_board.py`, so the harness asks for what the far end will accept - the host side, not the firmware |
+| that subframes are demultiplexed by one hook table on a single link, with no per-peripheral signaling | `docs/PROTOCOL.md` |
+| that the request interrupt is edge-triggered in the running system whatever the device tree declares | the request line's handling, confirmed against `/proc/interrupts` |
+| that the identity peripheral's receive hook keeps one packet slot and filters no opcode | the reasoning for putting the transport's own channel on `0x0B` |
+
+**What was not taken:** no control flow was transcribed, no data structure was
+copied, no comment was carried across, and nothing was pasted. The two sides
+are not structurally alike in any case - one is a Linux platform driver, the
+other a register-level peripheral on the far end of the wire.
+
+**The modules themselves are not in this repository.** `tdir/` is ignored by
+`.gitignore` and holds no tracked file, and this project's own changes to
+those modules live in `kernel/x8h7/` under GPL-2.0-or-later with their own
+`LICENSE`. The firmware links against none of it: the two run on different
+processors and communicate over a wire protocol, with no shared address space
+and no combined binary.
 
 ## The honest caveat
 

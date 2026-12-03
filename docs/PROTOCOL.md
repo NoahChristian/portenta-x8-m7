@@ -16,6 +16,65 @@ a dedicated peripheral identifier with its own character device — is cleaner
 and is described under "The 0x0B migration" below. It is deferred, not
 rejected.
 
+### What a peripheral identifier is, and which ones this firmware answers
+
+Every exchange carries one superframe: a four-byte header, then a series of
+subframes shaped `{peripheral, opcode, size, data}`. That first byte is a
+logical device address. It is what routes a subframe to a kernel driver on the
+application processor and to a handler on the coprocessor, and it is the only
+thing that distinguishes one logical channel from another — there is no port
+number, no socket and no session.
+
+The assignments come from the vendor's Linux driver family, and are listed in
+`shared/x8h7.h`:
+
+| identifier | name | what it addresses |
+|---|---|---|
+| `0x01` | ADC | analog-to-digital converter |
+| `0x02` | PWM | pulse-width modulation outputs |
+| `0x03`, `0x04` | FDCAN1, FDCAN2 | the two controller-area-network controllers |
+| `0x05` | UART | the serial port |
+| `0x06` | RTC | the real-time clock |
+| `0x07` | GPIO | the general-purpose input/output expander |
+| `0x09` | H7 | **the coprocessor describing itself** — firmware version and the part's unique identifier |
+| `0x0A` | `X8H7_PERIPH_UI` | **a generic byte pipe**, carrying bytes with no message boundaries of its own. The vendor's own source does not expand the short name, so it is given here as the identifier rather than as words it may not stand for |
+| `0x0B` | PROTOCOL | ours — the transport describing itself; see its own section below |
+
+**This firmware answers `0x09`, `0x0A` and `0x0B`, and nothing else.** A read
+of a bridged analog input, clock or input/output channel therefore returns an
+error, and that error is the expected result rather than a regression.
+
+### `0x09` and `0x0A` both return a version string, and they are not the same test
+
+This is the distinction to keep, because the two look identical in a log line
+and exercise almost nothing in common.
+
+| | `0x09`, the identity peripheral | `0x0A`, the byte pipe |
+|---|---|---|
+| where it appears on the application processor | `/sys/kernel/x8h7_firmware/version` | the character device `/dev/x8h7_ui` |
+| what carries the request | one subframe, read by the vendor's own driver | a byte stream, reassembled by the frame layer in this document |
+| what answers it | a single pending-reply slot in the coprocessor | the verb table, through `linkf_rx_feed` and the frame layer |
+| how large the answer is | a short string | the full identity report, 267 bytes, split across exchanges when it does not fit |
+| how long the caller waits | the driver's own reply timeout, about a tenth of a second, and a late reply is matched against a request that no longer exists and discarded | whatever the client chooses; the pipe imposes no timeout |
+| why it exists | the vendor's flashing script reads it to decide whether to reflash, so a replacement firmware must keep it | it is this project's whole protocol surface |
+
+**The consequence, and it was paid for.** The verb named `whoami` rides `0x0A`;
+the vendor's firmware-version read rides `0x09`. Both come back carrying a
+version, so a bench note recording "the coprocessor answered" does not say
+which machinery was proved, and two runs recorded the same way may have tested
+different halves of the transport. On 2026-12-02 both were used
+interchangeably as the liveness check across a core-clock and bus-clock sweep:
+the survival counts were taken on `0x09` while a reply-latency figure was
+taken on `0x0A`, so those two sets of numbers do not describe the same path
+and cannot be read against each other.
+
+So: name the identifier in anything that records a result, and when a reply
+fails to arrive, establish which of the two was asked before concluding
+anything about the link. A failure on `0x09` alone would point at the pending
+reply slot; a failure on `0x0A` alone would point at the frame layer or the
+verb table; a failure on both points upstream of the peripheral dispatch
+entirely, which is where the superframe is accepted or rejected.
+
 ## The frame
 
 The byte pipe gives no message boundaries of its own, so frames self-delimit:

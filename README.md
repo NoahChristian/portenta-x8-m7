@@ -110,7 +110,7 @@ Nothing in this table may be taken on faith; each row is claimed only once
 | Data partition's filesystem | **not yet** — p4 is carved and empty, and `mkfs.ext4` is absent from the installed image and from a clone of it, so no tool on the board can create one |
 | Status page on the i.MX | done — read-only, served over raw sockets because the image's standard library is trimmed, reporting in the `whoami` grammar with the vendored reference parser checking its own output. One socket carries both address families, because answering only one while the responder advertised two cost 4170 ms per fetch by name against 95 ms now. **Destroyed by the reflash and reinstalled**: it is four files on the board and no part of the image, so a reflash takes it every time |
 | Inter-core channel | done — upstream pattern, crossing checked by `tools/ipccheck.py` |
-| Superframe protocol | done — clean-room, bounds-checked, proved |
+| Superframe protocol | done — bounds-checked, proved. Implemented from the vendor's published protocol document; **not clean-room**, and `docs/PROVENANCE.md` records which copyleft works were read and what was taken from each |
 | Framing library | done — C and host mirror, both proved, gate wired |
 | Verb dispatch table | done — fail-closed authorization, proved |
 | `whoami` negotiation | done — registered tokens, refusal proved |
@@ -131,9 +131,11 @@ the work is a board definition derived from the H7's, with the 112-pin AI
 package pin control and this board's flash layout.
 
 It is worth the detour for a reason beyond preference. A Zephyr Cortex-M7
-firmware is a clean-room implementation of a documented wire protocol rather
+firmware is an independent implementation of a documented wire protocol rather
 than a fork of Arduino's GPL-licensed bridge firmware, so the whole tree stays
-MIT. The cost is that nothing answers the vendor's peripheral identifiers any
+MIT. **It is not clean-room**: the copyleft works have been read, for the
+protocol constants and for the far end's behavior, and `docs/PROVENANCE.md`
+records which and what was taken rather than claiming nobody looked. The cost is that nothing answers the vendor's peripheral identifiers any
 more, and Linux gives up the bridged peripherals — a deliberate reduction that
 `docs/PROTOCOL.md` records rather than a side effect.
 

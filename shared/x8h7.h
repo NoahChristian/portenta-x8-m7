@@ -7,8 +7,22 @@
  * between the application processor and this coprocessor, implemented here
  * from its published protocol document so that the Linux kernel modules
  * already on the board keep working against our firmware. A wire format is
- * not copyrightable, so this is a clean-room implementation rather than a
- * fork, which is what keeps this tree permissively licensed.
+ * not copyrightable, which is what keeps this tree permissively licensed.
+ *
+ * IT IS NOT A CLEAN-ROOM IMPLEMENTATION, and this file said it was until
+ * 2026-12-03. A clean-room claim means the implementer never saw the
+ * copyleft work; the vendor's GPL-3.0 coprocessor firmware was read while
+ * diagnosing a dead link, and its GPL-2.0 Linux modules have been read for
+ * the protocol constants below and for the far end's behavioral limits.
+ * docs/PROVENANCE.md already recorded the first of those and now records the
+ * second, with the specific facts taken from each.
+ *
+ * What is true is narrower and auditable: nothing was copied verbatim, no
+ * control flow was transcribed, and what crossed from those works is
+ * interface facts - identifier values, opcode values, declared sizes - which
+ * are what interoperating with the far end requires. The record is the
+ * defense here, because a reader can check it, and "nobody looked" cannot be
+ * checked at all.
  *
  * THE FORMAT
  *
@@ -345,12 +359,29 @@ extern "C" {
  * the vendor's range.
  *
  * A channel of its own rather than another opcode on 0x09, decided
- * 2026-12-02. 0x09 is the vendor's firmware identity, read by the vendor's
- * own flashing script, and both repositories already describe it that way;
- * a second meaning on that number is one a reader has to be told about to
- * get right. The number 0x08 was free as well and was not taken, because it
- * is a gap inside the vendor's own sequence and the next peripheral they add
- * is likelier to land in a gap than past the end.
+ * 2026-12-02 and RE-ARGUED 2026-12-03 on a mechanical reason rather than the
+ * one first given.
+ *
+ * The first reason was that a second meaning on the vendor's identity number
+ * is one a reader has to be told about to get right. That is a preference,
+ * and it was being cited back as though it were a rule.
+ *
+ * The reason that holds is in the vendor's own module for that peripheral:
+ * its receive hook copies each packet into a single slot, increments a
+ * counter and wakes a waiter, with no filtering on the opcode. So an
+ * unsolicited package on 0x09 overwrites that slot and leaves the counter
+ * raised with nobody consuming it, and the next genuine version read returns
+ * immediately carrying the unsolicited bytes instead of the version. A
+ * periodic announcement on 0x09 would therefore break the one thing 0x09 is
+ * kept for.
+ *
+ * NOTE THE SCOPE of that reason: it holds while the vendor's module is what
+ * serves 0x09 on the application processor. It is a fact about that module,
+ * not about the number, and replacing the module would retire it.
+ *
+ * The number 0x08 was free as well and was not taken, because it is a gap
+ * inside the vendor's own sequence and the next peripheral they add is
+ * likelier to land in a gap than past the end.
  */
 #define X8H7_PERIPH_PROTOCOL 0x0Bu
 
