@@ -38,6 +38,7 @@ side re-establishes the length before the next group.
 import argparse
 import os
 import pathlib
+import random
 import re
 import sys
 import time
@@ -754,6 +755,25 @@ def main(argv=None):
                          "decode a 25 MHz bus at all, so parking there "
                          "refuses every length. Lower it to a rate the rung "
                          "under test can service")
+    ap.add_argument("--order", choices=("ascending", "shuffle"),
+                    default="ascending",
+                    help="the order the CLOCKS are driven in within each "
+                         "length group. `ascending` is the documented "
+                         "default and the one every recorded rung was taken "
+                         "at. `shuffle` randomizes them with the highest "
+                         "clock pinned first, which separates a per-point "
+                         "warm-up effect from a real clock effect: a run "
+                         "whose errors stay on the first two points "
+                         "whatever clock those are is reporting the order, "
+                         "not the rate. Lengths stay ascending either way, "
+                         "because establishing a longer length from a "
+                         "working shorter one is the path that works and "
+                         "moving both axes at once answers neither")
+    ap.add_argument("--seed", type=int, default=None,
+                    help="the seed for --order shuffle, so a run can be "
+                         "repeated exactly. One is chosen and printed when "
+                         "this is left out, because an order nobody wrote "
+                         "down cannot be compared against the next run")
     ap.add_argument("--force-results", action="store_true",
                     help="replace the markdown file even when it already "
                          "describes more points than this run produced")
@@ -784,6 +804,21 @@ def main(argv=None):
               else list(CLOCKS))
     sizes.sort()
     clocks.sort()
+
+    # THE TABLE AXES STAY SORTED AND THE RUN ORDER IS A SEPARATE LIST, so a
+    # shuffled run produces a table that reads the same as every other one.
+    # The order it was actually driven in is printed and recorded instead of
+    # being inferred from the table, which cannot show it.
+    run_clocks = list(clocks)
+    seed = args.seed
+    if args.order == "shuffle":
+        if seed is None:
+            seed = random.randrange(1 << 30)
+        rest = run_clocks[:-1]
+        random.Random(seed).shuffle(rest)
+        run_clocks = run_clocks[-1:] + rest
+        print("clock order within each length group: %s  (seed %d)"
+              % (", ".join("%.2f" % (c / 1e6) for c in run_clocks), seed))
 
     import m7load
     import x8link
@@ -859,9 +894,9 @@ def main(argv=None):
                 out, rc = sudo(board, "python3 %s --size %d --clocks %s "
                                       "--seconds %.2f --wire-frame %s "
                                       "--payload-hex %s --writers %d "
-                                      "--safe-hz %d"
+                                      "--safe-hz %d --keep-order"
                                % (REMOTE, size,
-                                  ",".join(str(c) for c in clocks),
+                                  ",".join(str(c) for c in run_clocks),
                                   args.seconds, frame_hex, filler_hex,
                                   args.writers, args.safe_hz),
                                timeout=900)

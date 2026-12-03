@@ -440,6 +440,12 @@ def main():
                     help="the exchange length already in force on both ends")
     ap.add_argument("--clocks", required=True,
                     help="comma-separated requested link clocks in Hz")
+    ap.add_argument("--keep-order", action="store_true",
+                    help="drive the clocks in the order given instead of "
+                         "sorting them. The host side decides the order and "
+                         "prints it; sorting here as well would silently "
+                         "undo a deliberate one, and the host cannot tell "
+                         "from the rows that it happened")
     ap.add_argument("--seconds", type=float, default=TARGET_SECONDS)
     ap.add_argument("--writers", type=int, default=WRITERS,
                     help="concurrent writers; 1 reproduces the old "
@@ -495,7 +501,8 @@ def main():
         return 3
 
     clocks = [int(c) for c in args.clocks.split(",") if c.strip()]
-    clocks.sort()
+    if not args.keep_order:
+        clocks.sort()
 
     pay_per = write_len(args.size)
     if args.payload_bytes is not None:
