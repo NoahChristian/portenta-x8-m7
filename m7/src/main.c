@@ -367,11 +367,6 @@ int x8h7_check_field(void);
 uint16_t x8h7_exchange_bytes(void);
 int x8h7_command_exchange(uint16_t n);
 void x8h7_rx_counts(uint32_t *oversize, uint32_t *dropped, uint32_t *parked);
-
-/* Ask the controller for an exchange. Needed wherever a payload becomes ready
- * outside the consumer thread, because every other call that asks for one
- * sits at the bottom of a pass that an arriving exchange is what starts. */
-void x8h7_bus_wake(void);
 void x8h7_rx_ring(uint32_t *depth, uint32_t *stride, uint32_t *free_slots,
                   uint32_t *high);
 void x8h7_tx_ring(uint32_t *depth, uint32_t *full, uint32_t *free_slots,
@@ -525,17 +520,24 @@ static void status_due(void)
 	k_spin_unlock(&g_out_lock, key);
 
 	/*
-	 * AND ASK FOR THE WIRE, outside the lock because this touches a pin
-	 * and busy-waits a microsecond.
+	 * MARKING A PACKAGE DUE IS NOT SENDING IT, and nothing here asks for
+	 * the wire - which is a known limit rather than an oversight.
 	 *
-	 * Marking a package due does not get it sent. The builder runs in the
-	 * consumer thread, and that thread only runs a pass when an exchange
-	 * has arrived - so on a quiet link a due package waits for traffic
-	 * that may never come. Measured 2026-12-03: 61 packages marked due, 2
-	 * sent, none deferred, and no transfer recorded at the other end
-	 * across 44 seconds.
+	 * The builder runs in the consumer thread, and that thread runs a
+	 * pass only when an exchange has arrived. So on a link with no
+	 * traffic at all a due package waits. Measured 2026-12-03: 61 marked
+	 * due, 2 sent, none deferred for lack of room, and no transfer at the
+	 * other end across 44 seconds.
+	 *
+	 * ASKING FROM HERE WAS TRIED AND REVERTED THE SAME DAY. It made the
+	 * heartbeat arrive on an idle link, and it came with a due package
+	 * counting as pending so the request line was held until the package
+	 * left - and with that in place, commanding a length above the
+	 * fallback stopped working at a rung where it had worked hours
+	 * earlier. The heartbeat is worth having; buying it by changing when
+	 * the request line is asserted is not, until the length negotiation
+	 * is understood.
 	 */
-	x8h7_bus_wake();
 }
 
 /*
@@ -1951,14 +1953,18 @@ int x8h7_bus_pending(void)
 	 * up after two seconds.
 	 */
 	/*
-	 * A DUE STATUS PACKAGE COUNTS TOO, added 2026-12-03. It did not, so
-	 * the one payload that is produced without anybody asking for it was
-	 * invisible to the test that decides whether to keep asking for the
-	 * wire - and a heartbeat whose whole purpose is to arrive unprompted
-	 * could never announce itself.
+	 * A DUE STATUS PACKAGE DELIBERATELY DOES NOT COUNT, after being added
+	 * and reverted on 2026-12-03.
+	 *
+	 * Counting it made the request line stay asserted until the package
+	 * left, because the release is tested against this. That got the
+	 * heartbeat out on an idle link and, in the same image, stopped a
+	 * commanded length above the fallback from taking at a rung where it
+	 * had worked hours before. The two cannot be separated from here:
+	 * this is the test the release consults, so widening it changes the
+	 * line's behavior during a length switch.
 	 */
-	pending = (g_out_len > 0u) || g_h7_reply_pending ||
-	          (g_status_due && g_status_len > 0u);
+	pending = (g_out_len > 0u) || g_h7_reply_pending;
 	k_spin_unlock(&g_out_lock, key);
 	return pending;
 }

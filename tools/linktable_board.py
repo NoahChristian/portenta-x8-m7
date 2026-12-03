@@ -191,6 +191,13 @@ MAX_WRITES = 20000
 # length it needs for the next group.
 SAFE_HZ = 25000000
 
+# What THIS run parks at. SAFE_HZ above is the default, chosen at a fast core
+# clock; --safe-hz lowers it for a rung whose envelope excludes that rate. Kept
+# as a second name because rebinding the constant inside main would need a
+# global declaration above its own use as an argument default, which does not
+# compile - caught by the compile-before-send check rather than on the board.
+PARK_HZ = SAFE_HZ
+
 
 def read_int(path):
     with open(path) as fh:
@@ -453,7 +460,21 @@ def main():
                     help="a prepared request frame, as hex, that makes the "
                          "coprocessor report its own load counters; sampled "
                          "immediately either side of the timed run")
+    ap.add_argument("--safe-hz", type=int, default=SAFE_HZ,
+                    help="the rate the link is parked at between groups, "
+                         "where a length can still be commanded. THE "
+                         "DEFAULT IS ONLY SAFE AT A FAST CORE CLOCK: what "
+                         "this end can service depends on the coprocessor's "
+                         "core clock, and at 32 MHz a 25 MHz bus does not "
+                         "decode at all - so parking there would fail every "
+                         "length and produce a table of refusals that reads "
+                         "as a measurement")
     args = ap.parse_args()
+
+    # Rebound from the argument so the module-level default stays the value
+    # the fast rungs were measured at, rather than being edited per run.
+    global PARK_HZ                                        # noqa: PLW0603
+    PARK_HZ = args.safe_hz
 
     if os.geteuid() != 0:
         print("linktable: needs root - the byte pipe is root-only",
@@ -529,7 +550,7 @@ def main():
             drive(payload, 8)
         except OSError as exc:
             print("ROW %d %d aborted write_failed %s" % (args.size, hz, exc))
-            write_param("link_hz", SAFE_HZ)
+            write_param("link_hz", PARK_HZ)
             break
 
         n = calibrate(payload, seconds, args.writers)
@@ -546,7 +567,7 @@ def main():
             n = drive(payload, n, args.writers)
         except OSError as exc:
             print("ROW %d %d aborted write_failed %s" % (args.size, hz, exc))
-            write_param("link_hz", SAFE_HZ)
+            write_param("link_hz", PARK_HZ)
             break
         after = snapshot()
 
@@ -567,7 +588,7 @@ def main():
 
         if d_x <= 0:
             print("ROW %d %d aborted no_transfers" % (args.size, hz))
-            write_param("link_hz", SAFE_HZ)
+            write_param("link_hz", PARK_HZ)
             break
 
         # The coprocessor's own busy time over the same window. Reported as
@@ -698,7 +719,7 @@ def main():
                  co_parse,
                  still))
 
-        write_param("link_hz", SAFE_HZ)
+        write_param("link_hz", PARK_HZ)
 
         if still != args.size:
             print("# the length moved to %d under this point, so anything "
@@ -706,8 +727,8 @@ def main():
                   "stopping this group" % still)
             break
 
-    write_param("link_hz", SAFE_HZ)
-    print("# clock left at %d" % SAFE_HZ)
+    write_param("link_hz", PARK_HZ)
+    print("# clock left at %d" % PARK_HZ)
     return 0
 
 

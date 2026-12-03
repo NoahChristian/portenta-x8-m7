@@ -651,13 +651,6 @@ void x8h7_work_us(uint32_t *iters, uint32_t *consume_us, uint32_t *build_us)
  */
 static volatile uint16_t tx_payload[X8H7X_RX_DEPTH_MAX];
 
-/*
- * Declared ahead of their definitions because the completion handler asks for
- * a clock while anything is still loaded, and it appears above both.
- */
-static inline int tx_waiting(void);
-static void request_assert(void);
-
 /* ----------------------------------------------------------------- DMA */
 
 static const struct device *dma_tx_dev =
@@ -1150,29 +1143,6 @@ static void x8h7_spi_isr_body(const void *arg)
 	tx_payload[finished_tx] = 0u;
 
 	/*
-	 * AND IF ANOTHER SUPERFRAME IS STILL LOADED, ASK AGAIN HERE.
-	 *
-	 * One exchange clocks one buffer set, so a reply built behind the set
-	 * that just went out is still unclocked - and at this depth it has
-	 * only just been armed by the state machine below. Asking from here
-	 * makes the request follow the state rather than the thread: every
-	 * completion re-asks while anything remains loaded, and stops asking
-	 * the moment the last payload has gone out, because the clear above
-	 * is what makes `tx_waiting` false.
-	 *
-	 * This is where the quiet link is covered. The thread can only
-	 * announce a payload at the bottom of a pass, and a pass needs an
-	 * exchange to start it, so a payload that becomes ready while nothing
-	 * is being clocked had nothing to announce it.
-	 *
-	 * It cannot run away: the controller clocks, this clears the slot it
-	 * clocked, and when nothing is left the asking stops.
-	 */
-	if (tx_waiting()) {
-		request_assert();
-	}
-
-	/*
 	 * AND THE SLOT IT CAME OUT OF NOW DECLARES NOTHING.
 	 *
 	 * Four bytes, and they are what stops a duplicate. If the producer has
@@ -1284,29 +1254,6 @@ static void request_assert(void)
 	 * own exchanges, and this end has no way to ask for one. What this end
 	 * has to say rides the next exchange the controller starts, which the
 	 * readiness line above is what permits. */
-}
-
-/*
- * Ask for an exchange from OUTSIDE the consumer thread.
- *
- * WHY THIS HAS TO EXIST. Every other call that asks for a clock sits at the
- * bottom of a consumer pass, and a pass only runs when an exchange has
- * arrived. So anything that becomes ready to send while the link is quiet
- * cannot announce itself: no request, so no exchange, so no pass, so no
- * request. The loop closes and the payload waits indefinitely.
- *
- * MEASURED 2026-12-03, which is what this is for. With a package marked due
- * every ten seconds on a settled link, the coprocessor marked 61 of them and
- * sent 2, deferring none for lack of room, while the application processor
- * recorded no transfer at all across 44 seconds. The payload was ready the
- * whole time and nothing could ask for the wire.
- *
- * Callable from a work item or any thread. It touches one pin and busy-waits
- * a microsecond, so it holds no lock and must not be called holding one.
- */
-void x8h7_bus_wake(void)
-{
-	request_assert();
 }
 
 #if HAVE_REQ_LINE && X8H7_LINE2_MASTER_DRIVEN
@@ -1877,29 +1824,27 @@ static void slave_loop(void *a, void *b, void *c)
 		 * depth above the minimum the link is not idled at all.
 		 */
 		/*
-		 * RELEASED ONLY WHEN NOTHING IS LOADED AND UNCLOCKED.
+		 * RELEASED UNCONDITIONALLY, AND A CONDITIONAL RELEASE WAS
+		 * TRIED AND REVERTED on 2026-12-03.
 		 *
-		 * The line says "this end has payload to send", so it belongs
-		 * to that state and not to the arrival of an exchange. It used
-		 * to be dropped here unconditionally, at the top of every
-		 * pass, which drops it while a superframe is still loaded and
-		 * waiting for a clock. Getting it back then needs this pass to
-		 * reach its own bottom and re-assert, and the pass after that
-		 * needs another exchange to start it - and the only thing that
-		 * asks for one is the line that was just dropped.
+		 * The idea was that the line means "this end has payload to
+		 * send", so it should be held while anything is loaded and
+		 * unclocked rather than dropped because a pass started. That
+		 * reads well and changed nothing it was aimed at: the rate it
+		 * was meant to rescue stayed exactly as it was, and the
+		 * failure it was meant to explain was elsewhere. The figure
+		 * that motivated it - a 486 millisecond identity round trip -
+		 * turned out to be the measuring harness opening a connection
+		 * per request, not the link; the same exchange moves in three
+		 * or four transfers.
 		 *
-		 * There is no line running the other way: both handshake
-		 * signals go from here to the application processor, which is
-		 * the master and starts every exchange. So a reply this end
-		 * has built and cannot announce waits for the thread's bounded
-		 * wait to expire instead. Measured on the board at a 32 MHz
-		 * core clock and a 12.5 MHz bus: an identity round trip took
-		 * 486 milliseconds, about ten of those waits, while the same
-		 * request at a faster bus never completed at all.
+		 * It was reverted with the other half of that change rather
+		 * than kept on the grounds of being tidy, because holding the
+		 * line on a condition also changes the line's behavior while
+		 * a length is being negotiated, and that window is where this
+		 * transport has cost the most time.
 		 */
-		if (!tx_waiting() && x8h7_bus_pending() == 0) {
-			request_release();
-		}
+		request_release();
 
 		/*
 		 * A FAILED CHECK FIELD IS COUNTED AND THE PAYLOAD DROPPED.

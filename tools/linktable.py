@@ -746,6 +746,14 @@ def main(argv=None):
                          "was measured to change nothing, because the "
                          "driver transfers each write as its own exchange; "
                          "see the note on WRITERS in linktable_board.py")
+    ap.add_argument("--safe-hz", type=int, default=SAFE_HZ,
+                    help="the rate to park the link at between groups, "
+                         "which is where each length is commanded. The "
+                         "default was chosen at a fast core clock and is "
+                         "NOT safe at every rung: a 32 MHz core does not "
+                         "decode a 25 MHz bus at all, so parking there "
+                         "refuses every length. Lower it to a rate the rung "
+                         "under test can service")
     ap.add_argument("--force-results", action="store_true",
                     help="replace the markdown file even when it already "
                          "describes more points than this run produced")
@@ -829,8 +837,11 @@ def main(argv=None):
 
         print("")
         print("=== the clock is left at %d between groups, because that is "
-              "where" % SAFE_HZ)
+              "where" % args.safe_hz)
         print("    the length can still be commanded")
+        if args.safe_hz != SAFE_HZ:
+            print("    (lowered from the %d default for this rung's "
+                  "envelope)" % SAFE_HZ)
 
         for size in sizes:
             print("")
@@ -847,11 +858,12 @@ def main(argv=None):
             try:
                 out, rc = sudo(board, "python3 %s --size %d --clocks %s "
                                       "--seconds %.2f --wire-frame %s "
-                                      "--payload-hex %s --writers %d"
+                                      "--payload-hex %s --writers %d "
+                                      "--safe-hz %d"
                                % (REMOTE, size,
                                   ",".join(str(c) for c in clocks),
                                   args.seconds, frame_hex, filler_hex,
-                                  args.writers),
+                                  args.writers, args.safe_hz),
                                timeout=900)
             except Exception as exc:                        # noqa: BLE001
                 print("  the board-side run raised %s: %s"
