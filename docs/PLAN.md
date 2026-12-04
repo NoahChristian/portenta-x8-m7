@@ -328,14 +328,43 @@ one cost and taught is in `docs/MEASURED.md`.
    fires on a wire that cannot be decoded - never on a far end that said "not
    now".
 
-   **Where this stands, 2026-12-02.** 480, 240, 120 and 64 MHz swept, 54
-   points each, appended to `sweep_log.csv` with both die temperatures and the
-   burst per length, one `measured_<N>MHz.md` per rung. 32 MHz and below are
-   not swept. **32 MHz is the second kind of failure:** the wire is healthy -
-   one exchange clocked per request, no check errors, status packages crossing
-   - while verb replies and the byte-pipe stream do not arrive, so nothing is
-   declared. Open, with the depth-2 claim refusal as the suspect and no
-   evidence yet that confirms it.
+   **THE LENGTH AXIS IS A REQUIRED GATE ON EVERY ONE OF THESE RUNGS, added
+   2026-12-04.** `tools/linklen.py` walks the ladder from the fallback to the
+   ceiling and requires of each length that it establishes, that traffic
+   flows at it, and that its check field is clean over a nonzero checked
+   count. `tools/linktable.py` refuses with exit 4 and writes no row when the
+   running firmware has no recorded pass, and there is no flag to skip it.
+   The gate runs at 64 MHz or above and refuses below that itself: the length
+   axis belongs to the code, while these rungs measure what the silicon
+   carries, so a failure at 16 MHz would name the wrong thing. Its record is
+   keyed on the firmware version rather than the image digest, because every
+   rung here is a separate build differing only in a clock divider.
+
+   It exists because the only thing in a sweep's output that says how many
+   lengths it covered is its row count. On 2026-12-04 seven rungs were
+   recorded while eight of nine lengths refused to establish; the sweep
+   printed `SKIPPED` eight times a rung and the tables still read as rung
+   measurements.
+
+   **Where this stands, 2026-12-04.** Seven rungs - 480, 240, 120, 64, 32, 24
+   and 16 MHz - have six points each in `sweep_log.csv`, **all at the 256-byte
+   fallback and none of them an envelope**, because no length above it would
+   establish on fw 0.1.7. What they do establish is the fallback's own floor:
+   480 through 32 MHz carry it clean at all six bus clocks, 24 MHz carries it
+   with 4% of checks bad at a 6.25 MHz bus rising to 55% at 25 MHz while the
+   coprocessor reaches 99.9% busy, and 16 MHz fails 92% to 98% of its checks
+   at every bus clock and answers no load verb. 8 and 4 MHz are unflashed.
+
+   **32 MHz is sorted.** It was the second kind of failure - a healthy wire
+   declaring nothing - and now carries the fallback with **0 of 2869 checks
+   bad at a 25 MHz bus**, where the archived table has 625 of 2090. What
+   changed is the four unit faults folded into `main` on 2026-12-04, not
+   anything about that rung.
+
+   **The open item is the negotiation, not the next rung.** Each end retreats
+   to the fallback before the other can follow. `sweeps/coreclock-60mhz.md` is
+   the same board carrying 256 to 65532 bytes with zero check errors on
+   2026-12-01, so this is a regression and the capability is not hypothetical.
 
    **The version number stops moving per build at this point.** It went 0.1.0
    to 0.1.5 in one afternoon and four of those steps were wrong diagnoses of a

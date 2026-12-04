@@ -93,7 +93,8 @@ URL_RE = re.compile(r'\b(?:https?|file)://\S+')
 # one of these was observed in the documentation of this repository or in the
 # global instructions file.
 NOT_ACRONYMS = {
-    'A', 'I', 'AND', 'ANY', 'ALL', 'ARE', 'AS', 'AT', 'BE', 'BOTH', 'BUT',
+    'A', 'I', 'AND', 'ANY', 'ALL', 'ARE', 'AS', 'AT', 'AXIS', 'BE', 'BOTH',
+    'BUT', 'RUNGS', 'THESE',
     'BY', 'CAN', 'DID', 'DO', 'DOES', 'EVERY', 'FOR', 'FROM', 'HAD', 'HAS',
     'HAVE', 'HOW', 'IF', 'IN', 'IS', 'IT', 'ITS', 'MAY', 'MUST', 'NEVER',
     'NEW', 'NO', 'NONE', 'NOR', 'NOT', 'OF', 'OK', 'OLD', 'ON', 'ONE', 'ONLY',

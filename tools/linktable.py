@@ -681,6 +681,37 @@ def selftest():
                        results_path(None, [dict(row), other])
                        == "measured_unknown-clock.md"))
 
+        # THE SENTINEL IS NOT A SECOND CLOCK, and treating it as one cost the
+        # 24 MHz rung its table on 2026-12-04: the 16 MHz run resolved to the
+        # same unknown-clock name and overwrote it, and 12 rows reached
+        # sweep_log.csv with no core clock to attribute them to. The board
+        # writes -1 when the coprocessor did not answer inside the window, so
+        # a rung that answers at some points and not others is the ordinary
+        # case at a slow core clock rather than a sweep that spanned a
+        # reflash.
+        absent = dict(row)
+        absent["co_cpu_hz"] = -1
+        checks.append(("a point whose core clock could not be read does not "
+                       "unname the rung",
+                       core_mhz([dict(row), absent]) == 480
+                       and results_path(None, [dict(row), absent])
+                       == "measured_480MHz.md"))
+        mixed = os.path.join(td, "mixed.csv")
+        write_csv(mixed, [dict(row), absent])
+        with open(mixed, encoding="utf-8", newline="") as fh:
+            back = [dict(zip(CSV_COLUMNS, r))
+                    for r in list(_csv.reader(fh))[1:]]
+        checks.append(("and every row of it carries that core clock",
+                       len(back) == 2
+                       and all(b["core_mhz"] == "480" for b in back)))
+        checks.append(("a run where NO point reported it is still unnamed",
+                       core_mhz([absent, dict(absent)]) is None))
+        # STILL REFUSED when the readings really disagree, because narrowing
+        # the filter is the edit that can quietly turn this check off.
+        checks.append(("two real clocks are still refused with a sentinel "
+                       "among them",
+                       core_mhz([dict(row), other, absent]) is None))
+
     for name, ok in checks:
         if not ok:
             print("  FAILED: %s" % name)
@@ -744,7 +775,7 @@ def exch_frame_hex(x8link, size):
                      + str(size).encode("ascii")).hex()
 
 
-def establish(board, client, x8link, size, verbose=True):
+def establish(board, client, x8link, size, park_hz=SAFE_HZ, verbose=True):
     """Put both ends at `size` and prove they agree.
 
     Returns None when it worked, or a sentence saying what stopped it.
@@ -779,10 +810,14 @@ def establish(board, client, x8link, size, verbose=True):
         # `--clocks` IS REQUIRED BY THE BOARD SCRIPT and is unused on this
         # path, so it is passed as the rate already in force rather than
         # made optional - this call must not be able to change the clock.
+        # IT IS THE RUN'S PARK RATE, NOT THE MODULE DEFAULT. A rung swept
+        # with --safe-hz lowered is parked below 25 MHz, so naming SAFE_HZ
+        # here would have stated a rate the link was not at, in the one
+        # argument whose whole purpose is to name the rate it is at.
         out, rc = sudo(board, "python3 %s --size %d --clocks %d "
                               "--establish %d "
                               "--establish-frame %s --wire-frame %s"
-                       % (REMOTE, size, SAFE_HZ, size,
+                       % (REMOTE, size, park_hz, size,
                           exch_frame_hex(x8link, size),
                           wire_frame_hex(x8link)),
                        timeout=120)
@@ -1009,6 +1044,56 @@ def main(argv=None):
         print("=== which image is taking this sweep")
         ident = run_identity(board, client, m7load)
 
+        # =============================================================
+        # THE LENGTH AXIS MUST HAVE BEEN PROVEN ON THIS CODE, and there
+        # is deliberately no flag to skip it.
+        # =============================================================
+        #
+        # On 2026-12-04 this tool swept four core-clock rungs while eight
+        # of its nine lengths were refusing to establish. It reported that
+        # correctly - SKIPPED, eight times a rung - and wrote four tables
+        # of six points at one length, each of which reads as a rung
+        # measurement because nothing but the row count distinguishes it.
+        # sweeps/coreclock-60mhz.md is the same board carrying five
+        # lengths on 2026-12-01, so the capability is real and its loss is
+        # a regression rather than a limit of the part.
+        #
+        # The gate is tools/linklen.py and it runs at a fast core clock,
+        # because the length axis belongs to the code while the rungs
+        # measure what the silicon carries. Its record is keyed on the
+        # firmware version for the same reason: every rung in a series is
+        # a separate build whose only difference is a clock divider.
+        import linklen
+        state, attested = linklen.attest_lookup(ident.get("fw", ""),
+                                                ident.get("image_sha256",
+                                                          ""))
+        if state == "passed":
+            print("  the length axis was proven on this build: %s"
+                  % attested["stamp"])
+        elif state == "version":
+            # NAMED RATHER THAN FOLDED INTO A PASS. The attested build and
+            # this one share a version, which in a rung series means they
+            # differ by a clock divider - and the operator is the one who
+            # knows whether that is all they differ by.
+            print("  the length axis was proven on ANOTHER BUILD of fw %s "
+                  "(%s, %d MHz, image %s)"
+                  % (ident.get("fw", ""), attested["stamp"],
+                     int(attested["core_mhz"]),
+                     attested["image_sha256"][:16]))
+        else:
+            print("")
+            print("linktable: REFUSED. The length axis has no recorded "
+                  "pass for fw %r." % ident.get("fw", ""))
+            if state == "failed":
+                print("    The last record for it is a FAILURE, %s, at "
+                      "lengths: %s"
+                      % (attested["stamp"], attested["lengths"]))
+            print("    A sweep of the lengths that happen to work is a "
+                  "measurement of those lengths, not of the envelope.")
+            print("    Run this first, at 64 MHz or above:")
+            print("      python tools/linklen.py --host %s" % args.host)
+            return 4
+
         frame_hex = wire_frame_hex(x8link)
         filler_hex = filler_frame_hex()
         print("  the coprocessor's load is sampled from the board, with a "
@@ -1028,7 +1113,7 @@ def main(argv=None):
             print("")
             print("=== exchange length %d" % size)
             try:
-                why = establish(board, client, x8link, size)
+                why = establish(board, client, x8link, size, args.safe_hz)
             except Exception as exc:                        # noqa: BLE001
                 why = "establishing it raised %s: %s" % (type(exc).__name__,
                                                          exc)
@@ -1083,7 +1168,7 @@ def main(argv=None):
 
         print("")
         print("=== putting the link back to the boot default")
-        why = establish(board, client, x8link, BOOT_DEFAULT)
+        why = establish(board, client, x8link, BOOT_DEFAULT, args.safe_hz)
         if why is not None:
             print("  COULD NOT: %s" % why)
             print("  Write %d to %s/exchange_bytes and command the "
@@ -1120,8 +1205,20 @@ def core_mhz(rows):
     one file would make every per-rung name and every comparison in it wrong,
     and the only way that happens is a sweep that spanned a reflash - which
     is a thing worth stopping rather than naming.
+
+    -1 IS THE ABSENCE OF A READING, NOT A SECOND CLOCK, and this filtered on
+    truthiness until 2026-12-04. The board writes `co_cpu_hz=-1` when the
+    coprocessor did not answer within the window - `read_int_opt` in
+    tools/linktable_board.py - and -1 is truthy, so a rung where some points
+    answered and some did not produced a set of two and was refused. The
+    24 MHz and 16 MHz rungs both resolved to measured_unknown-clock.md that
+    way and the second overwrote the first, while their 12 rows went into
+    sweep_log.csv with an empty core clock and no way to attribute them. The
+    Conditions table had the rule right in the same file, filtering `> 0`,
+    which is why one run's table read 16 MHz while its own filename said the
+    clock was unknown.
     """
-    seen = {r.get("co_cpu_hz") for r in rows if r.get("co_cpu_hz")}
+    seen = {r["co_cpu_hz"] for r in rows if r.get("co_cpu_hz", -1) > 0}
     if len(seen) != 1:
         return None
     return round(seen.pop() / 1e6)

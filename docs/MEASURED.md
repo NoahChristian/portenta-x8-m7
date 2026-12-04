@@ -16841,3 +16841,164 @@ four are faults in `main` today.
 The cache invalidate one matters most: `main` invalidates a quarter of each
 incoming slot, which is harmless only because nothing on that core reads past
 the first 64 bytes of a received exchange.
+
+## 2026-12-04, eighth pass - seven rungs that are not an envelope, and the gate that now says so
+
+### What was run, and what it is worth
+
+The park rate was fixed first. `rungs.py`'s sweep step passed no `--safe-hz`,
+so every rung parked between groups at `linktable.py`'s 25 MHz default - the
+rate where the length is commanded and where the verb traffic before and after
+a sweep runs. At the 32 MHz rung a 25 MHz bus had measured 625 bad check
+fields out of 2090 at the fallback, so a third of the exchanges carrying the
+length command were being discarded there, and every rung below it is slower
+still. Every rung now parks at **6.25 MHz**, the slowest rate the sweep
+drives: slower is monotonically safer on this axis, and the park carries no
+measurement, because each timed point sets its own clock and restores the park
+when it is done. One rate for the whole series rather than a table per rung,
+since there was no measured data below 32 MHz from which such a table could
+have been built.
+
+`establish()` was passing the module-level `SAFE_HZ` as the board script's
+`--clocks` argument, whose only job on that path is to name the rate already
+in force. With `--safe-hz` lowered it named a rate the link was not at. It
+takes the run's park rate now.
+
+Then seven rungs were swept at the fallback: 480, 240, 120, 64, 32, 24 and
+16 MHz, six bus clocks each, 42 points in `sweep_log.csv`.
+
+**They are not an envelope, and the eighth pass exists because of how long it
+took to say so.** Every one of those rungs is six points at one exchange
+length, because no length above 256 bytes would establish. The sweep tool
+reported that correctly - `SKIPPED`, eight times a rung - and the tables it
+wrote still read as rung measurements. **Nothing but the row count
+distinguishes one of them from the real thing.** It was caught by comparison
+against `sweeps/coreclock-60mhz.md`: the same board, 2026-12-01, five lengths
+from 256 to 65532 bytes, zero check errors in all thirty cells. The capability
+is not hypothetical and its absence is a regression.
+
+### What the fallback-only rungs do establish
+
+The floor of the fallback across the core clocks, which was the open question
+below 64 MHz:
+
+| core clock | the fallback at six bus clocks |
+|---|---|
+| 480, 240, 120, 64 MHz | clean - 0 bad at every bus clock |
+| **32 MHz** | **clean - 0 of 2869 at a 25 MHz bus**, against 625 of 2090 archived |
+| 24 MHz | 68 of 1691 bad at 6.25 MHz rising to 2237 of 4046 at 25 MHz |
+| 16 MHz | 92% to 98% of checks bad at every bus clock; no load verb answers |
+| 8, 4 MHz | unflashed |
+
+**32 MHz is sorted.** It was recorded on 2026-12-02 as the second kind of
+failure - a healthy wire declaring nothing - and it now carries the fallback
+clean at every bus clock. Nothing about that rung changed; what changed is the
+four unit faults folded into `main` earlier the same day.
+
+**24 MHz is the degradation edge and it is coherent.** The coprocessor's own
+busy figure reaches 99.9% at a 10 MHz bus and no load verb answers above it,
+so the check errors climbing with bus clock are that saturation rather than
+anything about the wire.
+
+**16 MHz produces faster exchanges than 24 MHz and that is the tell.** 539 us
+at a 6.25 MHz bus against 888 us one rung up, because a failing link produces
+exchanges faster than a working one - each end re-requests what it did not
+get. The microsecond and megabyte columns for that rung are counting bytes
+that were discarded, which is why the check count sits beside them.
+
+A stable oddity, unexplained: **exactly 5 bad checks at a 6.25 MHz bus on the
+32 MHz rung**, both before the word change (5 of 1354) and after (5 of 1786).
+A count that does not move with the sample size is not a rate.
+
+### The gate
+
+`tools/linklen.py`. It walks the ladder from the fallback to the ceiling and
+requires three things of each length:
+
+- the length **establishes** - both ends read it back;
+- traffic **flows** at it - a nonzero transfer count, because a length that
+  establishes and carries nothing has proven the command path and not the
+  link;
+- the check field is **clean** - zero bad out of a **nonzero checked count**.
+  A checked count of zero satisfies a comparison against zero errors while
+  proving nothing was examined, which is the same trap that made three runs
+  on 2026-12-04 report a clean link while it was broken.
+
+It runs at 64 MHz or above and refuses below that itself, because the length
+axis belongs to the code while the rungs measure what the silicon carries - a
+failure at 16 MHz would name the wrong thing. Its record is keyed on the
+**firmware version**, not the image digest: every rung in a core-clock series
+is a separate build differing only in a clock divider, so keying on the digest
+would demand the gate at every rung, including the rungs where it must refuse.
+The digest that passed is recorded beside the version, and a different build
+of the same version is reported as such rather than silently covered by it.
+
+`tools/linktable.py` refuses with **exit 4** and writes no row when the
+running firmware has no recorded pass. There is no flag to skip it. Proved
+both ways rather than assumed: the selftest plants seven failures the link
+really had and refuses each, 15 of 15 checks; then on hardware at 64 MHz the
+gate failed 8 of 9 lengths by name, recorded the failure, and the next
+`linktable.py` run refused with exit 4 and appended nothing.
+
+```
+  256    ok    911 transfers, 0 of 911 checks bad
+  512    FAILED did not establish: the coprocessor reads 256 after being told 512
+  ...
+  65536  FAILED did not establish: the coprocessor reads 256 after being told 65536
+```
+
+### What is open
+
+The negotiation, and it is now the only thing worth a flash. Each end retreats
+to the fallback before the other can follow. The coprocessor's settling window
+exists for exactly this window and the counters read `settles 0`,
+`settle_forgiven 0`, `sizes_taken 0` - so on the evidence so far the
+coprocessor is not taking the staged length at all, which would mean the
+window never arms rather than that it is too short. The driver's own tolerance
+is `X8H7_IDLE_LIMIT 8`, with no settling window on that side; whether the
+asymmetry is the fault is not yet established.
+
+### And a sentinel read as a value, which cost one of the seven tables
+
+Two of the seven rungs wrote to the same file. `measured_unknown-clock.md`
+was the 24 MHz table and then the 16 MHz run overwrote it, and the twelve rows
+those two runs appended to `sweep_log.csv` carried an **empty core clock**, so
+nothing in the permanent record said which rung they came from.
+
+`core_mhz()` picks the clock out of the rows and refuses when they disagree,
+which is right - two clocks in one file means the sweep spanned a reflash. It
+filtered on truthiness:
+
+```python
+seen = {r.get("co_cpu_hz") for r in rows if r.get("co_cpu_hz")}
+```
+
+The board writes `co_cpu_hz=-1` when the coprocessor did not answer inside
+the window - `read_int_opt` in `tools/linktable_board.py`, whose own comment
+says a counter the driver does not publish is -1 because "zero is a reading
+and has to stay available to mean one". **-1 is truthy.** So a rung where some
+points answered and some did not gave `{24000000, -1}`, a set of two, and was
+refused as a disagreement. That is the ordinary case at a slow core clock,
+which is exactly where it fired.
+
+**The same file had the rule right twelve hundred lines away.** The Conditions
+table filters `> 0` and its comment already says "a -1 is the board reporting
+that it could not read the field". That is why one run printed
+`| coprocessor core clock, MHz | 16 |` inside a file whose own name said the
+clock was unknown - two readings of one field, in one document, disagreeing.
+
+Fixed to the `> 0` filter, with four selftest cases: a point whose clock could
+not be read no longer unnames the rung, every row of that run carries the
+clock, a run where no point reported it is still unnamed, and two real clocks
+are still refused with a sentinel among them. 72 checks to 76.
+
+**The readings themselves were never lost**, because the raw board output is
+kept per rung. The twelve rows were repaired in place from it - `core_mhz` and
+the `-unknown` suffix on `run_id`, the only two columns derived from it, with
+every other column verified byte-identical afterwards - and the surviving
+table is named `measured_16MHz.md` for the rung its own Conditions block
+reports. **The 24 MHz markdown is gone**; its six points are in the log.
+
+The class is the one this link keeps producing: a quantity that was a correct
+number in the wrong role. Eleven of those on 2026-12-04 were right numbers in
+the wrong unit; this is a sentinel in the wrong set.
