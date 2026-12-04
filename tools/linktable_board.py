@@ -783,7 +783,20 @@ def main():
             write_param("link_hz", PARK_HZ)
             break
 
-        cap = calibrate(payload, seconds, args.writers)
+        # GUARDED LIKE THE OTHER TWO WRITE PATHS, and it was not. The
+        # calibration writes to the pipe, so it raises when the length has
+        # reverted underneath the point, and an unguarded raise here left the
+        # script dead with the clock still at the rate under test. At 1024
+        # bytes and 25 MHz on 2026-12-03 that parked nothing, wedged the verb
+        # path at a rate this rung cannot carry, and the six longer lengths
+        # after it all reported the link dead - six envelope entries that
+        # were this traceback rather than the rung.
+        try:
+            cap = calibrate(payload, seconds, args.writers)
+        except OSError as exc:
+            print("ROW %d %d aborted write_failed %s" % (args.size, hz, exc))
+            write_param("link_hz", PARK_HZ)
+            break
 
         # The coprocessor is asked immediately before and after the timed
         # run, from here rather than from the host, so the window its
@@ -827,15 +840,22 @@ def main():
         d_cerr = after["errors"] - before["errors"]
         d_cto = after["timedout"] - before["timedout"]
 
-        # HOW MUCH OF THIS POINT WAS WAITING FOR THE FAR END. Printed as a
-        # comment rather than added to the ROW, because the host refuses to
-        # append to a log whose column order differs and a new column would
-        # restart `sweep_log.csv` as a side effect of reading a counter. It
-        # becomes a column when something else is already retaking the table.
+        # HOW MUCH OF THIS POINT WAS WAITING FOR THE FAR END. Measured
+        # 2026-12-03 at nearly every send under load, so the time a point
+        # reports is partly this side waiting rather than the wire or the
+        # burst structure. Without it differenced over the same window the
+        # three cannot be told apart afterwards, which is why the burst
+        # figures taken before it was carried cannot be separated now.
+        d_pause = -1
         if after["flow_pause"] >= 0 and before["flow_pause"] >= 0:
             d_pause = after["flow_pause"] - before["flow_pause"]
-            print("# size %d at %d Hz paused before %d sends of %d transfers"
-                  % (args.size, hz, d_pause, d_trxn))
+
+        # WHICH OF THE TWO ENDED THE POINT. The deadline is meant to, and
+        # then the window is the length that was asked for. The count ending
+        # it means the window was short, which went unnoticed in three runs
+        # because every row a short window produced looked like every other
+        # row.
+        window_end = "cap" if n >= cap else "deadline"
 
         if d_x <= 0:
             print("ROW %d %d aborted no_transfers" % (args.size, hz))
@@ -952,6 +972,7 @@ def main():
               "co_temp0_mc=%d co_cpu_hz=%d co_iters=%d co_consume_us=%d "
               "co_build_us=%d co_feed_us=%d co_verb_us=%d "
               "co_feed_bytes=%d co_feed_frames=%d co_parse_calls=%d "
+              "flow_pause=%d window_end=%s write_cap=%d "
               "size_after=%d"
               % (args.size, hz, n, d_x, d_t, d_b, n * pay_per, d_trxn,
                  d_trxs, d_chk, d_err, d_rev, d_cerr, d_cto,
@@ -968,6 +989,7 @@ def main():
                  co_temp, co_temp0, co_cpu, co_iters, co_consume,
                  co_build, co_feed, co_verb, co_fbytes, co_fframes,
                  co_parse,
+                 d_pause, window_end, cap,
                  still))
 
         write_param("link_hz", PARK_HZ)
@@ -984,4 +1006,26 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # NO WAY OUT OF THIS SCRIPT MAY LEAVE THE LINK AT A MEASURED RATE.
+    #
+    # Each abort path parks the clock, and one path did not: an unguarded
+    # raise. The clock stayed at the point's rate, and because a rate this
+    # rung carries badly also stops the verb path answering, the next thing
+    # to touch the link read it as a dead coprocessor. The park is cheap, a
+    # single module parameter write, and it is the difference between a
+    # failed point and a sweep that cannot continue.
+    #
+    # The length is deliberately NOT restored here. Both ends have to move
+    # together, which needs a verb round trip and belongs to whoever
+    # establishes the next length; writing this end alone would turn an
+    # agreed pair into a mismatch.
+    try:
+        _rc = main()
+    except BaseException:
+        try:
+            write_param("link_hz", PARK_HZ)
+            print("# clock parked at %d on the way out" % PARK_HZ)
+        except Exception:                                   # noqa: BLE001
+            pass
+        raise
+    sys.exit(_rc)

@@ -1057,6 +1057,18 @@ CSV_COLUMNS = [
     # Where the coprocessor's time went, per exchange.
     "co_isr_us", "co_thread_us", "co_consume_us", "co_build_us",
     "co_feed_bytes", "co_feed_frames",
+    # HOW MUCH OF THE POINT WAS WAITING FOR THE COPROCESSOR. Added
+    # 2026-12-03, measured at nearly every send under load, so a rate here is
+    # partly the far end's readiness and not only the wire and the burst
+    # structure. Every row written before this column existed mixes the two
+    # with no way to separate them after the fact.
+    "flow_pause",
+    # WHETHER THE POINT RAN FOR THE TIME IT WAS ASKED FOR. `deadline` is the
+    # intended ending. `cap` means the write count ended it first, so the
+    # window was short and the row averages less than the others - the
+    # condition that made three runs of the 256-byte point weak samples while
+    # every row they produced looked like every other row.
+    "window_end", "write_cap",
     # And what the length did under the point: a group that fell back to the
     # fallback length is a group whose later rows are at another length.
     "size_after",
@@ -1157,6 +1169,9 @@ def csv_row(row, run_id, mhz, stamp, ident=None):
                       ("co_build_us", "co_build_us"),
                       ("co_feed_bytes", "co_feed_bytes"),
                       ("co_feed_frames", "co_feed_frames"),
+                      ("flow_pause", "flow_pause"),
+                      ("window_end", "window_end"),
+                      ("write_cap", "write_cap"),
                       ("size_after", "size_after")):
         v = row.get(key)
         # A SENTINEL IS NOT A MEASUREMENT. The board reports -1 for a field
