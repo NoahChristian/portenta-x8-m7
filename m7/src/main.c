@@ -84,7 +84,29 @@
  * establish a length above 256 at low core clocks, so any table from them
  * covers one length; and `flow_holdoff` counts differently in each.
  */
-#define FW_VERSION "0.1.5"
+/*
+ * 0.1.6: the fallback became ONE state, and the boot state became that same
+ * state.
+ *
+ * Up to 0.1.5 this end booted at 1024 bytes and retreated to 256, and the
+ * controller's half agreed with both numbers - so the cross-tree checker
+ * reported agreement while the link had two meeting points. A reset brought
+ * this end up where the other end was not, and the result clocked nothing,
+ * failed no check, resynced never and answered no verb.
+ *
+ * A capture from 0.1.5 and one from 0.1.6 are not comparable at the fallback,
+ * because the fallback is a different length: 256 bytes is now also the boot
+ * length, so a table's first point is taken at a length 0.1.5 never booted
+ * into. The clock is part of the state now as well - the controller returns
+ * the rate along with the length on a revert - so a run that reverted under
+ * 0.1.5 carried on at whatever rate was set and a run that reverts under
+ * 0.1.6 carries on at 12.5 MHz.
+ *
+ * `tools/linkpair.py` asserts both halves of that state against the driver
+ * tree and `tools/m7load.py` refuses to flash while they disagree, so this
+ * version cannot reach a board paired with a driver that retreats elsewhere.
+ */
+#define FW_VERSION "0.1.6"
 
 /*
  * The string the vendor's flashing script compares against what is in the

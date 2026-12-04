@@ -505,8 +505,21 @@ def selftest():
             after = fh.read()
         checks.append(("--force-results replaces it anyway",
                        after != header and "1 points over" in after))
-        checks.append(("and the core clock is recorded in it",
-                       "| coprocessor core clock | 480 MHz |" in after))
+        # THE UNIT IS IN THE LABEL, which is what this now asserts. It used
+        # to be in the value - `| coprocessor core clock | 480 MHz |` - and
+        # the tables below it carried no unit at all, so a reader who opened
+        # the file on another machine had the method only in this source.
+        checks.append(("and the core clock is recorded in it, with its unit",
+                       "| coprocessor core clock, MHz | 480 |" in after))
+        # EVERY GRID NAMES ITS OWN CELLS. A table of bare integers under a
+        # row of clock rates is the defect this guards: microseconds per
+        # exchange and microseconds per byte look identical in one.
+        checks.append(("every table states what its cells are",
+                       "exchange bytes \\ microseconds per exchange" in after
+                       and "exchange bytes \\ degrees Celsius" in after
+                       and "exchange bytes \\ bad / checked" in after))
+        checks.append(("and how the figure was measured",
+                       after.count("*Measured as:*") >= 8))
         # A file that is not there is nothing to protect, not an error.
         q = os.path.join(td, "new.md")
         checks.append(("a missing file has no prior count",
@@ -1229,10 +1242,31 @@ def write_csv(path, rows, ident=None):
           % (len(rows), path, " (new file)" if new else ""))
 
 
-def md_grid(fh, rows, sizes, clocks, key, fmt, absent="n/a"):
-    """One markdown table: lengths down, requested clocks across."""
+def md_grid(fh, rows, sizes, clocks, key, fmt, absent="n/a", unit=None,
+            measured=None):
+    """One markdown table: lengths down, requested clocks across.
+
+    `unit` NAMES WHAT THE CELLS ARE AND GOES IN THE TABLE, not above it.
+    Several of these tables used to be a header row of clock rates and a grid
+    of bare integers, with the unit in the section's prose and the method only
+    in this file. The document is read on another machine, months later, by
+    someone who does not have this source open - and microseconds per
+    exchange against microseconds per byte differ by three orders of
+    magnitude while looking identical in a grid of integers. A unit sitting
+    in the corner cell cannot be separated from the numbers it governs by
+    scrolling.
+
+    `measured` says what was counted, over what window, and by which end,
+    because two figures in the same unit are still not comparable until that
+    is known.
+    """
+    if measured:
+        fh.write("*Measured as:* %s\n\n" % measured)
     by = {(r["size"], r["hz"]): r for r in rows}
-    fh.write("| exchange bytes | " +
+    stub = "exchange bytes"
+    if unit:
+        stub = "exchange bytes \\ %s" % unit
+    fh.write("| " + stub + " | " +
              " | ".join(NOMINAL.get(c, str(c)) + " MHz" for c in clocks) +
              " |\n")
     fh.write("|---:|" + "---:|" * len(clocks) + "\n")
@@ -1326,45 +1360,70 @@ def write_results(path, rows, sizes, clocks, force=False):
                     len(hz_set)))
 
         fh.write("## Conditions\n\n")
+        fh.write("Every table below has lengths down the side in **bytes** "
+                 "and the REQUESTED clock across the top in **megahertz**. "
+                 "Requested, not measured: the controller's divider cannot "
+                 "produce every rate, so the rate on the wire is at or "
+                 "below the column heading. The corner cell of each table "
+                 "names what its own cells are, and a `Measured as:` line "
+                 "above it says what was counted and over what window.\n\n")
         fh.write("| | |\n|---|---|\n")
-        fh.write("| exchange lengths | %s |\n"
+        fh.write("| exchange length, bytes | %s |\n"
                  % ", ".join(str(s) for s in sizes))
+        fh.write("| timed window per point, seconds | %s |\n"
+                 % ", ".join("%.2f" % w for w in
+                             sorted({round(r["wall_s"], 2) for r in good
+                                     if r.get("wall_s")})))
         # THE BURST IS A PROPERTY OF THE LENGTH, so it is reported beside the
         # lengths rather than left to be rediscovered. A table whose bursts
         # differ from row to row is not measuring the length alone, and
         # without this line nothing in the file says which kind it is.
-        fh.write("| controller burst per length | %s |\n"
+        fh.write("| controller burst per length, length:words | %s |\n"
                  % ", ".join("%d:%d" % (s, transfer_burst(s)) for s in sizes))
-        fh.write("| requested clocks | %s MHz |\n"
+        fh.write("| requested link clock, MHz | %s |\n"
                  % ", ".join(NOMINAL.get(h, str(h)) for h in hz_set))
         fh.write("| check field | on; every cell below carries its error "
                  "count |\n")
         if cpu_set:
-            fh.write("| coprocessor core clock | %s MHz |\n"
+            fh.write("| coprocessor core clock, MHz | %s |\n"
                      % ", ".join("%.4g" % (c / 1e6) for c in cpu_set))
         else:
             fh.write("| coprocessor core clock | not reported by this "
                      "image |\n")
         if lin:
-            fh.write("| application processor die, range over the run | "
-                     "%.1f to %.1f C |\n" % (min(lin), max(lin)))
-            fh.write("| its throttle trip points | 95 C and 105 C, so "
-                     "%.0f C of margin |\n" % (95.0 - max(lin)))
+            fh.write("| application processor die, range over the run, C | "
+                     "%.1f to %.1f |\n" % (min(lin), max(lin)))
+            fh.write("| its throttle trip points, C | 95 and 105, so "
+                     "%.0f of margin |\n" % (95.0 - max(lin)))
         if co:
-            fh.write("| coprocessor die, range over the run | %.1f to "
-                     "%.1f C |\n" % (min(co), max(co)))
+            fh.write("| coprocessor die, range over the run, C | %.1f to "
+                     "%.1f |\n" % (min(co), max(co)))
         fh.write("\n")
 
         fh.write("## Clock: microseconds per exchange\n\n")
         fh.write("What one exchange costs end to end, which is set by the "
                  "wire and the controller rather than by either "
                  "processor.\n\n")
-        md_grid(fh, rows, sizes, clocks, "us_per_xfer", "%.0f")
+        md_grid(fh, rows, sizes, clocks, "us_per_xfer", "%.0f",
+                unit="microseconds per exchange",
+                measured="wall time of the timed window on the application "
+                         "processor, divided by the transfers the driver "
+                         "counted in that same window (`t_trx_n`). Includes "
+                         "the wire, the controller's per-transfer cost, and "
+                         "any pause waiting for the coprocessor to be "
+                         "ready.")
 
         fh.write("## Clock: wire megabytes a second\n\n")
         fh.write("Every byte the controller clocked, which is the exchange "
                  "length plus the two check bytes.\n\n")
-        md_grid(fh, rows, sizes, clocks, "wire_mbs", "%.3f")
+        md_grid(fh, rows, sizes, clocks, "wire_mbs", "%.3f",
+                unit="megabytes per second, 10^6 bytes",
+                measured="transfers in the window times the transferred "
+                         "length, divided by the window's wall time. The "
+                         "transferred length is the exchange length plus the "
+                         "two check bytes, so this is every byte the "
+                         "controller clocked rather than every byte "
+                         "delivered.")
 
         fh.write("## Processor idle: application processor\n\n")
         fh.write("Percent of ONE of the four Cortex-A53 cores left idle by "
@@ -1374,7 +1433,14 @@ def write_results(path, rows, sizes, clocks, force=False):
         for r in rows:
             if r.get("lin_pct") is not None:
                 r["lin_idle"] = 100.0 - r["lin_pct"]
-        md_grid(fh, rows, sizes, clocks, "lin_idle", "%.1f")
+        md_grid(fh, rows, sizes, clocks, "lin_idle", "%.1f",
+                unit="percent of one core left idle",
+                measured="100 less the writing thread's own processor time "
+                         "(`time.process_time_ns`) over the window's wall "
+                         "time. One core, not the four: the figure is that "
+                         "thread's cost, and time asleep waiting for the "
+                         "controller's memory access is not counted as "
+                         "work.")
 
         fh.write("## Processor idle: coprocessor\n\n")
         fh.write("Percent of the Cortex-M7 left idle by the link: its "
@@ -1382,7 +1448,15 @@ def write_results(path, rows, sizes, clocks, force=False):
         for r in rows:
             if r.get("co_pct") is not None:
                 r["co_idle"] = 100.0 - r["co_pct"]
-        md_grid(fh, rows, sizes, clocks, "co_idle", "%.1f")
+        md_grid(fh, rows, sizes, clocks, "co_idle", "%.1f",
+                unit="percent of the core left idle",
+                measured="100 less the coprocessor's own exchange-thread "
+                         "microseconds, reported by its `wire` verb either "
+                         "side of the window and divided by the exchanges "
+                         "IT counted in between. Divided by its own exchange "
+                         "count rather than by the window, because the two "
+                         "verb round trips widen the window by a varying "
+                         "amount that a percentage would hide.")
 
         fh.write("## Packet size: payload a second through the byte pipe\n\n")
         fh.write("One write now fills the exchange, so this should track "
@@ -1393,7 +1467,15 @@ def write_results(path, rows, sizes, clocks, force=False):
                  "length and the rest of the wire was padding - those "
                  "figures measure how well the per-exchange overhead "
                  "amortizes, not what the link carries.\n\n")
-        md_grid(fh, rows, sizes, clocks, "payload_mbs", "%.3f")
+        md_grid(fh, rows, sizes, clocks, "payload_mbs", "%.3f",
+                unit="megabytes per second, 10^6 bytes",
+                measured="writes completed in the window times the bytes "
+                         "each write carried, divided by the window's wall "
+                         "time. Payload offered to the byte pipe by this "
+                         "end, so it excludes the four-byte exchange header "
+                         "and every subframe header, and it is what a "
+                         "reader would receive rather than what was "
+                         "clocked.")
 
         fh.write("## Packet size: exchanges the coprocessor dropped\n\n")
         fh.write("Percent of completed exchanges whose receive buffer was "
@@ -1401,7 +1483,13 @@ def write_results(path, rows, sizes, clocks, force=False):
                  "clocked and passed their check; nothing received them. "
                  "**This column decides whether the rates above are "
                  "deliverable.**\n\n")
-        md_grid(fh, rows, sizes, clocks, "co_drop_pct", "%.0f")
+        md_grid(fh, rows, sizes, clocks, "co_drop_pct", "%.0f",
+                unit="percent of the coprocessor's own exchanges",
+                measured="the coprocessor's `rx_dropped` delta over the "
+                         "window, divided by the exchanges it counted in the "
+                         "same window, both read from its `wire` verb. "
+                         "Counted at the receiving end, which is the only "
+                         "end that can know.")
 
         fh.write("## Die temperature at the end of each measurement\n\n")
         fh.write("Degrees Celsius, sampled when each point finished. It is "
@@ -1410,16 +1498,33 @@ def write_results(path, rows, sizes, clocks, force=False):
                  "throttling processor and a slow one cannot be told apart "
                  "from timing alone.\n\n")
         fh.write("### Application processor\n\n")
-        md_grid(fh, rows, sizes, clocks, "lin_temp_c", "%.1f")
+        md_grid(fh, rows, sizes, clocks, "lin_temp_c", "%.1f",
+                unit="degrees Celsius",
+                measured="the i.MX thermal zone read once, after the point "
+                         "finished. A single sample, not a mean over the "
+                         "window.")
         fh.write("### Coprocessor\n\n")
-        md_grid(fh, rows, sizes, clocks, "co_temp_c", "%.1f")
+        md_grid(fh, rows, sizes, clocks, "co_temp_c", "%.1f",
+                unit="degrees Celsius",
+                measured="the STM32 internal sensor, reported by the "
+                         "coprocessor's own verb after the point finished. "
+                         "Its absolute accuracy is poor without "
+                         "calibration, so read changes across a sweep "
+                         "rather than the value.")
 
         fh.write("## Check errors\n\n")
         fh.write("Out of the exchanges checked, per point. A rate without "
                  "an error count beside it is not a measurement of a "
                  "link.\n\n")
+        fh.write("*Measured as:* `bad / checked`, both counts, not a rate - "
+                 "the deltas of the driver's `crc_errors` and `crc_checked` "
+                 "over the timed window. Counted on the application "
+                 "processor, where the coprocessor's hardware check value "
+                 "arrives and is compared against one computed from the "
+                 "received bytes. A discarded exchange is counted here and "
+                 "is not delivered.\n\n")
         by = {(r["size"], r["hz"]): r for r in rows}
-        fh.write("| exchange bytes | " +
+        fh.write("| exchange bytes \\ bad / checked | " +
                  " | ".join(NOMINAL.get(c, str(c)) + " MHz" for c in clocks) +
                  " |\n")
         fh.write("|---:|" + "---:|" * len(clocks) + "\n")
