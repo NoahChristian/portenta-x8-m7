@@ -16622,3 +16622,103 @@ of a multi-byte write is in `CRC_Handle_8`; the order the other end walks its
 words is in patch 0022's inner loop with a `for (k = 3; k >= 0; k--)` that
 says it outright. Reading two functions would have cost minutes and replaced
 four flash cycles.
+
+## 2026-12-04, sixth pass - why no verb answered, and a theory disproven
+
+The branch answers verbs now. The cause was the sixth words-as-bytes error of
+the day, and finding it also disproved the theory the branch was built on.
+
+### The fault: a cache invalidate measured in the wrong unit
+
+```c
+sys_cache_data_invd_range(rx_slot_at[done], ROUND_UP(done_len, XCHG_LINE));
+```
+
+`done_len` comes off the peripheral's transfer-size register and counts **words**.
+`sys_cache_data_invd_range` takes **bytes**. At the 256-byte fallback that
+invalidated 64 bytes of 256 - a quarter - so everything past the first 64
+bytes was read from whatever the cache still held.
+
+**It is pre-existing, and it hid behind two accidents.** While the bus
+peripheral computed the check field, no code on this core read the incoming
+buffer in order to verify it; and the only payloads ever exercised were verb
+requests of eight bytes, which live inside the first 64. Move the field's
+computation onto this core and it suddenly covers all 252 bytes of the body,
+stale tail included.
+
+Fixed by multiplying by the word size before rounding to a cache line.
+
+### The triage that found it, and the control that mattered
+
+The counters separate three faults, and reading them in order is what pointed
+at the buffer rather than at the wire:
+
+| | |
+|---|---|
+| `feed_bytes` 0, `feed_frames` 0 | no payload reached the subframe walker |
+| `rx_oversize` 0, `rx_dropped` 0, `short_exchanges` 0 | not refused, not short |
+| `arm_failures` 0, `check_refused` 0 | armed correctly, every field computed |
+| `bus_stats.check_errors` 2677, `superframes` 0 | every header rejected |
+
+The header rejections looked like the fault and were not. **The control
+settled it:** on the image that works, `feed_bytes` was 16 after 338
+exchanges - so an idle link naturally feeds almost nothing, and a header check
+error on every idle exchange is normal, because the controller sends a
+zero-filled buffer when it has nothing to say and a zero header fails its own
+exclusive-or test. Without that control the 2677 would have been chased for
+hours.
+
+**And one measurement of mine was worthless for a reason worth writing down.**
+The earlier "errors +0 over 60 exchanges" that was taken as proof the check
+field agreed was taken on an IDLE link, where every byte is zero - and a check
+over all zeros is invariant under any byte permutation and under any amount of
+staleness. It could not have failed. Driving real requests through the same
+image took the coprocessor's failure rate from 4 in 958 to **367 in 726**,
+about half, which is what exposed the stale tail. A check field has to be
+validated against content that is not order-invariant.
+
+### Measured after the fix
+
+```
+gate: PASS   whoami answered: appid 'portenta-x8-m7 fw 0.1.7'
+exchanges 440   short_exchanges 0   arm_failures 0
+check_errors 0  check_dropped 0     check_refused 0
+feed_bytes 56   feed_frames 7
+```
+
+So at the fallback the branch is now as clean as the image on `main`, with the
+check field computed by this part's own check unit and placed in the buffer,
+both ends transferring the whole length.
+
+### The theory the branch was built on is disproven
+
+The branch exists because every length above 256 bytes failed its check on
+every exchange, and 256 bytes is exactly the controller's hardware queue depth
+at a 32-bit word - which pointed at the bus peripheral appending the field
+after the memory-access engine, an arrangement that could only hold while the
+whole exchange moved in one queue load.
+
+**With the append gone, lengths above the fallback still fail.** The whole
+ladder from 512 upwards is refused, each one with the coprocessor retreating.
+So the queue depth was a coincidence of where the boundary sat, not the
+mechanism.
+
+What 512 does now, which is different and better:
+
+| | before the branch | on the branch |
+|---|---|---|
+| establishing | both ends reach it | both ends reach it |
+| payload | none, every exchange failed | **flows** - `feed_bytes` and `feed_frames` both move |
+| check errors | 100% of exchanges | **14 of 86, about one in six** |
+| outcome | reverts | reverts, after 71 forgiven |
+
+So it went from total to intermittent. A one-in-six failure rate that is
+content-dependent is a different kind of fault from a structural one, and it
+is where the next session should start - with the knowledge that an idle link
+cannot test it.
+
+### State
+
+`main` carries the image that has soaked; the branch `software-check-word` now
+passes the gate and is four commits. Lengths above the fallback are unreached
+on both.
