@@ -38,6 +38,13 @@ FW_WIRE = ROOT / "shared" / "x8h7.h"
 
 FW_SLAVE = ROOT / "m7" / "src" / "x8h7_slave.c"
 
+# THE LINE THAT ACTUALLY LOADS THE MODULE, which is a third place the boot
+# state is declared and the only one that takes effect on a real boot. The
+# driver's compiled-in default is what applies when this file names nothing,
+# so a module built from one tree and a drop-in written for another disagree
+# with no symptom until a reboot.
+DRV_PARAMS = ROOT / "tools" / "x8h7-params.conf"
+
 # The application processor's half, which lives inside the patch rather than
 # in a source file: the driver is the vendor's and we only carry the diff.
 DRV_PATCH = ROOT / "kernel" / "x8h7" / \
@@ -115,6 +122,23 @@ def datawidth(slave_text):
                      r"LL_SPI_DATAWIDTH_(\d+)BIT\s*\)")
     m = pat.search(slave_text)
     return int(m.group(1)) if m else None
+
+
+def insmod_arg(conf_text, name):
+    """The integer `name=<value>` on the drop-in's `insmod` line, or None.
+
+    Read from the line that loads the module rather than from a comment about
+    it. Only a line that is actually an `insmod` counts, so a value mentioned
+    in the surrounding prose - and that file is mostly prose - cannot satisfy
+    this.
+    """
+    for line in conf_text.splitlines():
+        if "insmod" not in line or line.lstrip().startswith("#"):
+            continue
+        m = re.search(r"\b" + re.escape(name) + r"=(\d+)\b", line)
+        if m:
+            return int(m.group(1))
+    return None
 
 
 def bits_per_word(text):
@@ -239,7 +263,7 @@ def gather(xchg_text, wire_text, drv_text, slave_text=""):
     ]
 
 
-def relations(xchg_text, wire_text, drv_text, slave_text=""):
+def relations(xchg_text, wire_text, drv_text, slave_text="", conf_text=""):
     """The fallback state's own consistency, within each tree.
 
     THE HOLE THE PAIRS ALONE LEFT. Every pair above can agree across the two
@@ -284,6 +308,23 @@ def relations(xchg_text, wire_text, drv_text, slave_text=""):
             "the width the peripheral is actually set to clock must be the "
             "width the fallback declares, or the declared fallback state is "
             "not the state the part comes up in",
+        ),
+        (
+            "boot argument length is the fallback",
+            insmod_arg(conf_text, "exchange_bytes"),
+            resolve_fallback(wire_text),
+            "the length on the drop-in's `insmod` line is what the module "
+            "really boots with; leaving it out boots whatever the installed "
+            "build compiled in, which is how flashing one half alone leaves "
+            "the two ends at different lengths after a reboot",
+        ),
+        (
+            "boot argument clock is the fallback",
+            insmod_arg(conf_text, "link_hz"),
+            define(wire_text, "X8H7_FALLBACK_HZ"),
+            "and the rate it boots at, for the same reason: the fallback is "
+            "a length and a format and a clock, so booting at the fallback "
+            "length on another rate is still not the fallback state",
         ),
     ]
 
@@ -335,6 +376,7 @@ def selftest():
     xchg = FW_XCHG.read_text(encoding="utf-8")
     wire = FW_WIRE.read_text(encoding="utf-8")
     slave = FW_SLAVE.read_text(encoding="utf-8")
+    conf = DRV_PARAMS.read_text(encoding="utf-8")
     drv = drv_text()
 
     state = {"cases": 0, "fails": 0}
@@ -349,13 +391,17 @@ def selftest():
         was caught.
         """
         state["cases"] += 1
-        x, w, d, s = texts
-        if (x, w, d, s) == (xchg, wire, drv, slave):
+        # A CASE THAT DOES NOT TOUCH THE DROP-IN OMITS IT, so each plant below
+        # names only the file it damages and the rest read as they really are.
+        if len(texts) == 4:
+            texts = tuple(texts) + (conf,)
+        x, w, d, s, c = texts
+        if (x, w, d, s, c) == (xchg, wire, drv, slave, conf):
             print(f"  FAIL: could not plant {label}")
             state["fails"] += 1
             return
         bad = (report(gather(x, w, d, s), verbose=False)
-               + report(relations(x, w, d, s), verbose=False))
+               + report(relations(x, w, d, s, c), verbose=False))
         if bad == 0:
             print(f"  FAIL: a planted {label} was NOT caught")
             state["fails"] += 1
@@ -365,7 +411,7 @@ def selftest():
     # It passes as it stands, which is the only case that must come back zero.
     state["cases"] += 1
     clean = (report(gather(xchg, wire, drv, slave), verbose=False)
-             + report(relations(xchg, wire, drv, slave), verbose=False))
+             + report(relations(xchg, wire, drv, slave, conf), verbose=False))
     if clean != 0:
         print(f"  FAIL: the tree itself does not agree ({clean})")
         state["fails"] += 1
@@ -430,6 +476,25 @@ def selftest():
         drv.replace("#define X8H7_IDLE_LIMIT", "#define X8H7_IDLE_LIMIT_X"),
         slave))
 
+    # THE LINE THAT REALLY LOADS THE MODULE, both halves of it. Dropping the
+    # length argument is the state this file was in until 2026-12-03: the
+    # module then booted at whatever its build compiled in, which is how
+    # flashing one half alone leaves the two ends apart after a reboot.
+    check("a boot argument length that is not the fallback", (
+        xchg, wire, drv, slave,
+        conf.replace("link_hz=12500000 exchange_bytes=256",
+                     "link_hz=12500000 exchange_bytes=1024")))
+
+    check("a boot argument with no length at all", (
+        xchg, wire, drv, slave,
+        conf.replace("link_hz=12500000 exchange_bytes=256",
+                     "link_hz=12500000")))
+
+    check("a boot argument clock that is not the fallback", (
+        xchg, wire, drv, slave,
+        conf.replace("link_hz=12500000 exchange_bytes=256",
+                     "link_hz=25000000 exchange_bytes=256")))
+
     # AND AN ALIAS THAT GOES NOWHERE, because the resolver now follows a
     # chain and a chain can be broken in the middle rather than at its head.
     check("a broken alias chain", (
@@ -449,7 +514,7 @@ def main():
     if "--selftest" in sys.argv:
         return selftest()
 
-    for path in (FW_XCHG, FW_WIRE, FW_SLAVE):
+    for path in (FW_XCHG, FW_WIRE, FW_SLAVE, DRV_PARAMS):
         if not path.exists():
             # A check that cannot read its inputs must say so, not print
             # "agreed". A false clean is the worst outcome here.
@@ -462,6 +527,7 @@ def main():
     xchg = FW_XCHG.read_text(encoding="utf-8")
     wire = FW_WIRE.read_text(encoding="utf-8")
     slave = FW_SLAVE.read_text(encoding="utf-8")
+    conf = DRV_PARAMS.read_text(encoding="utf-8")
     drv = drv_text()
 
     print("the constants that pair the two ends of the link:")
@@ -469,7 +535,7 @@ def main():
 
     print("")
     print("the fallback state's own consistency, within each tree:")
-    bad += report(relations(xchg, wire, drv, slave),
+    bad += report(relations(xchg, wire, drv, slave, conf),
                   left="in force", right="fallback says")
 
     if bad:
