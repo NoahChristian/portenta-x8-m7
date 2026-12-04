@@ -36,10 +36,37 @@ ROOT = Path(__file__).resolve().parent.parent
 FW_XCHG = ROOT / "shared" / "x8h7_xchg.h"
 FW_WIRE = ROOT / "shared" / "x8h7.h"
 
+FW_SLAVE = ROOT / "m7" / "src" / "x8h7_slave.c"
+
 # The application processor's half, which lives inside the patch rather than
 # in a source file: the driver is the vendor's and we only carry the diff.
 DRV_PATCH = ROOT / "kernel" / "x8h7" / \
     "0014-negotiate-the-exchange-length-at-runtime.patch"
+
+# THE WHOLE SERIES, NEWEST FIRST, because a constant can be introduced by one
+# patch and changed by a later one. Reading a single patch finds whatever that
+# patch happened to say, which is the value at that point in the series rather
+# than the value the built module carries: the boot length is added by 0014
+# and changed by 0021, so a reader of 0014 alone gets the superseded number
+# and calls it the truth. Searching from the end reproduces what applying the
+# series in order produces.
+DRV_DIR = ROOT / "kernel" / "x8h7"
+
+
+def drv_patches():
+    """Every driver patch, newest first."""
+    return sorted(DRV_DIR.glob("[0-9][0-9][0-9][0-9]-*.patch"), reverse=True)
+
+
+def drv_text():
+    """Every driver patch as one text, newest first.
+
+    Concatenated in reverse series order so the FIRST match a parser finds is
+    the LAST value the series sets. Removed lines carry a `-` marker, which
+    none of the parsers below accept, so a constant a later patch deletes
+    does not come back from the patch that added it.
+    """
+    return "\n".join(p.read_text(encoding="utf-8") for p in drv_patches())
 
 
 def define(text, name):
@@ -57,42 +84,100 @@ def define(text, name):
 
 
 def initializer(text, name):
-    """The integer a `static ... <name> = <value>;` gives, or None."""
+    """The integer a `static ... <name> = <value>;` gives, or None.
+
+    The value may be a symbol rather than a literal, which is the point of
+    patch 0021: the boot length is written as the fallback constant so the
+    two cannot drift apart by editing one of them. A symbol is resolved
+    through `define` in the same text.
+    """
     pat = re.compile(
-        r"^\+?\s*static\s+[\w\s]*\b" + re.escape(name) + r"\s*=\s*(\d+)\s*;",
+        r"^\+?\s*static\s+[\w\s]*\b" + re.escape(name) + r"\s*=\s*(\w+)\s*;",
         re.MULTILINE,
     )
     m = pat.search(text)
+    if not m:
+        return None
+    value = m.group(1)
+    if value.isdigit():
+        return int(value)
+    return define(text, value)
+
+
+def datawidth(slave_text):
+    """The data width the coprocessor's peripheral is set to clock, in bits.
+
+    Read from the call rather than from a constant, because the call is what
+    takes effect. A constant naming a width the peripheral is never set to
+    would pair agreeably with the host and clock something else.
+    """
+    pat = re.compile(r"LL_SPI_SetDataWidth\s*\([^,]+,\s*"
+                     r"LL_SPI_DATAWIDTH_(\d+)BIT\s*\)")
+    m = pat.search(slave_text)
     return int(m.group(1)) if m else None
 
 
+def bits_per_word(text):
+    """The width the controller is told to clock, in bits.
+
+    ABSENT MEANS 8, and that is a reading rather than a default this tool
+    invents: the serial peripheral interface core treats an unset
+    `bits_per_word` as 8, so a driver that sets nothing clocks 8-bit words.
+    Returning None instead would report the host side as unknown and refuse
+    every flash, which is how a gate gets switched off.
+    """
+    pat = re.compile(r"^\+?\s*(?:t\.)?bits_per_word\s*=\s*(\d+)\s*;",
+                     re.MULTILINE)
+    m = pat.search(text)
+    return int(m.group(1)) if m else 8
+
+
+def resolve(text, name, depth=8):
+    """The integer `name` reaches, following aliases rather than one hop.
+
+    FOLLOWING ONE HOP WAS A DEFECT AND IT REPORTED AS A MISSING CONSTANT.
+    Each of these used to resolve exactly one alias, which was enough while
+    the boot length was `X8H7_SUPERFRAME_ONE_FRAME`. Naming the fallback
+    state put a second name in the way - the boot length is the fallback
+    length, which is the stock driver length - and the resolver then returned
+    nothing and the gate reported the constant absent. A constant that exists
+    and is reported missing is the kind of false alarm that gets a gate
+    switched off, and the chain is only going to get longer.
+
+    `depth` bounds it, so a `#define A B` / `#define B A` pair stops rather
+    than recursing until the interpreter gives up.
+    """
+    seen = set()
+    for _ in range(depth):
+        if name in seen:
+            return None
+        seen.add(name)
+        pat = re.compile(r"^\+?\s*#\s*define\s+" + re.escape(name) +
+                         r"\s+\(?\s*(\w+)\s*\)?", re.MULTILINE)
+        m = pat.search(text)
+        if not m:
+            return None
+        value = m.group(1)
+        if value.isdigit():
+            return int(value)
+        # A `u`-suffixed literal is a value, not an alias.
+        if re.fullmatch(r"\d+[uU]", value):
+            return int(value[:-1])
+        name = value
+    return None
+
+
 def resolve_default(wire_text):
-    """X8H7_DEFAULT_SUPERFRAME, following its one level of indirection."""
-    pat = re.compile(
-        r"^\s*#\s*define\s+X8H7_DEFAULT_SUPERFRAME\s+(\w+)", re.MULTILINE)
-    m = pat.search(wire_text)
-    if not m:
-        return None
-    alias = m.group(1)
-    if alias.isdigit():
-        return int(alias)
-    return define(wire_text, alias)
+    """The length in force at boot, however many names it is given."""
+    return resolve(wire_text, "X8H7_DEFAULT_SUPERFRAME")
 
 
 def resolve_ceiling(wire_text):
-    """X8H7_MAX_SUPERFRAME, following its one level of indirection."""
-    pat = re.compile(
-        r"^\s*#\s*define\s+X8H7_MAX_SUPERFRAME\s+(\w+)", re.MULTILINE)
-    m = pat.search(wire_text)
-    if not m:
-        return None
-    alias = m.group(1)
-    if alias.isdigit():
-        return int(alias)
-    return define(wire_text, alias)
+    """The absolute bound, however many names it is given."""
+    return resolve(wire_text, "X8H7_MAX_SUPERFRAME")
 
 
-def gather(xchg_text, wire_text, drv_text):
+def gather(xchg_text, wire_text, drv_text, slave_text=""):
     """Every pair, as (label, coprocessor value, host value, why it matters)."""
     return [
         (
@@ -126,30 +211,117 @@ def gather(xchg_text, wire_text, drv_text):
             "ceiling is higher it can command a length the coprocessor "
             "refuses, and the refusal is only visible in a counter",
         ),
+        (
+            "fallback clock",
+            define(wire_text, "X8H7_FALLBACK_HZ"),
+            define(drv_text, "X8H7_FALLBACK_HZ"),
+            "the rate the link retreats to; the controller owns the clock, "
+            "so a disagreement means it drives a rate the coprocessor was "
+            "not built to service at its core clock, and the framer then "
+            "resyncs continuously while no verb completes",
+        ),
+        (
+            "check width",
+            define(wire_text, "X8H7_CHECK_BYTES"),
+            define(drv_text, "X8H7_CRC_BYTES"),
+            "how many bytes ride past the payload on every exchange; if "
+            "they differ the two ends disagree about where the payload ends "
+            "and every check fails on correct data",
+        ),
+        (
+            "data width",
+            datawidth(slave_text),
+            bits_per_word(drv_text),
+            "the width the peripheral clocks; at the same length and the "
+            "same rate two ends with different widths read different frames "
+            "out of the same wire",
+        ),
     ]
 
 
-def report(pairs):
+def relations(xchg_text, wire_text, drv_text, slave_text=""):
+    """The fallback state's own consistency, within each tree.
+
+    THE HOLE THE PAIRS ALONE LEFT. Every pair above can agree across the two
+    trees while the link still has two meeting points, because `fallback` and
+    `boot default` were two different numbers that each agreed with their
+    counterpart. 256 and 1024 both paired cleanly, and a coprocessor reset
+    then brought one end up where the other was not.
+
+    So these are not host-against-coprocessor; they are the fallback state
+    against the state each end actually starts in. Returned in the same shape
+    as the pairs so one reporter prints both.
+    """
+    return [
+        (
+            "coprocessor boot is the fallback",
+            resolve_default(wire_text),
+            resolve_fallback(wire_text),
+            "the length the coprocessor arms at boot and after a reset must "
+            "be the length it retreats to; if they differ a reset lands it "
+            "somewhere the other end will not be, and nothing recovers that "
+            "because reverting sends each end where it already is",
+        ),
+        (
+            "host boot is the fallback",
+            initializer(drv_text, "exchange_bytes"),
+            define(drv_text, "X8H7_EXCHANGE_FALLBACK"),
+            "the length the driver holds at load must be the length it "
+            "reverts to, for the same reason, and a module reload is the "
+            "host-side equivalent of the coprocessor reset",
+        ),
+        (
+            "fallback length, both trees",
+            define(xchg_text, "X8H7X_EXCHANGE_FALLBACK"),
+            resolve_fallback(wire_text),
+            "the exchange layer and the wire header each name the fallback "
+            "length, and they are different files in the same tree",
+        ),
+        (
+            "coprocessor width is the fallback width",
+            datawidth(slave_text),
+            define(wire_text, "X8H7_FALLBACK_DATAWIDTH"),
+            "the width the peripheral is actually set to clock must be the "
+            "width the fallback declares, or the declared fallback state is "
+            "not the state the part comes up in",
+        ),
+    ]
+
+
+def resolve_fallback(wire_text):
+    """The fallback length, however many names it is given."""
+    return resolve(wire_text, "X8H7_FALLBACK_BYTES")
+
+
+def report(pairs, left="coprocessor", right="host", verbose=True):
     """Print one line per pair, zeros included, and return the failure count.
 
     EVERY PAIR IS PRINTED, matching the one it agreed with. A checker that
     prints only its complaints cannot be told apart from a checker that did
     not run.
+
+    The two side names are arguments because the same reporter prints the
+    cross-tree pairs and the within-tree relations, and calling a relation's
+    two halves "coprocessor" and "host" would describe neither.
     """
     bad = 0
     width = max(len(p[0]) for p in pairs)
     for label, fw, drv, why in pairs:
         if fw is None or drv is None:
-            missing = "coprocessor" if fw is None else "host"
-            print(f"  {label:<{width}}  NOT FOUND on the {missing} side")
-            print(f"    {why}")
+            missing = left if fw is None else right
+            if verbose:
+                print(f"  {label:<{width}}  NOT FOUND on the {missing} side")
+                print(f"    {why}")
             bad += 1
         elif fw != drv:
-            print(f"  {label:<{width}}  coprocessor {fw}  host {drv}  DIFFER")
-            print(f"    {why}")
+            if verbose:
+                print(f"  {label:<{width}}  {left} {fw}  "
+                      f"{right} {drv}  DIFFER")
+                print(f"    {why}")
             bad += 1
         else:
-            print(f"  {label:<{width}}  {fw}  agreed")
+            if verbose:
+                print(f"  {label:<{width}}  {fw}  agreed")
     return bad
 
 
@@ -162,73 +334,148 @@ def selftest():
     """
     xchg = FW_XCHG.read_text(encoding="utf-8")
     wire = FW_WIRE.read_text(encoding="utf-8")
-    drv = DRV_PATCH.read_text(encoding="utf-8")
+    slave = FW_SLAVE.read_text(encoding="utf-8")
+    drv = drv_text()
 
-    cases = 0
-    fails = 0
+    state = {"cases": 0, "fails": 0}
 
-    # It passes as it stands.
-    if report(gather(xchg, wire, drv)) != 0:
-        print("  SELFTEST: the tree itself does not agree")
-        fails += 1
-    cases += 1
+    def check(label, texts):
+        """Count a planted disagreement that must be refused.
 
-    # A changed fallback must be caught.
-    hurt = drv.replace("#define X8H7_EXCHANGE_FALLBACK  256u",
-                       "#define X8H7_EXCHANGE_FALLBACK  512u")
-    if hurt == drv:
-        print("  SELFTEST: could not plant a fallback disagreement")
-        fails += 1
-    elif report(gather(xchg, wire, hurt)) == 0:
-        print("  SELFTEST: a planted fallback disagreement was NOT caught")
-        fails += 1
-    cases += 1
+        `texts` is the four sources with one of them damaged. The damage has
+        to be visible to the parser, so a plant that changed nothing is
+        reported as a failure of this test rather than quietly passing - a
+        plant that missed proves nothing and looks exactly like a plant that
+        was caught.
+        """
+        state["cases"] += 1
+        x, w, d, s = texts
+        if (x, w, d, s) == (xchg, wire, drv, slave):
+            print(f"  FAIL: could not plant {label}")
+            state["fails"] += 1
+            return
+        bad = (report(gather(x, w, d, s), verbose=False)
+               + report(relations(x, w, d, s), verbose=False))
+        if bad == 0:
+            print(f"  FAIL: a planted {label} was NOT caught")
+            state["fails"] += 1
+        else:
+            print(f"  refused: {label}  ({bad} disagreement(s))")
 
-    # A changed boot default must be caught.
-    hurt = re.sub(r"static unsigned int exchange_bytes = 1024;",
-                  "static unsigned int exchange_bytes = 2048;", drv)
-    if hurt == drv:
-        print("  SELFTEST: could not plant a default disagreement")
-        fails += 1
-    elif report(gather(xchg, wire, hurt)) == 0:
-        print("  SELFTEST: a planted default disagreement was NOT caught")
-        fails += 1
-    cases += 1
+    # It passes as it stands, which is the only case that must come back zero.
+    state["cases"] += 1
+    clean = (report(gather(xchg, wire, drv, slave), verbose=False)
+             + report(relations(xchg, wire, drv, slave), verbose=False))
+    if clean != 0:
+        print(f"  FAIL: the tree itself does not agree ({clean})")
+        state["fails"] += 1
+    else:
+        print("  clean: the tree as it stands")
+
+    # THE REGRESSION THAT COST A SESSION, planted first because it is the one
+    # the pairs alone could not see. Putting the boot length back to its own
+    # constant leaves every cross-tree pair agreeing and the link with two
+    # meeting points again.
+    check("a boot length that is not the fallback", (
+        xchg,
+        wire.replace("#define X8H7_DEFAULT_SUPERFRAME X8H7_FALLBACK_BYTES",
+                     "#define X8H7_DEFAULT_SUPERFRAME "
+                     "X8H7_SUPERFRAME_ONE_FRAME"),
+        drv, slave))
+
+    # And the host's half of the same thing.
+    check("a host boot length that is not the fallback", (
+        xchg, wire,
+        drv.replace("static unsigned int exchange_bytes = "
+                    "X8H7_EXCHANGE_FALLBACK;",
+                    "static unsigned int exchange_bytes = 1024;"),
+        slave))
+
+    # The three halves of the fallback state, one at a time.
+    check("a fallback length disagreement", (
+        xchg, wire,
+        re.sub(r"#define X8H7_EXCHANGE_FALLBACK\s+256u",
+               "#define X8H7_EXCHANGE_FALLBACK  512u", drv),
+        slave))
+
+    check("a fallback clock disagreement", (
+        xchg, wire,
+        re.sub(r"#define X8H7_FALLBACK_HZ\s+12500000u",
+               "#define X8H7_FALLBACK_HZ        25000000u", drv),
+        slave))
+
+    check("a check-field width disagreement", (
+        xchg, wire,
+        re.sub(r"#define X8H7_CRC_BYTES\s+\(2\)",
+               "#define X8H7_CRC_BYTES  (4)", drv),
+        slave))
+
+    check("a data-width disagreement", (
+        xchg, wire, drv,
+        slave.replace("LL_SPI_DATAWIDTH_8BIT", "LL_SPI_DATAWIDTH_32BIT")))
+
+    # A width the host sets explicitly against the coprocessor's 8. The
+    # planted line carries its own single `+` marker: a plant that produced
+    # `++` was refused by the parser for being malformed patch text rather
+    # than for the width, and read as nothing having been planted.
+    check("a host data width set against the coprocessor's", (
+        xchg, wire,
+        drv.replace("+#define X8H7_FALLBACK_HZ",
+                    "+  t.bits_per_word = 16;\n+#define X8H7_FALLBACK_HZ"),
+        slave))
 
     # A value the parser cannot find must be a failure, never a pass.
-    hurt = drv.replace("#define X8H7_IDLE_LIMIT", "#define X8H7_IDLE_LIMIT_X")
-    if report(gather(xchg, wire, hurt)) == 0:
-        print("  SELFTEST: a missing constant was read as agreement")
-        fails += 1
-    cases += 1
+    check("a constant renamed out of reach", (
+        xchg, wire,
+        drv.replace("#define X8H7_IDLE_LIMIT", "#define X8H7_IDLE_LIMIT_X"),
+        slave))
 
-    print(f"\nselftest: {cases - fails} of {cases} cases as expected")
-    return 1 if fails else 0
+    # AND AN ALIAS THAT GOES NOWHERE, because the resolver now follows a
+    # chain and a chain can be broken in the middle rather than at its head.
+    check("a broken alias chain", (
+        xchg,
+        wire.replace("#define X8H7_FALLBACK_BYTES     "
+                     "X8H7_SUPERFRAME_DRIVER_STOCK",
+                     "#define X8H7_FALLBACK_BYTES     "
+                     "X8H7_SUPERFRAME_NOT_A_THING"),
+        drv, slave))
+
+    kept = state["cases"] - state["fails"]
+    print(f"\nselftest: {kept} of {state['cases']} cases as expected")
+    return 1 if state["fails"] else 0
 
 
 def main():
     if "--selftest" in sys.argv:
         return selftest()
 
-    for path in (FW_XCHG, FW_WIRE, DRV_PATCH):
+    for path in (FW_XCHG, FW_WIRE, FW_SLAVE):
         if not path.exists():
             # A check that cannot read its inputs must say so, not print
             # "agreed". A false clean is the worst outcome here.
             print(f"linkpair: cannot read {path}")
             return 1
+    if not drv_patches():
+        print(f"linkpair: no driver patches under {DRV_DIR}")
+        return 1
 
-    pairs = gather(
-        FW_XCHG.read_text(encoding="utf-8"),
-        FW_WIRE.read_text(encoding="utf-8"),
-        DRV_PATCH.read_text(encoding="utf-8"),
-    )
+    xchg = FW_XCHG.read_text(encoding="utf-8")
+    wire = FW_WIRE.read_text(encoding="utf-8")
+    slave = FW_SLAVE.read_text(encoding="utf-8")
+    drv = drv_text()
 
     print("the constants that pair the two ends of the link:")
-    bad = report(pairs)
+    bad = report(gather(xchg, wire, drv, slave))
+
+    print("")
+    print("the fallback state's own consistency, within each tree:")
+    bad += report(relations(xchg, wire, drv, slave),
+                  left="in force", right="fallback says")
+
     if bad:
         print(f"\nlinkpair: {bad} disagreement(s)")
         return 1
-    print("\nlinkpair: both ends agree")
+    print("\nlinkpair: both ends agree, and the fallback is one state")
     return 0
 
 

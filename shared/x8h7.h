@@ -174,7 +174,63 @@ extern "C" {
  * how it works; see the minimum taken in `x8h7_room`.
  */
 #define X8H7_MAX_SUPERFRAME     X8H7_SUPERFRAME_CEILING
-#define X8H7_DEFAULT_SUPERFRAME X8H7_SUPERFRAME_ONE_FRAME
+
+/*
+ * THE FALLBACK IS ONE STATE, AND THE BOOT STATE IS THAT SAME STATE.
+ *
+ * It was two. The length both ends retreat to was 256 while the length in
+ * force at boot was 1024, and both of those agreed across the two trees, so
+ * the checker reported agreement while the link had two different meeting
+ * points. What that costs, measured 2026-12-03: a coprocessor reset brought
+ * the far end up at 1024 while this end was holding the 256 it had reverted
+ * to, and the result is a link that clocks nothing, fails no check, resyncs
+ * never, and answers no verb. It reads as a coprocessor that did not come
+ * back, and it is two ends sitting at different lengths with no shared state
+ * to meet at.
+ *
+ * So there is one fallback state, named once here, and it covers all three
+ * things that have to agree before a single byte is readable:
+ *
+ *   length  how many bytes an exchange carries
+ *   format  the data width the peripheral clocks, and the width of the
+ *           check field that rides past the payload
+ *   clock   the rate the controller drives
+ *
+ * A length alone was never enough. Two ends agreeing on 256 bytes while one
+ * clocks 8-bit words and the other 32-bit read different frames out of the
+ * same wire, and two ends agreeing on length and format while the controller
+ * drives a rate the coprocessor cannot service at its core clock lose the
+ * link just as completely - that one is also measured, at 25 MHz on the
+ * 32 MHz rung, where the framer resyncs continuously and no verb completes.
+ *
+ * Every path that can lose synchronization lands exactly here: boot, a
+ * coprocessor reset, the idle-limit revert, and a refused command. The
+ * driver half of these lives in its own tree, so `tools/linkpair.py` asserts
+ * the two halves match and `tools/m7load.py` refuses to flash when they do
+ * not.
+ */
+#define X8H7_FALLBACK_BYTES     X8H7_SUPERFRAME_DRIVER_STOCK
+#define X8H7_FALLBACK_DATAWIDTH 8u
+/* Defined further down this header; a macro body resolves where it is used,
+ * so the order here does not matter and keeping the fallback state in one
+ * block does.
+ */
+#define X8H7_FALLBACK_CHECK     X8H7_CHECK_BYTES
+
+/*
+ * The rate the fallback is driven at, which the controller owns because the
+ * coprocessor is the peripheral and does not choose the clock.
+ *
+ * 12.5 MHz because it is the fastest rate measured clean at the slowest core
+ * clock swept so far: at a 32 MHz core and 256 bytes it carried 1806
+ * exchanges with no check error, where 25 MHz gave 623 bad of 2179. A
+ * fallback clock has to be one the slowest supported rung can carry, since
+ * it is the rate the link is expected to recover at rather than the rate it
+ * is expected to be fast at.
+ */
+#define X8H7_FALLBACK_HZ        12500000u
+
+#define X8H7_DEFAULT_SUPERFRAME X8H7_FALLBACK_BYTES
 
 /*
  * The largest payload length the driver will accept in a header.

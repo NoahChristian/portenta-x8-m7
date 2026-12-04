@@ -48,7 +48,9 @@ import argparse
 import hashlib
 import json
 import os
+import pathlib
 import posixpath
+import subprocess
 import sys
 import time
 
@@ -367,7 +369,52 @@ def cmd_stage(args):
         board.close()
 
 
+def linkpair_gate():
+    """Refuse to flash while the two ends disagree about the fallback state.
+
+    WHY THIS IS A FLASH GATE AND NOT A BUILD GATE. The failure it prevents is
+    not a bad image; it is a correct image paired with a driver that meets it
+    somewhere else. Both halves compile, both halves pass their own
+    selftests, and the link is dead from the first exchange with nothing in
+    either log to say why - measured 2026-12-03, where a coprocessor reset
+    brought the far end up at one length while this end held another and the
+    result clocked nothing, failed no check and answered no verb.
+
+    Flashing is the moment the two halves become a pair, so it is the moment
+    worth checking. The check reads the two trees, so it proves the SOURCES
+    agree; it cannot prove the module already loaded on the board was built
+    from the half it just read. That is why `gate` exists afterwards and
+    reads the running versions over the link.
+
+    There is deliberately no flag to skip it. The whole class of failure this
+    catches looks like faulty hardware from the bench, so an operator holding
+    a dead link is exactly the person who would skip it.
+    """
+    checker = pathlib.Path(__file__).resolve().parent / "linkpair.py"
+    if not checker.exists():
+        print("REFUSED: %s is missing, so the fallback state cannot be "
+              "checked. A check that cannot run is not a pass."
+              % checker, file=sys.stderr)
+        return False
+    print("=== the two ends must agree about the fallback state")
+    # FLUSHED BEFORE THE CHILD RUNS, or this line lands after the child's
+    # output and the refusal reads as having come before the check.
+    sys.stdout.flush()
+    res = subprocess.run([sys.executable, str(checker)])
+    if res.returncode != 0:
+        print("", file=sys.stderr)
+        print("REFUSED: the coprocessor tree and the driver tree disagree "
+              "about the state the link recovers into. Flashing this image "
+              "would pair it with a driver that retreats somewhere else, "
+              "and the symptom is a link that carries nothing while both "
+              "ends report themselves healthy.", file=sys.stderr)
+        return False
+    return True
+
+
 def cmd_flash(args):
+    if not linkpair_gate():
+        return 1
     board = Board(args.host, need_password())
     try:
         meta = board.read_json(STAGED_META)

@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x8 <x8@localhost>
+Date: Wed, 3 Dec 2026 19:05:00 -0800
+Subject: [PATCH] patch 0021
+
+---
+ x8h7_drv.c | 58 ++++++++++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 49 insertions(+), 9 deletions(-)
+
+diff --git a/x8h7_drv.c b/x8h7_drv.c
+--- a/x8h7_drv.c
++++ b/x8h7_drv.c
+@@ -120,10 +120,32 @@
+ #define X8H7_EXCHANGE_FALLBACK  256u
+ #define X8H7_IDLE_LIMIT         8u
+
+-static unsigned int exchange_bytes = 1024;
++/*
++ * THE FALLBACK IS ONE STATE, AND THE BOOT STATE IS THAT SAME STATE.
++ *
++ * It was two: this end booted at 1024 and retreated to 256. The
++ * coprocessor's half agreed with both of those numbers, so the cross-tree
++ * checker reported agreement while the link had two different meeting
++ * points. Measured 2026-12-03 - a coprocessor reset brought the far end up
++ * at its boot length while this end held the length it had reverted to, and
++ * the link then clocked nothing, failed no check, resynced never and
++ * answered no verb. That reads as a coprocessor that did not come back.
++ *
++ * The fallback clock is part of the state and was not. `link_hz` kept
++ * whatever it was last set to across a revert, so a revert could leave the
++ * link at a rate the coprocessor cannot service at its core clock - which is
++ * a wedge, not a slow link: at 25 MHz on the 32 MHz rung the framer resyncs
++ * continuously and no verb completes. Reverting the length while leaving the
++ * rate is reverting half the state.
++ *
++ * These must equal the coprocessor's `X8H7_FALLBACK_*` in shared/x8h7.h.
++ * They are in a different tree under a different license with no shared
++ * header, so nothing compiles them together; `tools/linkpair.py` asserts it
++ * and `tools/m7load.py` refuses to flash when it fails.
++ */
++#define X8H7_FALLBACK_HZ        12500000u
++
++static unsigned int exchange_bytes = X8H7_EXCHANGE_FALLBACK;
+ module_param_cb(exchange_bytes, &x8h7_exchange_ops, &exchange_bytes, 0644);
+ MODULE_PARM_DESC(exchange_bytes,
+-                 "bytes exchanged per transfer; both ends must agree");
++                 "bytes exchanged per transfer; both ends must agree. The "
++                 "boot value is the fallback, so boot and recovery are the "
++                 "same state");
+
+ static unsigned long x8h7_size_reverts;
+ module_param_named(size_reverts, x8h7_size_reverts, ulong, 0444);
+@@ -238,12 +260,30 @@ static void x8h7_size_revert(struct spidev_data *spidev)
+   if (exchange_bytes == X8H7_EXCHANGE_FALLBACK) {
+     return;
+   }
+
+   dev_warn(&spidev->spi->dev,
+            "x8h7: %u exchanges carried nothing valid at %u bytes, falling "
+            "back to %u (%lu so far)\n",
+            (unsigned)X8H7_IDLE_LIMIT, exchange_bytes,
+            (unsigned)X8H7_EXCHANGE_FALLBACK, x8h7_size_reverts + 1);
+
+   exchange_bytes = X8H7_EXCHANGE_FALLBACK;
++
++  /*
++   * THE RATE COMES BACK WITH THE LENGTH, because the fallback is one state.
++   * A revert that restores the length and leaves the clock where it was can
++   * land on a rate this rung cannot carry, and then the retreat that exists
++   * to recover the link is what keeps it broken. Driving slower is always
++   * available to the controller and costs only throughput.
++   *
++   * Announced rather than silent: a rate change the operator did not ask for
++   * is one they have to be able to find in the log when a measurement comes
++   * back slower than the clock they set.
++   */
++  if (link_hz != X8H7_FALLBACK_HZ) {
++    dev_warn(&spidev->spi->dev,
++             "x8h7: and returning the clock from %u to the fallback %u\n",
++             link_hz ? link_hz : spidev->speed_hz,
++             (unsigned)X8H7_FALLBACK_HZ);
++    link_hz = X8H7_FALLBACK_HZ;
++    spidev->speed_hz = X8H7_FALLBACK_HZ;
++  }
++
+   x8h7_size_reverts++;
+ }

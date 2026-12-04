@@ -246,6 +246,66 @@ filter with memory. A filter fed from a latest-wins queue silently changes its
 own time constant whenever a value is dropped. Anything with state is computed
 where the data is produced, in order, and the result is what crosses the queue.
 
+## The fallback is one state, and it is also the boot state
+
+**The rule.** The link has exactly one state both ends can reach without
+talking to each other, and it is a triple:
+
+| | | |
+|---|---:|---|
+| length | 256 bytes | `X8H7_FALLBACK_BYTES`, `X8H7_EXCHANGE_FALLBACK` |
+| format | 8-bit words, 2-byte check field | `X8H7_FALLBACK_DATAWIDTH`, `X8H7_FALLBACK_CHECK` |
+| clock | 12.5 MHz | `X8H7_FALLBACK_HZ` |
+
+Every path that can lose synchronization lands on exactly that triple, on
+both processors: power-on, a coprocessor reset, a module reload, the
+idle-limit revert, and a refused command. There is no second meeting point.
+
+**Why a length alone was not enough, and this was learned the expensive way.**
+The length both ends retreated to was 256 while the length in force at boot
+was 1024. Each of those agreed with its counterpart in the other tree, so the
+cross-tree checker reported agreement while the link had two meeting points.
+On 2026-12-03 a coprocessor reset brought the far end up at 1024 while this
+end held the 256 it had reverted to, and the result clocked nothing, failed
+no check, resynced never and answered no verb. It reads as a coprocessor that
+did not come back. Nothing recovers from it, because reverting sends each end
+to where it already is.
+
+The other two thirds fail the same way and were also measured:
+
+- **Format.** Two ends at the same length and the same rate, one clocking
+  8-bit words and the other 32-bit, read different frames out of the same
+  wire. The same applies to the check field, which rides past the payload: a
+  width disagreement moves where the payload ends, so every check fails on
+  correct data.
+- **Clock.** The controller owns the clock, because the coprocessor is the
+  peripheral and does not choose it. A revert that restored the length and
+  left the rate alone could leave the link at a rate the coprocessor cannot
+  service at its core clock — and that is a wedge rather than a slow link. At
+  25 MHz on the 32 MHz rung the framer resyncs continuously and no verb
+  completes, which is how the fallback meant to recover the link became what
+  kept it broken. So the rate comes back with the length.
+
+**It is checked before every flash, and the check cannot be skipped.** The two
+halves live in different trees under different licenses with no shared
+header, so nothing compiles them together and nothing would notice them
+drifting apart. `tools/linkpair.py` asserts all of it — the cross-tree pairs
+and, separately, that each end's boot state *is* the fallback state — and
+`tools/m7load.py flash` refuses while any of it disagrees. There is
+deliberately no override: this class of failure looks like faulty hardware
+from the bench, so whoever is holding a dead link is exactly the person who
+would reach for one.
+
+`python tools/linkpair.py --selftest` plants each disagreement in turn and
+requires every one to be refused, including the boot-length regression above,
+which the cross-tree pairs alone could not see. A clean report from a
+text-based checker is evidence only about what it was given.
+
+**What it does not prove.** It compares sources, so a clean result says the
+two trees agree. It cannot say the module already loaded on the board was
+built from the half it just read — `m7load.py gate` reads the running
+versions over the link afterwards, and that is the other half of the claim.
+
 ## The transport's own channel — `0x0B`, keys and values
 
 Everything above this line is the application protocol, inside the byte pipe.

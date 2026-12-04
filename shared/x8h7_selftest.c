@@ -71,8 +71,22 @@ static int on_sub(void *ctx, uint8_t periph, uint8_t opcode,
  * that runs on a simulated Cortex-M, to exercise arithmetic that is identical
  * at every length. The default is a length the link does use, so a failure
  * here is a failure at a real size.
+ *
+ * AND NOT THE BOOT DEFAULT EITHER, WHICH IT USED TO BE. The boot length is
+ * now the fallback, 256 bytes, so that every path which loses
+ * synchronization lands in one place. Inheriting it here would have made
+ * these buffers 320 bytes, and the size this suite builds against would then
+ * move whenever that configuration choice moved - silently, since the cases
+ * do not name a length. A suite whose coverage follows a configuration
+ * constant is one nobody can read a result from, so the length is named
+ * here: still a length the link really runs at, and the one every result
+ * recorded from this suite was taken at.
+ *
+ * Five cases in this file fail at either length, and they failed before this
+ * constant was touched. They are the stale ceiling checks on the open list,
+ * not a consequence of the length.
  */
-#define SELFTEST_FRAME ((uint16_t)X8H7_DEFAULT_SUPERFRAME)
+#define SELFTEST_FRAME ((uint16_t)X8H7_SUPERFRAME_ONE_FRAME)
 
 int x8h7_selftest(void)
 {

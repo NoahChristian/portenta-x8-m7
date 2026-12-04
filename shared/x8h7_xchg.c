@@ -946,8 +946,24 @@ int x8h7x_selftest(void)
 	/* x8h7x_rearm applies a staged length with no exchange having
 	 * completed, which is what the stall path needs: in a stall no
 	 * completion is coming, so nothing would otherwise ever apply the
-	 * fallback. */
+	 * fallback.
+	 *
+	 * A LENGTH IS COMMANDED FIRST, AND IT HAS TO BE. This case used to
+	 * start from a fresh machine and expect the idle limit to stage the
+	 * fallback, which worked only while the boot length was something
+	 * other than the fallback. It is the fallback now - boot and recovery
+	 * are one state, so that every path that loses synchronization lands
+	 * in the same place - and a revert from the fallback to the fallback is
+	 * correctly a no-op: being at the fallback and still seeing nothing
+	 * says the length is not the problem. So the machine is first put
+	 * somewhere there is something to retreat from, which is what a stall
+	 * worth recovering from looks like anyway.
+	 */
 	x8h7x_init(&x, &a);
+	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command a larger length");
+	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	CHECK(x8h7x_exchange_size(&x) == 4096u, "which comes into force");
 	for (unsigned i = 0u; i < (unsigned)X8H7X_IDLE_LIMIT; i++) {
 		(void)x8h7x_note_invalid(&x);
 	}
