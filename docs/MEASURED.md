@@ -16722,3 +16722,122 @@ cannot test it.
 `main` carries the image that has soaked; the branch `software-check-word` now
 passes the gate and is four commits. Lengths above the fallback are unreached
 on both.
+
+## 2026-12-04, seventh pass - the one in six at 512 was an artifact, and what is really wrong
+
+The "one in six" does not exist. At a steady 512 bytes the controller refuses
+**every** exchange, as it always did; the 16% came from averaging the
+coprocessor's counters across a window that was mostly running at 256 after
+the revert. Two measurement mistakes produced it and both are worth recording,
+because each one manufactured a clean-looking result out of nothing.
+
+### Mistake one: driving zeros
+
+A check value over all-zero content is invariant under any byte permutation
+and under any amount of stale cache. `head -c N /dev/zero > /dev/x8h7_ui`
+therefore cannot fail a check, and a run built on it reads as a pass. The
+earlier "errors +0 over 60 exchanges" was exactly that.
+
+### Mistake two: driving nothing at all
+
+Rewritten to use `/dev/urandom`, the same experiment reported 0.0% at every
+length and clock - and the giveaway was `fed 8`, eight bytes, which is one
+verb request and no traffic at all. The byte pipe is root-only, the write loop
+ran without elevation, and `|| true` swallowed every refusal. Added a guard
+that prints `DROVE NO TRAFFIC, result meaningless` when the far end's fed-byte
+count does not move. A silent no-traffic run prints the same zero error rate
+a working link prints, so the guard is what makes that readable.
+
+**And the reason it drove nothing is itself the finding.** The length does not
+hold: after establishing 512 both ends return to 256 within about 300 ms, and
+writes sized for 512 then exceed what a 256-byte exchange carries and are
+dropped silently by the controller's own packing rule.
+
+### What a steady 512 actually does
+
+Sampled at the controller every 100 ms, after the cache fix and after the
+single-writer fix:
+
+```
+t_ms     length   crc_err    checked    reverts
+0        512      21436      782153     85
+100      512      21438      782155     85      every exchange fails
+200      512      21440      782157     85
+300      512      21443      782160     86      eight failures, it reverts
+400      256      21443      782162     86      and stops failing
+```
+
+100%, not 16%.
+
+### The real fault, read out of the coprocessor's own buffer
+
+Dumping an outgoing slot after a 512-byte attempt and checking it against
+itself on the host. Every non-zero byte, first dump:
+
+```
+2:55  3:55            the header
+252..255: D9ED8812    the check for a 256-byte exchange
+508..511: 4D1E17FF    the check for a 512-byte exchange
+```
+
+**Two check words in one slot, each individually correct for its own extent.**
+The check's offset is the last word of the transfer, so it depends on the
+length - and `build_into` and the completion path were both writing it, having
+read that length at different moments across a change. Clocked at 512, the
+controller computes over a body that carries the 252-word in the middle of it,
+gets zero - a check over data followed by its own check always does - and
+refuses. Every exchange.
+
+Fixed by making the arming the only writer, since `arm_exchange` holds both
+the slot about to be clocked and the length it will be clocked at, with no
+moment in between for either to change.
+
+**That removed the second word and did not fix 512.** The second dump:
+
+```
+slot 0  non-zero: 2:55 3:55 508:10 509:56 510:E9 511:D3
+        word at 508 = D3E95610   matches NO extent of this slot's own bytes
+        correct over 508         = 4D1E17FF
+```
+
+So one check word now, in the right place, with a value computed over a body
+that is no longer there. And slot 1, which carries the wire verb's reply as
+readable text from offset 4, still has a correct 252-extent word sitting at
+252 - a slot armed at 256 and later at 512 keeps the old word inside the new
+body, and `build_into`'s tail clear rewrites the body after a check has been
+placed in it.
+
+### The structural conclusion, which is the useful part
+
+**A check field whose offset depends on a mutable length, written into a
+buffer that other code rewrites, cannot be made correct by moving the
+writer.** It needs the write to be the last thing that touches the slot before
+the engine reads it, and nothing may touch the slot afterwards - and this
+transport has a producer that builds into slots, a completion handler that
+re-declares them empty, and a length that changes under both.
+
+**The hardware append has none of that hazard**, and that is an argument the
+earlier diagnosis missed: the bus peripheral computes over exactly the bytes
+it shifts, at exactly the armed length, with no buffer offset to get wrong and
+no window in which the body can change underneath a value already written. Its
+own defect - needing the engine armed one word short - is a different and
+smaller problem.
+
+**And the original question is settled in the negative.** Lengths above the
+fallback were never failing because of the hardware append: with the append
+gone they still fail. So the branch's premise is disproven, the append is the
+better arrangement on the evidence, and the above-the-fallback fault is a
+third thing that neither arrangement explains.
+
+### What to do with the branch
+
+It is six commits and it works at the fallback. On the evidence above the
+right move is probably to take the four genuine bug fixes it contains - the
+engine burst length, the armed length in words, the two compiled-out check
+guards, and the cache invalidate length - onto `main` **without** the change of
+who computes the field, and leave the bus peripheral doing it. Three of those
+four are faults in `main` today.
+
+The cache invalidate one matters most: `main` invalidates a quarter of each
+incoming slot, which is harmless only because nothing on that core reads past
+the first 64 bytes of a received exchange.
