@@ -16118,3 +16118,110 @@ rather than being raced. Not attempted here.
 - `sweep_log.csv` and the five rung tables from before the change are under
   `docs/archive-20261204-byte-words/`, with a note on why they are not
   comparable.
+
+## 2026-12-04, later - the settling window, and the fault behind it
+
+A commanded length now comes into force on both ends, which it had not done
+since the word change. The length then fails under traffic, which is a
+different fault and is open.
+
+### The flow-line hold was the wrong mechanism, and it deadlocks
+
+The recommendation written earlier the same day was for the coprocessor to
+hold its flow-control line from applying a new length until it had seen one
+valid exchange at that length. That cannot work, and the reason is worth
+keeping: the line tells the controller not to send, and the thing being waited
+for is an exchange FROM the controller at the new length. Hold the line until
+one arrives and none can. `shared/x8h7_xchg.c` already records the same
+deadlock from an earlier attempt to park while waiting for the rings to drain.
+
+So the window is **forgiven rather than prevented**. `X8H7X_SETTLE_LIMIT` is
+256 invalid exchanges, forgiven immediately after a length comes into force,
+ended early by the first exchange that passes its check field and spent one
+at a time otherwise - so a length nothing ever answers at still retreats to
+the fallback, it just takes the window first. Counted in exchanges rather than
+time because this layer is platform-free standard C with a host selftest and
+has no clock.
+
+### The path that was actually reverting every length
+
+Gating `x8h7x_note_invalid` was not enough, and the counters said so: across
+one switch the window forgave 101 failures and the coprocessor retreated
+anyway. The revert was coming from somewhere that never passed through it.
+
+```
+  stalls                  +119   of 140 exchanges in the switch
+  settle_forgiven         +101
+  check_errors             +16
+  size_reverts              +1
+```
+
+`x8h7_slave.c`'s stall recovery called `x8h7x_fallback` **directly**:
+
+```c
+/* A STOPPED EXCHANGE MEANS THE LENGTH IS WRONG, so go to the fallback. */
+```
+
+True, and during a switch it means something else: the other end has not
+followed yet. The two are the same observation with different causes, and
+nothing can tell them apart except knowing a change is in progress. It goes
+through `x8h7x_note_stopped` now, which forgives a stop while the window is
+open and spends one of it. Outside the window one stop is still enough - a
+stop is the peripheral reporting that the two counts differ, not weak
+evidence, so it does not wait for a run of eight.
+
+### What that fixed, measured
+
+Before, every length above the fallback:
+
+```
+  SKIPPED: this end reads 256 after being set to 512
+```
+
+After, from the board where both writes are consecutive statements:
+
+```
+  ESTABLISH want=512 host=512 co=512
+```
+
+Both ends at a commanded length, with 67 invalid exchanges forgiven across the
+switch. That is the first time since the word change.
+
+### The fault behind it, and it is open
+
+512 bytes does not survive traffic. Both ends reach it; three seconds of
+writes later the controller has reverted to 256 and the coprocessor's check
+errors have climbed into the thousands.
+
+```
+  controller length before the traffic: 512
+  controller length after  the traffic: 256
+  coprocessor check_errors                4086
+```
+
+**It fails its check field, not its arming.** `short_exchanges` stayed at 2
+throughout, so the exchanges are completing at the length they were armed for
+and the bytes inside them disagree. Both ends compute over the same 508 bytes
+with the same polynomial, so a disagreement means the wire is not carrying
+what one of them put there.
+
+What is ruled out by reading, at 512 bytes:
+
+| | |
+|---|---|
+| the region arithmetic | 512 - 4 - 4 = 504 on both ends |
+| the armed count | 127 words, and the engine moves 508 bytes, confirmed in `NDTR` |
+| the check extent | 508 bytes both ends, field in the last word |
+| the burst | 512 is a whole number of 128, so the maximum burst |
+| the arena | slots are carved for the ceiling, 65536 bytes each |
+
+So the arrangement is consistent on paper at 512 and the fallback is clean at
+every bus clock. The difference between them is the thing to find, and the
+next step is a dump of one failing 512-byte exchange rather than more
+reasoning - the per-transfer dump exists for this and costs 326 ms a round
+trip, which is why it has to be turned on for one second and off again.
+
+**The archived sweeps carried all nine lengths at this rung**, with 8-bit
+words and the check field outside the length, so whatever this is arrived with
+the word change. That is the strongest single clue available and it is
+recorded here rather than acted on.

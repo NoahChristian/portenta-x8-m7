@@ -259,6 +259,59 @@ extern "C" {
 #define X8H7X_IDLE_LIMIT 8u
 
 /*
+ * ==========================================================================
+ * HOW MANY INVALID EXCHANGES ARE FORGIVEN IMMEDIATELY AFTER A LENGTH CHANGE.
+ * ==========================================================================
+ *
+ * THE PROBLEM THIS SOLVES, measured on hardware 2026-12-04.
+ *
+ * A length change is two writes to two processors and there is no instant at
+ * which both are true. This end is commanded over the link and applies the
+ * new length at the next arming; the controller is moved by writing its
+ * module parameter. Between the two the link is mismatched, every exchange in
+ * the window fails its check, and `x8h7x_note_invalid` is what a failed check
+ * calls - so each end reaches `X8H7X_IDLE_LIMIT` and retreats to the
+ * fallback, correctly, and because the other has not moved yet. Both ends
+ * then sit at the fallback and the commanded length is never established.
+ *
+ * WHY IT WAS NOT SEEN UNTIL THAT DAY. The flag a failed check sets was read
+ * inside a conditional compiled for the 16-bit check field while the 32-bit
+ * one was selected, so `note_invalid` was never called for a bad check at
+ * all. This end applied a commanded length and sat there indefinitely while
+ * the controller caught up, and the negotiation worked for weeks on the
+ * strength of a detector that could not fire. Repairing the detector is right
+ * and it is what made the window visible.
+ *
+ * WHY NOT HOLD THE FLOW-CONTROL LINE INSTEAD. That was the first design and
+ * it deadlocks: the line tells the controller not to send, and what this end
+ * is waiting for is an exchange FROM the controller at the new length. Hold
+ * the line until one arrives and none can. `shared/x8h7_xchg.c` records that
+ * same deadlock from an earlier attempt to park while waiting for the rings
+ * to drain.
+ *
+ * SO THE WINDOW IS FORGIVEN RATHER THAN PREVENTED. For this many invalid
+ * exchanges after a length comes into force, a failure does not count toward
+ * the fallback. The first VALID exchange ends the window early, because a
+ * valid exchange is proof the controller has followed. If the window runs out
+ * with no valid exchange, the ordinary count resumes and the fallback still
+ * happens - so a length that genuinely cannot be carried still recovers,
+ * which is the property the detector exists for.
+ *
+ * COUNTED IN EXCHANGES, NOT TIME, because this layer is platform-free
+ * standard C with a host selftest and has no clock. The quantity being waited
+ * for is the controller's own switch, which `tools/linktable_board.py` makes
+ * microseconds by issuing both writes from one process on the board - so
+ * anything above a handful is margin. 256 is about thirteen milliseconds of
+ * mismatched exchanges at the fallback, which is room for the whole procedure
+ * and still a twentieth of a second before a hopeless length gives up.
+ *
+ * NOTHING INVALID IS DELIVERED DURING THE WINDOW. A failed check already
+ * discards its superframe before this is reached; forgiving it changes only
+ * whether it counts toward retreating.
+ */
+#define X8H7X_SETTLE_LIMIT 256u
+
+/*
  * THERE IS NO PAYLOAD-REGION CONSTANT, deliberately, and this note is here so
  * one does not come back.
  *
@@ -383,6 +436,16 @@ struct x8h7x_stats {
 	uint32_t sizes_taken;      /* commanded sizes accepted and put in force */
 	uint32_t sizes_refused;    /* commanded sizes outside what this build allows */
 	uint32_t reverts;          /* times the idle run drove us to the fallback */
+	/*
+	 * Length changes that came into force, and how many invalid exchanges
+	 * the settling window forgave across all of them. The second is the
+	 * figure that says whether the window is doing anything: zero means
+	 * every change was followed before a single exchange failed, and a
+	 * number near X8H7X_SETTLE_LIMIT times `settles` means the window is
+	 * only just long enough.
+	 */
+	uint32_t settles;
+	uint32_t settle_forgiven;
 	/*
 	 * THE DROP COUNT IS NOT HERE, because there is no drop path in this
 	 * layer for it to count. An exchange with nowhere to go does not
@@ -547,6 +610,14 @@ struct x8h7x {
 	 */
 	uint8_t pending_delay;
 	uint16_t idle_run;         /* consecutive exchanges carrying nothing valid */
+	/*
+	 * Invalid exchanges still to be forgiven after a length change, before
+	 * failures count toward the fallback again. Set from
+	 * X8H7X_SETTLE_LIMIT when a staged length comes into force, cleared by
+	 * the first valid exchange. See that constant for why the window
+	 * exists and why it is not a flow-control hold.
+	 */
+	uint16_t settle_left;
 	struct x8h7x_stats stats;
 };
 
@@ -743,6 +814,31 @@ uint16_t x8h7x_exchange_words(const struct x8h7x *x);
  */
 void x8h7x_note_valid(struct x8h7x *x);
 int x8h7x_note_invalid(struct x8h7x *x);
+
+/*
+ * AN EXCHANGE STOPPED PARTWAY, which is the strongest evidence the two ends
+ * disagree about the length: the peripheral was armed for one count and the
+ * controller clocked another, so the transfer never finished.
+ *
+ * It used to go straight to the fallback with no run and no tolerance, on the
+ * reasoning that a stopped exchange can mean nothing else. During a length
+ * change it means something else: the other end has not followed yet. The two
+ * are the same observation with different causes, and the first cannot be
+ * distinguished from the second except by knowing a change is in progress.
+ *
+ * So this forgives a stop while the settling window is open, spending one of
+ * it, and retreats to the fallback once the window is closed or spent. A
+ * length nothing ever answers at still ends up at the fallback - it just
+ * takes the window first.
+ *
+ * MEASURED 2026-12-04: this path, not the check field, is what reverted every
+ * commanded length. 119 stalls in 140 exchanges across one switch, each one
+ * retreating immediately, while the window sat open and forgave the 101
+ * failures that went through `x8h7x_note_invalid`.
+ *
+ * Returns 1 if this was the stop that drove the length back to the fallback.
+ */
+int x8h7x_note_stopped(struct x8h7x *x);
 
 /*
  * Go to the fallback now, without waiting for a run of invalid exchanges to

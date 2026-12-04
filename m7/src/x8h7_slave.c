@@ -1898,8 +1898,19 @@ static void slave_loop(void *a, void *b, void *c)
 			 * that may be perfectly correct for a fault that was
 			 * on this side.
 			 */
+			/*
+			 * THROUGH THE POLICY LAYER, NOT STRAIGHT TO THE
+			 * FALLBACK. This read `x8h7x_fallback(&xchg)` and was
+			 * the path that reverted every commanded length:
+			 * during a switch the peripheral is armed for the new
+			 * count while the controller is still clocking the
+			 * old one, so the exchange stops - and an immediate
+			 * fallback here beat the settling window that every
+			 * other failure path respects. Measured at 119 stalls
+			 * in the 140 exchanges of one switch.
+			 */
 			if (why == STALL_STOPPED) {
-				(void)x8h7x_fallback(&xchg);
+				(void)x8h7x_note_stopped(&xchg);
 			}
 			x8h7x_rearm(&xchg, &again);
 			arm_or_park(&again);

@@ -108,6 +108,19 @@ static void arm_active(struct x8h7x *x, struct x8h7x_arm *arm)
 			 * might have been counting against the old one does
 			 * not carry over. */
 			x->idle_run = 0u;
+			/*
+			 * AND THE CONTROLLER HAS NOT FOLLOWED YET, so the
+			 * exchanges between here and its own switch will fail
+			 * and must not be allowed to retreat this end before
+			 * they have had a chance to succeed. See
+			 * X8H7X_SETTLE_LIMIT, which also explains why this is
+			 * not a flow-control hold: what is being waited for is
+			 * an exchange FROM the controller, and holding the
+			 * line would be waiting for the thing the line
+			 * prevents.
+			 */
+			x->settle_left = (uint16_t)X8H7X_SETTLE_LIMIT;
+			x->stats.settles++;
 		}
 	}
 
@@ -185,11 +198,23 @@ void x8h7x_init(struct x8h7x *x, struct x8h7x_arm *arm)
 	x->pending_words = 0u;
 	x->pending_delay = 0u;
 	x->idle_run = 0u;
+	/*
+	 * NO SETTLING AT BOOT, deliberately. The boot length IS the fallback,
+	 * so there is nothing for the controller to follow to - and forgiving
+	 * the first 256 failures of a link that never works would delay the
+	 * one signal that says so.
+	 */
+	x->settle_left = 0u;
 	x->stats.exchanges = 0u;
 	x->stats.short_exchanges = 0u;
 	x->stats.sizes_taken = 0u;
 	x->stats.sizes_refused = 0u;
 	x->stats.reverts = 0u;
+	/* THE LIST IS EXPLICIT, SO A NEW FIELD HAS TO BE ADDED HERE. These
+	 * two were not, and the selftest's second case counted the first
+	 * case's window as well as its own. */
+	x->stats.settles = 0u;
+	x->stats.settle_forgiven = 0u;
 	x->stats.rx_high = 0u;
 	x->stats.tx_empty = 0u;
 	x->stats.tx_high = 0u;
@@ -284,6 +309,17 @@ void x8h7x_note_valid(struct x8h7x *x)
 {
 	if (x != NULL) {
 		x->idle_run = 0u;
+		/*
+		 * AND THE SETTLING WINDOW CLOSES HERE, EARLY.
+		 *
+		 * A valid exchange is proof the controller is clocking the
+		 * length this end is armed for, which is the whole thing the
+		 * window was waiting for. Leaving it open past that would go
+		 * on forgiving failures that are no longer explained by a
+		 * switch in progress - so the detector would be blunted for
+		 * the rest of the window every time a length was commanded.
+		 */
+		x->settle_left = 0u;
 	}
 }
 
@@ -325,6 +361,25 @@ int x8h7x_note_invalid(struct x8h7x *x)
 		return 0;
 	}
 
+	/*
+	 * THE SETTLING WINDOW, AND IT IS CHECKED BEFORE THE RUN IS TOUCHED.
+	 *
+	 * A length change has just come into force and the controller has not
+	 * followed yet, so this failure is the expected cost of the switch
+	 * rather than evidence against the length. Forgiving it means not
+	 * advancing the run at all - advancing it and then declining to act
+	 * would leave the counter primed, so the first failure after the
+	 * window closed would retreat immediately.
+	 *
+	 * The superframe behind this failure has already been discarded by the
+	 * caller. Nothing invalid is delivered because of this.
+	 */
+	if (x->settle_left != 0u) {
+		x->settle_left--;
+		x->stats.settle_forgiven++;
+		return 0;
+	}
+
 	x->idle_run++;
 	if (x->idle_run < (uint16_t)X8H7X_IDLE_LIMIT) {
 		return 0;
@@ -332,6 +387,33 @@ int x8h7x_note_invalid(struct x8h7x *x)
 
 	/* The run is reset inside the fallback, so a refused one does not
 	 * leave the counter at the limit and revert on the next exchange. */
+	return x8h7x_fallback(x);
+}
+
+int x8h7x_note_stopped(struct x8h7x *x)
+{
+	if (x == NULL) {
+		return 0;
+	}
+
+	/*
+	 * Forgiven while settling, and it spends one of the window - so a
+	 * length the other end never follows to is still abandoned, after the
+	 * window rather than on the first stop. See X8H7X_SETTLE_LIMIT.
+	 */
+	if (x->settle_left != 0u) {
+		x->settle_left--;
+		x->stats.settle_forgiven++;
+		return 0;
+	}
+
+	/*
+	 * NO IDLE RUN HERE, unlike an invalid exchange. A stop is not weak
+	 * evidence that something is wrong with the length; it is the
+	 * peripheral reporting that the two counts differ. Requiring eight of
+	 * them would leave a link stopped for eight exchanges that cannot
+	 * complete.
+	 */
 	return x8h7x_fallback(x);
 }
 
@@ -986,6 +1068,17 @@ int x8h7x_selftest(void)
 	CHECK(x8h7x_exchange_words(&x) == 4096u,
 	      "which comes into force two armings later");
 
+	/*
+	 * ONE VALID EXCHANGE FIRST, WHICH CLOSES THE SETTLING WINDOW. Without
+	 * it the failures below are forgiven as the cost of the switch and the
+	 * limit is never reached - which is the new behavior and is checked on
+	 * its own further down. This case is about the limit reverting a link
+	 * that WAS working, so it starts from a length established and seen to
+	 * carry an exchange.
+	 */
+	x8h7x_note_valid(&x);
+	CHECK(x.settle_left == 0u, "a valid exchange ends the settling window");
+
 	for (unsigned i = 0u; i < (unsigned)X8H7X_IDLE_LIMIT - 1u; i++) {
 		CHECK(x8h7x_note_invalid(&x) == 0, "below the limit does not revert");
 	}
@@ -1005,6 +1098,123 @@ int x8h7x_selftest(void)
 	      "a fallback is in force after ONE arming");
 	CHECK(a.len_words == X8H7X_EXCHANGE_FALLBACK - 1u,
 	      "which is what gets armed");
+
+	/*
+	 * ==================================================================
+	 * THE SETTLING WINDOW, all three ways it has to behave.
+	 * ==================================================================
+	 *
+	 * It exists because a length change is two writes to two processors
+	 * and the link is mismatched between them. Before it, each end reached
+	 * the idle limit during that window and retreated - correctly, and
+	 * because the other had not moved yet - so no length above the
+	 * fallback could be established at all. See X8H7X_SETTLE_LIMIT.
+	 */
+
+	/* ONE: a newly applied length survives a whole idle limit of failures,
+	 * because those are the switch and not the length. */
+	x8h7x_init(&x, &a);
+	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command a larger length");
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
+	CHECK(x8h7x_exchange_words(&x) == 4096u, "it is in force");
+	CHECK(x.settle_left == X8H7X_SETTLE_LIMIT,
+	      "and the settling window is open");
+	CHECK(x.stats.settles == 1u, "the window is counted");
+	for (unsigned i = 0u; i < (unsigned)X8H7X_IDLE_LIMIT + 4u; i++) {
+		CHECK(x8h7x_note_invalid(&x) == 0,
+		      "a failure inside the window does not revert");
+	}
+	CHECK(x8h7x_exchange_words(&x) == 4096u,
+	      "so the commanded length is still in force past the idle limit");
+	CHECK(x.idle_run == 0u,
+	      "and the run was not advanced, so it is not left primed");
+	CHECK(x.stats.settle_forgiven == (uint32_t)X8H7X_IDLE_LIMIT + 4u,
+	      "every forgiven failure is counted");
+
+	/* TWO: the window closes on the first valid exchange, and the detector
+	 * is at full strength immediately afterwards rather than blunted for
+	 * the rest of the window. */
+	x8h7x_note_valid(&x);
+	CHECK(x.settle_left == 0u, "a valid exchange closes it");
+	for (unsigned i = 0u; i < (unsigned)X8H7X_IDLE_LIMIT - 1u; i++) {
+		CHECK(x8h7x_note_invalid(&x) == 0, "below the limit");
+	}
+	CHECK(x8h7x_note_invalid(&x) == 1,
+	      "and the very next failure reverts, with no forgiveness left");
+
+	/* THREE: the window EXPIRES. A length the controller never follows to
+	 * must still end at the fallback, or a mistyped length would wedge the
+	 * link until someone reset the part. */
+	x8h7x_init(&x, &a);
+	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command it again");
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
+	CHECK(x8h7x_exchange_words(&x) == 4096u, "in force");
+	{
+		unsigned reverted = 0u;
+		unsigned i;
+
+		/* Nothing valid ever arrives. The window is spent first, then
+		 * the ordinary run, so the total is the two added together. */
+		for (i = 0u; i < (unsigned)X8H7X_SETTLE_LIMIT
+		     + (unsigned)X8H7X_IDLE_LIMIT; i++) {
+			if (x8h7x_note_invalid(&x) == 1) {
+				reverted = i + 1u;
+				break;
+			}
+		}
+		CHECK(reverted == (unsigned)X8H7X_SETTLE_LIMIT
+		      + (unsigned)X8H7X_IDLE_LIMIT,
+		      "a length nothing ever answers at reverts once the "
+		      "window is spent, and not before");
+	}
+	CHECK(x.pending_words == X8H7X_EXCHANGE_FALLBACK,
+	      "and the fallback is what it retreats to");
+
+	/*
+	 * FOUR: A STOPPED EXCHANGE, which is the path that actually reverted
+	 * every commanded length on hardware. It went straight to the
+	 * fallback, so it beat the window that every other failure respected.
+	 */
+	x8h7x_init(&x, &a);
+	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command a larger length");
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
+	CHECK(x8h7x_exchange_words(&x) == 4096u, "in force");
+	for (unsigned i = 0u; i < 20u; i++) {
+		CHECK(x8h7x_note_stopped(&x) == 0,
+		      "a stop inside the window does not retreat");
+	}
+	CHECK(x8h7x_exchange_words(&x) == 4096u,
+	      "so a switch in progress survives a stopped exchange");
+
+	/* And once the window is closed, ONE stop is enough - a stop is the
+	 * peripheral reporting the two counts differ, not weak evidence, so
+	 * it does not wait for a run of eight. */
+	x8h7x_note_valid(&x);
+	CHECK(x8h7x_note_stopped(&x) == 1,
+	      "a stop outside the window retreats on the first one");
+	CHECK(x.pending_words == X8H7X_EXCHANGE_FALLBACK,
+	      "straight to the fallback");
+
+	/* A stop also SPENDS the window, so a length nothing follows to is
+	 * abandoned rather than stopping forever. */
+	x8h7x_init(&x, &a);
+	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command it once more");
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
+	{
+		unsigned stops = 0u;
+
+		while (x8h7x_note_stopped(&x) == 0
+		       && stops < (unsigned)X8H7X_SETTLE_LIMIT + 8u) {
+			stops++;
+		}
+		CHECK(stops == (unsigned)X8H7X_SETTLE_LIMIT,
+		      "the window is spent one stop at a time, then it "
+		      "retreats");
+	}
 
 	/* A fallback overrides a command staged just before it, rather than
 	 * being applied after it. Otherwise a revert would be followed
@@ -1041,6 +1251,11 @@ int x8h7x_selftest(void)
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(x8h7x_exchange_words(&x) == 4096u, "which comes into force");
+	/* The length was established and carried traffic, which is what
+	 * closes the settling window. A stall worth recovering from is a link
+	 * that WAS working; without this the failures below are forgiven as
+	 * the cost of the switch and nothing retreats. */
+	x8h7x_note_valid(&x);
 	for (unsigned i = 0u; i < (unsigned)X8H7X_IDLE_LIMIT; i++) {
 		(void)x8h7x_note_invalid(&x);
 	}

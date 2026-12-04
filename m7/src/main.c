@@ -923,6 +923,14 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             "arm_failures %u\nexchange_bytes %u\npayload_bytes %u\n"
 	             "exchange_max %u\nexchange_fallback %u\n"
 	             "sizes_taken %u\nsizes_refused %u\nsize_reverts %u\n"
+	             /* THE SETTLING WINDOW, reported because it is the only
+	              * way to see whether a length change is landing cleanly
+	              * or only just inside the window. `settles` counts the
+	              * changes that came into force; `settle_forgiven` counts
+	              * the invalid exchanges they cost. Zero forgiven across
+	              * many settles means the controller is following before
+	              * a single exchange fails. */
+	             "settles %u\nsettle_forgiven %u\n"
 	             /* `rx_dropped` IS A TRAP, NOT A RATE. No packet is
 	              * dropped: with no free slot the receive engine is not
 	              * armed, so the exchange does not happen rather than
@@ -1076,6 +1084,7 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	                        * X8H7_WORD_BYTES),
 	             (unsigned)p->sizes_taken, (unsigned)p->sizes_refused,
 	             (unsigned)p->reverts,
+	             (unsigned)p->settles, (unsigned)p->settle_forgiven,
 	             (unsigned)rx_oversize, (unsigned)rx_dropped,
 	             (unsigned)x8h7_stalls(),
 	             (unsigned)rx_depth, (unsigned)rx_stride,
