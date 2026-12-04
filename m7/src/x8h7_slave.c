@@ -1961,9 +1961,35 @@ static void slave_loop(void *a, void *b, void *c)
 		 * added to save.
 		 */
 		if (done_len > 0u) {
-			sys_cache_data_invd_range(rx_slot_at[done],
-						  ROUND_UP(done_len,
-							   XCHG_LINE));
+			/*
+			 * `done_len` IS IN WORDS AND THIS CALL TAKES BYTES.
+			 *
+			 * It read `ROUND_UP(done_len, XCHG_LINE)`, which at
+			 * the 256-byte fallback invalidated 64 bytes of 256 -
+			 * a quarter - so everything past the first 64 bytes
+			 * was read from whatever the cache still held.
+			 *
+			 * WHY NOTHING NOTICED. The bus peripheral computes the
+			 * check field over the wire, so no code on this core
+			 * reads a received exchange end to end; and every
+			 * payload exercised so far is a verb request of eight
+			 * bytes, which lives inside the first 64. It was found
+			 * on the branch that computes the field here instead,
+			 * where the check covers all 252 bytes of the body:
+			 * failures went from 4 in 958 exchanges on an idle
+			 * link to 367 in 726 once real requests were driven,
+			 * because an unchanged buffer reads the same stale as
+			 * fresh and only NEW content exposes it.
+			 *
+			 * So this is latent on this branch rather than
+			 * harmless: the first payload longer than 64 bytes
+			 * that something on this core reads would get stale
+			 * bytes.
+			 */
+			sys_cache_data_invd_range(
+				rx_slot_at[done],
+				ROUND_UP((uint32_t)done_len * X8H7_WORD_BYTES,
+					 XCHG_LINE));
 		}
 
 		/*

@@ -412,8 +412,59 @@ def linkpair_gate():
     return True
 
 
+def linkcheck_gate():
+    """Refuse to flash while the length arithmetic or the check field is wrong.
+
+    WHAT THIS CATCHES THAT `linkpair` DOES NOT. That one compares constants
+    across the two trees and reports agreement; this one takes the constants
+    it agrees about and exercises the arrangement built from them, at every
+    length from the fallback to the ceiling, with an ascending 32-bit word
+    counter as the payload.
+
+    The distinction is not academic. On 2026-12-04 `linkpair` reported both
+    ends in agreement while the arrangement derived from those same constants
+    was wrong in eleven separate places - a slot a quarter of the size a
+    maximum exchange needs, an engine reload given a word count where it
+    takes bytes, a superframe built three bytes past what the far end
+    accepts, a cache invalidate covering a quarter of what was received, a
+    byte reversal that undid the order the other end uses, and a check field
+    whose offset left TWO values in one buffer. Every one was valid
+    arithmetic on a plausible number, and every constant paired cleanly.
+
+    AND THE PAYLOAD MATTERS AS MUCH AS THE CHECKS. Three separate runs that
+    day reported a clean link while it was broken, because they drove zeros
+    or an idle link - and a check value over all-zero content is invariant
+    under any byte permutation, any stale cache and any offset error, so it
+    cannot fail. The ascending counter has none of that symmetry.
+
+    No flag skips it, for the reason the gate beside it gives: the failures
+    it catches look like faulty hardware from the bench, so the operator
+    holding a dead link is the one who would skip it.
+    """
+    checker = pathlib.Path(__file__).resolve().parent / "linkcheck.py"
+    if not checker.exists():
+        print("REFUSED: %s is missing, so the length arithmetic cannot be "
+              "checked. A check that cannot run is not a pass."
+              % checker, file=sys.stderr)
+        return False
+    print("=== the length arithmetic and the check field, at every length")
+    sys.stdout.flush()
+    res = subprocess.run([sys.executable, str(checker), "--quiet"])
+    if res.returncode != 0:
+        print("", file=sys.stderr)
+        print("REFUSED: the arrangement these two trees describe is wrong "
+              "at some length. Flashing it would pair an image with a "
+              "driver that disagrees about where the payload ends or what "
+              "the check field covers, and the symptom is a link that "
+              "exchanges bytes and carries nothing.", file=sys.stderr)
+        return False
+    return True
+
+
 def cmd_flash(args):
     if not linkpair_gate():
+        return 1
+    if not linkcheck_gate():
         return 1
     board = Board(args.host, need_password())
     try:

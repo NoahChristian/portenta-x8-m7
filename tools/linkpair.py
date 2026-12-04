@@ -323,10 +323,31 @@ def resolve(text, name, depth=8):
     if not m:
         return None
     body = m.group(1).strip()
-    # A continuation means the definition runs onto the next line; this tree
-    # only does that for text, never for a number worth comparing.
+    # A CONTINUATION IS JOINED NOW, where this used to decline it.
+    #
+    # The comment here said the tree only continues a definition for text and
+    # never for a number worth comparing. That stopped being true the day
+    # `X8H7_MAX_DECLARED` became the ceiling less the header less the check
+    # word, which does not fit a line - and declining it reported a constant
+    # that exists as absent, which is the false-alarm failure that gets a
+    # gate switched off.
+    #
+    # Only the continuation lines of this definition are taken, and the join
+    # stops at the first line that does not end in a backslash, so a run of
+    # unrelated definitions below cannot be swallowed.
     if body.endswith("\\"):
-        return None
+        # THE LEADING NEWLINE IS STRIPPED FIRST. The match ends at the end of
+        # its own line, so without this the first element of `splitlines` is
+        # the empty string before that newline - which joins nothing, clears
+        # the backslash, and loses the continuation it came here to read.
+        tail = text[m.end():].lstrip("\r\n")
+        for line in tail.splitlines():
+            body = body[:-1] + " " + line.strip().lstrip("+").strip()
+            if not body.endswith("\\"):
+                break
+        body = body.strip()
+        if body.endswith("\\"):
+            return None
     if not re.fullmatch(r"[\w\s()+\-*/]+", body):
         return None
     return evaluate(text, body, depth)
