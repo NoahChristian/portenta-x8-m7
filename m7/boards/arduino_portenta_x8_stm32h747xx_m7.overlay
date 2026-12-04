@@ -51,10 +51,21 @@
 &spi3 {
 	status = "okay";
 
+	/*
+	 * 32 BITS ON BOTH SIDES SINCE 2026-12-04, where this said 8.
+	 *
+	 * The firmware builds its own engine configuration and passes it to
+	 * `dma_config`, so the width programmed into the hardware comes from
+	 * the code and NOT from these cells - which is why the link ran for
+	 * weeks with the two disagreeing and nothing said. They are corrected
+	 * because a reader checking which width this bus moves will find this
+	 * line first, and a device tree that contradicts the code it describes
+	 * is worse than one that says nothing.
+	 */
 	dmas = <&dmamux1 0 62 (STM32_DMA_MEMORY_TO_PERIPH | STM32_DMA_MEM_INC |
-			       STM32_DMA_MEM_8BITS | STM32_DMA_PERIPH_8BITS)>,
+			       STM32_DMA_MEM_32BITS | STM32_DMA_PERIPH_32BITS)>,
 	       <&dmamux1 1 61 (STM32_DMA_PERIPH_TO_MEMORY | STM32_DMA_MEM_INC |
-			       STM32_DMA_MEM_8BITS | STM32_DMA_PERIPH_8BITS)>;
+			       STM32_DMA_MEM_32BITS | STM32_DMA_PERIPH_32BITS)>;
 	dma-names = "tx", "rx";
 };
 

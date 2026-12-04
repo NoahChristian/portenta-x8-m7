@@ -122,7 +122,41 @@
  * images therefore report 0.1.6 and are told apart by their digest, which is
  * what every sweep row and the trial-and-confirm path already record.
  */
-#define FW_VERSION "0.1.6"
+/*
+ * 0.1.7: the exchange is counted in WORDS and the check field sits in the
+ * last word INSIDE the transferred length.
+ *
+ * THIS NUMBER IS NOT OPTIONAL, and that is the difference between it and the
+ * assertions above that took no number. A 0.1.6 image and a 0.1.7 image
+ * cannot talk to each other at all: the word width changed from 8 bits to
+ * 32, the check field moved from two bytes past the length to the last four
+ * inside it, and the polynomial changed with it. Paired the wrong way round
+ * the link clocks a different number of bytes than the other end expects and
+ * nothing recovers that, because reverting sends each end to a fallback the
+ * other no longer agrees about. Two images that cannot be paired must not
+ * report the same version, whatever a digest could tell apart afterwards.
+ *
+ * What it buys. The transferred length is a whole number of 32-word bursts,
+ * so the controller's memory-access engine serves every length in the table
+ * at its largest burst - 128 bytes, where the old arrangement reached 6 at
+ * 256 bytes and 2 at 512 because a length two more than a multiple of four
+ * factorizes badly. And the ceiling becomes 65536 rather than 65532, a power
+ * of two, because the length no longer has to leave room outside itself.
+ *
+ * No capture from before it is comparable, and this is a wider break than
+ * 0.1.6's. Every row in sweep_log.csv and all five measured_<N>MHz.md files
+ * were taken at a burst of 2, 6, 17, 25, 27, 29 or 31 bytes and at a wire
+ * length two bytes longer than the exchange, so they measure the burst
+ * accident as much as the rung. The old file is kept beside the new one
+ * rather than appended to - the row has three more columns now, so the
+ * writer refuses the old header anyway.
+ *
+ * WHAT THIS NUMBER STILL IS NOT. The standing rule reserves a bump for the
+ * image that carries the link at the slow core clocks. This is not that
+ * image: 24 MHz and below are unswept and 32 MHz is unsorted. It takes a
+ * number for the pairing reason above and for no other.
+ */
+#define FW_VERSION "0.1.7"
 
 /*
  * The string the vendor's flashing script compares against what is in the
@@ -1025,7 +1059,14 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	              * from it would be wrong by that ratio.
 	              */
 	             (unsigned)in_force,
-	             (unsigned)(in_force - X8H7_HDR_BYTES),
+	             /* THE REGION, WHICH IS LESS THE CHECK WORD TOO. This read
+	              * `in_force - X8H7_HDR_BYTES` and reported 252 at the
+	              * 256-byte fallback where the superframe may really use
+	              * 248, because the check field moved inside the
+	              * transferred length on 2026-12-04. A reported capacity
+	              * four bytes above the real one is what a host would size
+	              * its writes against. */
+	             (unsigned)(in_force - X8H7_HDR_BYTES - X8H7_CHECK_BYTES),
 	             (unsigned)X8H7X_EXCHANGE_MAX,
 	             (unsigned)X8H7X_EXCHANGE_FALLBACK,
 	             (unsigned)p->sizes_taken, (unsigned)p->sizes_refused,
@@ -1191,7 +1232,11 @@ static uint8_t verb_txfill(void *ctx, const uint8_t *args, uint16_t args_len,
 	int digits = 0;
 	int n;
 	uint16_t in_force = x8h7_exchange_bytes();
-	uint16_t region = (uint16_t)(in_force - X8H7_HDR_BYTES);
+	/* Less the header AND the check word, which is the last word inside
+	 * the transferred length since 2026-12-04. Filling to the old figure
+	 * would write over the check field. */
+	uint16_t region = (uint16_t)(in_force - X8H7_HDR_BYTES
+				     - X8H7_CHECK_BYTES);
 	uint64_t total_now = 0;
 
 	(void)ctx;

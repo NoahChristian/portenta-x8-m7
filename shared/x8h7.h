@@ -365,7 +365,24 @@ extern "C" {
 #define X8H7_DECLARED_CAP_STOCK  (X8H7_MAX_SUPERFRAME - 8u)
 #define X8H7_DECLARED_CAP_0008   (X8H7_MAX_SUPERFRAME - 4u)
 
-#define X8H7_MAX_DECLARED   X8H7_DECLARED_CAP_0008
+/*
+ * THE BOUND IS THE REGION, AND THE REGION LOST A WORD ON 2026-12-04.
+ *
+ * This was `X8H7_DECLARED_CAP_0008`, the transfer less the four-byte header,
+ * which was right while the check field rode outside the transferred length.
+ * The field is now the last word INSIDE it, so a superframe declaring more
+ * than this overlaps it: the check is written after the superframe is built,
+ * so the overlap destroys payload silently and the check still passes,
+ * because it is computed over the bytes as they finally stand.
+ *
+ * Written from the two things subtracted rather than as a number, so it
+ * follows a change to either. The two constants above are kept as the record
+ * of what the stock driver and patch 0008 declared; neither is the bound any
+ * more, and the stock one is only numerically equal to this by coincidence of
+ * the ceiling having moved to 65536.
+ */
+#define X8H7_MAX_DECLARED   (X8H7_MAX_SUPERFRAME - X8H7_HDR_BYTES \
+			     - X8H7_CHECK_BYTES)
 
 /*
  * THE LARGEST SUBFRAME THE OTHER END WILL ACCEPT, which is not the largest

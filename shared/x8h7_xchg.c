@@ -124,7 +124,7 @@ static void arm_active(struct x8h7x *x, struct x8h7x_arm *arm)
 	 * This is the one place the two differ, which is why they are derived
 	 * here rather than kept as separate fields that could drift.
 	 */
-	arm->len = (uint16_t)(x->exchange_words - 1u);
+	arm->len_words = (uint16_t)(x->exchange_words - 1u);
 	arm->tx_buf = x->tx_slot;
 	arm->rx_buf = x->rx_slot;
 	/*
@@ -734,7 +734,7 @@ int x8h7x_selftest(void)
 	 * where the engine clocks one word too many, which the controller sees
 	 * as a transfer longer than it asked for.
 	 */
-	CHECK(a.len == X8H7X_EXCHANGE_WORDS - 1u,
+	CHECK(a.len_words == X8H7X_EXCHANGE_WORDS - 1u,
 	      "init arms every word except the one the check unit appends");
 	CHECK(x8h7x_tx_claim(&x, &slot) == 1, "a slot is free to build into");
 	CHECK(slot == 1u, "and it is not the one being clocked");
@@ -837,7 +837,7 @@ int x8h7x_selftest(void)
 	CHECK(x.stats.short_exchanges == 1u, "a short exchange is counted");
 	CHECK(x.stats.exchanges == 0u, "a short exchange is not a completion");
 	CHECK(a.tx_buf == 0u, "a short exchange re-arms the same set");
-	CHECK(a.len == X8H7X_EXCHANGE_WORDS - 1u,
+	CHECK(a.len_words == X8H7X_EXCHANGE_WORDS - 1u,
 	      "and armed for every word except the check unit's");
 	/* AND THE RECEIVE SET MUST NOT MOVE HERE. Nothing was handed up, so
 	 * no thread owns a buffer, and flipping would strand the partial
@@ -908,7 +908,7 @@ int x8h7x_selftest(void)
 	 */
 	CHECK(x8h7x_exchange_words(&x) == X8H7X_EXCHANGE_WORDS,
 	      "one arming of delay keeps the old length for the reply");
-	CHECK(a.len == X8H7X_EXCHANGE_WORDS - 1u,
+	CHECK(a.len_words == X8H7X_EXCHANGE_WORDS - 1u,
 	      "so the reply is armed at the old length");
 	CHECK(x.stats.sizes_taken == 0u, "and nothing is counted taken yet");
 
@@ -923,7 +923,7 @@ int x8h7x_selftest(void)
 	rc = done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(rc == 1, "the reply exchange completes at the old length");
 	CHECK(x8h7x_exchange_words(&x) == 2048u, "the new length is now in force");
-	CHECK(a.len == 2048u - 1u, "and the arming uses it");
+	CHECK(a.len_words == 2048u - 1u, "and the arming uses it");
 	CHECK(a.park == 0u, "with nothing parked on account of it");
 	CHECK(x.stats.sizes_taken == 1u, "taking a length is counted once");
 
@@ -1003,7 +1003,7 @@ int x8h7x_selftest(void)
 	(void)done_drained(&x, 4096u, &a);
 	CHECK(x8h7x_exchange_words(&x) == X8H7X_EXCHANGE_FALLBACK,
 	      "a fallback is in force after ONE arming");
-	CHECK(a.len == X8H7X_EXCHANGE_FALLBACK - 1u,
+	CHECK(a.len_words == X8H7X_EXCHANGE_FALLBACK - 1u,
 	      "which is what gets armed");
 
 	/* A fallback overrides a command staged just before it, rather than
@@ -1048,7 +1048,7 @@ int x8h7x_selftest(void)
 	x8h7x_rearm(&x, &a);
 	CHECK(x8h7x_exchange_words(&x) == X8H7X_EXCHANGE_FALLBACK,
 	      "rearm applies it without a completion");
-	CHECK(a.len == X8H7X_EXCHANGE_FALLBACK - 1u, "and arms it");
+	CHECK(a.len_words == X8H7X_EXCHANGE_FALLBACK - 1u, "and arms it");
 	CHECK(a.offset == 0u, "from the start of the buffer");
 	x8h7x_rearm(NULL, &a);
 	x8h7x_rearm(&x, NULL);
@@ -1124,7 +1124,7 @@ int x8h7x_selftest(void)
 	CHECK(x8h7x_exchange_words(&x) == 4096u,
 	      "and the rise is in force anyway, because the slot addresses do "
 	      "not depend on the length");
-	CHECK(a.len == 4096u - 1u, "so that is what gets armed");
+	CHECK(a.len_words == 4096u - 1u, "so that is what gets armed");
 	CHECK(a.park == 0u, "and nothing is parked for it");
 	CHECK(x.pending_words == 0u, "with nothing left staged");
 

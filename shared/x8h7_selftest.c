@@ -311,10 +311,22 @@ int x8h7_selftest(void)
 	 * and it is checked here rather than only asserted in a comment
 	 * because the cap is selected by hand beside the exchange size.
 	 */
-	CHECK(X8H7_MAX_DECLARED <= X8H7_MAX_SUPERFRAME - X8H7_HDR_BYTES,
+	/*
+	 * THE REGION LOST A WORD ON 2026-12-04 and both comparisons here had
+	 * to follow it. The check field used to ride outside the transferred
+	 * length, so the region was the transfer less the four-byte header;
+	 * the field is now the last word inside it. Leaving these at the old
+	 * expression made the condition below flip and enabled a case written
+	 * for a cap regime this tree no longer selects - which is how a
+	 * correct change to the bound arrived as a selftest failure, and the
+	 * right way round: the suite noticed before any image did.
+	 */
+	CHECK(X8H7_MAX_DECLARED <= X8H7_MAX_SUPERFRAME - X8H7_HDR_BYTES
+	      - X8H7_CHECK_BYTES,
 	      "the declared cap must fit inside the payload region");
 
-#if X8H7_MAX_DECLARED < (X8H7_MAX_SUPERFRAME - X8H7_HDR_BYTES)
+#if X8H7_MAX_DECLARED < (X8H7_MAX_SUPERFRAME - X8H7_HDR_BYTES \
+			 - X8H7_CHECK_BYTES)
 	/*
 	 * MUST REJECT: a declaration that fills the payload region. Four bytes
 	 * past the stock driver's cap, room for it in the buffer, and the

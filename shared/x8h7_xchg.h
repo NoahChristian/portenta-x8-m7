@@ -294,8 +294,29 @@ extern "C" {
  * thread had just been given.
  */
 struct x8h7x_arm {
-	uint16_t offset;
-	uint16_t len;
+	/*
+	 * BOTH FIELDS CARRY THEIR UNIT IN THEIR NAME, and the second one is
+	 * why.
+	 *
+	 * `len_words` was `len`, and the transport used it for two things that
+	 * are counted differently: the peripheral's transfer-size register,
+	 * which counts data frames and so counts WORDS at a 32-bit width, and
+	 * the memory-access engine's reload, whose size argument is in BYTES.
+	 * Both took the same 63 at the fallback. The register was right; the
+	 * engines moved a quarter of the data, underran at once, and the
+	 * exchange never completed - so the coprocessor clocked nothing, the
+	 * controller received 252 zero bytes, and the only sign was a check
+	 * field of 00000000 against a value that turned out to be exactly the
+	 * check of an all-zero buffer.
+	 *
+	 * The rename is the guard. Four earlier sites of this same class were
+	 * found by renaming an accessor so the linker had to name every
+	 * caller; this one is a STRUCT FIELD, so no link step could name it
+	 * and it survived that pass. Renaming the field is what makes the
+	 * compiler walk the uses.
+	 */
+	uint16_t offset;	/* bytes into the slot */
+	uint16_t len_words;	/* data frames, which are words at 32 bits */
 	uint8_t tx_buf;
 	uint8_t rx_buf;
 	/*

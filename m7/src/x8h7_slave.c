@@ -246,6 +246,20 @@ PINCTRL_DT_DEFINE(BUS_NODE);
  * rounds the exchange maximum up to a line so buffer 1 starts on its own.
  */
 #define XCHG_LINE    32u
+
+/*
+ * HOW MUCH THE ENGINE MOVES PER REQUEST, IN BYTES.
+ *
+ * One element, so single transfers rather than a burst - which is what this
+ * bus has always asked for. It is a constant of its own rather than the
+ * element size written twice, because the rule that matters is that it be a
+ * whole number of elements and a BUILD_ASSERT cannot state that about a
+ * number compared with itself.
+ *
+ * It was a literal 1 while an element was one byte, and a literal 1 against a
+ * four-byte element is what the framework refuses.
+ */
+#define XCHG_BURST_BYTES  (1u * X8H7_WORD_BYTES)
 /*
  * IN BYTES, AND THE MULTIPLICATION IS THE WHOLE POINT. `X8H7X_EXCHANGE_MAX`
  * counts WORDS now, so this was carving the arena for 16384 bytes where a
@@ -763,11 +777,26 @@ static void arm_exchange(const struct x8h7x_arm *a)
 	 * lets the peripheral ask for a byte that nothing is listening for.
 	 */
 
+	/*
+	 * THE TWO UNITS, CONVERTED ONCE AND NAMED.
+	 *
+	 * `dma_reload`'s size argument is in BYTES - Zephyr's own
+	 * documentation says so - while the peripheral's transfer-size
+	 * register counts data frames, which are words at a 32-bit width.
+	 * Both were given `a->len` and both took 63 at the fallback: the
+	 * register was right and the engines moved 63 bytes of the 252 they
+	 * had to. The transmit engine then underran within the first burst,
+	 * the exchange never completed, and the controller read 252 zero
+	 * bytes with a check field of zero.
+	 */
+	const uint32_t len_bytes = (uint32_t)a->len_words * X8H7_WORD_BYTES;
+
 	/* Receive first, because it has nowhere to put a byte until armed, and
 	 * the first byte arrives on the same edge as the first one sent. */
 	rc = dma_reload(dma_rx_dev, DMA_RX_CHANNEL,
 			(uint32_t)LL_SPI_DMA_GetRxRegAddr(spi),
-			(uint32_t)(rx_slot_at[a->rx_buf] + a->offset), a->len);
+			(uint32_t)(rx_slot_at[a->rx_buf] + a->offset),
+			len_bytes);
 	if (rc < 0) {
 		arm_failures++;
 		return;
@@ -783,7 +812,7 @@ static void arm_exchange(const struct x8h7x_arm *a)
 	 * transfer size. */
 	rc = dma_reload(dma_tx_dev, DMA_TX_CHANNEL,
 			(uint32_t)src,
-			(uint32_t)LL_SPI_DMA_GetTxRegAddr(spi), a->len);
+			(uint32_t)LL_SPI_DMA_GetTxRegAddr(spi), len_bytes);
 	if (rc < 0) {
 		arm_failures++;
 		return;
@@ -794,7 +823,9 @@ static void arm_exchange(const struct x8h7x_arm *a)
 	}
 	LL_SPI_EnableDMAReq_TX(spi);
 
-	LL_SPI_SetTransferSize(spi, a->len);
+	/* WORDS HERE, because this register counts data frames. The engines
+	 * above were given the same number in bytes. */
+	LL_SPI_SetTransferSize(spi, a->len_words);
 
 	/*
 	 * The completion interrupt, re-enabled per exchange because the abort
@@ -1086,7 +1117,24 @@ static void x8h7_spi_isr_body(const void *arg)
 	LL_SPI_ClearFlag_TXTF(spi);
 	eot_n++;
 
-#if X8H7_CHECK_FIELD == X8H7_CHECK_FIELD_CRC16
+/*
+ * ANY CHECK FIELD, for the same reason as the setup in
+ * `configure_peripheral`: this read `== X8H7_CHECK_FIELD_CRC16` while the
+ * 32-bit field was selected, so the counting compiled out.
+ *
+ * THE TWO SITES FAILED DIFFERENTLY AND THAT IS WHY BOTH SURVIVED. With the
+ * setup compiled out the unit was off and the controller saw a check word of
+ * zero, which was loud. With the counting compiled out the unit is on and
+ * correct - the registers show a 32-bit check, the right polynomial and both
+ * all-ones init patterns - and the only consequence is that `check_errors`
+ * can never leave zero. The error count is the quality figure printed beside
+ * every rate in the sweep, so a counter stuck at zero has a reader conclude
+ * the wire was clean at every length and every clock in the table.
+ *
+ * Found by deliberately mismatching the two ends' lengths and watching the
+ * controller count errors while this end counted none.
+ */
+#if X8H7_CHECK_FIELD != X8H7_CHECK_FIELD_NONE
 	/*
 	 * THE CHECK FIELD DISAGREED, so what arrived is not what was sent.
 	 *
@@ -2204,7 +2252,21 @@ static int configure_peripheral(void)
 	LL_SPI_SetDataWidth(spi, LL_SPI_DATAWIDTH_32BIT);
 	LL_SPI_SetTransferDirection(spi, LL_SPI_FULL_DUPLEX);
 
-#if X8H7_CHECK_FIELD == X8H7_CHECK_FIELD_CRC16
+/*
+ * ANY CHECK FIELD AT ALL, not only the 16-bit one.
+ *
+ * This read `== X8H7_CHECK_FIELD_CRC16` while the selection below it had
+ * already moved to `X8H7_CHECK_FIELD_CRC32`, so the whole block compiled out
+ * and `LL_SPI_DisableCRC` ran in its place. The peripheral then appended no
+ * check word while the controller computed and expected one, and the
+ * registers said so plainly once they were read: the check size left at its
+ * reset value of 8 bits and the enable bit clear, beside a data size that had
+ * correctly become 32.
+ *
+ * The width is chosen inside, from the selected field, so adding a third
+ * field cannot silently turn the unit off again.
+ */
+#if X8H7_CHECK_FIELD != X8H7_CHECK_FIELD_NONE
 	/*
 	 * THE CHECK FIELD, IN THE PERIPHERAL'S OWN REGISTER.
 	 *
@@ -2225,9 +2287,12 @@ static int configure_peripheral(void)
 	 * check fails on correct data - and the cross-tree checker would still
 	 * pass, because the driver would have been told the same wrong number.
 	 */
-	BUILD_ASSERT(X8H7_FALLBACK_CHECK == 4u,
-		     "the declared fallback check width is not the 4 bytes "
+	BUILD_ASSERT(X8H7_FALLBACK_CHECK == X8H7_CHECK_BYTES,
+		     "the declared fallback check width is not the width "
 		     "this peripheral is programmed for");
+#if X8H7_CHECK_FIELD == X8H7_CHECK_FIELD_CRC32
+	BUILD_ASSERT(X8H7_CHECK_BYTES == 4u,
+		     "a 32-bit check field has to be four bytes wide");
 	LL_SPI_SetCRCWidth(spi, LL_SPI_CRC_32BIT);
 	/*
 	 * THE WIDE-COMPUTATION BIT, AND IT IS MANDATORY AT 32 BITS.
@@ -2246,9 +2311,18 @@ static int configure_peripheral(void)
 	 * sweep of 12544 parameter and span combinations.
 	 */
 	LL_SPI_EnableFullSizeCRC(spi);
-	/* The register form, with the leading term written out. Passing the
-	 * bare polynomial here is what made the part append a value no
-	 * standard check could produce - see X8H7_CHECK_POLY_REG.
+#else
+	BUILD_ASSERT(X8H7_CHECK_BYTES == 2u,
+		     "a 16-bit check field has to be two bytes wide");
+	/* At 16 bits the leading term is written into the register instead,
+	 * and the wide-computation bit stays clear at its reset value. The
+	 * two widths need opposite treatment, which is why the selection is
+	 * made here rather than assumed. */
+	LL_SPI_SetCRCWidth(spi, LL_SPI_CRC_16BIT);
+#endif
+	/* The register form, which differs by width - see
+	 * X8H7_CHECK_POLY_REG. Passing the wrong one of the two is what made
+	 * the part append a value no standard check could produce.
 	 */
 	LL_SPI_SetCRCPolynomial(spi, X8H7_CHECK_POLY_REG);
 	LL_SPI_SetTxCRCInitPattern(spi, LL_SPI_TXCRCINIT_ALL_ONES_PATTERN);
@@ -2309,6 +2383,21 @@ static int configure_peripheral(void)
 
 static int configure_dma(void)
 {
+	/*
+	 * THE RULE THE FRAMEWORK ENFORCES AT RUN TIME, ASSERTED AT BUILD TIME.
+	 *
+	 * It refuses a configuration whose burst length is not a whole number
+	 * of elements, and that refusal reaches nobody: this function returns
+	 * -EIO, the caller returns it, and the part comes up with an unarmed
+	 * engine and no fault - which looks like a dead wire from every other
+	 * vantage point. Stating it here turns the same mistake into a build
+	 * failure that names the two numbers.
+	 */
+	BUILD_ASSERT(XCHG_BURST_BYTES % X8H7_WORD_BYTES == 0u,
+		     "the burst length must be a whole number of elements, or "
+		     "the engine configuration is refused and the part comes "
+		     "up unarmed with nothing to report");
+
 	if (!device_is_ready(dma_tx_dev) || !device_is_ready(dma_rx_dev)) {
 		return -ENODEV;
 	}
@@ -2342,8 +2431,31 @@ static int configure_dma(void)
 	 */
 	tx_cfg.source_data_size = X8H7_WORD_BYTES;
 	tx_cfg.dest_data_size = X8H7_WORD_BYTES;
-	tx_cfg.source_burst_length = 1;
-	tx_cfg.dest_burst_length = 1;
+	/*
+	 * THE BURST LENGTH IS IN BYTES, NOT IN TRANSFERS, and this was 1.
+	 *
+	 * The framework divides the burst by the element size to decide
+	 * between a single transfer and a burst of 4, 8 or 16, and refuses
+	 * outright when the burst is not a whole number of elements:
+	 *
+	 *     if (z_burst % z_size != 0) { return -ENOTSUP; }
+	 *
+	 * At a one-byte element 1 % 1 was 0 and the quotient was 1, so a
+	 * literal 1 asked for single transfers and got them. At a four-byte
+	 * element 1 % 4 is 1, so the configuration was REFUSED - and the
+	 * refusal is the whole failure that followed. `configure_dma` returned
+	 * -EIO, `x8h7_bus_start` gave up before `x8h7x_init`, nothing was ever
+	 * armed, and the part sat in the idle thread with no fault, raising no
+	 * request and driving nothing onto the bus. The controller then read
+	 * 252 zero bytes every exchange, and the only symptom anywhere was a
+	 * check field of zero against a value that turned out to be exactly
+	 * the check of an all-zero buffer.
+	 *
+	 * Written as the element size so the quotient is 1 whatever the width
+	 * becomes, which is what asks for single transfers.
+	 */
+	tx_cfg.source_burst_length = XCHG_BURST_BYTES;
+	tx_cfg.dest_burst_length = XCHG_BURST_BYTES;
 	tx_cfg.block_count = 1;
 	tx_cfg.head_block = &tx_block;
 	tx_cfg.complete_callback_en = 0;
@@ -2360,8 +2472,9 @@ static int configure_dma(void)
 	 * reason: the peripheral moves a word per access now. */
 	rx_cfg.source_data_size = X8H7_WORD_BYTES;
 	rx_cfg.dest_data_size = X8H7_WORD_BYTES;
-	rx_cfg.source_burst_length = 1;
-	rx_cfg.dest_burst_length = 1;
+	/* Bytes, like the transmit side above and for the same reason. */
+	rx_cfg.source_burst_length = XCHG_BURST_BYTES;
+	rx_cfg.dest_burst_length = XCHG_BURST_BYTES;
 	rx_cfg.block_count = 1;
 	rx_cfg.head_block = &rx_block;
 	rx_cfg.complete_callback_en = 0;
