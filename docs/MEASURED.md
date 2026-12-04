@@ -16357,3 +16357,119 @@ times the bit-serial rate, so the cost is known rather than guessed.
 **What is not in doubt:** the fallback carries traffic at every bus clock in
 the table with no check errors, including 25 MHz, and the whole envelope above
 it is unreachable until this is closed.
+
+## 2026-12-04, fourth pass - the software check word, attempted and not landed
+
+On branch `software-check-word`, not on `main`, because it does not carry the
+link. `main` still holds the image that does, and the board is running it.
+
+### What it does, and why that shape
+
+The coprocessor computes the field itself and writes it into the buffer, the
+way the controller always has, so **both ends transfer the whole length** and
+neither depends on the controller's queue depth. That removes the asymmetry
+the earlier diagnosis pointed at: `arm->len_words` is the full exchange, the
+short test compares against it, and the receive region subtracts the check
+word like the build side does.
+
+**It needs no pass over the data bit by bit and no table.** This part has a
+check calculation unit of its own, at `0x58024C00`, independent of the bus
+peripheral, and its reset configuration already is the link's algorithm: a
+32-bit polynomial of `0x04C11DB7`, an all-ones start, no reflection either
+side. One store per four bytes. A 64 KB exchange is 16384 writes rather than
+half a million bit operations.
+
+Each word is byte-swapped on the way in with `__REV`, one instruction, because
+the unit takes the most significant byte of a written word first and the
+buffer is little-endian.
+
+### Three faults found and fixed on the way, all real
+
+**The first build ran with no length in force.** `build_into(0)` was called
+BEFORE `x8h7x_init`, so `exchange_words` was zero. The old builder survived
+that by luck - its region came out as `(uint16_t)(0 - 4 - 4)`, which is 65528,
+and a 65536-byte slot holds it. The check field subtracts in 32 bits, where
+the same zero gives 4294967292, and reading that many bytes raised a bus
+fault:
+
+```
+current mode: Handler BusFault
+xPSR: 0x21000005   BFAR: 0x24080000
+```
+
+`0x24080000` is one byte past the end of this part's main RAM. Fixed by
+initializing the state first, plus a guard in `check_write` that counts a
+refusal rather than wrapping - reported as `check_refused`, zero on a healthy
+build.
+
+**The idle re-arm invalidated the field.** The completion handler writes a
+zero-payload header into the slot that just went out, which is what stops a
+superframe being clocked twice. With the field computed in software it covers
+that header, so the slot then carried a field describing the PREVIOUS header.
+The asymmetry named the path: 2617 bad exchanges at the controller against 3
+at this end - this end always received a correct field and never sent one -
+and the 60 that did arrive were the ones where the producer had rebuilt the
+slot. The handler recomputes the field now.
+
+**The unit cannot be shared between contexts.** It holds one running value and
+that value cannot be saved or restored: the data register is write-to-feed, so
+a half-finished computation cannot be stacked and resumed. The slave thread
+computes a field when it builds and when it verifies; the completion handler
+computes one when it frees a slot, and it preempts the thread. `check_over`
+holds interrupts off for the whole computation now - about 250 cycles at the
+fallback and 65000 at the ceiling, which at a 32 MHz core is two milliseconds
+against an exchange that takes forty-two at a 12.5 MHz bus.
+
+### Why it is on a branch
+
+After all three, the controller still refuses what this end sends: a stable
+mismatch, new values each flash but constant within a run, at the fallback
+length where the hardware append had been clean for millions of exchanges.
+
+What is established and should not be re-derived:
+
+| | |
+|---|---|
+| the algorithm agrees | the unit's result register held `0x0A719409` for an empty 256-byte superframe, which is what the controller computes for the same bytes and what a host computation of CRC-32/MPEG-2 gives in straight buffer order |
+| the unit is configured right | `CR` reads 0, so a 32-bit polynomial with no reversal; `INIT` reads `0xFFFFFFFF`; `RCC_AHB4ENR` bit 19 is set |
+| the bus unit is off | `CRCEN` clear in `CFG1`, `TSIZE` 64 rather than 63 |
+| nothing faults | thread mode, every fault status register zero |
+| arming is fine | `arm_failures` 0, `check_refused` 0, 1217 completions |
+| the direction | this end accepts what it receives; the controller refuses what this end sends |
+
+So both ends compute the same function and the content they compute it over
+differs. The remaining candidates are that the bytes the unit reads are not
+the bytes the engine sends - which would point at the uncached outgoing arena
+or at which slot is armed against which is written - and that needs the
+per-transfer dump, which is still not proved to work.
+
+**Stopping here is the rule rather than a preference.** Five flash cycles went
+into this pass, and "a flash cycle is not a debugging tool" is a standing
+constraint on this bench for exactly the reason it was reached: the next step
+is reading, not another image.
+
+### The frame layer's own check, asked about during this work
+
+Whether `shared/linkframe.c`'s table-driven check could use the same hardware
+unit. It could be configured for it - the unit takes a 7, 8, 16 or 32-bit
+polynomial, so a 16-bit `0x1021` with an all-ones start and no reversal is
+exactly what that layer computes. **It should not, and this pass is why.**
+
+- **One register, and it cannot be shared.** The exchange check already uses
+  the unit from two contexts and has to hold interrupts off to do it. Adding a
+  third caller in a different layer makes that lock span the frame layer too,
+  or invites exactly the corruption that cost a flash cycle above.
+- **The gain is small on a cost already paid down.** The table is measured at
+  four times the bit-serial rate - 2.1 ms a megabyte against 8.4. The unit
+  would take bytes one store at a time for a byte-wise polynomial, so call it
+  twice the table at best, and the frame layer is no longer the dominant
+  per-byte cost.
+- **It would end that file's portability.** `linkframe.c` is platform-free
+  standard C with a host selftest that rebuilds the table from the polynomial
+  and compares all 256 entries. A peripheral in there needs a conditional or a
+  callback, and the selftest that guards it stops being able to run on the
+  host.
+
+If it is ever wanted, the shape that keeps those three properties is an
+optional accelerator hook the firmware fills in, left empty on the host - and
+only once the exchange check has stopped sharing the unit across contexts.
