@@ -15650,3 +15650,91 @@ rather than a line, and one run cannot place it.
   compiled in.
 - **Why 32768 bytes carries 25 MHz where 16384 and 65532 do not.** Recorded
   twice now, unexplained both times.
+
+## 2026-12-03, last: "stops answering" caught in the act, and it is a deadlock already thought fixed
+
+The rung's open failure was described as the link going silent while its wire
+stayed healthy. Caught with a watcher running rather than read minutes later,
+it is not silence and not the transport: **exchanges complete and pass their
+check while nothing at all comes back.**
+
+### The vector, sampled every second through the transition
+
+| reading | value in the fault | what it rules out |
+|---|---|---|
+| flow-control pin | `hi` on an active-low line, so **clear**, for 30 consecutive exchanges | the far end is not holding this side off - and if its thread had stopped, the receive ring would fill in two exchanges and `arm_or_park` would assert it |
+| `t_trx_n` | climbing, 206 to 236 | transfers are happening |
+| `crc_checked` | climbing in lockstep with `t_trx_n` | every exchange completes and passes its check: arming, the memory-access engines and the check unit are all working |
+| `crc_errors` | frozen at 31 | nothing is arriving wrong |
+| `size_reverts` | frozen at 3 | no length is being abandoned |
+| `flow_pause` | frozen at 51 | the controller never entered its wait |
+| `proto_epoch` | frozen at 144 | the far end has not restarted |
+| `proto_packages` | frozen at 8 | **nothing is arriving from the far end** |
+| `rate_gen` | frozen at 1 | its announcement is not being regenerated |
+| the identity verb | times out every time | and nothing is replying |
+
+**So the far end is clocking empty superframes.** An empty frame is legitimate
+traffic in either direction and passes the check, which is exactly why this
+fault is invisible from this side: every counter a sweep reads says the link is
+healthy.
+
+### Two readings that were wrong, and how they died
+
+- **A held flow-control line.** The structural case was real - the release,
+  `xchg_rx_release`, is reachable only after a parsed exchange, and every
+  `continue` in `slave_loop`'s stall path passes above it - but the pin reads
+  inactive throughout, a write completes in zero seconds, `t_trx_n` advances
+  and `flow_pause` never moves. Ruled out by measurement.
+- **A restart loop.** `proto_epoch` is a boot counter the far end keeps in
+  registers a reset does not clear, so the 141, 142, 144 climb was counting
+  the resets taken during this session. Three notices, three resets.
+
+Both died the same way: taken on a healthy idle link, minutes after the fault,
+with a reset in between. A watcher that samples the whole vector every second
+and prints only on change is what separated them, and it is the instrument this
+failure needed from the start.
+
+### The ring is not leaking, and that was worth proving
+
+`x8h7x_tx_claim` and `x8h7x_tx_built` have exactly one caller each. `tx_full`
+increments in one place and decrements in one place, inside the arming path
+under `if (x->tx_full != 0u)`, so every arming drains a built slot and an
+arming with nothing built re-arms the same slot with a zeroed header. A claim
+that is never followed by a build leaves `tx_fill` where it was, so it costs
+nothing. There is no unbalanced path to find.
+
+### What the firmware already says about this exact state
+
+The comment at the build site in `m7/src/x8h7_slave.c` describes the state
+measured above, in these terms: one undeclared-payload frame counted as
+occupancy filled the ring's single spare slot, `tx_waiting` then reported
+nothing waiting, no request for a clock went out, nothing was clocked, no
+completion freed a slot, no exchange published a receive slot, and the thread
+ran no further pass - "measured on the board at a 32 MHz core clock and a
+25 MHz bus, where the link stopped with both rings idle, the flow line clear
+and the request interrupt frozen."
+
+That is this failure, at this rung, on this bus rate, with the same three
+observations. **It was found, explained and fixed, and it has come back** - so
+there is a second way into the state and the fix closed one of them. The cure
+there was to declare a built slot only when it holds payload; whatever remains
+is a different route to both rings idle with no clock being asked for.
+
+### Why the next step cannot be another reading
+
+Every counter that would separate the remaining candidates - `tx_full`,
+`tx_free`, `tx_blocked`, `tx_high`, `tx_empty`, the thread's own iteration
+count - is published by the `wire` verb, **and the fault is that no verb is
+answered.** The instrument sits downstream of what it measures. The debug port
+is no help either: opening it resets the part, so connecting destroys the state
+being asked about.
+
+Read after a reset, those same counters are all healthy: `tx_depth 2`,
+`tx_full 0`, `tx_free 1`, `tx_high 1`, `tx_blocked 0`, `rx_depth 2`,
+`rx_free 1`, `stalls 0`, `arm_failures 0`. Which says only that the state is
+reachable and not where it comes from.
+
+So what this leaves is not a hypothesis to test but two things to build: a way
+for the far end to report its transmit state without needing the transmit path,
+and a bound on how long it may sit unable to send before it restarts itself.
+The restart is already observable, because `proto_epoch` counts them.
