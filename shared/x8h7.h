@@ -144,16 +144,60 @@ extern "C" {
 #define X8H7_SUPERFRAME_ONE_FRAME    1024u
 
 /*
- * The 16-bit ceiling, rounded down to a whole number of words.
- *
- * 65532 rather than 65535 because the length must be a multiple of four: the
- * header is four bytes and the payload region is what remains, so a length
- * that is not a whole number of words leaves a partial one at the end that
- * neither side has a field for. 65535 is the largest value the protocol's
- * `size` field and the coprocessor's frame counter can express; 65532 is the
- * largest that is also a legal length.
+ * A WORD IS FOUR BYTES, and from here on it is the unit the link is measured
+ * in. This is the term both trees already use - "rounded down to a whole
+ * number of words" below, and `bits_per_word` in the controller's driver -
+ * and it is used here instead of "frame" because this tree already has three
+ * meanings for that: the link frame, the superframe and the subframe.
  */
-#define X8H7_SUPERFRAME_CEILING     65532u
+#define X8H7_WORD_BYTES     4u
+
+/*
+ * HOW MANY WORDS THE CONTROLLER MOVES IN ONE BURST AT MOST, which is why
+ * lengths are counted in words at all.
+ *
+ * The controller's driver picks its burst size by factorizing the length it
+ * is given: it tries each count from half the hardware queue downwards and
+ * takes the first that divides the length exactly, so that no short tail is
+ * left at the end. Half the queue is 32 entries, so 32 words is the largest
+ * burst available and a length that is a whole number of 32-word bursts gets
+ * it.
+ *
+ * WHAT THAT IS WORTH, measured three times rather than argued: a transfer cut
+ * into more bursts costs more time even when it is SHORTER. At 12.5 MHz, 262
+ * bytes took 907 microseconds where 290 took 856 - 28 fewer bytes for 51 more
+ * microseconds - and the cost per burst event came out at about 0.57
+ * microseconds. The same effect shows along the length axis at a fixed clock:
+ * the two lengths whose factorization forces a 6-word burst sit below both of
+ * their neighbors, and that reproduced across two firmware versions to the
+ * same figures.
+ *
+ * So the arrangement below exists to make every transferred length a whole
+ * number of maximum bursts, which the old one could not be: the check field
+ * sat OUTSIDE the transferred length, so that length was always two more than
+ * a multiple of four and could never reach 32.
+ */
+#define X8H7_BURST_WORDS    32u
+
+/*
+ * THE 16-BIT CEILING, AND IT IS A POWER OF TWO NOW.
+ *
+ * It was 65532: three below the largest value a 16-bit field holds, rounded
+ * down to a whole number of words. Counting the length in WORDS lifts that,
+ * because the field no longer has to hold a byte count - 65536 bytes is
+ * 16384 words, which fits a 16-bit field with room to spare.
+ *
+ * Two of the three 16-bit limits behind the old figure retire with it. The
+ * coprocessor's transfer counter counts data frames, and a frame is a word
+ * now, so 65535 of them is 262140 bytes. The protocol's `size` field bounds
+ * the payload region rather than the transfer. What is left is the length
+ * field's own width, and in words it is no longer the binding one.
+ *
+ * The arena already reserves this much: its stride rounds the old ceiling up
+ * to a multiple of 32, which is 65536, so the four bytes that used to be
+ * wasted are now the ones in use.
+ */
+#define X8H7_SUPERFRAME_CEILING     65536u
 
 /*
  * ONE CONSTANT WAS DOING TWO JOBS, and separating them is what lets the
@@ -209,8 +253,59 @@ extern "C" {
  * the two halves match and `tools/m7load.py` refuses to flash when they do
  * not.
  */
+/*
+ * THE THREE LENGTHS, AND THEY ARE DIFFERENT NUMBERS.
+ *
+ * Confusing them has cost this project more than any other single thing, so
+ * they are named here and derived from one another rather than written out
+ * at each site.
+ *
+ *   transferred  what the controller hands its memory-access engine, and so
+ *                the byte-times actually clocked on the wire. A whole number
+ *                of 32-word bursts. This is the quantity that gets
+ *                negotiated, because it is the one both engines are
+ *                programmed with.
+ *
+ *   armed        what the coprocessor's peripheral is told to clock, which
+ *                is one word less: its check unit appends the last word
+ *                itself, out of a register, without the engine seeing it.
+ *
+ *   region       where subframes live, which is one word less again, because
+ *                the first word is the superframe header.
+ *
+ * At the fallback: 64 words transferred, 63 armed, 62 of region - 256, 252
+ * and 248 bytes. 64 words is also the depth of the controller's hardware
+ * queue, so the smallest length the link uses is exactly two maximum bursts.
+ *
+ * WHAT CHANGED, AND WHY THE CHECK FIELD MOVED INSIDE. It used to ride two
+ * bytes PAST the transferred length: the driver wrote it at [exch] and
+ * [exch+1] and then added two before handing the length over, and the
+ * coprocessor's peripheral clocked its own two bytes beyond the count it had
+ * armed. Two consequences, and the second is why it had to move:
+ *
+ *   The transferred length was always two more than a multiple of four, so it
+ *   could never be a whole number of maximum bursts. 258 bytes factorizes to
+ *   a 6-word burst and 43 of them.
+ *
+ *   Those two bytes were the only ones on the wire that neither engine
+ *   accounted for - and they are exactly where the unexplained fault
+ *   appeared. On 2026-12-03 the received check field came back as 0000 in
+ *   seven of eight logged errors, and twice as readable text out of the
+ *   coprocessor's own announcement. A field that is not inside either
+ *   engine's count has no owner; moving it inside gives it one.
+ */
+#define X8H7_FALLBACK_WORDS     (X8H7_SUPERFRAME_DRIVER_STOCK \
+				 / X8H7_WORD_BYTES)
 #define X8H7_FALLBACK_BYTES     X8H7_SUPERFRAME_DRIVER_STOCK
-#define X8H7_FALLBACK_DATAWIDTH 8u
+/*
+ * 32 BITS SINCE LENGTHS WENT TO WORDS. It was 8, and at 8 bits the burst the
+ * controller picks is a count of single bytes, so the largest burst available
+ * was 32 bytes against 128 at a 32-bit width. Both parts stop at 32: the
+ * controller's driver declares a 1-to-32 range and the coprocessor's own
+ * header lists 32-bit as its top data width, so neither end can go further
+ * and 64 is not a candidate.
+ */
+#define X8H7_FALLBACK_DATAWIDTH 32u
 /* Defined further down this header; a macro body resolves where it is used,
  * so the order here does not matter and keeping the fallback state in one
  * block does.
@@ -318,13 +413,27 @@ extern "C" {
  * which has a published test vector - so the two implementations can be
  * checked against each other rather than against each other's output.
  *
- * ON THE WIRE the two bytes follow the payload, high byte first, which is
- * what the coprocessor's peripheral emits with most-significant-bit-first
- * transmission selected.
+ * ON THE WIRE the check occupies the LAST WORD OF THE TRANSFER, not two
+ * bytes past the end of it. It moved there when lengths went to words - see
+ * "THE THREE LENGTHS" above for why, and for the fault that showed it had to.
+ *
+ * ONE WORD IS THE ONLY WIDTH THAT LEAVES EVERY QUANTITY WHOLE. A two-byte
+ * field inside the transfer would put either the transferred length or the
+ * armed length off a word boundary, and the part cannot clock half a word
+ * once its data width is 32 bits. The coprocessor's peripheral has a 32-bit
+ * setting for its check register, so this still costs that side nothing.
+ *
+ * WHAT THE SOFTWARE SIDE HAS TO DO DIFFERENTLY, and it is one index rather
+ * than a pass over the data. The coprocessor's register computes over bytes
+ * in the order they leave the shift register; the driver computes over the
+ * buffer. Both parts are little-endian, so the byte ARRAYS agree with no
+ * reordering anywhere - but within each 32-bit word the wire order is the
+ * reverse of the buffer order, and a check is order-sensitive. So the
+ * driver's loop walks each word's bytes in reverse.
  */
-#define X8H7_CHECK_POLY     0x1021u
-#define X8H7_CHECK_INIT     0xFFFFu
-#define X8H7_CHECK_BYTES    2u
+#define X8H7_CHECK_POLY     0x04C11DB7u
+#define X8H7_CHECK_INIT     0xFFFFFFFFu
+#define X8H7_CHECK_BYTES    X8H7_WORD_BYTES
 
 /*
  * THE POLYNOMIAL AS THE COPROCESSOR'S REGISTER NEEDS IT, which is not the
@@ -346,9 +455,24 @@ extern "C" {
  * 16-bit width on a peripheral that is NOT one of the full-featured
  * instances, or a 32-bit width on one that is. This board's bridge runs on
  * the third serial peripheral, which that header lists among the
- * full-featured ones, at a 16-bit width - so neither case holds and the mask
- * is what applies. The wide-computation bit is left clear, which is its reset
- * state, so nothing has to clear it.
+ * full-featured ones.
+ *
+ * AND THAT SECOND BRANCH IS NOW THE ONE THAT APPLIES, because the width went
+ * to 32 bits with the move to words. So the mask is NOT used any more: the
+ * register takes the polynomial bare and the wide-computation bit has to be
+ * SET, where at 16 bits it was left clear at its reset value.
+ *
+ * The bit is `CRC33_17` in the control register, reached through
+ * `LL_SPI_EnableFullSizeCRC`. Its name is the reason it exists: a 32-bit
+ * check has a 33-bit polynomial, so the register can only hold the low 32
+ * bits and this bit is what tells the hardware the leading term is there.
+ * That is the same fact the mask expressed at 16 bits, by a different route.
+ *
+ * SO THIS IS THE ONE PLACE A WIDTH CHANGE CAN GO WRONG SILENTLY. A 32-bit
+ * width with the mask still applied, or with this bit left clear, gives a
+ * part that appends a value no standard check produces - which is precisely
+ * the failure recorded below, and it took a sweep of 12544 combinations to
+ * recognize it the first time.
  *
  * WHAT IT COST TO NOT KNOW THIS. With 0x1021 in the register the part
  * appended 0x0E73 where this side computed 0x3223, every exchange, and a
@@ -357,10 +481,24 @@ extern "C" {
  * a disagreement about parameters. `tools/crcsweep.py` and the entries in
  * docs/MEASURED.md for this date are that search.
  */
-#define X8H7_CHECK_POLY_REG (X8H7_CHECK_POLY | (1u << 16))
+#define X8H7_CHECK_POLY_REG X8H7_CHECK_POLY
 
 #define X8H7_CHECK_FIELD_NONE   0
 #define X8H7_CHECK_FIELD_CRC16  1
+
+/*
+ * The 32-bit field, which is one word and sits INSIDE the transferred length
+ * rather than past it. Added when lengths went to words: a two-byte field
+ * inside the transfer would leave either the transferred or the armed length
+ * off a word boundary, and the part cannot clock half a word at a 32-bit
+ * data width.
+ *
+ * The 16-bit value above is kept rather than removed, because the two differ
+ * in three ways at once - width, polynomial register form, and where the
+ * field sits - so going back has to be one deliberate change of this line
+ * and not a reconstruction.
+ */
+#define X8H7_CHECK_FIELD_CRC32  2
 
 /*
  * Selected: CRC16, since 2026-12-01, and proved in both directions on
@@ -390,8 +528,37 @@ extern "C" {
  * The first attempt at this failed and the reason is in X8H7_CHECK_POLY_REG:
  * the polynomial register needs its leading term written out, which is a
  * requirement of the part rather than of the format.
+ *
+ * ==========================================================================
+ * NOW CRC32, because the field had to move inside the transferred length.
+ * ==========================================================================
+ *
+ * Everything recorded above still holds for the 16-bit field; it is kept
+ * because it is the evidence that this mechanism works at all, and because
+ * `X8H7_CHECK_FIELD_CRC16` is still selectable.
+ *
+ * What the move buys, and it is two things that happen to need the same
+ * change:
+ *
+ *   The transferred length becomes a whole number of maximum bursts. With
+ *   the field outside, that length was always two more than a multiple of
+ *   four, so the controller's burst arithmetic could never reach its 32-word
+ *   maximum - 258 bytes factorizes to a 6-word burst and 43 of them.
+ *
+ *   The two bytes nobody owned go away. With the field outside, they were
+ *   the only bytes on the wire that neither end's memory-access engine was
+ *   programmed to move, and that is exactly where the fault of 2026-12-03
+ *   appeared: the received field came back as 0000 in seven of eight logged
+ *   errors and twice as readable text out of this side's own announcement.
+ *
+ * WHAT HAS TO BE RE-PROVED BEFORE THIS LINE IS TRUSTED, because three things
+ * changed together and a zero error count can mean a check agreeing with
+ * itself: the width, the polynomial register form (bare now, with the
+ * wide-computation bit set), and the offset. The negative direction is the
+ * one that matters - a deliberately corrupted block counted and retried -
+ * exactly as it was proved for the 16-bit field above.
  */
-#define X8H7_CHECK_FIELD    X8H7_CHECK_FIELD_CRC16
+#define X8H7_CHECK_FIELD    X8H7_CHECK_FIELD_CRC32
 
 /*
  * Peripheral identifiers, from the vendor's Linux driver family. Ours is the

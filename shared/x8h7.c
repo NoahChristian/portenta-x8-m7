@@ -159,7 +159,25 @@ int x8h7_parse_header(const uint8_t *hdr, uint16_t *size,
 		}
 		return X8H7_E_CHECK;
 	}
-	if (len > X8H7_MAX_SUPERFRAME) {
+	/*
+	 * BOUNDED AGAINST THE PAYLOAD REGION, NOT THE TRANSFER, and it used to
+	 * be the transfer.
+	 *
+	 * This field declares the region - what follows the four-byte header
+	 * and precedes the check word - so the largest value that can ever be
+	 * legitimate is the largest region any build carries, which is the
+	 * transferred ceiling less the header and the check. Bounding against
+	 * the transferred length let through a declaration four words longer
+	 * than the buffer behind it.
+	 *
+	 * AND BOUNDING AGAINST THE TRANSFER STOPPED BEING REACHABLE AT ALL
+	 * when the ceiling became 65536. This field is 16 bits, so it cannot
+	 * hold a value above 65535, and `len > 65536` is a comparison no input
+	 * can satisfy - a check that can never fire, with a selftest asserting
+	 * that it does. Against the region cap of 65528 the band 65529 through
+	 * 65535 is both expressible and illegal, which is a real defense.
+	 */
+	if (len > X8H7_MAX_DECLARED) {
 		if (stats != NULL) {
 			stats->oversize++;
 		}

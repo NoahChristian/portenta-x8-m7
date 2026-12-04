@@ -2143,10 +2143,10 @@ static int configure_peripheral(void)
 	 * So the build refuses instead. There is no runtime cost: the width is
 	 * a constant and this resolves at compile time.
 	 */
-	BUILD_ASSERT(X8H7_FALLBACK_DATAWIDTH == 8u,
-		     "the declared fallback data width is not the 8 bits this "
-		     "peripheral is programmed for");
-	LL_SPI_SetDataWidth(spi, LL_SPI_DATAWIDTH_8BIT);
+	BUILD_ASSERT(X8H7_FALLBACK_DATAWIDTH == 32u,
+		     "the declared fallback data width is not the 32 bits "
+		     "this peripheral is programmed for");
+	LL_SPI_SetDataWidth(spi, LL_SPI_DATAWIDTH_32BIT);
 	LL_SPI_SetTransferDirection(spi, LL_SPI_FULL_DUPLEX);
 
 #if X8H7_CHECK_FIELD == X8H7_CHECK_FIELD_CRC16
@@ -2170,10 +2170,27 @@ static int configure_peripheral(void)
 	 * check fails on correct data - and the cross-tree checker would still
 	 * pass, because the driver would have been told the same wrong number.
 	 */
-	BUILD_ASSERT(X8H7_FALLBACK_CHECK == 2u,
-		     "the declared fallback check width is not the 2 bytes "
+	BUILD_ASSERT(X8H7_FALLBACK_CHECK == 4u,
+		     "the declared fallback check width is not the 4 bytes "
 		     "this peripheral is programmed for");
-	LL_SPI_SetCRCWidth(spi, LL_SPI_CRC_16BIT);
+	LL_SPI_SetCRCWidth(spi, LL_SPI_CRC_32BIT);
+	/*
+	 * THE WIDE-COMPUTATION BIT, AND IT IS MANDATORY AT 32 BITS.
+	 *
+	 * A 32-bit check has a 33-bit polynomial, so the polynomial register
+	 * can only hold its low 32 bits and this bit is what tells the
+	 * hardware the leading term is there. At 16 bits the same fact was
+	 * expressed the other way round - an explicit leading term written
+	 * into the register, with this bit left clear at its reset value - so
+	 * the two widths need OPPOSITE treatment and X8H7_CHECK_POLY_REG
+	 * changed with it.
+	 *
+	 * Getting this wrong does not fail loudly. It makes the part append a
+	 * value no standard check produces, which looks exactly like a
+	 * disagreement about parameters; recognizing it the first time took a
+	 * sweep of 12544 parameter and span combinations.
+	 */
+	LL_SPI_EnableFullSizeCRC(spi);
 	/* The register form, with the leading term written out. Passing the
 	 * bare polynomial here is what made the part append a value no
 	 * standard check could produce - see X8H7_CHECK_POLY_REG.
@@ -2257,8 +2274,19 @@ static int configure_dma(void)
 
 	tx_cfg.dma_slot = DMA_TX_SLOT;
 	tx_cfg.channel_direction = MEMORY_TO_PERIPHERAL;
-	tx_cfg.source_data_size = 1;
-	tx_cfg.dest_data_size = 1;
+	/*
+	 * THE ELEMENT SIZE FOLLOWS THE PERIPHERAL'S DATA WIDTH, and it has to.
+	 *
+	 * The peripheral presents one word per data register access at a
+	 * 32-bit width, so an engine configured for single bytes would read a
+	 * quarter of each word and the transfer would be silently wrong rather
+	 * than refused. These were 1 while the width was 8 bits.
+	 *
+	 * X8H7_WORD_BYTES rather than a literal 4, so a width change moves
+	 * both this and the length arithmetic from one constant.
+	 */
+	tx_cfg.source_data_size = X8H7_WORD_BYTES;
+	tx_cfg.dest_data_size = X8H7_WORD_BYTES;
 	tx_cfg.source_burst_length = 1;
 	tx_cfg.dest_burst_length = 1;
 	tx_cfg.block_count = 1;
@@ -2273,8 +2301,10 @@ static int configure_dma(void)
 
 	rx_cfg.dma_slot = DMA_RX_SLOT;
 	rx_cfg.channel_direction = PERIPHERAL_TO_MEMORY;
-	rx_cfg.source_data_size = 1;
-	rx_cfg.dest_data_size = 1;
+	/* The same word width as the transmit side above, for the same
+	 * reason: the peripheral moves a word per access now. */
+	rx_cfg.source_data_size = X8H7_WORD_BYTES;
+	rx_cfg.dest_data_size = X8H7_WORD_BYTES;
 	rx_cfg.source_burst_length = 1;
 	rx_cfg.dest_burst_length = 1;
 	rx_cfg.block_count = 1;
@@ -2455,9 +2485,30 @@ int x8h7_check_field(void)
  * clocking. Reported rather than assumed, because a reader that assumes it
  * derives every rate from a length that may not be the one running - which
  * has already produced one wrong measurement on this bench. */
-uint16_t x8h7_exchange_bytes(void)
+/*
+ * THE UNIT BOUNDARY IS HERE, and it is deliberately one place.
+ *
+ * Inside, the length is a word count: that is what both memory-access
+ * engines are programmed with, what the burst arithmetic divides, and what a
+ * 16-bit field can still hold now that the ceiling is 65536 bytes.
+ *
+ * Outside, it is bytes. The controller's module parameter is called
+ * `exchange_bytes` and holds bytes, every tool and document on this bench
+ * uses that name, and `establish` in tools/linktable.py parses this verb's
+ * `exchange_bytes` key to confirm the two ends agree. Renaming a published
+ * interface to carry a different unit is the defect patch 0011 exists to
+ * undo; keeping the name and the unit together, and converting once, is not.
+ *
+ * So both are reported, and the names say which is which.
+ */
+uint16_t x8h7_exchange_words(void)
 {
 	return x8h7x_exchange_size(&xchg);
+}
+
+uint16_t x8h7_exchange_bytes(void)
+{
+	return (uint16_t)(x8h7x_exchange_size(&xchg) * X8H7_WORD_BYTES);
 }
 
 /*

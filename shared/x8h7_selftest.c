@@ -88,10 +88,36 @@ static int on_sub(void *ctx, uint8_t periph, uint8_t opcode,
  */
 #define SELFTEST_FRAME ((uint16_t)X8H7_SUPERFRAME_ONE_FRAME)
 
+/* The harness's buffer, one constant so `buf` and `big` cannot differ. */
+#define SELFTEST_BUF   ((size_t)SELFTEST_FRAME + 64u)
+
 int x8h7_selftest(void)
 {
-	static uint8_t buf[SELFTEST_FRAME + 64u];
-	static uint8_t big[SELFTEST_FRAME];
+	/*
+	 * `big` IS AS LARGE AS `buf`, AND IT WAS SMALLER.
+	 *
+	 * The ceiling cases below add the largest subframe that fits, and they
+	 * expressed that as the declared-length cap - 65524 bytes. `big` held
+	 * 1024, so those calls read 65524 bytes out of a 1024-byte array and
+	 * handed the result to the builder. Undefined behavior in a selftest,
+	 * which is the one place it can be mistaken for a measurement.
+	 *
+	 * It passed while the cap and this harness's frame coincided. Sizing
+	 * both buffers from one constant means the largest subframe the cases
+	 * can ask for is one `big` actually holds, whatever that constant
+	 * becomes.
+	 */
+	static uint8_t buf[SELFTEST_BUF];
+	static uint8_t big[SELFTEST_BUF];
+
+	/*
+	 * The payload region this harness's buffer allows, which is the limit
+	 * that binds here - smaller than the declared-length cap, because the
+	 * frame is 1024 bytes and the cap is 65528. The ceiling cases below
+	 * are written against this rather than against the cap, so they test
+	 * the builder's arithmetic at a limit that is real.
+	 */
+	const size_t region_here = SELFTEST_BUF - X8H7_HDR_BYTES;
 	struct x8h7_builder b;
 	struct x8h7_stats stats;
 	uint16_t size;
@@ -131,12 +157,15 @@ int x8h7_selftest(void)
 	 * harness since. Written against the limit rather than against a
 	 * constant that happened to exceed it, it follows the limit instead.
 	 *
-	 * One past the ceiling is still inside the 16-bit field: the ceiling
-	 * is 65532 because a superframe is a whole number of words, and
-	 * 65533 through 65535 are expressible and illegal, which is exactly
-	 * the band this check defends.
+	 * AGAINST THE REGION CAP, NOT THE TRANSFERRED CEILING. This field
+	 * declares the payload region, and the ceiling is now 65536 - above
+	 * what a 16-bit field can hold - so `ceiling + 1` wrapped to 1 here
+	 * and this case declared a one-byte superframe and asserted that a
+	 * correct parser rejected it. The band that is both expressible and
+	 * illegal is the one just above the region cap: 65529 through 65535
+	 * against a cap of 65528.
 	 */
-	x8h7_write_header(hdr, X8H7_MAX_SUPERFRAME + 1u);
+	x8h7_write_header(hdr, X8H7_MAX_DECLARED + 1u);
 	CHECK(x8h7_parse_header(hdr, &size, &stats) == X8H7_E_TOO_LONG,
 	      "MUST REJECT a superframe the far end would truncate");
 	CHECK(stats.oversize == 1u, "the oversize is counted");
@@ -226,23 +255,40 @@ int x8h7_selftest(void)
 	 */
 	memset(big, 0xA5, sizeof(big));
 	x8h7_begin(&b, buf, sizeof(buf));
-	CHECK(x8h7_room(&b) == X8H7_MAX_DECLARED - X8H7_SUBHDR_BYTES,
-	      "an empty builder offers the cap less one subframe header");
-	/* The largest single subframe that fits: the cap, less the subframe
+	/*
+	 * AND THE BUFFER IS THE SMALLER OF THE TWO LIMITS HERE, which is why
+	 * this asserts the buffer and not the cap.
+	 *
+	 * `x8h7_room` applies both: the declared-length cap, and the space
+	 * actually behind the pointer. This harness builds against a
+	 * 1024-byte frame rather than the ceiling - deliberately, because
+	 * sizing these buffers from the ceiling put about 131 KB of statics
+	 * into a test binary that runs on a simulated part - so the buffer
+	 * binds first and the cap cannot be reached from here at all.
+	 *
+	 * Asserting the cap passed only while the two coincided. It stopped
+	 * when the frame this harness builds against was named explicitly
+	 * instead of inherited from the boot length, and the failure sat
+	 * unnoticed because nothing had run this harness since.
+	 */
+	CHECK(x8h7_room(&b) == region_here - X8H7_SUBHDR_BYTES,
+	      "an empty builder offers the region less one subframe header, "
+	      "the buffer being the smaller limit here");
+	/* The largest single subframe that fits: the region, less the subframe
 	 * header, since the four-byte superframe header is not declared. */
 	rc = x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, big,
-	              (uint16_t)(X8H7_MAX_DECLARED - X8H7_SUBHDR_BYTES));
+	              (uint16_t)(region_here - X8H7_SUBHDR_BYTES));
 	CHECK(rc == X8H7_OK, "the largest subframe that fits is accepted");
 	CHECK(x8h7_room(&b) == 0u, "and then there is room for no other");
 	CHECK(x8h7_finish(&b, &total) == X8H7_OK, "and the superframe finishes");
-	CHECK(total == X8H7_MAX_DECLARED + X8H7_HDR_BYTES,
-	      "filling it exactly reaches the length the driver accepts");
+	CHECK(total == region_here + X8H7_HDR_BYTES,
+	      "filling it exactly reaches the whole buffer");
 
 	/* MUST REJECT: one byte more */
 	x8h7_begin(&b, buf, sizeof(buf));
 	rc = x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, big,
-	              (uint16_t)(X8H7_MAX_DECLARED - X8H7_SUBHDR_BYTES + 1u));
-	CHECK(rc == X8H7_E_NO_ROOM, "MUST REJECT one byte past the cap");
+	              (uint16_t)(region_here - X8H7_SUBHDR_BYTES + 1u));
+	CHECK(rc == X8H7_E_NO_ROOM, "MUST REJECT one byte past the region");
 
 	/*
 	 * MUST REJECT AT FINISH, NOT ONLY AT ADD. A caller that ignores an

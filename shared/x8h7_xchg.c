@@ -54,7 +54,7 @@ static void arm_active(struct x8h7x *x, struct x8h7x_arm *arm)
 	 * instant at which changing the length cannot make a transfer already
 	 * running be judged against a length it was not armed for.
 	 */
-	if (x->pending_bytes != 0u) {
+	if (x->pending_words != 0u) {
 		if (x->pending_delay != 0u) {
 			/*
 			 * Not yet. This arming is the one that swaps to the
@@ -101,8 +101,8 @@ static void arm_active(struct x8h7x *x, struct x8h7x_arm *arm)
 			 * The arena is divided once, for the largest length the
 			 * build allows, and never again - see `x8h7x_rx_depth`.
 			 */
-			x->exchange_bytes = x->pending_bytes;
-			x->pending_bytes = 0u;
+			x->exchange_words = x->pending_words;
+			x->pending_words = 0u;
 			x->stats.sizes_taken++;
 			/* A new length has not failed yet, so the run that
 			 * might have been counting against the old one does
@@ -112,7 +112,19 @@ static void arm_active(struct x8h7x *x, struct x8h7x_arm *arm)
 	}
 
 	arm->offset = 0u;
-	arm->len = x->exchange_bytes;
+	/*
+	 * THE ARMED COUNT IS ONE WORD SHORT OF THE TRANSFERRED LENGTH.
+	 *
+	 * The peripheral's check unit appends the last word itself, out of a
+	 * register, without the memory-access engine seeing it - so the engine
+	 * is programmed for everything except that word. Arming the full
+	 * transferred length would make the part clock one word too many and
+	 * the controller would see a transfer longer than it asked for.
+	 *
+	 * This is the one place the two differ, which is why they are derived
+	 * here rather than kept as separate fields that could drift.
+	 */
+	arm->len = (uint16_t)(x->exchange_words - 1u);
 	arm->tx_buf = x->tx_slot;
 	arm->rx_buf = x->rx_slot;
 	/*
@@ -169,8 +181,8 @@ void x8h7x_init(struct x8h7x *x, struct x8h7x_arm *arm)
 	 * exist. Two is the depth every length can serve.
 	 */
 	x->rx_depth = (uint8_t)X8H7X_RX_DEPTH_MIN;
-	x->exchange_bytes = (uint16_t)X8H7X_EXCHANGE_BYTES;
-	x->pending_bytes = 0u;
+	x->exchange_words = (uint16_t)X8H7X_EXCHANGE_WORDS;
+	x->pending_words = 0u;
 	x->pending_delay = 0u;
 	x->idle_run = 0u;
 	x->stats.exchanges = 0u;
@@ -194,17 +206,33 @@ int x8h7x_set_exchange(struct x8h7x *x, uint16_t n)
 	}
 
 	/*
+	 * `n` IS A WORD COUNT. See X8H7X_EXCHANGE_WORDS for why the unit
+	 * changed and what it is a count of - the transferred length, which is
+	 * what both memory-access engines are programmed with.
+	 *
 	 * The lower bound is the fallback, because a length below it would
 	 * leave nowhere to retreat to: the fallback itself would be an
 	 * increase, and the two sides would be negotiating upward from a
 	 * state they entered by failing.
 	 *
-	 * The multiple-of-four requirement is the header's: it is four bytes
-	 * and the payload region is what remains, so a length that is not a
-	 * whole number of words leaves a partial one at the end that neither
-	 * side has a field for.
+	 * A WHOLE NUMBER OF MAXIMUM BURSTS, which replaces the old
+	 * multiple-of-four rule. That rule was the header's - four bytes, and
+	 * the region is what remains - and it was a convention: two `if`
+	 * statements, with a data width of 8 bits and a byte-wide engine
+	 * underneath that did not care. Lengths of 1500, 1300 and 260 were
+	 * accepted on hardware.
+	 *
+	 * This is not a convention. The controller picks its burst size by
+	 * factorizing the length it is given, taking the largest count up to
+	 * 32 that divides it exactly; a length that is a multiple of 32 words
+	 * gets the maximum burst and any other length gets less. Measured
+	 * three separate ways, a transfer cut into more bursts costs more time
+	 * even when it is shorter. And at a 32-bit data width the part cannot
+	 * clock a partial word at all, so the word alignment the old rule only
+	 * asked for is now a property of the silicon.
 	 */
-	if (n < (uint16_t)X8H7X_EXCHANGE_FALLBACK || (n & 3u) != 0u) {
+	if (n < (uint16_t)X8H7X_EXCHANGE_FALLBACK ||
+	    (n % (uint16_t)X8H7_BURST_WORDS) != 0u) {
 		x->stats.sizes_refused++;
 		return 0;
 	}
@@ -230,11 +258,11 @@ int x8h7x_set_exchange(struct x8h7x *x, uint16_t n)
 	/* Already in force and nothing staged: accepted, with nothing to do.
 	 * Counted as taken so a caller that commands the current size sees
 	 * agreement rather than silence. */
-	if (n == x->exchange_bytes && x->pending_bytes == 0u) {
+	if (n == x->exchange_words && x->pending_words == 0u) {
 		return 1;
 	}
 
-	x->pending_bytes = n;
+	x->pending_words = n;
 	/*
 	 * One arming of delay, so the reply to this command is clocked at the
 	 * length the controller is still using. See `pending_delay`.
@@ -249,7 +277,7 @@ uint16_t x8h7x_exchange_size(const struct x8h7x *x)
 		return 0u;
 	}
 
-	return x->exchange_bytes;
+	return x->exchange_words;
 }
 
 void x8h7x_note_valid(struct x8h7x *x)
@@ -273,12 +301,12 @@ int x8h7x_fallback(struct x8h7x *x)
 	 * revert every time it was asked. The count is meant to say how often
 	 * a size change failed, not how long the link has been down.
 	 */
-	if (x->exchange_bytes == (uint16_t)X8H7X_EXCHANGE_FALLBACK &&
-	    x->pending_bytes == 0u) {
+	if (x->exchange_words == (uint16_t)X8H7X_EXCHANGE_FALLBACK &&
+	    x->pending_words == 0u) {
 		return 0;
 	}
 
-	x->pending_bytes = (uint16_t)X8H7X_EXCHANGE_FALLBACK;
+	x->pending_words = (uint16_t)X8H7X_EXCHANGE_FALLBACK;
 	/*
 	 * NO DELAY, unlike a commanded length. The delay exists to get a reply
 	 * out at the length the controller is still clocking, and there is no
@@ -334,7 +362,16 @@ int x8h7x_exchange_done(struct x8h7x *x, uint16_t moved, struct x8h7x_arm *arm)
 	 * a working link to the fallback. The staging in `arm_active` exists
 	 * to keep those two lengths apart.
 	 */
-	if (moved != x->exchange_bytes) {
+	/*
+	 * COMPARED AGAINST WHAT WAS ARMED, which is one word less than the
+	 * transferred length - the same derivation as in `arm_active`, and for
+	 * the same reason: the word the check unit appends never passes the
+	 * engine, so the engine's own count can never reach the transferred
+	 * length. Comparing against that would count every correct exchange
+	 * as short, and the idle run that followed would drive a working link
+	 * to the fallback.
+	 */
+	if (moved != (uint16_t)(x->exchange_words - 1u)) {
 		/*
 		 * Short. The controller released slave-select before the
 		 * agreed length, so whatever arrived is a fragment and the
@@ -650,8 +687,21 @@ void x8h7x_tx_built(struct x8h7x *x)
  * The ring's own cases below call the completion directly, because for them
  * the consumer falling behind is the subject.
  */
-static int done_drained(struct x8h7x *x, uint16_t moved, struct x8h7x_arm *arm)
+/*
+ * Complete an exchange of `transferred` words and drain the slot it filled.
+ *
+ * TAKES THE TRANSFERRED LENGTH AND SUBTRACTS THE CHECK WORD HERE, so every
+ * case below reads in the unit the link is negotiated in. The peripheral
+ * reports what its memory-access engine moved, which is one word short of
+ * the transferred length because the check unit appends the last word out of
+ * a register. Doing that subtraction at each call site would put the same
+ * off-by-one in twenty places and make the cases harder to read than the
+ * code they test.
+ */
+static int done_drained(struct x8h7x *x, uint16_t transferred,
+			struct x8h7x_arm *arm)
 {
+	uint16_t moved = (uint16_t)(transferred - 1u);
 	int rc = x8h7x_exchange_done(x, moved, arm);
 	uint8_t slot;
 
@@ -674,7 +724,18 @@ int x8h7x_selftest(void)
 	x8h7x_init(&x, &a);
 	CHECK(a.tx_buf == 0u, "init arms set 0");
 	CHECK(a.offset == 0u, "init arms offset 0");
-	CHECK(a.len == X8H7X_EXCHANGE_BYTES, "init arms the full length");
+	/*
+	 * ONE WORD SHORT OF THE TRANSFERRED LENGTH, and this case used to
+	 * assert the whole of it.
+	 *
+	 * The peripheral's check unit appends the last word out of a register,
+	 * so the memory-access engine never sees it and must not be programmed
+	 * for it. Asserting the full length here would pass only on a build
+	 * where the engine clocks one word too many, which the controller sees
+	 * as a transfer longer than it asked for.
+	 */
+	CHECK(a.len == X8H7X_EXCHANGE_WORDS - 1u,
+	      "init arms every word except the one the check unit appends");
 	CHECK(x8h7x_tx_claim(&x, &slot) == 1, "a slot is free to build into");
 	CHECK(slot == 1u, "and it is not the one being clocked");
 
@@ -687,7 +748,7 @@ int x8h7x_selftest(void)
 	 * zeroing its header, so an empty superframe goes out rather than the
 	 * previous one a second time.
 	 */
-	rc = done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	rc = done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(rc == 1, "a full exchange completes");
 	CHECK(x.stats.exchanges == 1u, "a completed exchange is counted");
 	CHECK(x.stats.tx_empty == 1u,
@@ -721,7 +782,7 @@ int x8h7x_selftest(void)
 	CHECK(x8h7x_tx_free(&x) == 0u,
 	      "and at the minimum depth that leaves nothing free, because the "
 	      "armed slot is never available");
-	rc = done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	rc = done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(rc == 1, "a full exchange completes after a build");
 	CHECK(a.tx_buf == 1u, "the built slot is what gets armed");
 	CHECK(x.stats.tx_empty == 1u, "and nothing went out empty for it");
@@ -731,7 +792,7 @@ int x8h7x_selftest(void)
 	CHECK(x8h7x_tx_claim(&x, &slot) == 1, "the clocked slot is free again");
 	CHECK(slot == 0u, "which at this depth is the one just freed");
 	x8h7x_tx_built(&x);
-	rc = done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	rc = done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(rc == 1, "the second swap completes");
 	CHECK(a.tx_buf == 0u, "the slots alternate");
 
@@ -776,7 +837,8 @@ int x8h7x_selftest(void)
 	CHECK(x.stats.short_exchanges == 1u, "a short exchange is counted");
 	CHECK(x.stats.exchanges == 0u, "a short exchange is not a completion");
 	CHECK(a.tx_buf == 0u, "a short exchange re-arms the same set");
-	CHECK(a.len == X8H7X_EXCHANGE_BYTES, "and at the full length");
+	CHECK(a.len == X8H7X_EXCHANGE_WORDS - 1u,
+	      "and armed for every word except the check unit's");
 	/* AND THE RECEIVE SET MUST NOT MOVE HERE. Nothing was handed up, so
 	 * no thread owns a buffer, and flipping would strand the partial
 	 * bytes in a set nothing is going to read or overwrite next. */
@@ -793,7 +855,7 @@ int x8h7x_selftest(void)
 	/* One byte MORE than agreed cannot happen with a fixed transfer size,
 	 * and is treated as short rather than silently accepted, because the
 	 * alternative is trusting a length the peripheral contradicts. */
-	rc = done_drained(&x, (uint16_t)(X8H7X_EXCHANGE_BYTES + 1u), &a);
+	rc = done_drained(&x, (uint16_t)(X8H7X_EXCHANGE_WORDS + 1u), &a);
 	CHECK(rc == 0, "over-length is not a completion");
 	CHECK(x.stats.short_exchanges == 3u, "over-length is counted");
 
@@ -809,7 +871,7 @@ int x8h7x_selftest(void)
 	CHECK(a.tx_buf == 0u,
 	      "with the same slot re-armed, because nothing was clocked out of "
 	      "it either");
-	rc = done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	rc = done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(a.tx_buf == 1u, "and the next full exchange arms the built one");
 
 	/* ------------------------------------------- a negotiated length */
@@ -817,7 +879,7 @@ int x8h7x_selftest(void)
 	/* The default is in force from the start, so a build that never
 	 * negotiates behaves exactly as it did before this was added. */
 	x8h7x_init(&x, &a);
-	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_BYTES,
+	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_WORDS,
 	      "the default length is in force after init");
 
 	/* A commanded length is STAGED, not applied. This is the property the
@@ -825,14 +887,14 @@ int x8h7x_selftest(void)
 	 * in flight when the command arrives, and it has to be judged against
 	 * the length it was armed at. */
 	CHECK(x8h7x_set_exchange(&x, 2048u) == 1, "a valid length is accepted");
-	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_BYTES,
+	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_WORDS,
 	      "a commanded length does not take effect immediately");
 	CHECK(x.stats.sizes_taken == 0u, "nor is it counted before it is armed");
 
 	/* The in-flight transfer still completes against the OLD length. Had
 	 * the command applied at once this would be counted short, and eight
 	 * of those would revert a link that is working. */
-	rc = done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	rc = done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(rc == 1, "the in-flight transfer completes at the old length");
 	CHECK(x.stats.short_exchanges == 0u, "and is not counted short");
 
@@ -844,9 +906,10 @@ int x8h7x_selftest(void)
 	 * at a length nothing is listening at, and the acceptance the operator
 	 * was told to wait for would never arrive.
 	 */
-	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_BYTES,
+	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_WORDS,
 	      "one arming of delay keeps the old length for the reply");
-	CHECK(a.len == X8H7X_EXCHANGE_BYTES, "so the reply is armed at the old length");
+	CHECK(a.len == X8H7X_EXCHANGE_WORDS - 1u,
+	      "so the reply is armed at the old length");
 	CHECK(x.stats.sizes_taken == 0u, "and nothing is counted taken yet");
 
 	/*
@@ -857,16 +920,16 @@ int x8h7x_selftest(void)
 	 * the rings were idle made it miss the far end's deadline - see the
 	 * note in `arm_active`.
 	 */
-	rc = done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	rc = done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(rc == 1, "the reply exchange completes at the old length");
 	CHECK(x8h7x_exchange_size(&x) == 2048u, "the new length is now in force");
-	CHECK(a.len == 2048u, "and the arming uses it");
+	CHECK(a.len == 2048u - 1u, "and the arming uses it");
 	CHECK(a.park == 0u, "with nothing parked on account of it");
 	CHECK(x.stats.sizes_taken == 1u, "taking a length is counted once");
 
 	/* Now the old length is what counts short, which is the other half of
 	 * the comparison following the length in force. */
-	rc = done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	rc = done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(rc == 0, "the old length is short once the new one is in force");
 	rc = done_drained(&x, 2048u, &a);
 	CHECK(rc == 1, "and the new length completes");
@@ -874,13 +937,26 @@ int x8h7x_selftest(void)
 	/* REFUSED, NOT CLAMPED - and each refusal leaves the length in force
 	 * untouched, so a bad command cannot take the link down. */
 	x8h7x_init(&x, &a);
-	CHECK(x8h7x_set_exchange(&x, 128u) == 0, "below the fallback is refused");
-	CHECK(x8h7x_set_exchange(&x, 65535u) == 0, "a non-multiple of four is refused");
-	CHECK(x8h7x_set_exchange(&x, 1022u) == 0, "1022 is refused: not a multiple of four");
-	CHECK(x.stats.sizes_refused == 3u, "each refusal is counted");
-	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_BYTES,
+	/*
+	 * THE NUMBERS HERE ARE WORDS NOW, so the cases that used to be about
+	 * bytes say something different and had to be rewritten rather than
+	 * rescaled. 128 was below the fallback in bytes; in words it is 512
+	 * bytes, a legal length and a multiple of 32, so it is accepted - and
+	 * a case asserting it refused would now be asserting a defect.
+	 */
+	CHECK(x8h7x_set_exchange(&x, 32u) == 0,
+	      "below the fallback is refused, even on a burst boundary");
+	CHECK(x8h7x_set_exchange(&x, 65535u) == 0,
+	      "a count that is not a whole number of bursts is refused");
+	CHECK(x8h7x_set_exchange(&x, 1022u) == 0,
+	      "1022 words is refused: 31.9 bursts, so a short tail at the end");
+	CHECK(x8h7x_set_exchange(&x, 68u) == 0,
+	      "68 words is refused: above the fallback but not a burst "
+	      "boundary, which the old multiple-of-four rule allowed");
+	CHECK(x.stats.sizes_refused == 4u, "each refusal is counted");
+	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_WORDS,
 	      "a refused command leaves the length in force alone");
-	CHECK(x.pending_bytes == 0u, "and stages nothing");
+	CHECK(x.pending_words == 0u, "and stages nothing");
 
 	/* The two ends of the permitted range are accepted, so the bounds are
 	 * tested from inside as well as outside. */
@@ -905,8 +981,8 @@ int x8h7x_selftest(void)
 	 * few mismatched exchanges and must not be mistaken for a dead link. */
 	x8h7x_init(&x, &a);
 	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command a larger length");
-	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
-	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(x8h7x_exchange_size(&x) == 4096u,
 	      "which comes into force two armings later");
 
@@ -918,7 +994,7 @@ int x8h7x_selftest(void)
 	/* One more reaches the limit: the fallback is staged and counted. */
 	CHECK(x8h7x_note_invalid(&x) == 1, "the limit reverts, and says so once");
 	CHECK(x.stats.reverts == 1u, "a revert is counted");
-	CHECK(x.pending_bytes == X8H7X_EXCHANGE_FALLBACK, "the fallback is staged");
+	CHECK(x.pending_words == X8H7X_EXCHANGE_FALLBACK, "the fallback is staged");
 	/*
 	 * ONE arming, not two: a fallback is not delayed the way a commanded
 	 * length is. There is no reply to protect, and a second exchange at a
@@ -927,7 +1003,8 @@ int x8h7x_selftest(void)
 	(void)done_drained(&x, 4096u, &a);
 	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_FALLBACK,
 	      "a fallback is in force after ONE arming");
-	CHECK(a.len == X8H7X_EXCHANGE_FALLBACK, "which is what gets armed");
+	CHECK(a.len == X8H7X_EXCHANGE_FALLBACK - 1u,
+	      "which is what gets armed");
 
 	/* A fallback overrides a command staged just before it, rather than
 	 * being applied after it. Otherwise a revert would be followed
@@ -937,9 +1014,9 @@ int x8h7x_selftest(void)
 	for (unsigned i = 0u; i < (unsigned)X8H7X_IDLE_LIMIT; i++) {
 		(void)x8h7x_note_invalid(&x);
 	}
-	CHECK(x.pending_bytes == X8H7X_EXCHANGE_FALLBACK,
+	CHECK(x.pending_words == X8H7X_EXCHANGE_FALLBACK,
 	      "the fallback replaces the staged command");
-	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_FALLBACK,
 	      "and it is the fallback that comes into force");
 
@@ -961,17 +1038,17 @@ int x8h7x_selftest(void)
 	 */
 	x8h7x_init(&x, &a);
 	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command a larger length");
-	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
-	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(x8h7x_exchange_size(&x) == 4096u, "which comes into force");
 	for (unsigned i = 0u; i < (unsigned)X8H7X_IDLE_LIMIT; i++) {
 		(void)x8h7x_note_invalid(&x);
 	}
-	CHECK(x.pending_bytes == X8H7X_EXCHANGE_FALLBACK, "fallback staged");
+	CHECK(x.pending_words == X8H7X_EXCHANGE_FALLBACK, "fallback staged");
 	x8h7x_rearm(&x, &a);
 	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_FALLBACK,
 	      "rearm applies it without a completion");
-	CHECK(a.len == X8H7X_EXCHANGE_FALLBACK, "and arms it");
+	CHECK(a.len == X8H7X_EXCHANGE_FALLBACK - 1u, "and arms it");
 	CHECK(a.offset == 0u, "from the start of the buffer");
 	x8h7x_rearm(NULL, &a);
 	x8h7x_rearm(&x, NULL);
@@ -995,8 +1072,8 @@ int x8h7x_selftest(void)
 	x8h7x_init(&x, &a);
 	CHECK(x8h7x_set_exchange(&x, X8H7X_EXCHANGE_FALLBACK) == 1,
 	      "sit at the fallback");
-	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
-	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_FALLBACK, "in force");
 	for (unsigned i = 0u; i < (unsigned)X8H7X_IDLE_LIMIT * 3u; i++) {
 		(void)x8h7x_note_invalid(&x);
@@ -1007,9 +1084,9 @@ int x8h7x_selftest(void)
 	/* Commanding the length already in force is agreement, not a change:
 	 * accepted, nothing staged, and no revert hiding behind it. */
 	x8h7x_init(&x, &a);
-	CHECK(x8h7x_set_exchange(&x, X8H7X_EXCHANGE_BYTES) == 1,
+	CHECK(x8h7x_set_exchange(&x, X8H7X_EXCHANGE_WORDS) == 1,
 	      "the current length is accepted");
-	CHECK(x.pending_bytes == 0u, "and stages nothing");
+	CHECK(x.pending_words == 0u, "and stages nothing");
 
 	/*
 	 * ==================================================================
@@ -1041,15 +1118,15 @@ int x8h7x_selftest(void)
 	 * built and waiting behind the armed one. This is the case that made
 	 * the gated version fail: a busy producer means the outgoing ring is
 	 * never idle, so anything that waited for it waited forever. */
-	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
-	(void)done_drained(&x, X8H7X_EXCHANGE_BYTES, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(x.tx_full != 0u, "superframes are still waiting to be clocked");
 	CHECK(x8h7x_exchange_size(&x) == 4096u,
 	      "and the rise is in force anyway, because the slot addresses do "
 	      "not depend on the length");
-	CHECK(a.len == 4096u, "so that is what gets armed");
+	CHECK(a.len == 4096u - 1u, "so that is what gets armed");
 	CHECK(a.park == 0u, "and nothing is parked for it");
-	CHECK(x.pending_bytes == 0u, "with nothing left staged");
+	CHECK(x.pending_words == 0u, "with nothing left staged");
 
 	/* ------------------------------------------------ the receive ring */
 
@@ -1090,15 +1167,15 @@ int x8h7x_selftest(void)
 	 * controller has already begun, and that exchange is entitled to land
 	 * somewhere.
 	 */
-	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a) == X8H7X_TAKEN,
+	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_WORDS - 1u, &a) == X8H7X_TAKEN,
 	      "the first completion is taken");
 	CHECK(a.rx_buf == 1u, "and the engine moves on to the next slot");
 	CHECK(x8h7x_rx_free(&x) == 3u, "three left");
 	CHECK(x8h7x_rx_hold(&x) == 0, "no hold-off with three free");
-	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a) == X8H7X_TAKEN,
+	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_WORDS - 1u, &a) == X8H7X_TAKEN,
 	      "the second completion is taken");
 	CHECK(x8h7x_rx_hold(&x) == 0, "nor with two");
-	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a) == X8H7X_TAKEN,
+	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_WORDS - 1u, &a) == X8H7X_TAKEN,
 	      "the third completion is taken");
 	CHECK(x8h7x_rx_free(&x) == 1u, "one slot left");
 	CHECK(x8h7x_rx_hold(&x) == 1,
@@ -1107,7 +1184,7 @@ int x8h7x_selftest(void)
 	CHECK(a.park == 0u,
 	      "and it is still armed for, because a hold-off cannot retract a "
 	      "transfer the controller has already begun");
-	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a) == X8H7X_TAKEN,
+	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_WORDS - 1u, &a) == X8H7X_TAKEN,
 	      "the exchange already in flight still has somewhere to land");
 	CHECK(x8h7x_rx_free(&x) == 0u, "which fills the ring");
 	CHECK(x.stats.rx_high == 4u, "the high-water mark reaches the depth");
@@ -1133,7 +1210,7 @@ int x8h7x_selftest(void)
 	 * this case exists so that the code path which would otherwise
 	 * overwrite a slot in use is covered rather than merely argued about.
 	 */
-	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a) == X8H7X_NO_SLOT,
+	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_WORDS - 1u, &a) == X8H7X_NO_SLOT,
 	      "a completion into a full ring publishes nothing");
 	CHECK(x.rx_filled == 4u,
 	      "and the queue still holds exactly what it held");
@@ -1178,7 +1255,7 @@ int x8h7x_selftest(void)
 	 */
 	x8h7x_init(&x, &a);
 	CHECK(x8h7x_rx_depth(&x, 2u) == 1, "at the minimum depth");
-	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a) == X8H7X_TAKEN,
+	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_WORDS - 1u, &a) == X8H7X_TAKEN,
 	      "one exchange arrives");
 	CHECK(x8h7x_rx_take(&x, &slot) == 1, "the consumer takes it");
 	CHECK(x8h7x_rx_free(&x) == 1u,
@@ -1190,7 +1267,7 @@ int x8h7x_selftest(void)
 	 * link is paced by the consumer every single exchange. Depth is what
 	 * buys the slack, and the arena gives more of it at every length below
 	 * the largest. */
-	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, &a) == X8H7X_TAKEN,
+	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_WORDS - 1u, &a) == X8H7X_TAKEN,
 	      "the in-flight exchange lands");
 	CHECK(a.park == 1u, "and leaves nothing armed");
 	x8h7x_rx_release(&x);
@@ -1226,9 +1303,9 @@ int x8h7x_selftest(void)
 
 	/* Null arguments are survivable, because this runs in an interrupt
 	 * and a fault there takes the link with it. */
-	CHECK(x8h7x_exchange_done(NULL, X8H7X_EXCHANGE_BYTES, &a) == 0,
+	CHECK(x8h7x_exchange_done(NULL, X8H7X_EXCHANGE_WORDS, &a) == 0,
 	      "a null machine returns 0");
-	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_BYTES, NULL) == 0,
+	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_WORDS - 1u, NULL) == 0,
 	      "a null arm returns 0");
 	CHECK(x8h7x_tx_claim(NULL, &slot) == 0, "a null machine claims nothing");
 	CHECK(x8h7x_tx_claim(&x, NULL) == 0, "nor anywhere to report it");

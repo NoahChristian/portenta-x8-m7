@@ -80,14 +80,12 @@ def define(text, name):
     """The integer a `#define <name> <value>` gives, or None.
 
     Tolerates a `u` suffix, surrounding parentheses and added-line markers in
-    a patch, because the driver's constants are read out of a diff.
+    a patch, because the driver's constants are read out of a diff - and a
+    value derived from other constants, because the shared header stopped
+    repeating numbers and started deriving them. `resolve` does all of that;
+    this name is kept because the pairs below read better with it.
     """
-    pat = re.compile(
-        r"^\+?\s*#\s*define\s+" + re.escape(name) + r"\s+\(?\s*(\d+)\s*u?\s*\)?",
-        re.MULTILINE,
-    )
-    m = pat.search(text)
-    return int(m.group(1)) if m else None
+    return resolve(text, name)
 
 
 def initializer(text, name):
@@ -156,6 +154,53 @@ def bits_per_word(text):
     return int(m.group(1)) if m else 8
 
 
+def evaluate(text, expr, depth):
+    """A constant expression's value, for the few forms this tree uses.
+
+    WHY THIS EXISTS. The shared header stopped repeating numbers and started
+    deriving them - the fallback length is `(X8H7_FALLBACK_BYTES /
+    X8H7_WORD_BYTES)`, the check width is `X8H7_WORD_BYTES` - which is better
+    engineering and made this checker report two constants it could not parse
+    as ABSENT. A gate that reports a present constant missing is the
+    false-alarm failure that gets gates switched off, and the fix belongs here
+    rather than in the tree: asking the header to repeat numbers so a parser
+    stays simple is the wrong trade.
+
+    Deliberately not a general expression evaluator. It handles a name, a
+    decimal literal with an optional `u`, and one binary operator between two
+    of those, with optional parentheses. Anything else returns None, which
+    reports as not found rather than as a wrong number - a parser that
+    guesses is worse here than one that declines.
+    """
+    expr = expr.strip()
+    while expr.startswith("(") and expr.endswith(")"):
+        expr = expr[1:-1].strip()
+
+    m = re.fullmatch(r"(.+?)\s*([-+*/])\s*(.+)", expr)
+    if m:
+        left = evaluate(text, m.group(1), depth - 1)
+        right = evaluate(text, m.group(3), depth - 1)
+        if left is None or right is None:
+            return None
+        op = m.group(2)
+        if op == "/":
+            if right == 0:
+                return None
+            return left // right
+        if op == "*":
+            return left * right
+        if op == "-":
+            return left - right
+        return left + right
+
+    m = re.fullmatch(r"(\d+)[uU]?", expr)
+    if m:
+        return int(m.group(1))
+    if re.fullmatch(r"\w+", expr):
+        return resolve(text, expr, depth - 1)
+    return None
+
+
 def resolve(text, name, depth=8):
     """The integer `name` reaches, following aliases rather than one hop.
 
@@ -171,24 +216,29 @@ def resolve(text, name, depth=8):
     `depth` bounds it, so a `#define A B` / `#define B A` pair stops rather
     than recursing until the interpreter gives up.
     """
-    seen = set()
-    for _ in range(depth):
-        if name in seen:
-            return None
-        seen.add(name)
-        pat = re.compile(r"^\+?\s*#\s*define\s+" + re.escape(name) +
-                         r"\s+\(?\s*(\w+)\s*\)?", re.MULTILINE)
-        m = pat.search(text)
-        if not m:
-            return None
-        value = m.group(1)
-        if value.isdigit():
-            return int(value)
-        # A `u`-suffixed literal is a value, not an alias.
-        if re.fullmatch(r"\d+[uU]", value):
-            return int(value[:-1])
-        name = value
-    return None
+    if depth <= 0:
+        return None
+
+    # THE WHOLE DEFINITION, NOT THE FIRST WORD OF IT, so a derived constant
+    # reaches `evaluate` instead of being read as the name of its first
+    # operand. `(A / B)` used to match as `A` and resolve to A's value, which
+    # is a wrong number rather than a refusal - the one outcome a checker
+    # must never produce.
+    pat = re.compile(r"^\+?[ \t]*#[ \t]*define[ \t]+" + re.escape(name) +
+                     r"[ \t]+(.+?)[ \t]*(?:/\*.*)?$", re.MULTILINE)
+    m = pat.search(text)
+    if not m:
+        return None
+    body = m.group(1).strip()
+    # A continuation means the definition runs onto the next line; this tree
+    # only does that for text, never for a number worth comparing.
+    if body.endswith("\\"):
+        return None
+    if not re.fullmatch(r"[\w\s()+\-*/]+", body):
+        return None
+    return evaluate(text, body, depth)
+
+
 
 
 def resolve_default(wire_text):
@@ -203,10 +253,24 @@ def resolve_ceiling(wire_text):
 
 def gather(xchg_text, wire_text, drv_text, slave_text=""):
     """Every pair, as (label, coprocessor value, host value, why it matters)."""
+    # BOTH FIRMWARE HEADERS AS ONE TEXT FOR THE COPROCESSOR SIDE, because its
+    # constants are now derived ACROSS files: the exchange layer's fallback is
+    # the wire header's fallback divided by the word size. Resolving against
+    # one file reported a constant that exists as absent.
+    fw_text = xchg_text + "\n" + wire_text
     return [
         (
-            "fallback",
-            define(xchg_text, "X8H7X_EXCHANGE_FALLBACK"),
+            # NORMALIZED TO BYTES, because the two ends count in different
+            # units now and comparing them raw reported 64 against 256 as a
+            # disagreement when they are the same length. The coprocessor
+            # counts words, because that is what its engines are programmed
+            # with and what a 16-bit field can still hold at a 65536-byte
+            # ceiling; the controller's module parameter is named
+            # `exchange_bytes` and holds bytes, which is a published
+            # interface. Bytes is the common unit, and the label says so.
+            "fallback, bytes",
+            (define(fw_text, "X8H7X_EXCHANGE_FALLBACK") or 0)
+            * (resolve(wire_text, "X8H7_WORD_BYTES") or 0) or None,
             define(drv_text, "X8H7_EXCHANGE_FALLBACK"),
             "the length both ends retreat to; if they differ they retreat "
             "past each other and never meet",
@@ -295,11 +359,18 @@ def relations(xchg_text, wire_text, drv_text, slave_text="", conf_text=""):
             "host-side equivalent of the coprocessor reset",
         ),
         (
-            "fallback length, both trees",
-            define(xchg_text, "X8H7X_EXCHANGE_FALLBACK"),
-            resolve_fallback(wire_text),
-            "the exchange layer and the wire header each name the fallback "
-            "length, and they are different files in the same tree",
+            "the fallback is a whole number of maximum bursts",
+            (resolve(xchg_text + "\n" + wire_text, "X8H7X_EXCHANGE_FALLBACK")
+             or 0) % (resolve(wire_text, "X8H7_BURST_WORDS") or 1),
+            0,
+            "the fallback is the length the link retreats to, so it is the "
+            "one length that must always get the controller's maximum burst; "
+            "a fallback that is not a whole number of bursts makes the "
+            "recovery state the slowest length on the table. This replaced a "
+            "comparison of the exchange layer's fallback against the wire "
+            "header's, which became true by construction when the first was "
+            "derived from the second - and a check that cannot fail is not a "
+            "check",
         ),
         (
             "coprocessor width is the fallback width",
@@ -456,9 +527,14 @@ def selftest():
                "#define X8H7_CRC_BYTES  (4)", drv),
         slave))
 
+    # PLANTED THE OTHER WAY ROUND NOW. This replaced 8BIT with 32BIT while
+    # the peripheral was set to 8; the peripheral is set to 32, so that
+    # replacement changed nothing and the case reported that it could not
+    # plant rather than silently passing - which is the behavior `check` has
+    # for exactly this reason.
     check("a data-width disagreement", (
         xchg, wire, drv,
-        slave.replace("LL_SPI_DATAWIDTH_8BIT", "LL_SPI_DATAWIDTH_32BIT")))
+        slave.replace("LL_SPI_DATAWIDTH_32BIT", "LL_SPI_DATAWIDTH_8BIT")))
 
     # A width the host sets explicitly against the coprocessor's 8. The
     # planted line carries its own single `+` marker: a plant that produced

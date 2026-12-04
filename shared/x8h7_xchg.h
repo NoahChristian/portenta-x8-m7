@@ -92,7 +92,7 @@ extern "C" {
  * THE LENGTH IN FORCE AT BOOT, and only at boot.
  *
  * It is no longer what anything arms. `arm_active` uses the runtime
- * `exchange_bytes` below, so this is the value that is in force until
+ * `exchange_words` below, so this is the value that is in force until
  * something commands another - which makes it the one constant that must
  * equal the driver's own default, because at boot neither end has anything
  * to fall back FROM. tools/linkpair.py asserts that pairing; nothing else
@@ -103,7 +103,27 @@ extern "C" {
  * force, and a disagreement moves bytes that mean nothing in both directions.
  * That failure has already cost this project a day.
  */
-#define X8H7X_EXCHANGE_BYTES X8H7_DEFAULT_SUPERFRAME
+/*
+ * COUNTED IN WORDS, NOT BYTES, AND THE COMPILER IS WHAT SETTLED IT.
+ *
+ * These were byte counts in a `uint16_t`. Raising the ceiling to 65536 - a
+ * power of two for the first time, because moving the check field inside the
+ * transfer made it reachable - put the largest legal length one past what
+ * that type holds, and the build said so: "conversion from unsigned int to
+ * uint16_t changes value from 65536 to 0". A length field that silently
+ * reads zero at the maximum is the worst available failure.
+ *
+ * So the unit is a word. 65536 bytes is 16384 words, which fits with room to
+ * spare, and the transferred length is a multiple of 32 words anyway - see
+ * X8H7_BURST_WORDS - so nothing expressible is lost.
+ *
+ * WHICH OF THE THREE LENGTHS THIS IS: the transferred one, what both
+ * memory-access engines are programmed with and what is clocked on the wire.
+ * The armed count is one word less, because the check occupies the last
+ * word; the payload region is one less again, for the header. See "THE THREE
+ * LENGTHS" in x8h7.h, which is where they are derived from one another.
+ */
+#define X8H7X_EXCHANGE_WORDS (X8H7_DEFAULT_SUPERFRAME / X8H7_WORD_BYTES)
 
 /*
  * THE LARGEST EXCHANGE THIS BUILD CAN BE ASKED FOR, and therefore the size of
@@ -125,7 +145,7 @@ extern "C" {
  * values are 65533, 65534 and 65535, and each fails the multiple-of-four test
  * before the bound is reached.
  */
-#define X8H7X_EXCHANGE_MAX   X8H7_MAX_SUPERFRAME
+#define X8H7X_EXCHANGE_MAX   (X8H7_MAX_SUPERFRAME / X8H7_WORD_BYTES)
 
 /*
  * ==========================================================================
@@ -197,7 +217,7 @@ extern "C" {
  *
  * 256 is the value every build of both sides has always known.
  */
-#define X8H7X_EXCHANGE_FALLBACK 256u
+#define X8H7X_EXCHANGE_FALLBACK (X8H7_FALLBACK_BYTES / X8H7_WORD_BYTES)
 
 /*
  * How many consecutive exchanges may carry nothing valid before this side
@@ -475,14 +495,20 @@ struct x8h7x {
 	 *
 	 * TWO FIELDS RATHER THAN ONE, because a command arrives on the thread
 	 * while the interrupt has already armed the next exchange at the old
-	 * length. Writing the new length straight into `exchange_bytes` would
+	 * length. Writing the new length straight into `exchange_words` would
 	 * change what the completion handler compares `moved` against while a
 	 * transfer of the old length is still in flight, so that transfer
 	 * would complete and be counted short. Staging it means the change
 	 * lands at an arming boundary, where it is the only thing that moves.
+	 *
+	 * IN WORDS, AND THE NAME SAYS SO. They were `_bytes` and held bytes;
+	 * carrying a word count in a field called bytes is the defect patch
+	 * 0011 exists to undo, where one constant served as both a wire bound
+	 * and a memory bound and every reader had to guess which. The unit is
+	 * in the name so a mixed expression looks wrong where it is written.
 	 */
-	uint16_t exchange_bytes;
-	uint16_t pending_bytes;    /* 0 when nothing is staged */
+	uint16_t exchange_words;
+	uint16_t pending_words;    /* 0 when nothing is staged */
 	/*
 	 * Armings still to pass before a staged length comes into force.
 	 *
@@ -651,7 +677,7 @@ uint8_t x8h7x_tx_free(const struct x8h7x *x);
  * leaves the length in force untouched, so the link keeps working and the
  * refusal is counted where it can be read.
  *
- * The new length is staged, not applied - see `pending_bytes`. It comes into
+ * The new length is staged, not applied - see `pending_words`. It comes into
  * force at the next arming.
  */
 int x8h7x_set_exchange(struct x8h7x *x, uint16_t n);
