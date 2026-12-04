@@ -15448,3 +15448,113 @@ should be read as a rate.
   it is now the part with direct evidence behind it.
 - **Still unexplained:** why that corner and not the three beside it. That
   needs the coprocessor's arming path, which this side cannot see.
+
+## 2026-12-03, last: the 32 MHz rung carries all nine lengths, and the corner above did not survive a reset
+
+The rung was open because it "answers nothing while its wire stays healthy".
+Swept with a coprocessor reset before each length, it carries **every length
+to 65532 bytes** at every clock from 6.25 to 16.67 MHz, with one check error
+group in 46 points. The open item was not the rung.
+
+`sweep_32MHz.csv` and `measured_32MHz.md`, 46 points over 9 lengths and 6
+clocks, coprocessor core clock 32 MHz, firmware 0.1.5 running.
+
+### How it was taken, because the method is the finding
+
+One **reset over the debug port per length**, then this end moved to the
+length the far end came up at, then the six clocks. The reset costs no erase
+cycle; the image in flash is untouched.
+
+That is not tidiness. A single sweep cannot cross the length axis at this
+rung: once a group has been exercised the coprocessor stops answering - both
+ends read the same length, the clock is one the rung carries, no check fails,
+nothing resyncs, and every verb times out - and the lengths after it then
+report as lengths the rung refused when they were never asked. Three
+consecutive attempts earlier the same day lost six, six and three lengths that
+way, and each time the loss read as an envelope boundary.
+
+**Every point ran its full window.** All 46 carry `window_end=deadline`;
+none ended on the write cap. The windows ran 1.50 to 1.73 seconds against a
+1.5 second target, the spread being the long lengths, where one exchange at
+65532 bytes and 6.25 MHz is 84 milliseconds and the deadline can only be
+checked between writes.
+
+### Check errors, in the exchanges checked
+
+| exchange bytes | 6.25 | 8.33 | 10.0 | 12.5 | 16.67 | 25.0 |
+|---:|---|---|---|---|---|---|
+| 256 | **10 / 1304** | 0 / 1568 | 0 / 1663 | 0 / 1807 | 0 / 1954 | 0 / 2260 |
+| 512 | 0 / 805 | 0 / 899 | 0 / 960 | 0 / 962 | reverted | — |
+| 1024 | 0 / 441 | 0 / 513 | 0 / 558 | 0 / 615 | 0 / 676 | reverted |
+| 2048 | 0 / 227 | 0 / 265 | 0 / 289 | 0 / 319 | 0 / 355 | reverted |
+| 4096 | 0 / 107 | 0 / 123 | 0 / 132 | 0 / 146 | 0 / 163 | reverted |
+| 8192 | 0 / 58 | 0 / 68 | 0 / 74 | 0 / 80 | 0 / 90 | reverted |
+| 16384 | 0 / 28 | 0 / 32 | 0 / 34 | 0 / 38 | 0 / 42 | reverted |
+| 32768 | 0 / 15 | 0 / 16 | 0 / 17 | 0 / 18 | 0 / 14 | 0 / 17 |
+| 65532 | 0 / 8 | 0 / 9 | 0 / 9 | 0 / 10 | 0 / 11 | reverted |
+
+**Ten errors in the whole sweep, all in one cell, and that cell is the first
+point of the first group.** Not the slowest clock as such - every other length
+is clean at 6.25 MHz. It is the first measured point after a reset, which is
+the warm-up position the clock-order option was added to separate from a rate
+effect. One cell is not enough to call it, and it is the cell to watch.
+
+### The boundary is 25 MHz, and it is a revert rather than corruption
+
+Every length above the fallback except 32768 **reverted** at 25 MHz, and the
+sweep then recorded `write_failed [Errno 90] Message too long`: the length
+dropped to the fallback and the write already prepared no longer fitted. 512
+reverted one rung lower, at 16.67 MHz. So the refusal is the length not
+holding at that rate, not bytes arriving wrong - the check counts above are
+zero right up to the point where the length goes away.
+
+**32768 bytes carried 25 MHz where 16384 and 65532 did not**, which no
+monotonic story covers and is recorded rather than explained.
+
+### Wire rate, megabytes a second, and the burst rule a third time
+
+| exchange bytes | burst | 6.25 | 12.5 | 16.67 |
+|---:|---:|---:|---:|---:|
+| 512 | **2** | 0.275 | **0.329** | reverted |
+| 1024 | 27 | 0.301 | 0.419 | 0.461 |
+| 2048 | 25 | 0.309 | 0.434 | **0.483** |
+| 4096 | **6** | 0.291 | 0.398 | 0.443 |
+| 8192 | 17 | 0.313 | 0.432 | **0.490** |
+| 16384 | **6** | 0.296 | 0.406 | 0.451 |
+| 65532 | 31 | 0.304 | 0.419 | 0.466 |
+
+**The length axis shows the burst effect on its own, at a fixed clock.** At
+16.67 MHz the two lengths whose transferred size factorizes to a burst of 6
+sit below both of their neighbors - 4096 at 0.443 between 2048's 0.483 and
+8192's 0.490, and 16384 at 0.451 between 8192's 0.490 and 65532's 0.466 -
+while every length with a burst of 17 or more is above 0.46. 512, at the worst
+possible burst of 2, is 21 percent below 1024 at 12.5 MHz despite being half
+the length. Three independent confirmations now: the 16428 pair, the
+three-length residue at one clock, and this.
+
+### The correction, and it is to this day's own conclusion
+
+The entry above narrowed the check errors to one corner of length by clock and
+said 256 bytes at 25 MHz was a boundary. **That cell is clean here.** Same
+length, same requested clock, same firmware: **623 bad of 2179 then, 0 of 2260
+now.**
+
+What differed is the coprocessor's state. The earlier figure was taken on a
+part with fourteen hours of uptime and dozens of reverts behind it, and with
+the sweep parking at 25 MHz between every point; this one was taken on a part
+reset seconds earlier, parking at 12.5 MHz. So **the error rate at a cell is
+not a function of length and clock alone**, and a corner measured without
+controlling for how long the far end has been running is not yet a property of
+the rung.
+
+What stands from the earlier entry: the received check field carrying `0000`
+and announcement text, which says those two bytes are not reliably where the
+driver reads them; and the burst residue, which this sweep strengthens. What
+does not stand: that length 256 by clock is the axis the errors follow. The
+4.166 MHz measurements are not contradicted, because that clock is below this
+sweep's range and was not retaken.
+
+**The practical rule this leaves:** reset the coprocessor before a point that
+is going to be quoted, and record that it was reset. An uncontrolled hours-old
+part is a second independent variable, and this bench has now spent a day
+reading it as the first.
