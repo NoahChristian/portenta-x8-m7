@@ -105,6 +105,22 @@
  * `tools/linkpair.py` asserts both halves of that state against the driver
  * tree and `tools/m7load.py` refuses to flash while they disagree, so this
  * version cannot reach a board paired with a driver that retreats elsewhere.
+ *
+ * WHAT THIS NUMBER IS NOT. The standing rule reserved the next bump for the
+ * image that carries the link at the slow core clocks, and 0.1.5 is the image
+ * that did that: its sweep carried all nine lengths to 65532 bytes at the
+ * 32 MHz rung. 0.1.6 is a recovery change and nothing in its measured
+ * throughput differs - the wire table matches 0.1.5 to the third decimal at
+ * most cells, which is the expected result for a change that only decides
+ * where the two ends land after a reset, a reboot or a revert. It takes a
+ * number because captures either side of it are not comparable: the first
+ * point of any table is now taken at a different length.
+ *
+ * The compile-time assertions beside `LL_SPI_SetDataWidth` and
+ * `LL_SPI_SetCRCWidth` in x8h7_slave.c arrived after the first 0.1.6 image
+ * was flashed and change no behavior, so they do NOT take a number. Two
+ * images therefore report 0.1.6 and are told apart by their digest, which is
+ * what every sweep row and the trial-and-confirm path already record.
  */
 #define FW_VERSION "0.1.6"
 

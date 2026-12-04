@@ -1993,6 +1993,25 @@ static int configure_peripheral(void)
 	LL_SPI_SetClockPolarity(spi, LL_SPI_POLARITY_LOW);     /* mode 0 */
 	LL_SPI_SetClockPhase(spi, LL_SPI_PHASE_1EDGE);
 	LL_SPI_SetTransferBitOrder(spi, LL_SPI_MSB_FIRST);
+	/*
+	 * THE DECLARED FALLBACK FORMAT AND THE REGISTER THIS LINE WRITES HAVE
+	 * TO BE THE SAME WIDTH, and until this assertion they only had to look
+	 * like it.
+	 *
+	 * `X8H7_FALLBACK_DATAWIDTH` in shared/x8h7.h says what width the link
+	 * recovers at, and `tools/linkpair.py` compares it against the width
+	 * parsed out of this call. That makes the checker the only thing
+	 * holding the two together - and a checker is not a build. Editing the
+	 * declaration alone would leave a firmware that clocks one width while
+	 * declaring another, and the cross-tree check would pass because the
+	 * driver was told the same wrong thing.
+	 *
+	 * So the build refuses instead. There is no runtime cost: the width is
+	 * a constant and this resolves at compile time.
+	 */
+	BUILD_ASSERT(X8H7_FALLBACK_DATAWIDTH == 8u,
+		     "the declared fallback data width is not the 8 bits this "
+		     "peripheral is programmed for");
 	LL_SPI_SetDataWidth(spi, LL_SPI_DATAWIDTH_8BIT);
 	LL_SPI_SetTransferDirection(spi, LL_SPI_FULL_DUPLEX);
 
@@ -2009,6 +2028,17 @@ static int configure_peripheral(void)
 	 * Written while the peripheral is disabled, which is the only time the
 	 * enable bit may move, and left alone by `arm_exchange` afterwards.
 	 */
+	/*
+	 * AND THE CHECK FIELD'S WIDTH, for the same reason as the data width
+	 * above. `X8H7_FALLBACK_CHECK` says how many bytes ride past the
+	 * payload in the state the link recovers at, and this line is what
+	 * programs it. A disagreement moves where the payload ends, so every
+	 * check fails on correct data - and the cross-tree checker would still
+	 * pass, because the driver would have been told the same wrong number.
+	 */
+	BUILD_ASSERT(X8H7_FALLBACK_CHECK == 2u,
+		     "the declared fallback check width is not the 2 bytes "
+		     "this peripheral is programmed for");
 	LL_SPI_SetCRCWidth(spi, LL_SPI_CRC_16BIT);
 	/* The register form, with the leading term written out. Passing the
 	 * bare polynomial here is what made the part append a value no
