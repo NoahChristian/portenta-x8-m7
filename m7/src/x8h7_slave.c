@@ -98,11 +98,13 @@
 #include <zephyr/drivers/pinctrl.h>
 #include <zephyr/irq.h>
 #include <zephyr/sys/barrier.h>
+#include <zephyr/sys/reboot.h>
 
 #include <stm32_ll_spi.h>
 
 #include "x8h7.h"
 #include "x8h7_xchg.h"
+#include "bootepoch.h"
 
 /* Provided by main.c, which owns the protocol layers above this one. */
 size_t x8h7_build_outgoing(uint8_t *buf, size_t cap);
@@ -1530,6 +1532,59 @@ static void xchg_rx_release(void)
 static uint32_t stalls_n;
 
 /*
+ * A BOUND ON HOW LONG THIS SIDE MAY HAVE SOMETHING TO SAY AND BE UNABLE TO
+ * SAY IT.
+ *
+ * In plain terms: the other side owns the clock, so this side gets a word in
+ * only by raising its request line and being clocked. If something goes wrong
+ * such that the line is down while a reply is waiting, this side is mute -
+ * and from the other side the link looks perfect, because the exchanges it
+ * starts still complete and still pass their check. It just gets no answers.
+ * Before this bound the only cure was a person resetting the part by hand.
+ *
+ * The idle timer above fires every X8H7_STALL_MS, so the limit is a count of
+ * those wake-ups: 200 of them is about ten seconds of having a reply ready
+ * and no way to announce it. Ten seconds is far longer than any legitimate
+ * wait - a reply is built and announced inside one pass - and short enough
+ * that a bench session does not lose an afternoon to it.
+ *
+ * WHY RESTARTING IS THE RIGHT ANSWER AND NOT A RETRY. Being mute is not a
+ * state this side can inspect from inside: every counter that would say which
+ * queue is stuck is published by a verb, and a verb needs the channel that is
+ * broken. A restart costs a second of traffic, returns the part to a state
+ * that is known, and is counted - the boot epoch already makes restarts
+ * visible to the other side, which is how this will be noticed next time
+ * rather than found by hand.
+ *
+ * The reason is stored where a reset cannot reach it, so the part can say why
+ * it restarted once it is talking again. See bootepoch.h.
+ */
+#ifndef X8H7_MUTE_LIMIT
+#define X8H7_MUTE_LIMIT    200u
+#endif
+
+static uint32_t mute_passes;
+
+/*
+ * Leave a note saying why, then restart.
+ *
+ * The note goes in a register the reset does not clear, so the part can say
+ * what happened once it is talking again - which is the only way a fault in
+ * the outgoing direction ever gets to explain itself. See bootepoch.h.
+ *
+ * `sys_reboot` rather than an attempt to unwedge whatever is stuck: being
+ * mute cannot be inspected from inside, because every counter that would
+ * identify the stuck queue is published by a verb and a verb cannot be
+ * answered. A restart returns the part to a state that is known, costs about
+ * a second of traffic, and is counted at both ends.
+ */
+static void mute_restart(void)
+{
+	bootepoch_set_reason(BOOTEPOCH_REASON_MUTE);
+	sys_reboot(SYS_REBOOT_COLD);
+}
+
+/*
  * Why the thread has been woken by its timeout rather than by a completion.
  *
  * TWO FAULTS NEED RECOVERING AND THEY LOOK NOTHING ALIKE. One is an exchange
@@ -1640,8 +1695,87 @@ static void slave_loop(void *a, void *b, void *c)
 			enum stall_reason why = stall_reason();
 
 			if (why == STALL_NONE) {
-				/* Quiet, or still moving. Both are fine, and
-				 * both must be left alone. */
+				/*
+				 * Nothing is wrong: the link is either quiet
+				 * or still moving, and both are fine.
+				 *
+				 * BUT ASK WHETHER THIS SIDE HAS ANYTHING TO
+				 * SAY BEFORE GOING BACK TO SLEEP, because
+				 * going straight back is a deadlock and it
+				 * cost this bench a day.
+				 *
+				 * The application processor owns the clock.
+				 * This side cannot send whenever it likes; it
+				 * raises a request line, and the other side
+				 * then clocks an exchange in which both
+				 * directions cross at once. So there are only
+				 * two ways a reply gets out: raise the line
+				 * and wait to be clocked, or ride an exchange
+				 * the other side started anyway.
+				 *
+				 * Raising that line used to happen only at the
+				 * BOTTOM of a pass, and a pass only begins when
+				 * an exchange completes. Put those together on
+				 * a link that has gone quiet with the line
+				 * down, and a reply that becomes ready can
+				 * never be announced: asking for the wire is
+				 * the last step of work that only starts after
+				 * something has already been sent. A hand that
+				 * goes up only when called on, and is called on
+				 * only when it is up.
+				 *
+				 * Measured at a 32 MHz core and a 25 MHz bus:
+				 * exchanges the other side started completed
+				 * and passed their check, so from there the
+				 * link read as healthy, and every question
+				 * timed out because this side put nothing in
+				 * them. Only a reset cleared it.
+				 *
+				 * One line of defense is not enough here, so
+				 * the watchdog below bounds how long this may
+				 * last even if some other path reaches it.
+				 */
+				if (tx_waiting() || x8h7_bus_pending() != 0) {
+					request_assert();
+
+					/*
+					 * A DELIBERATE HOLD IS NOT BEING
+					 * MUTE, and the two look identical
+					 * from here.
+					 *
+					 * While this side is holding its own
+					 * flow-control line down, the other
+					 * side is supposed to wait, and it is
+					 * supposed to wait with no deadline -
+					 * the handshake says "not now" and
+					 * promises nothing about when.
+					 * Releasing may be a second or an hour
+					 * away. So nothing in this transport
+					 * may time out against a hold, and a
+					 * watchdog that restarted the part
+					 * during one would break the very
+					 * property the hold exists to test.
+					 *
+					 * Today the verb that takes a hold
+					 * caps it at 5 seconds and this limit
+					 * is about ten, so a hold cannot reach
+					 * it. That is two unrelated constants
+					 * happening not to collide, which is
+					 * not a reason - it is a coincidence
+					 * waiting for somebody to raise the
+					 * cap. Stated here instead.
+					 */
+					if (flow_hold_active) {
+						mute_passes = 0u;
+					} else {
+						mute_passes++;
+						if (mute_passes >= X8H7_MUTE_LIMIT) {
+							mute_restart();
+						}
+					}
+				} else {
+					mute_passes = 0u;
+				}
 				continue;
 			}
 

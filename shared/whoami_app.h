@@ -86,6 +86,32 @@ struct whoami_app_cfg {
 	uint64_t (*uptime_ms)(void);
 
 	/*
+	 * Why this image restarted, as a sentence, or NULL.
+	 *
+	 * WHY THIS IS IN THE IDENTITY REPORT AND NOT A STATISTICS VERB, which
+	 * is where a counter would normally go.
+	 *
+	 * The fault it exists to explain is this side being unable to send.
+	 * The application processor owns the clock here, so this side gets a
+	 * word out only by raising a request line and then being clocked; if
+	 * it ends up with a reply waiting and no way to announce it, it is
+	 * mute. From the other side the link reads as healthy - the exchanges
+	 * that side starts still complete and still pass their check - and
+	 * every question times out. Nothing this side knows can be read,
+	 * because every counter that would explain it is published by a verb
+	 * and answering a verb needs the channel that is broken.
+	 *
+	 * So the explanation has to arrive out of the far side of a restart,
+	 * and it has to arrive in the FIRST thing the other side asks for,
+	 * before anybody has reason to go looking. That is the identity
+	 * report.
+	 *
+	 * A NULL hook reports nothing and is legal: a target with no store
+	 * that survives a reset has no honest answer to give.
+	 */
+	const char *(*restart_reason)(void);
+
+	/*
 	 * The core clock this image runs at, in hertz.
 	 *
 	 * A PLAIN VALUE RATHER THAN A HOOK, unlike the uptime above, and the

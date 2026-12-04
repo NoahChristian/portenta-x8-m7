@@ -1985,6 +1985,13 @@ int main(void)
 		.board = CONFIG_BOARD_TARGET,
 		.uptime_ms = uptime_ms,
 		/*
+		 * Why the last restart happened, read out of a register the
+		 * reset does not clear. It is in the identity reply rather
+		 * than a statistics verb because the fault it explains is
+		 * this side being unable to answer a verb at all.
+		 */
+		.restart_reason = bootepoch_reason_text,
+		/*
 		 * The same source the `wire` verb reports as `cpu_hz`, so the
 		 * two can never disagree about which clock this image runs
 		 * at. Zephyr derives it from the device tree, which is where

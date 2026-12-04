@@ -243,6 +243,27 @@ size_t whoami_app_render(char *buf, size_t cap, int requested_major)
 	 */
 	whoami_field(sink_line, &s, "core clock", s_cpu);
 
+	/*
+	 * WHY THIS IMAGE RESTARTED, when it restarted itself on purpose.
+	 *
+	 * Reported here because of what the fault looks like from the other
+	 * side: this end goes mute while the link still reads as healthy, and
+	 * every counter that would explain it is published by a verb that
+	 * cannot be answered. The explanation can only arrive after a restart,
+	 * and it has to arrive in the first thing anybody asks for.
+	 *
+	 * Absent rather than blank when the platform has nothing to say, so a
+	 * target with no store that survives a reset does not claim an
+	 * ordinary start it cannot vouch for.
+	 */
+	if (s_cfg.restart_reason != NULL) {
+		const char *why = s_cfg.restart_reason();
+
+		if (why != NULL && why[0] != '\0') {
+			whoami_field(sink_line, &s, "restart", why);
+		}
+	}
+
 	if (s.overflowed) {
 		/* Report nothing rather than something cut short: a reader
 		 * parses by position and would misread a truncated grid. */

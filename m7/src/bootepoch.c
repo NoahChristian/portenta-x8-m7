@@ -33,6 +33,22 @@
 #define BOOTEPOCH_COUNT_REG (RTC->BKP31R)
 
 /*
+ * WHY THIS PART RESTARTED, kept beside the count and in the same domain, so
+ * it survives the reset it is describing.
+ *
+ * The problem it solves: when this side cannot get a word out, nothing it
+ * knows about itself can be read. Every counter that would say which queue is
+ * stuck is published by a verb, and answering a verb needs the channel that
+ * is broken. So the part is given a way to leave a note for itself, read back
+ * after it has restarted and reported in `whoami`, where the other side sees
+ * it as plain text with no driver change needed.
+ *
+ * Cleared to NONE once it has been read, so a reason describes the restart
+ * that just happened and not one from an hour ago.
+ */
+#define BOOTEPOCH_REASON_REG (RTC->BKP29R)
+
+/*
  * Bounded, because every one of these waits is on a bit that should already
  * have taken effect by the time it is read back.
  *
@@ -47,6 +63,13 @@
 static uint32_t s_count;
 static int s_kept;
 static int s_done;
+
+/*
+ * The reason this part restarted, as it stood at startup. Declared here with
+ * the other startup state because `bootepoch_init` captures it, and the
+ * register it comes from is cleared in the same call.
+ */
+static uint32_t s_reason;
 
 /*
  * The write path needs two things that a system reset has just taken away,
@@ -112,9 +135,24 @@ void bootepoch_init(void)
 	if (BOOTEPOCH_TAG_REG == BOOTEPOCH_TAG) {
 		stored = BOOTEPOCH_COUNT_REG;
 		s_kept = 1;
+		/*
+		 * Read the note this part left itself before restarting, then
+		 * clear it. Read here and not on demand: a caller asking later
+		 * would find it cleared and read an engineered restart as an
+		 * ordinary one.
+		 *
+		 * Only trusted when the tag was intact. Without the tag the
+		 * domain lost power, and a reason register that was never
+		 * written holds whatever the bits came up as.
+		 */
+		s_reason = BOOTEPOCH_REASON_REG;
+		if (s_reason != BOOTEPOCH_REASON_MUTE) {
+			s_reason = BOOTEPOCH_REASON_NONE;
+		}
 	} else {
 		stored = 0u;
 		s_kept = 0;
+		s_reason = BOOTEPOCH_REASON_NONE;
 	}
 
 	next = stored + 1u;
@@ -141,6 +179,13 @@ void bootepoch_init(void)
 
 	BOOTEPOCH_COUNT_REG = next;
 	BOOTEPOCH_TAG_REG = BOOTEPOCH_TAG;
+	/*
+	 * Cleared now that it has been captured, so the next restart reports
+	 * its own reason rather than inheriting this one. A reason that
+	 * outlived the restart it described would make one engineered restart
+	 * look like every restart after it.
+	 */
+	BOOTEPOCH_REASON_REG = BOOTEPOCH_REASON_NONE;
 	LL_PWR_DisableBkUpAccess();
 
 	/*
@@ -167,4 +212,29 @@ uint32_t bootepoch_count(void)
 int bootepoch_kept(void)
 {
 	return s_kept;
+}
+
+uint32_t bootepoch_reason(void)
+{
+	return s_reason;
+}
+
+const char *bootepoch_reason_text(void)
+{
+	switch (s_reason) {
+	case BOOTEPOCH_REASON_MUTE:
+		return "could not announce a waiting reply";
+	case BOOTEPOCH_REASON_NONE:
+		return "no reason recorded, so an ordinary start";
+	default:
+		return "a reason this build does not know";
+	}
+}
+
+void bootepoch_set_reason(uint32_t reason)
+{
+	if (!open_backup_access()) {
+		return;
+	}
+	BOOTEPOCH_REASON_REG = reason;
 }

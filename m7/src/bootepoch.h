@@ -86,6 +86,44 @@ uint32_t bootepoch_count(void);
  */
 int bootepoch_kept(void);
 
+/*
+ * WHY THIS PART RESTARTED, FOR THE CASES WHERE IT CHOSE TO.
+ *
+ * The problem being solved, in plain terms: the application processor owns
+ * the clock on this link. This side gets a word out only by raising a request
+ * line and then being clocked. If it ends up with a reply waiting and no way
+ * to announce it, it is mute - and from the other side the link reads as
+ * healthy, because the exchanges that side starts still complete and still
+ * pass their check. Nothing this side knows about itself can be read, because
+ * every counter that would explain it is published by a verb and answering a
+ * verb needs the channel that is broken.
+ *
+ * So the part leaves itself a note before restarting, in a register the reset
+ * does not clear, and reports it in `whoami` once it is talking again. That
+ * is the one route by which a fault in the outgoing direction can explain
+ * itself: after the fact, out of the far side of a restart.
+ */
+#define BOOTEPOCH_REASON_NONE 0u
+
+/* It had something to send and could not announce it for about ten seconds,
+ * so it restarted rather than stay silent until a person intervened. */
+#define BOOTEPOCH_REASON_MUTE 0x4D555445u   /* "MUTE" in a memory dump */
+
+/* The raw code read at startup, or NONE. */
+uint32_t bootepoch_reason(void);
+
+/* The same thing as a sentence, for the identity reply. Never NULL. */
+const char *bootepoch_reason_text(void);
+
+/*
+ * Record a reason, to be read after the restart that follows.
+ *
+ * Call immediately before resetting. It does not reset anything itself: the
+ * caller decides when, so a reason can be stored by code that then goes on to
+ * do something else if the reset turns out to be unnecessary.
+ */
+void bootepoch_set_reason(uint32_t reason);
+
 #ifdef __cplusplus
 }
 #endif
