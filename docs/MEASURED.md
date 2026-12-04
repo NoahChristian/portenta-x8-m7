@@ -15558,3 +15558,95 @@ sweep's range and was not retaken.
 is going to be quoted, and record that it was reset. An uncontrolled hours-old
 part is a second independent variable, and this bench has now spent a day
 reading it as the first.
+
+## 2026-12-03, after the flash: 0.1.6, the single fallback on hardware, and the cell that will not settle
+
+Firmware 0.1.6 built, signed, staged, flashed, gated and confirmed. `whoami`
+answers `portenta-x8-m7 fw 0.1.6` and the part reports 32 MHz. The flash ran
+through `tools/m7load.py flash`, so `tools/linkpair.py` gated it.
+
+### The change is verified directly, and this is the result that matters
+
+A coprocessor reset, the operation that under 0.1.5 left the link silent and
+every verb unanswered:
+
+```
+=== resetting the coprocessor over serial wire debug
+=== does the identity verb answer now
+    portenta-x8-m7 0.1.6
+=== what the far end reports about itself
+    epoch 130
+    exchange_now 256
+```
+
+**`exchange_now 256`** - the far end now comes up at the fallback, and the
+verb answers at once. Under 0.1.5 the identical reset came up at 1024 against
+a driver holding 256, and then nothing was clocked, no check failed, nothing
+resynced and every verb timed out. Three sweeps read that as the rung refusing
+six, six and three lengths.
+
+### The sweep is unchanged, which is the expected result
+
+52 rows, all nine lengths, every row `fw 0.1.6`, every measured point
+`window_end=deadline`. The wire rate is the same table as 0.1.5 to the third
+decimal at most cells - 0.490 MB/s at 8192 bytes and 16.67 MHz in both runs,
+0.443 and 0.451 for the two burst-6 lengths in both.
+
+That is what should happen. The single fallback state changes **recovery**,
+not steady-state throughput: it decides where the two ends land after a reset,
+a reboot or a revert, and none of those happen inside a measured window. A
+sweep that had moved would have meant the change did something it was not
+meant to do.
+
+**And the burst effect reproduced across a firmware change**, to the same
+figures: at 16.67 MHz the two lengths whose transferred size factorizes to a
+burst of 6 sit below both neighbors, 4096 at 0.443 against 2048's 0.483 and
+8192's 0.490, and 16384 at 0.451. Two independent runs on two images.
+
+### The correction, and it is to this morning's correction
+
+The 256-byte, 25 MHz cell has now been measured three times:
+
+| run | coprocessor | check errors |
+|---|---|---:|
+| the first sweep, no reset, parked at 25 MHz between points | 14 hours uptime | 623 / 2179 |
+| the 0.1.5 sweep, reset before the length | seconds old | **0 / 2260** |
+| the 0.1.6 sweep, reset before the length | seconds old | 625 / 2090 |
+
+**Two runs with an identical method and a freshly reset part disagree
+completely.** So the reading written this morning - that the error rate
+follows how long the far end has been running - is not supported either. It
+was one data point, and the next run at the same cell with the same method
+went back to 29 percent.
+
+What the three runs actually establish: **the cell is bimodal.** It returns
+either nothing or about 29 percent, and neither firmware version, nor the
+reset, nor the park rate separates the two outcomes. That is the soft rate
+boundary this bench recorded weeks ago, and the honest position is that the
+cause is open and the cell is not a reliable measurement of anything yet.
+
+**This is the second claim about this one cell to be withdrawn in a day.** The
+first said length by clock was the axis; the second said far-end uptime was.
+Both were single-run inferences at a boundary, and a boundary is where
+single-run inferences are worth least. The rule that survives is the earlier
+one: a point at a boundary needs repeating before it is quoted, and the
+repeats belong in the record next to each other.
+
+Note also that the **16.67 MHz boundary moved**: 1024 bytes carried it on
+0.1.5 and reverted on 0.1.6, while 512 reverted on both. Same scatter, at the
+other boundary, and the same conclusion - the edge of the envelope is a band
+rather than a line, and one run cannot place it.
+
+### Still open after this
+
+- **The driver module on the board is unchanged.** Patch 0021 is in the tree
+  and in the recipe, not in the running `x8h7_drv.ko`, so a revert does not
+  yet return the clock with the length. It needs a build in the Yocto tree and
+  a module reload, and the reload wants a healthy link.
+- **`tools/x8h7-params.conf` is not installed on the board.** It now pins
+  `exchange_bytes=256` on the `insmod` line, which is what closes the reboot
+  trap left by flashing one half; until it is copied and `systemctl
+  daemon-reload` is run, a reboot loads the driver at the length its build
+  compiled in.
+- **Why 32768 bytes carries 25 MHz where 16384 and 65532 do not.** Recorded
+  twice now, unexplained both times.
