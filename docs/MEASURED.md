@@ -15222,8 +15222,8 @@ Its window closed after 372 exchanges and 0.31 seconds against a 1.5 second
 target, which is the `calibrate()` defect at `tools/linktable_board.py:409`
 firing for the third run running. It only ever hits 256, because 256 is the
 length already in force when a group starts, so establishing it is a no-op and
-the calibration times something other than what it goes on to measure. That
-defect should be fixed before any further error work at the slow rungs.
+the calibration times something other than what it goes on to measure. Fixed
+the same day, and the arithmetic is below.
 
 ### The check errors are one corner, and it is the fallback length
 
@@ -15307,35 +15307,49 @@ refused cleanly and a length that reverted under errors are different entries
 in the envelope, and the sweep's `aborted write_failed` label does not tell
 them apart.
 
-### `flow_pause` counts sends, not pauses
+### Back pressure engages on nearly every send under load
 
 The plan named the flow-control counters as the thread to pull if the errors
-turned out flat. Two findings there, and the first is that the thread cannot
-be pulled as written.
+turned out flat. The thread is readable, and what it says is a result rather
+than a defect.
 
 **`flow_waits`, `flow_timeouts` and `flow_us` are absent, by decision.** Patch
 0019 removed all three and published `flow_pause` in their place. Asking for a
 name that is not there reports the question rather than the link.
 
-**And `flow_pause` does not measure what it is documented to measure.** It is
-declared as "transfers that found the coprocessor holding off, and paused", and
-`x8h7_flow_pause++` sits above the `while` that tests the line, so it counts
-every call that found a flow-control pin, whether the line was asserted or
-not. Measured over five passes at a fixed clock and length, its delta tracked
-the transfer delta: 603 of 604, 300 of 301, 164 of 166, 77 of 83, 43 of 48.
+**`flow_pause` counts what it is documented to count, and this entry first
+said otherwise.** `x8h7_flow_pause++` does sit above the `while` that polls
+the line, which on its own would count every call. Patch 0015 put an early
+return above it - the pin is read once, and a call that finds the line already
+clear returns before the counter - and patch 0019 renamed the counter without
+touching that guard. Reading only the hunk that did the renaming is enough to
+get this backwards, and the source as it stands in the build tree is what
+settles it.
 
-**This also explains the 0 it read on 2026-12-02 and takes away what that
-zero was read as evidence for.** The function is reached from the send path
-only. At idle the coprocessor requests exchanges through its own interrupt and
-nothing is being sent, so the counter stays at 0 while the transfer count
-climbs - and it would stay at 0 whether back pressure engaged or not. The
-conclusion that back pressure does not engage at idle still stands on the
-coprocessor's own `flow_holdoff` and on the 45-against-400 microsecond timing;
-it does not stand on this counter.
+**So back pressure is engaging almost always under load.** Measured over five
+passes at 1024 bytes and 4.166 MHz, pauses against the transfers in the same
+window: 603 of 604, 300 of 301, 164 of 166, 77 of 83, 43 of 48. The
+coprocessor was asking this side to hold off before very nearly every send.
 
-Reading 309329 against 602969 transfers at the start of the session is a count
-of sends, and it is the measurement to leave alone until the increment is moved
-inside the loop.
+**That confirms what 2026-12-02 predicted and could not test.** It read 0 at
+idle, and the note beside it said back pressure engages under load and that
+load is where it has to be tested. It does, and this is that test. Nothing in
+that entry needs taking back.
+
+**What the counters do lack is a denominator.** Nothing published counts the
+sends that did not pause, so a fraction has to be taken against `t_trx_n`,
+which counts every transfer rather than only the sends. The 309329 against
+602969 read at the start of the session is therefore a lower bound on the
+hold-off fraction and not the fraction.
+
+**One caveat this puts on the burst table above.** Those three points were
+taken without reading the pause count, so how much of each residue is the
+burst structure and how much is waiting for a coprocessor at a 32 MHz core
+clock is not separated. The ordering stands and the 262-against-290 pair still
+has a shorter transfer costing more time; what is not established is that 0.57
+microseconds is the price of a burst event rather than of a burst event plus
+its share of a hold-off. Adding `flow_pause` to the sweep's snapshot is one
+line and would settle it.
 
 ### How it was driven
 
@@ -15354,6 +15368,69 @@ and the exchange rate never rose above 164 a second. The claim at
 exchange was measured at 16384 bytes, so it is a statement about that length
 rather than about the mechanism, and every payload figure taken with several
 writers at a short length needs re-reading in that light.
+
+### The measured window is now the window that was asked for
+
+**The defect was a mean of eight.** `calibrate()` drove eight writes, timed the
+block, and divided by eight to get the cost of one write. A write blocks for
+about a millisecond; the first one after a clock change carries the cost of the
+change and can block for tens of milliseconds. One such write inside a mean of
+eight moves the estimate by most of its own length, and the count the run was
+then given was short by that factor. At 4.166 MHz it calibrated 7.94
+milliseconds a write against an actual 1.37, asked for 188 writes where the
+window wanted about a thousand, and closed in 0.26 seconds of a requested 1.5.
+A warm-up block already ran before the calibration and did not help, because
+the transient outlasts eight writes.
+
+**Three changes, and the third is the one that makes the estimate stop
+mattering.**
+
+| | |
+|---|---|
+| a discard | `CAL_DISCARD` writes are made and not timed, so the writes carrying the clock change are not sampled |
+| the median | `CAL_SAMPLES` writes are timed individually and the median is taken, so one slow write moves the estimate by nothing rather than by its own length |
+| a deadline | `drive()` takes a `time.monotonic` value past which no write is started, so the count is only an upper bound and the clock ends the point |
+
+With a deadline the calibration only has to be in the right order, which is
+why the headroom is applied in one direction and why an unresolvable write now
+asks for the cap rather than the floor. `MAX_WRITES` went from 20000 to 400000
+for the same reason: at the fastest clock and the shortest length 20000 writes
+is worth well under the window, so it would have closed those points early
+in exactly the same way and just as silently. A point that still ends on the
+cap now prints a line saying so, which is what was missing - three runs
+produced short rows that looked like every other row.
+
+**Measured on hardware, the same point before and after:**
+
+| point | before | after |
+|---|---:|---:|
+| 256 B at 12.5 MHz | 372 exchanges, 0.314 s | **1250 exchanges, 1.504 s** |
+| 256 B at 4.166 MHz | 188 exchanges, 0.257 s | **864 exchanges, 1.504 s** |
+
+**And the gate was proved by planting the defect it exists for.**
+`tools/linktable_board.py --selftest` runs with no board and no link: the pipe
+is pointed at an ordinary file, and nine samples of one millisecond with one of
+fifty are fed through a replaced clock. Reverting the median to a mean makes it
+fail by name, asking for 931 writes where the median asks for 6000 - a 6.4
+times underestimate, the same shape as the 188 against a thousand that the
+real defect produced. Five further checks exist to show the deadline still
+stops a run, for one writer and for four.
+
+**`flow_pause` is in the snapshot now**, differenced over the same window and
+printed as a comment line rather than a `ROW` column. A new column would make
+the host refuse to append to `sweep_log.csv`, since it guards on column order,
+and restarting the log is not a side effect a counter should have. It becomes a
+column when something else is already retaking the table. The first two points
+it produced: **1248 pauses in 1250 sends** at 12.5 MHz, **719 in 864** at
+4.166.
+
+**One thing the longer window shows about the bad corner.** At 256 bytes and
+4.166 MHz over a full window it gave 59 errors in 864 exchanges, 6.8 percent,
+against 42.66 and 47.50 percent from the driven runs earlier the same day and
+11.2 percent from the truncated one. The corner reproduces every time and the
+other three corners stay clean, so its existence is not in question, but its
+magnitude moves by a factor of seven between runs and no figure quoted for it
+should be read as a rate.
 
 ### Where this leaves the change
 
