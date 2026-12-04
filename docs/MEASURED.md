@@ -15951,3 +15951,170 @@ characters of that expression are parentheses and are not a pair.
   kept as selftest cases so a row written before today can still be explained
   by the current file - 6 at 256, 2 at 512, 27 at 1024, 6 at 4096 and 16384,
   31 at 65532.
+
+## 2026-12-04 - the word change on hardware, and the length negotiation it broke
+
+Firmware 0.1.7 and driver patch 0022 deployed together. The link runs at
+32-bit words with the check field inside the transferred length, and the
+fallback measures clean at all six bus clocks. Lengths above the fallback
+cannot be established, for a reason that turns out to be the point of the
+day: **the negotiation only ever worked because the coprocessor's mismatch
+detector was dead.**
+
+### Why a version number was spent
+
+0.1.6 and 0.1.7 cannot talk to each other at all - the word width, the check
+field's position and its polynomial all differ - so two images that cannot be
+paired must not report the same version, whatever a digest could tell apart
+afterwards. This is not the bump the standing rule reserves for the image that
+carries the slow core clocks; 24 MHz and below are still unswept.
+
+### Five unit errors, and the hardware found the ones the compiler could not
+
+The four found on the host a day earlier were all inside one tree. These
+needed the board.
+
+| where | the figure | what it did |
+|---|---|---|
+| the engines' burst length | a literal `1` | in bytes, not elements. `1 % 4 != 0`, so `dma_config` was refused, `configure_dma` returned `-EIO`, and the part came up with nothing armed |
+| `arm->len` | `exchange_words - 1` | fed to the transfer-size register (words, right) AND to the engine reload (bytes, four times short) |
+| the `exch` verb | the host's byte count | passed to a call whose own comment says it takes words |
+| the `exch` reply | `max`, `fallback` | printed from word-counted constants beside an `in_force` in bytes |
+| the `wire` verb | `payload_bytes`, `declared_cap` | the region without the check word: 252 where it is 248, 65532 where it is 65528 |
+
+**The burst one is the instructive failure.** It left the part running, in
+Zephyr's idle thread, with every fault status register at zero, raising no
+request and driving nothing. The controller read 252 zero bytes every
+exchange and reported a check field of `00000000`. That number is what cracked
+it: CRC-32/MPEG-2 over 252 zero bytes is `0x7065399A`, computed on the host
+against the published algorithm, and it is exactly what the driver said it
+expected. So the received buffer was not corrupt - it was empty, and the
+question changed from "which parameter is wrong" to "why is the far end
+silent".
+
+**And the renaming guard has a hole worth naming.** Renaming
+`x8h7x_exchange_size` to `x8h7x_exchange_words` made the linker enumerate four
+callers. `arm->len` is a struct field, so no link step could name it and it
+survived that pass; it was found by reading the arming function. It is
+`arm->len_words` now, with the byte conversion done once and named.
+
+### What the fallback measures, and the burst is the proof the width took
+
+480 MHz core, 256 bytes, six bus clocks, 1.5 s a point:
+
+| requested clock, MHz | payload bytes a second | check errors of exchanges |
+|---:|---:|---|
+| 6.25 | 501,653 | 0 of 3,145 |
+| 8.33 | 618,993 | 0 of 3,878 |
+| 10.0 | 696,997 | 0 of 4,367 |
+| 12.5 | 789,668 | 0 of 4,947 |
+| 16.67 | 941,984 | 0 of 5,901 |
+| 25.0 | **1,142,203** | **0 of 7,155** |
+
+*Measured as:* payload bytes the controller's driver counted, divided by the
+timed window; errors as the driver's own `crc_errors` over `crc_checked`.
+
+Two things in that table. The `burst` column reads **128 bytes** where it read
+6 at this length, and 128 is only reachable at a 32-bit word - the
+controller's search returns 32 either way and only the byte figure
+distinguishes the widths, so that column is the proof the width took. And
+**25 MHz is clean**, where this exact cell was the bimodal one on 2026-12-03:
+623 of 2179 bad, then 0 of 2260, then 625 of 2090. One run is not a
+resolution of that, but it is the first clean one.
+
+### The check field fires in both directions, which it had never been seen to do
+
+Three things about it changed at once - offset, width and polynomial - so a
+zero error count proved nothing. Both halves are now seen to count:
+
+- **The controller's half** counted 13,492 bad exchanges during the deploy
+  window, when the coprocessor's check unit was compiled out and appended
+  nothing. Its computed value was confirmed by hand against the published
+  algorithm over the bytes actually received.
+- **The coprocessor's half** counted 31 bad blocks when the two ends were
+  deliberately put at different lengths. It had counted none before that
+  morning, for the reason below.
+
+And the fallback round trip: a length written on the controller alone made
+both ends return to 256 unaided, with `size_reverts` moving on each and no
+reset. That path failed on 2026-12-03 and is the one this change touches most.
+
+### The finding: the negotiation depended on a broken detector
+
+Both the setup of the coprocessor's check unit and its error counting were
+guarded on `X8H7_CHECK_FIELD == X8H7_CHECK_FIELD_CRC16` while
+`X8H7_CHECK_FIELD_CRC32` was selected. The two failed differently and that is
+why both survived:
+
+- With the **setup** compiled out the unit was off, the controller saw a check
+  word of zero, and the link did not work at all. Loud.
+- With the **counting** compiled out the unit was on and correct - the
+  registers show a 32-bit check, polynomial `0x04C11DB7`, `CRC33_17` set and
+  both init patterns all-ones - and the only consequence was that
+  `check_errors` could not leave zero.
+
+Repairing the counting is correct and it stopped the length negotiation
+working, because of what the flag is wired to:
+
+```c
+if (bad) {
+        check_dropped_n++;
+        /* A failed check is the signal the fallback runs on.
+         * It is what a length mismatch looks like from here */
+        xchg_note_invalid();
+```
+
+**The coprocessor's retreat to the fallback is driven by the check-error
+flag.** With the flag never read, a length mismatch was invisible to this end:
+it applied a commanded length and sat there indefinitely while the controller
+caught up. That is the only reason the two-ended switch ever completed, and it
+is why `shared/x8h7_xchg.c` can say the apply "beat the controller's switch"
+at 480 MHz - there was nothing to beat.
+
+With the detector working, the measured sequence is:
+
+```
+  verb: exch 512     coprocessor size_reverts 6 -> 7    it applied and retreated
+  write 512 on host  controller size_reverts 17 -> 18   crc_errors +8, the limit
+```
+
+Each end retreats correctly, and each retreats because the other has not yet
+moved. Eight invalid exchanges is the limit on both ends and a mismatched link
+produces exchanges faster than a working one, so the window is about two
+milliseconds at a 12.5 MHz bus.
+
+**Moving both writes onto the board was not enough, and the reason is
+ordering.** `tools/linktable_board.py` gained `--establish`, which issues the
+command and writes the module parameter as consecutive statements in one
+process - microseconds apart instead of a network shell apart. Two orderings
+were tried and both fail:
+
+- Parameter first, or immediately after enqueueing the command: writing to the
+  byte pipe only ENQUEUES, so the command itself goes out at the NEW length to
+  a coprocessor still on the old one and is never received.
+- After the reply arrives - the reply is deliberately clocked at the old
+  length, so it is the signal the command landed - the coprocessor applies at
+  the next arming and still retreats before the parameter write takes effect.
+
+So the ordering cannot be fixed from the host. **The negotiation needs the
+gating that `shared/x8h7_xchg.c` records three failed attempts at**, and the
+record of those attempts is worth re-reading before a fourth: waiting on the
+incoming ring alone armed engines past a slot, parking deadlocked, and
+refusing the producer still lost to the idle run at 120 MHz.
+
+**The recommendation is the mechanism the tree already documents for the
+arena re-divide**: the coprocessor holds its flow-control line from the moment
+it applies a new length until it has seen one valid exchange at that length.
+The controller honors that line without a bound since driver patch 0019, so it
+waits rather than clocking mismatched exchanges, and the window stops existing
+rather than being raced. Not attempted here.
+
+### What this leaves
+
+- The fallback works at every bus clock, including the one outside both
+  datasheets, with no check errors.
+- Every length above it is unreachable until the gating lands, so the sweep
+  stands at six points of a 486-point envelope.
+- `sweep_log.csv` and the five rung tables from before the change are under
+  `docs/archive-20261204-byte-words/`, with a note on why they are not
+  comparable.

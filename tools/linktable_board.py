@@ -308,6 +308,102 @@ def ask_coprocessor(frame_hex, seconds=3.0):
         os.close(fd)
 
 
+def establish_locally(want_bytes, frame_hex, wire_hex):
+    """Move both ends to `want_bytes` and report what each reads back.
+
+    ==================================================================
+    WHY THIS HAS TO HAPPEN ON THE BOARD, measured 2026-12-04.
+    ==================================================================
+
+    The two ends are moved by two different writes and there is no instant at
+    which both are true. The coprocessor is commanded over the byte pipe and
+    applies the length one arming later; the controller is moved by writing
+    its module parameter. Whichever moves first, the link is mismatched until
+    the other follows - and a mismatch does not wait politely:
+
+      - every exchange in the window fails, so each end's own idle run climbs
+      - the limit is EIGHT invalid exchanges on both ends
+      - a failing link produces exchanges FASTER than a working one, because
+        each side re-requests what it did not get
+
+    Eight exchanges at a 12.5 MHz bus is about two milliseconds. The
+    controlling computer reaches this board over a network shell, which is
+    tens of milliseconds for one command. So driving the two writes from up
+    there loses the race by more than an order of magnitude, every time, and
+    the symptom is the sentence the sweep used to print for eight of nine
+    lengths: "this end reads 256 after being set to 512". Both ends had
+    reverted to the fallback, each correctly, each because the other had.
+
+    Here the two writes are consecutive statements in one process, so the
+    window is the time it takes to write a sysfs file - microseconds, well
+    inside eight exchanges.
+
+    THE REPLY IS WAITED FOR, AND THE FIRST VERSION OF THIS DID NOT WAIT.
+    That looked like the tighter window and was the wrong way round. Writing
+    to the byte pipe only ENQUEUES the command; the driver clocks it on a
+    later exchange, at whatever length is in force then. Moving the
+    controller first therefore sent the command itself at the new length to a
+    coprocessor still using the old one, so the command was never received at
+    all - the coprocessor stayed where it was, the controller sat alone at the
+    new length, and it reverted with exactly the same sentence as before.
+
+    The reply is the signal that the command ARRIVED, and the coprocessor
+    clocks it at the old length on purpose - one arming of delay - so it is
+    receivable. The new length comes into force at the arming after that. So
+    the reply landing is the moment the coprocessor moves, and the window to
+    close is from there to the parameter write, which is microseconds here.
+
+    Returns nothing; prints one ESTABLISH line that the host parses.
+    """
+    # THE PARAMETER IS OPENED AND ITS BYTES PREPARED BEFORE THE COMMAND GOES
+    # OUT, so that nothing between the reply arriving and the write can be
+    # slow. An open, a string format or a first-time page fault inside the
+    # window would spend the very microseconds this is protecting.
+    param = PARAM + "/exchange_bytes"
+    digits = ("%d" % want_bytes).encode("ascii")
+    try:
+        pfd = os.open(param, os.O_WRONLY)
+    except OSError as exc:
+        print("ESTABLISH want=%d error=param_open_%s"
+              % (want_bytes, exc.errno))
+        return
+
+    try:
+        # Send the command and wait for its reply, which the coprocessor
+        # clocks at the length still in force. The reply arriving is what
+        # says the command was received; the new length applies at the next
+        # arming, so this is the instant to follow it.
+        reply = ask_coprocessor(frame_hex, seconds=3.0)
+        if reply is None:
+            print("ESTABLISH want=%d error=no_reply_to_command" % want_bytes)
+            return
+        if "refused" in reply:
+            print("ESTABLISH want=%d error=coprocessor_refused" % want_bytes)
+            return
+        # ---- the window opens here
+        try:
+            os.write(pfd, digits)
+        except OSError as exc:
+            print("ESTABLISH want=%d error=param_write_%s"
+                  % (want_bytes, exc.errno))
+            return
+        # ---- and closes here
+    finally:
+        os.close(pfd)
+
+    # Let the link run a little at the new length before either end is
+    # believed, then read both. A few frames is enough: the apply is one
+    # arming and the controller programs its length per transfer.
+    time.sleep(0.3)
+    reply = ask_coprocessor(wire_hex) if wire_hex else None
+    co = field(reply, "exchange_bytes") if reply else None
+    host = read_int_opt(param)
+    print("ESTABLISH want=%d host=%s co=%s"
+          % (want_bytes,
+             "none" if host is None else host,
+             "none" if co is None else co))
+
+
 def field(text, name):
     """The integer after `name` in the reply text, or None."""
     if not text:
@@ -704,6 +800,15 @@ def main():
                     help="a prepared request frame, as hex, that makes the "
                          "coprocessor report its own load counters; sampled "
                          "immediately either side of the timed run")
+    ap.add_argument("--establish", type=int, metavar="BYTES",
+                    help="move BOTH ends to this length and report what each "
+                         "one reads back, then exit without measuring "
+                         "anything. Needs --establish-frame. See "
+                         "`establish_locally` for why this cannot be done "
+                         "from the controlling computer")
+    ap.add_argument("--establish-frame",
+                    help="the prepared `exch <bytes>` request frame, as hex, "
+                         "built by the host like every other frame here")
     ap.add_argument("--safe-hz", type=int, default=SAFE_HZ,
                     help="the rate the link is parked at between groups, "
                          "where a length can still be commanded. THE "
@@ -728,6 +833,18 @@ def main():
         if not os.path.exists(path):
             print("linktable: %s is absent" % path, file=sys.stderr)
             return 2
+
+    # ESTABLISH AND NOTHING ELSE. Done before the length check below, which
+    # exists to refuse a MEASUREMENT taken at the wrong length and would
+    # refuse this - the one call whose whole job is to change it.
+    if args.establish is not None:
+        if not args.establish_frame:
+            print("linktable: --establish needs --establish-frame",
+                  file=sys.stderr)
+            return 2
+        establish_locally(args.establish, args.establish_frame,
+                          args.wire_frame)
+        return 0
 
     seconds = args.seconds
 

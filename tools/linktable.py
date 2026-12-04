@@ -730,28 +730,101 @@ def settle(board, client, x8link, tries=4):
                 "fallback: %s" % (tries, FALLBACK, exc))
 
 
-def establish(board, client, x8link, size, verbose=True):
-    """Put both ends at `size`, coprocessor first, and prove they agree.
+def exch_frame_hex(x8link, size):
+    """The request frame that commands the coprocessor to `size` BYTES.
 
-    Returns None when it worked, or a sentence saying what stopped it. The
-    reply to the verb is not the proof: it says the coprocessor will arm the
-    length, and it cannot say this end is clocking the same one. Both are
-    read back.
+    Built here, like every other frame handed to the board, so there is one
+    implementation of the format. The length is decimal text because that is
+    what the verb parses, and it is in bytes because that is the unit the
+    verb publishes - the coprocessor divides by the word size itself.
+    """
+    import linkframe as lf
+    return lf.encode(x8link.T_REQUEST,
+                     bytes([x8link.V_EXCH, 0x01])
+                     + str(size).encode("ascii")).hex()
+
+
+def establish(board, client, x8link, size, verbose=True):
+    """Put both ends at `size` and prove they agree.
+
+    Returns None when it worked, or a sentence saying what stopped it.
+
+    ==================================================================
+    BOTH WRITES HAPPEN ON THE BOARD, IN ONE PROCESS. 2026-12-04.
+    ==================================================================
+
+    This used to command the coprocessor from here, over the link, and then
+    write the controller's module parameter over the network shell. Those are
+    two round trips, tens of milliseconds apart, and the link is mismatched
+    for the whole gap. A mismatch costs each end eight invalid exchanges
+    before it retreats to the fallback, and eight exchanges is about two
+    milliseconds - so the gap lost that race by more than an order of
+    magnitude and BOTH ends reverted, each correctly, each because the other
+    had. The sweep printed "this end reads 256 after being set to 512" for
+    every length above the fallback, and the one length that appeared to work
+    was the fallback itself, because that is where the failure lands.
+
+    So the pair of writes is pushed down to the board as `--establish`, where
+    they are consecutive statements. See `establish_locally` in
+    tools/linktable_board.py.
+
+    THE READ-BACK IS STILL DONE FROM HERE, through the real frame decoder,
+    and that is deliberate: the board scans the reply as text, so a
+    disagreement between the two readings is visible rather than silent.
     """
     why = settle(board, client, x8link)
     if why is not None:
         return why
     try:
-        status, rep = client.request(x8link.V_EXCH, str(size).encode("ascii"))
+        # `--clocks` IS REQUIRED BY THE BOARD SCRIPT and is unused on this
+        # path, so it is passed as the rate already in force rather than
+        # made optional - this call must not be able to change the clock.
+        out, rc = sudo(board, "python3 %s --size %d --clocks %d "
+                              "--establish %d "
+                              "--establish-frame %s --wire-frame %s"
+                       % (REMOTE, size, SAFE_HZ, size,
+                          exch_frame_hex(x8link, size),
+                          wire_frame_hex(x8link)),
+                       timeout=120)
     except Exception as exc:                                # noqa: BLE001
-        return "the command for %d got no reply: %s" % (size, exc)
-    if status != 0:
-        return ("the coprocessor refused %d (status 0x%02X), so nothing was "
-                "written on this end" % (size, status))
-    out, rc = sudo(board, "sh -c 'echo %d > %s/exchange_bytes && echo ok'"
-                   % (size, PARAM), timeout=60)
-    if "ok" not in out:
-        return "the module parameter write failed: %s" % (out.strip()[:120],)
+        return "the board-side establish raised %s: %s" % (
+            type(exc).__name__, exc)
+
+    line = None
+    for text in out.splitlines():
+        if text.startswith("ESTABLISH "):
+            line = text
+    if line is None:
+        # THE WHOLE OUTPUT, NOT THE FIRST 160 CHARACTERS. A truncated slice
+        # showed only the board script's usage banner and hid the one line
+        # underneath it that named the missing argument, so the failure read
+        # as a stale script on the board rather than a wrong call from here.
+        return ("the board-side establish said nothing this understands:\n"
+                + "\n".join("    " + t for t in out.strip().splitlines()))
+    got = {}
+    for pair in line.split()[1:]:
+        if "=" in pair:
+            k, v = pair.split("=", 1)
+            got[k] = v
+    if "error" in got:
+        return "the board-side establish failed: %s" % got["error"]
+
+    def as_int(name):
+        try:
+            return int(got.get(name, ""))
+        except ValueError:
+            return None
+
+    host_at, co_said = as_int("host"), as_int("co")
+    if host_at is None:
+        return "could not read this end's length back: %r" % line
+    if host_at != size:
+        return "this end reads %d after being set to %d" % (host_at, size)
+    # The board's own reading of the far end, kept because a disagreement
+    # with the decoded reading below is worth seeing rather than averaging.
+    if verbose and co_said is not None and co_said != size:
+        print("  the board read the far end as %d; checking with the "
+              "decoder" % co_said)
 
     # Give the link a few exchanges at the new length before believing it.
     for _ in range(3):
@@ -759,14 +832,6 @@ def establish(board, client, x8link, size, verbose=True):
             client.request(x8link.V_WHOAMI, b"")
         except Exception:                                   # noqa: BLE001
             pass
-
-    host, _ = sudo(board, "cat %s/exchange_bytes" % PARAM, timeout=60)
-    try:
-        host_at = int(host.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return "could not read this end's length back: %r" % host[:80]
-    if host_at != size:
-        return "this end reads %d after being set to %d" % (host_at, size)
 
     try:
         status, rep = client.request(x8link.V_WIRE, b"")

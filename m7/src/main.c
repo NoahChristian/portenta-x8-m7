@@ -1067,8 +1067,13 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	              * four bytes above the real one is what a host would size
 	              * its writes against. */
 	             (unsigned)(in_force - X8H7_HDR_BYTES - X8H7_CHECK_BYTES),
-	             (unsigned)X8H7X_EXCHANGE_MAX,
-	             (unsigned)X8H7X_EXCHANGE_FALLBACK,
+	             /* BYTES, like every other length in this report. These
+	              * two were printed out of the word-counted constants and
+	              * read 16384 and 64 beside an `exchange_bytes` of 256. */
+	             (unsigned)((uint32_t)X8H7X_EXCHANGE_MAX
+	                        * X8H7_WORD_BYTES),
+	             (unsigned)((uint32_t)X8H7X_EXCHANGE_FALLBACK
+	                        * X8H7_WORD_BYTES),
 	             (unsigned)p->sizes_taken, (unsigned)p->sizes_refused,
 	             (unsigned)p->reverts,
 	             (unsigned)rx_oversize, (unsigned)rx_dropped,
@@ -1166,7 +1171,15 @@ static uint8_t verb_exch(void *ctx, const uint8_t *args, uint16_t args_len,
 		 * wrap the accumulator and turn a refusal into an accepted
 		 * number that is not the one sent.
 		 */
-		if (digits > 5 || want > 0xFFFFu) {
+		/*
+		 * THE CEILING IS 65536 BYTES AND NO LONGER FITS 16 BITS, which
+		 * is why this reads against the real bound rather than against
+		 * 0xFFFF. The old guard refused the largest length the part can
+		 * carry, as a parse error, before anything had a chance to
+		 * accept it.
+		 */
+		if (digits > 5
+		    || want > (uint32_t)X8H7X_EXCHANGE_MAX * X8H7_WORD_BYTES) {
 			return LINKV_S_BAD_ARGS;
 		}
 	}
@@ -1175,14 +1188,58 @@ static uint8_t verb_exch(void *ctx, const uint8_t *args, uint16_t args_len,
 		return LINKV_S_BAD_ARGS;
 	}
 
-	ok = x8h7_command_exchange((uint16_t)want);
+	/*
+	 * ======================================================================
+	 * THE ARGUMENT IS BYTES AND THE CALL TAKES WORDS. CONVERT HERE.
+	 * ======================================================================
+	 *
+	 * This verb is the published interface and it has always been given a
+	 * byte count - the controller's own module parameter is named
+	 * `exchange_bytes` and the host writes the same number into both. But
+	 * `x8h7_command_exchange` counts words, and said so in its own comment,
+	 * while this passed the byte figure straight into it.
+	 *
+	 * What that did, found on hardware 2026-12-04:
+	 *
+	 *   asked 512    staged 512 WORDS, 2048 bytes, against a controller set
+	 *                to 512 bytes - a real length disagreement, so the
+	 *                controller's idle limit reverted it and the sweep read
+	 *                "this end reads 256 after being set to 512"
+	 *   asked 65536  65536 words is past the maximum of 16384, so it was
+	 *                refused with a status the host printed as 0x03
+	 *   asked 256    staged 1024 bytes, mismatched, and BOTH ends reverted
+	 *                to the 256-byte fallback - which is the number the
+	 *                caller asked for, so the agreement check passed and the
+	 *                point was measured. The only length that appeared to
+	 *                work was the one whose failure landed on the right
+	 *                answer.
+	 *
+	 * So eight of nine lengths were refused and the ninth was a false pass.
+	 */
+	if ((want % X8H7_WORD_BYTES) != 0u) {
+		/* Refused here rather than truncated by the division below,
+		 * which would stage a length the caller never asked for. */
+		ok = 0;
+	} else {
+		ok = x8h7_command_exchange((uint16_t)(want
+						      / X8H7_WORD_BYTES));
+	}
 
 	n = snprintk((char *)out, out_cap,
+	             /* ALL FOUR IN BYTES. `max` and `fallback` were printed
+	              * straight out of the word-counted constants beside an
+	              * `in_force` in bytes, so this reply read
+	              * "in_force 256, max 16384, fallback 64" - three units in
+	              * four lines, and a reader sizing a request against that
+	              * max would ask for a quarter of what the part can carry.
+	              */
 	             "%s %u\nin_force %u\nmax %u\nfallback %u\n",
 	             ok ? "staged" : "refused", (unsigned)want,
 	             (unsigned)x8h7_exchange_bytes(),
-	             (unsigned)X8H7X_EXCHANGE_MAX,
-	             (unsigned)X8H7X_EXCHANGE_FALLBACK);
+	             (unsigned)((uint32_t)X8H7X_EXCHANGE_MAX
+	                        * X8H7_WORD_BYTES),
+	             (unsigned)((uint32_t)X8H7X_EXCHANGE_FALLBACK
+	                        * X8H7_WORD_BYTES));
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}

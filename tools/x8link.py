@@ -486,8 +486,8 @@ def main(argv=None):
                     choices=["whoami", "stats", "wire", "exch", "crcpol",
                              "flowhold", "proto", "txfill"])
     ap.add_argument("length", nargs="?", type=int,
-                    help="for exch: bytes per exchange, a multiple of four "
-                         "from 256 to 65532. The host's own module parameter "
+                    help="for exch: bytes per exchange, a multiple of 128 "
+                         "from 256 to 65536. The host's own module parameter "
                          "must be written to match, immediately after. "
                          "For crcpol: 0 mandatory, 1 optional, 2 ignored - "
                          "the policy the COPROCESSOR applies to frames it "
@@ -512,15 +512,32 @@ def main(argv=None):
     # Checked BEFORE a transport is opened, so a mistyped length costs no
     # connection and no exchanges. The coprocessor refuses it too and counts
     # the refusal; this is only the earlier and cheaper of the two.
+    # A MULTIPLE OF 128 FROM 256 TO 65536 SINCE 2026-12-04, where this said
+    # a multiple of four from 256 to 65532. Both halves changed:
+    #
+    #   the ceiling  the check field moved inside the transferred length, so
+    #                the length no longer has to leave room outside itself and
+    #                65536 is reachable. This refused it HERE, before any
+    #                transport opened, so the top of the ladder could not be
+    #                asked for at all.
+    #   the step     a word is four bytes and the controller's largest burst
+    #                is 32 of them, so a length that is not a multiple of 128
+    #                gets a smaller burst. The coprocessor's own validator
+    #                requires the same thing, so a length this accepted and
+    #                it refused would cost a round trip to learn.
+    EXCH_MIN = 256
+    EXCH_MAX = 65536
+    EXCH_STEP = 128
     if args.verb == "exch":
+        rule = ("a multiple of %d from %d to %d"
+                % (EXCH_STEP, EXCH_MIN, EXCH_MAX))
         if args.length is None:
-            print("exch needs a length: a multiple of four from 256 to 65532",
-                  file=sys.stderr)
+            print("exch needs a length: " + rule, file=sys.stderr)
             return 2
-        if (args.length < 256 or args.length > 65532
-                or args.length % 4 != 0):
-            print("refusing %d: the length must be a multiple of four from "
-                  "256 to 65532" % args.length, file=sys.stderr)
+        if (args.length < EXCH_MIN or args.length > EXCH_MAX
+                or args.length % EXCH_STEP != 0):
+            print("refusing %d: the length must be %s"
+                  % (args.length, rule), file=sys.stderr)
             return 2
 
     if not (args.host or args.adb):
