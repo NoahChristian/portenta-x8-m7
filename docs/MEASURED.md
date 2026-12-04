@@ -16473,3 +16473,125 @@ exactly what that layer computes. **It should not, and this pass is why.**
 If it is ever wanted, the shape that keeps those three properties is an
 optional accelerator hook the firmware fills in, left empty on the host - and
 only once the exchange check has stopped sharing the unit across contexts.
+
+## 2026-12-04, fifth pass - the check field agrees, found by reading rather than guessing
+
+The software check word computes the right value at both ends now. The fault
+was a byte-reversal instruction that should not have been there, and it was
+found by reading two things instead of reasoning about them.
+
+### What the vendor's documentation actually says
+
+The API page offered for the check unit was the STM32U5 reference and it timed
+out twice, so the authority used instead was the vendor's own driver for THIS
+part, on disk, which the firmware already compiles against. Three answers came
+out of it:
+
+- **The input and output reverse modes are BIT reversals, not byte swaps.**
+  `/*!< Input Data bit reversal done by byte / half-word / word */`. So no
+  configuration of the unit can reorder bytes, and any byte ordering has to be
+  done by the code feeding it. (Confirmed independently against the published
+  API text for the same functions.)
+- **A 32-bit write is processed most significant byte first.** Not stated in
+  the header, but stated unmistakably by `CRC_Handle_8`, which exists to
+  compute a value over a caller's byte array:
+
+```c
+hcrc->Instance->DR = ((uint32_t)pBuffer[4U * i] << 24U) |
+                     ((uint32_t)pBuffer[(4U * i) + 1U] << 16U) |
+                     ((uint32_t)pBuffer[(4U * i) + 2U] << 8U)  |
+                     (uint32_t)pBuffer[(4U * i) + 3U];
+```
+
+  `pBuffer[0]` goes to bits 31:24, so index order is most-significant first.
+- **Resetting the unit reloads the initial value.** "If Programmable Initial
+  CRC value feature is available, also set the Data Register to the value
+  stored in the CRC_INIT register."
+
+### And what the controller's own loop says
+
+The order the controller computes in is not in any datasheet - it is in patch
+0022, and reading it is what settled this:
+
+```c
+for (w = 0; w < words; w++) {
+  const uint8_t *p = data + (w * 4u);
+  for (k = 3; k >= 0; k--) {
+    crc = (crc << 8) ^ x8h7_crc_table[(uint8_t)((crc >> 24) ^ p[k])];
+  }
+}
+```
+
+`k` runs 3 down to 0, so the controller feeds `p[3], p[2], p[1], p[0]` -
+backwards within each word. That driver even refuses to attach unless its word
+walk **differs** from a straight walk, which is as explicit as a convention gets.
+
+### The two reversals cancel, and reversing again undid it
+
+A little-endian load of `p[0..3]` already places `p[3]` in the most
+significant byte, and the unit takes the most significant byte first. **An
+untouched word is therefore fed `p[3], p[2], p[1], p[0]` - exactly the
+controller's order.** The `__REV` that was in there produced the straight
+walk instead: a perfectly correct check value for the wrong convention.
+
+Computed on the host over an empty 256-byte superframe body before the line
+was changed:
+
+| feed | value | agrees with the controller |
+|---|---|---|
+| the controller's own loop | `D9ED8812` | - |
+| the unit, word fed untouched | `D9ED8812` | yes |
+| the unit, word fed through `__REV` | `0A719409` | no |
+
+`0A719409` is the value that had been read out of the unit's result register
+on the board, which is why the earlier guess that the controller walked
+straight looked supported - it was the coprocessor's own wrong answer being
+mistaken for agreement.
+
+### Measured after the change
+
+With the reversal removed, read off the part over the debug port:
+
+```
+check_dropped / check_errors / check_refused / eot_n
+  00000002  00000002  00000000  00000635      2 bad in 1589 completions
+the unit's result register        d9ed8812    the value the controller wants
+slot 1, header then last word     00 00 55 55 ... d9ed8812
+```
+
+And at the controller, over three seconds: **errors +0 while 60 exchanges were
+checked**, against a total that had been climbing on every single exchange
+before. The log lines still quoting a mismatch are older than the image.
+
+So the check field agrees in both directions, with the field computed in
+software, both ends transferring the whole length, and nothing depending on
+the controller's queue depth.
+
+### What is still wrong, and why this stays on a branch
+
+No peripheral answers a verb. Both `0x0A`, the byte pipe, and `0x09`, which is
+a different path through the driver, time out - so it is not the byte pipe
+alone. The transport underneath is clean: exchanges complete, the checks pass
+at both ends, `arm_failures` and `check_refused` are zero, and the consumer
+runs often enough to have counted its two check errors.
+
+What the outgoing slots show is that replies are being **built** and are going out
+empty: slot 0 holds payload bytes behind a header declaring zero, which is the
+completion handler's "declare nothing" write over a slot whose reply had
+already been clocked. Whether a reply ever reaches the controller with its
+payload still declared is the open question, and the next thing to read is the
+coprocessor's own feed counters - which need either a working verb or a debug
+read of the statistics structure, the latter being the one available.
+
+`main` keeps the image that carries the link, and the board is running it. The
+software check word is on `software-check-word`, two commits, with the check
+field working and the verb layer not.
+
+### The lesson, which is the same one this file keeps recording
+
+Both faults in this pass were conventions written down somewhere in the tree
+or in the vendor's own code, and both were guessed at instead. The byte order
+of a multi-byte write is in `CRC_Handle_8`; the order the other end walks its
+words is in patch 0022's inner loop with a `for (k = 3; k >= 0; k--)` that
+says it outright. Reading two functions would have cost minutes and replaced
+four flash cycles.
