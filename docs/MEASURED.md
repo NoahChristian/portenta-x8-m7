@@ -16347,21 +16347,45 @@ also exposed a loose string test in the board-side establish that read
 to work.
 
 **The remedy to weigh, if the append is confirmed to be the cause:** have the
-coprocessor write its check word into the buffer in software and arm the full
-N words, so the field's position is decided by the buffer rather than by the
-peripheral's append. That costs this core a check computation per exchange,
-which is exactly what the hardware unit was chosen to avoid - but
-`shared/linkframe.c` already carries a table-driven check measured at four
-times the bit-serial rate, so the cost is known rather than guessed.
+coprocessor place the check word in the buffer itself and arm the full N
+words, so the field's position is decided by the buffer rather than by the
+bus peripheral's append. The arithmetic can stay in silicon: this part has a
+check calculation unit separate from the bus, so what changes is which
+peripheral computes the value and who writes it down - not hardware for
+software.
 
 **What is not in doubt:** the fallback carries traffic at every bus clock in
 the table with no check errors, including 25 MHz, and the whole envelope above
 it is unreachable until this is closed.
 
-## 2026-12-04, fourth pass - the software check word, attempted and not landed
+## 2026-12-04, fourth pass - the check field moved to the part's own check unit, attempted and not landed
 
 On branch `software-check-word`, not on `main`, because it does not carry the
 link. `main` still holds the image that does, and the board is running it.
+
+**The branch name is a misnomer, and so was the wording in this entry.** Both
+said "software check word", which reads as though a processor started doing
+arithmetic a peripheral had been doing. It does not. There are three separate
+check computations in this system and only one of them has ever been ours:
+
+| what it covers | coprocessor | controller |
+|---|---|---|
+| the exchange, CRC-32/MPEG-2 | silicon, both before and after this change - the bus peripheral's own unit before, the part's separate check unit after | our table, `x8h7_crc_table`, because the application processor has no such unit available to it |
+| the application frame, CRC-16/CCITT-FALSE | our table, `linkf_crc_table` in `shared/linkframe.c`, untouched by any of this | our table, the same algorithm |
+| the superframe header | `size` exclusive-ored with 0x5555, four bytes, not a check value at all | the same |
+
+So on this end the exchange check was computed by hardware before and is
+computed by hardware after. What actually moved is **which peripheral computes
+it and who places the result**: the bus unit used to append the word itself,
+from a register, after the memory-access engine had read everything else -
+which is why the engine was armed one word short and why the whole arrangement
+depended on the controller's queue depth. Now the value comes from the
+part's check calculation unit and code writes it into the last word of the
+buffer, so the engine moves every word and the position is decided by the
+buffer.
+
+The branch keeps its name because commits reference it; the name is wrong and
+this table is the correction.
 
 ### What it does, and why that shape
 
@@ -16404,7 +16428,7 @@ build.
 
 **The idle re-arm invalidated the field.** The completion handler writes a
 zero-payload header into the slot that just went out, which is what stops a
-superframe being clocked twice. With the field computed in software it covers
+superframe being clocked twice. With the field living in the buffer it covers
 that header, so the slot then carried a field describing the PREVIOUS header.
 The asymmetry named the path: 2617 bad exchanges at the controller against 3
 at this end - this end always received a correct field and never sent one -
@@ -16476,9 +16500,11 @@ only once the exchange check has stopped sharing the unit across contexts.
 
 ## 2026-12-04, fifth pass - the check field agrees, found by reading rather than guessing
 
-The software check word computes the right value at both ends now. The fault
-was a byte-reversal instruction that should not have been there, and it was
-found by reading two things instead of reasoning about them.
+The check field agrees at both ends now, with the coprocessor's value coming
+from the part's own check calculation unit rather than from the bus
+peripheral. The fault was a byte-reversal instruction that should not have
+been there, and it was found by reading two things instead of reasoning about
+them.
 
 ### What the vendor's documentation actually says
 
@@ -16563,9 +16589,9 @@ And at the controller, over three seconds: **errors +0 while 60 exchanges were
 checked**, against a total that had been climbing on every single exchange
 before. The log lines still quoting a mismatch are older than the image.
 
-So the check field agrees in both directions, with the field computed in
-software, both ends transferring the whole length, and nothing depending on
-the controller's queue depth.
+So the check field agrees in both directions, with this end's value computed
+by its own check unit and placed in the buffer by code, both ends transferring
+the whole length, and nothing depending on the controller's queue depth.
 
 ### What is still wrong, and why this stays on a branch
 
@@ -16584,8 +16610,9 @@ coprocessor's own feed counters - which need either a working verb or a debug
 read of the statistics structure, the latter being the one available.
 
 `main` keeps the image that carries the link, and the board is running it. The
-software check word is on `software-check-word`, two commits, with the check
-field working and the verb layer not.
+move to the part's own check unit is on `software-check-word` - a branch whose
+name misdescribes it, see the table in the fourth-pass entry above - with the
+check field working and the verb layer not.
 
 ### The lesson, which is the same one this file keeps recording
 
