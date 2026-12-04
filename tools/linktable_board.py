@@ -184,7 +184,26 @@ TARGET_SECONDS = 1.5
 # the first one's refusal had left.
 WRITERS = 1
 MIN_WRITES = 24
-MAX_WRITES = 20000
+
+# The count is an upper bound and the deadline is what ends a point, so this
+# exists to keep the loop finite rather than to size the run. It was 20000,
+# which at the fastest clock and the shortest length is worth well under the
+# target window - so it would have closed those points early for the same
+# reason the calibration did, and silently, since nothing said which of the
+# two had ended the run. A row that still manages to end on this cap now
+# prints a line saying so.
+MAX_WRITES = 400000
+
+# Writes made and not timed before the sampling starts, so the cost of the
+# clock change lands in these rather than in a sample.
+CAL_DISCARD = 6
+# Individually timed writes. An odd count, so the median is a sample rather
+# than the mean of two.
+CAL_SAMPLES = 9
+# How much longer than the median suggests the run is allowed to be. The
+# deadline ends the point, so this only has to cover a link that turns out
+# faster than its own calibration.
+CAL_HEADROOM = 4.0
 
 # Where the clock is left between points and at the end: measured clean over
 # 2850 exchanges, so it is the rate at which the host can still command the
@@ -202,6 +221,19 @@ PARK_HZ = SAFE_HZ
 def read_int(path):
     with open(path) as fh:
         return int(fh.read().strip())
+
+
+def read_int_opt(path, absent=-1):
+    """`read_int`, but a counter the running driver does not publish is -1.
+
+    Used for counters added later than some image this might be run against.
+    A row of -1 says the driver predates the counter, which a zero would not:
+    zero is a reading and has to stay available to mean one.
+    """
+    try:
+        return read_int(path)
+    except (OSError, ValueError):
+        return absent
 
 
 def write_param(name, value):
@@ -341,11 +373,18 @@ def snapshot():
         "trx_n": read_int("%s/t_trx_n" % PARAM),
         "trx_sum": read_int("%s/t_trx_sum" % PARAM),
         "reverts": read_int("%s/size_reverts" % PARAM),
+        # SENDS THAT FOUND THE COPROCESSOR HOLDING OFF. Measured 2026-12-03
+        # at nearly every send under load, so the time a point reports is
+        # partly this side waiting rather than the wire or the burst
+        # structure. Without it in the window there is no way to tell the
+        # three apart afterwards, and the burst figures taken before it was
+        # read cannot be separated now.
+        "flow_pause": read_int_opt("%s/flow_pause" % PARAM),
     }
 
 
-def drive(payload, count, writers=1):
-    """Write the payload `count` times, from `writers` threads at once.
+def drive(payload, count, writers=1, deadline=None):
+    """Write the payload up to `count` times, from `writers` threads at once.
 
     ONE WRITER CANNOT FILL A LONG EXCHANGE, and the docstring here used to
     say each write was one synchronous exchange - which is what made every
@@ -370,12 +409,25 @@ def drive(payload, count, writers=1):
     Returns how many writes actually completed, which is what the payload
     accounting must use - a thread that raises partway must not be counted
     as having written its whole share.
+
+    `deadline` is a `time.monotonic` value past which no further write is
+    started, and it is what makes the measured window the length it was asked
+    for. Without it the window is however long the calibrated count turns out
+    to be worth, and a calibration that overestimated the cost of a write
+    closed the 256-byte point after a fifth of the requested time in three
+    consecutive runs. With a deadline the count is only an upper bound and
+    the clock decides when to stop, so an estimate that is merely in the
+    right order still produces a full window.
     """
     if writers <= 1:
+        written = 0
         with open(PIPE, "wb", buffering=0) as fh:
             for _ in range(count):
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
                 fh.write(payload)
-        return count
+                written += 1
+        return written
 
     share = [count // writers] * writers
     for i in range(count % writers):
@@ -388,6 +440,8 @@ def drive(payload, count, writers=1):
         try:
             with open(PIPE, "wb", buffering=0) as fh:
                 for _ in range(share[idx]):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        break
                     fh.write(payload)
                     n += 1
         except OSError as exc:                          # noqa: BLE001
@@ -419,22 +473,188 @@ def calibrate(payload, seconds, writers=1):
     and declared it global after argparse had already read it as a default,
     which is a compile-time error - and one that `ast.parse` accepts, so it
     reached the board and failed there instead of here.
+
+    What it returns is an upper bound on the count, not the count. The run it
+    feeds carries a deadline, so overestimating costs nothing and
+    underestimating closes the window early - which is why the headroom below
+    is applied in only one direction.
+
+    THE MEAN OF EIGHT WRITES WAS THE DEFECT, and it closed the 256-byte point
+    early in three consecutive runs. A write blocks for a millisecond or so,
+    while the first one after a clock change carries the cost of the change
+    and can block for tens of milliseconds. One such write inside a mean of
+    eight moves the estimate by most of its own length: 4.166 MHz calibrated
+    at 7.94 milliseconds a write against an actual 1.37, so the run was asked
+    for 188 writes where the window wanted about a thousand, and finished in
+    0.26 seconds of a requested 1.5.
+
+    Two changes answer that. A discard, so the writes that carry the clock
+    change are not timed at all. And the MEDIAN of individually timed writes
+    rather than the mean of a block, so one slow write moves the estimate by
+    nothing at all rather than by its own length. The samples are taken
+    through a single open descriptor, because opening the pipe per sample
+    would time the open as well as the write.
     """
-    t0 = time.monotonic()
-    drive(payload, 8)
-    each = (time.monotonic() - t0) / 8.0
+    samples = []
+    with open(PIPE, "wb", buffering=0) as fh:
+        for _ in range(CAL_DISCARD):
+            fh.write(payload)
+        for _ in range(CAL_SAMPLES):
+            t0 = time.monotonic()
+            fh.write(payload)
+            samples.append(time.monotonic() - t0)
+
+    samples.sort()
+    each = samples[len(samples) // 2]
     if each <= 0:
-        return MIN_WRITES
+        # THE CAP, NOT THE FLOOR. A write too fast for the clock to resolve
+        # means the run needs many of them, and the deadline is what will
+        # stop it. Returning the floor here is what the earlier revision did,
+        # and it asked for the shortest run possible in the one case that
+        # wanted the longest.
+        return MAX_WRITES
+
     # MULTIPLIED BY THE WRITER COUNT, because the calibration above runs one
-    # writer and the measured run will not. Without this the timed run
-    # finishes in a fraction of the requested seconds, so a point is
-    # averaged over a handful of exchanges and its figures move run to run
-    # by more than the differences the table is read for.
-    n = int(seconds / each) * max(1, writers)
+    # writer and the measured run may not, and each writer only gets its own
+    # share of the count.
+    n = int(CAL_HEADROOM * seconds / each) * max(1, writers)
     return max(MIN_WRITES, min(MAX_WRITES, n))
 
 
+def selftest():
+    """Check the two behaviors whose absence closed a measured window early.
+
+    No board and no link. `PIPE` is pointed at an ordinary file, which the
+    write path accepts unchanged, and `time.monotonic` is replaced only where
+    the question is what the arithmetic does with a set of samples rather than
+    how long a write really takes.
+
+    Four of the checks below exist to show the deadline still stops a run,
+    and one plants the shape of the original defect - a single slow write
+    among nine - and fails if the estimate follows the mean.
+    """
+    global PIPE
+
+    import tempfile
+
+    failures = []
+    was_pipe = PIPE
+    clock = time.monotonic
+    payload = bytes(64)
+
+    def samples_from(spans):
+        """The monotonic readings `calibrate` will take for those spans.
+
+        It reads the clock twice per timed write and not at all during the
+        discard, so the sequence is two entries a span and nothing else. A
+        sequence of any other length means this test and that function have
+        drifted apart.
+        """
+        ticks = []
+        t = 0.0
+        for s in spans:
+            ticks.append(t)
+            ticks.append(t + s)
+            t += s
+        return ticks
+
+    try:
+        with tempfile.TemporaryDirectory() as box:
+            PIPE = os.path.join(box, "pipe")
+
+            if drive(payload, 100, 1, deadline=clock() - 1.0) != 0:
+                failures.append("one writer started a write past the deadline")
+            if drive(payload, 7, 1, deadline=clock() + 60.0) != 7:
+                failures.append("one writer stopped short of a count a "
+                                "distant deadline should not have bounded")
+            if drive(payload, 5) != 5:
+                failures.append("without a deadline the count was not honored")
+            if drive(payload, 200, 4, deadline=clock() - 1.0) != 0:
+                failures.append("four writers started a write past the "
+                                "deadline")
+            if drive(payload, 8, 4, deadline=clock() + 60.0) != 8:
+                failures.append("four writers stopped short of a count a "
+                                "distant deadline should not have bounded")
+
+            # THE DEFECT, PLANTED. One write of 50 milliseconds among eight of
+            # one, which is the first write after a clock change carrying the
+            # cost of the change. The mean of that block is 6.4 milliseconds
+            # and its median is 1, so an estimate built on the mean asks for
+            # about a sixth of the writes the window wants. That is what
+            # closed the 256-byte point at 0.26 seconds of a requested 1.5.
+            spans = [0.050] + [0.001] * (CAL_SAMPLES - 1)
+            ticks = samples_from(spans)
+            seq = iter(ticks)
+            time.monotonic = lambda: next(seq)
+            try:
+                got = calibrate(payload, 1.5, 1)
+            except StopIteration:
+                got = None
+                failures.append("calibrate read the clock more than twice "
+                                "per timed write, so this test no longer "
+                                "describes it")
+            finally:
+                time.monotonic = clock
+
+            if got is not None:
+                by_median = CAL_HEADROOM * 1.5 / 0.001
+                by_mean = CAL_HEADROOM * 1.5 / (sum(spans) / len(spans))
+                if not 0.9 * by_median <= got <= 1.1 * by_median:
+                    failures.append("the estimate was %d, which is not the "
+                                    "median's %d" % (got, int(by_median)))
+                if got <= 2.0 * by_mean:
+                    failures.append("the estimate of %d is close to the "
+                                    "mean's %d, so one slow write still "
+                                    "moves it" % (got, int(by_mean)))
+
+            # A write too fast for the clock to resolve asks for the cap, so
+            # the deadline is what ends the point. The floor here was the
+            # earlier behavior and it asked for the shortest run possible.
+            seq = iter(samples_from([0.0] * CAL_SAMPLES))
+            time.monotonic = lambda: next(seq)
+            try:
+                got = calibrate(payload, 1.5, 1)
+            finally:
+                time.monotonic = clock
+            if got != MAX_WRITES:
+                failures.append("an unresolvable write asked for %d rather "
+                                "than the cap of %d" % (got, MAX_WRITES))
+
+            # The writer count multiplies the estimate, because each writer
+            # only takes its own share of it.
+            seq = iter(samples_from([0.001] * CAL_SAMPLES))
+            time.monotonic = lambda: next(seq)
+            try:
+                one = calibrate(payload, 1.5, 1)
+            finally:
+                time.monotonic = clock
+            seq = iter(samples_from([0.001] * CAL_SAMPLES))
+            time.monotonic = lambda: next(seq)
+            try:
+                four = calibrate(payload, 1.5, 4)
+            finally:
+                time.monotonic = clock
+            if four != min(MAX_WRITES, one * 4):
+                failures.append("four writers asked for %d where one asked "
+                                "for %d" % (four, one))
+    finally:
+        PIPE = was_pipe
+        time.monotonic = clock
+
+    if failures:
+        for f in failures:
+            print("selftest FAIL: %s" % f, file=sys.stderr)
+        return 1
+    print("selftest: ok")
+    return 0
+
+
 def main():
+    # CHECKED BEFORE THE PARSER IS BUILT, because `--size` and `--clocks` are
+    # required and a selftest has neither to give.
+    if "--selftest" in sys.argv[1:]:
+        return selftest()
+
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--size", type=int, required=True,
                     help="the exchange length already in force on both ends")
@@ -447,6 +667,9 @@ def main():
                          "undo a deliberate one, and the host cannot tell "
                          "from the rows that it happened")
     ap.add_argument("--seconds", type=float, default=TARGET_SECONDS)
+    ap.add_argument("--selftest", action="store_true",
+                    help="check the window arithmetic and the deadline with "
+                         "no board and no link, and exit")
     ap.add_argument("--writers", type=int, default=WRITERS,
                     help="concurrent writers; 1 reproduces the old "
                          "single-writer behavior, where a long exchange "
@@ -560,7 +783,7 @@ def main():
             write_param("link_hz", PARK_HZ)
             break
 
-        n = calibrate(payload, seconds, args.writers)
+        cap = calibrate(payload, seconds, args.writers)
 
         # The coprocessor is asked immediately before and after the timed
         # run, from here rather than from the host, so the window its
@@ -571,12 +794,23 @@ def main():
 
         before = snapshot()
         try:
-            n = drive(payload, n, args.writers)
+            n = drive(payload, cap, args.writers,
+                      deadline=time.monotonic() + seconds)
         except OSError as exc:
             print("ROW %d %d aborted write_failed %s" % (args.size, hz, exc))
             write_param("link_hz", PARK_HZ)
             break
         after = snapshot()
+
+        # WHICH OF THE TWO ENDED THE POINT, SAID OUT LOUD. The deadline is
+        # meant to, and then the window is the one that was asked for. The
+        # count ending it means the window was short, which is the condition
+        # that made three runs of the 256-byte point weak samples while every
+        # row they produced looked like every other row.
+        if n >= cap:
+            print("# size %d at %d Hz ended on the write cap of %d rather "
+                  "than the %.2f second window, so this row averages less "
+                  "than it was asked to" % (args.size, hz, cap, seconds))
 
         co1 = ask_coprocessor(args.wire_frame) if args.wire_frame else None
 
@@ -592,6 +826,16 @@ def main():
         d_rev = after["reverts"] - before["reverts"]
         d_cerr = after["errors"] - before["errors"]
         d_cto = after["timedout"] - before["timedout"]
+
+        # HOW MUCH OF THIS POINT WAS WAITING FOR THE FAR END. Printed as a
+        # comment rather than added to the ROW, because the host refuses to
+        # append to a log whose column order differs and a new column would
+        # restart `sweep_log.csv` as a side effect of reading a counter. It
+        # becomes a column when something else is already retaking the table.
+        if after["flow_pause"] >= 0 and before["flow_pause"] >= 0:
+            d_pause = after["flow_pause"] - before["flow_pause"]
+            print("# size %d at %d Hz paused before %d sends of %d transfers"
+                  % (args.size, hz, d_pause, d_trxn))
 
         if d_x <= 0:
             print("ROW %d %d aborted no_transfers" % (args.size, hz))
