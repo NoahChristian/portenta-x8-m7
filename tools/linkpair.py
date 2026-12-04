@@ -521,10 +521,14 @@ def selftest():
                "#define X8H7_FALLBACK_HZ        25000000u", drv),
         slave))
 
+    # AIMED AT THE PATCH THAT CURRENTLY SETS IT, not the one that introduced
+    # it. The series is read newest-first, so damaging the superseded copy in
+    # an earlier patch changes nothing and the case reported "not caught" -
+    # which was the lookup working and the plant missing.
     check("a check-field width disagreement", (
         xchg, wire,
-        re.sub(r"#define X8H7_CRC_BYTES\s+\(2\)",
-               "#define X8H7_CRC_BYTES  (4)", drv),
+        re.sub(r"#define X8H7_CRC_BYTES\s+\(4\)",
+               "#define X8H7_CRC_BYTES  (2)", drv),
         slave))
 
     # PLANTED THE OTHER WAY ROUND NOW. This replaced 8BIT with 32BIT while
@@ -540,10 +544,11 @@ def selftest():
     # planted line carries its own single `+` marker: a plant that produced
     # `++` was refused by the parser for being malformed patch text rather
     # than for the width, and read as nothing having been planted.
+    # The width the host really sets, which patch 0022 now states outright
+    # rather than leaving to the serial core's default of 8.
     check("a host data width set against the coprocessor's", (
         xchg, wire,
-        drv.replace("+#define X8H7_FALLBACK_HZ",
-                    "+  t.bits_per_word = 16;\n+#define X8H7_FALLBACK_HZ"),
+        drv.replace("+  t.bits_per_word = 32;", "+  t.bits_per_word = 16;"),
         slave))
 
     # A value the parser cannot find must be a failure, never a pass.

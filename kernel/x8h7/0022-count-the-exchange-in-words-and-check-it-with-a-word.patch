@@ -1,0 +1,436 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x8 <x8@localhost>
+Date: Thu, 4 Dec 2026 00:30:00 -0800
+Subject: [PATCH] patch 0022
+
+---
+ x8h7.h     | 8 +-
+ x8h7_drv.c | 196 +-
+ 2 files changed, 196 insertions(+), 64 deletions(-)
+
+--- a/x8h7.h
++++ b/x8h7.h
+@@ -67,7 +67,7 @@
+  * sites still reading as a constant while meaning something else. The name
+  * is not reused for the ceiling for the same reason.
+  */
+-#define X8H7_BUF_SIZE   (65532)
++#define X8H7_BUF_SIZE   (65536)
+ 
+ /* Widened from `X8H7_BUF_SIZE - 8`, which was four bytes too tight.
+  *
+@@ -169,7 +169,7 @@
+  * controller has none, so it is computed in software here, over the same bytes
+  * with the same parameters.
+  */
+-#define X8H7_CRC_BYTES  (2)
++#define X8H7_CRC_BYTES  (4)
+ 
+ /* The buffer, which is the exchange plus the check field.
+  *
+@@ -179,7 +179,23 @@
+  * `crc_enable` in x8h7_drv.c - because the length on the wire is what the two
+  * ends have to agree about.
+  */
+-#define X8H7_XFER_MAX   (X8H7_BUF_SIZE + X8H7_CRC_BYTES)
++#define X8H7_XFER_MAX   (X8H7_BUF_SIZE)
++
++/*
++ * HOW MANY BYTES THIS END MOVES IN ONE BURST AT MOST.
++ *
++ * Its serial controller picks the burst by factorizing the transfer
++ * length: it tries each word count from half the hardware queue
++ * downwards and takes the first that divides the length exactly, so
++ * that no short tail is left. Half the queue is 32 words, and a word
++ * is four bytes, so 128 bytes is the largest burst available and a
++ * length that is a whole number of them gets it.
++ *
++ * It is the coprocessor's X8H7_BURST_WORDS times its word size, and
++ * the two are asserted equal by tools/linkpair.py because they live
++ * in different trees with no shared header.
++ */
++#define X8H7_BURST_BYTES (32 * 4)
+ 
+ /* CRC-16/CCITT-FALSE: polynomial 0x1021, initial value 0xFFFF, most
+  * significant bit first, no reflection of input or output and no final XOR.
+@@ -196,9 +212,9 @@
+  * function" a check rather than a claim: both ends are tested against a third
+  * party instead of against each other, so they cannot agree on being wrong.
+  */
+-#define X8H7_CRC_POLY   (0x1021)
+-#define X8H7_CRC_INIT   (0xFFFF)
+-#define X8H7_CRC_CHECK  (0x29B1)
++#define X8H7_CRC_POLY   (0x04C11DB7)
++#define X8H7_CRC_INIT   (0xFFFFFFFF)
++#define X8H7_CRC_CHECK  (0x0376E6E7)
+ 
+ typedef struct {
+   uint8_t   peripheral;
+--- a/x8h7_drv.c
++++ b/x8h7_drv.c
+@@ -367,10 +367,29 @@
+   if (ret) {
+     return ret;
+   }
+-  if (n < X8H7_EXCHANGE_FALLBACK || n > X8H7_BUF_SIZE || (n & 3u)) {
++  /*
++   * A WHOLE NUMBER OF MAXIMUM BURSTS, which replaces the old
++   * multiple-of-four rule.
++   *
++   * This end picks its burst size by factorizing the length it is
++   * given, taking the largest count up to half the hardware queue
++   * that divides it exactly so no short tail is left. Half the queue
++   * is 32 entries, and at a 32-bit word that is 128 bytes. A length
++   * that is a multiple of 128 gets the maximum burst; any other
++   * length gets less, and a transfer cut into more bursts costs more
++   * time even when it is shorter - measured three separate ways.
++   *
++   * The old rule was a convention with nothing under it: at an 8-bit
++   * width the engine was byte-wide and did not care, and lengths of
++   * 1500, 1300 and 260 were accepted on hardware. At 32 bits the
++   * part cannot clock a partial word at all.
++   */
++  if (n < X8H7_EXCHANGE_FALLBACK || n > X8H7_BUF_SIZE ||
++      (n % X8H7_BURST_BYTES)) {
+     printk(KERN_WARNING
+-      "x8h7: refusing exchange_bytes %u: must be a multiple of four between "
+-      "%u and %u\n", n, (unsigned)X8H7_EXCHANGE_FALLBACK,
++      "x8h7: refusing exchange_bytes %u: must be a multiple of %u between "
++      "%u and %u\n", n, (unsigned)X8H7_BURST_BYTES,
++      (unsigned)X8H7_EXCHANGE_FALLBACK,
+       (unsigned)X8H7_BUF_SIZE);
+     return -EINVAL;
+   }
+@@ -392,7 +411,9 @@
+   if (x8h7_spidev && x8h7_spidev->spi) {
+     size_t cap = spi_max_transfer_size(x8h7_spidev->spi);
+ 
+-    if (cap && (size_t)(n + X8H7_CRC_BYTES) > cap) {
++    /* The check field is inside the transfer now, so the length IS
++     * what the controller moves and nothing is added to it. */
++    if (cap && (size_t)n > cap) {
+       printk(KERN_WARNING
+         "x8h7: refusing exchange_bytes %u: with the check field it needs %u "
+         "bytes per transfer and this controller accepts %zu\n",
+@@ -825,7 +846,7 @@
+  * the selftest runs. A table generated after the check that validates it
+  * would be a table nothing had ever verified.
+  */
+-static uint16_t x8h7_crc_table[256];
++static uint32_t x8h7_crc_table[256];
+ static bool x8h7_crc_table_ready;
+ 
+ static void x8h7_crc_build_table(void)
+@@ -834,13 +855,13 @@
+   int b;
+ 
+   for (n = 0; n < 256; n++) {
+-    uint16_t reg = (uint16_t)(n << 8);
++    uint32_t reg = (uint32_t)n << 24;
+ 
+     for (b = 0; b < 8; b++) {
+-      if (reg & 0x8000) {
+-        reg = (uint16_t)((uint16_t)(reg << 1) ^ X8H7_CRC_POLY);
++      if (reg & 0x80000000u) {
++        reg = (uint32_t)((reg << 1) ^ X8H7_CRC_POLY);
+       } else {
+-        reg = (uint16_t)(reg << 1);
++        reg = (uint32_t)(reg << 1);
+       }
+     }
+     x8h7_crc_table[n] = reg;
+@@ -848,9 +869,10 @@
+   x8h7_crc_table_ready = true;
+ }
+ 
+-static uint16_t x8h7_crc16(const uint8_t *data, unsigned int len)
+-{
+-  uint16_t crc = X8H7_CRC_INIT;
++/* The check over a run of bytes, in the order given. */
++static uint32_t x8h7_crc32(const uint8_t *data, unsigned int len)
++{
++  uint32_t crc = X8H7_CRC_INIT;
+   unsigned int i;
+ 
+   /* A caller before the table exists would otherwise compute against zeros
+@@ -863,27 +885,48 @@
+   }
+ 
+   for (i = 0; i < len; i++) {
+-    crc = (uint16_t)((crc << 8) ^
+-                     x8h7_crc_table[(uint8_t)((crc >> 8) ^ data[i])]);
++    crc = (crc << 8) ^ x8h7_crc_table[(uint8_t)((crc >> 24) ^ data[i])];
+   }
+   return crc;
+ }
+ 
+-/* Checked against the variant's published value, not against the other end.
+- *
+- * A control that has never been seen to fail has not been tested, and the
+- * failure this guards is the one that cannot be seen from either side alone:
+- * two implementations that agree with each other and disagree with the
+- * standard would pass every end-to-end test and still be wrong. So the
+- * software half is pinned to a third party here, the hardware half is pinned
+- * to it by the peripheral's own definition, and the two therefore agree
+- * without ever having been compared.
+- *
+- * It refuses to bind rather than warning. A driver that computes the wrong
+- * check field would mark every exchange bad once the field is enabled, which
+- * reads as a broken link and is harder to diagnose than a device that did
+- * not attach and said why.
+- */
++/*
++ * THE ONE THE EXCHANGE USES: each word's bytes in reverse.
++ *
++ * Both ends are little-endian, so the byte arrays agree with no reordering
++ * anywhere - a buffer written here arrives byte for byte there. But the
++ * coprocessor's check register sees bytes in the order they leave its shift
++ * register, and at a 32-bit data width with most-significant-bit-first
++ * transmission that is the most significant byte of each word first, which is
++ * the LAST byte of that word in a little-endian buffer. A check is
++ * order-sensitive, so this side walks each word backwards.
++ *
++ * An index change, not a pass over the data: the same bytes are read, in a
++ * different order, so it costs nothing measurable.
++ *
++ * `words` rather than a byte count, because a partial word has no defined
++ * answer here and taking one would hide a caller's arithmetic error.
++ */
++static uint32_t x8h7_crc32_words(const uint8_t *data, unsigned int words)
++{
++  uint32_t crc = X8H7_CRC_INIT;
++  unsigned int w;
++  int k;
++
++  if (!x8h7_crc_table_ready) {
++    x8h7_crc_build_table();
++  }
++
++  for (w = 0; w < words; w++) {
++    const uint8_t *p = data + (w * 4u);
++
++    for (k = 3; k >= 0; k--) {
++      crc = (crc << 8) ^ x8h7_crc_table[(uint8_t)((crc >> 24) ^ p[k])];
++    }
++  }
++  return crc;
++}
++
+ /* The bit-serial form, kept for the selftest alone.
+  *
+  * It is the implementation the table replaced, and it is the thing the table
+@@ -892,19 +935,19 @@
+  * whenever that entry's byte does not appear in "123456789", which is 247 of
+  * the 256 ways to get it wrong.
+  */
+-static uint16_t x8h7_crc16_ref(const uint8_t *data, unsigned int len)
+-{
+-  uint16_t crc = X8H7_CRC_INIT;
++static uint32_t x8h7_crc32_ref(const uint8_t *data, unsigned int len)
++{
++  uint32_t crc = X8H7_CRC_INIT;
+   unsigned int i;
+   int b;
+ 
+   for (i = 0; i < len; i++) {
+-    crc ^= (uint16_t)((uint16_t)data[i] << 8);
++    crc ^= (uint32_t)data[i] << 24;
+     for (b = 0; b < 8; b++) {
+-      if (crc & 0x8000) {
+-        crc = (uint16_t)((uint16_t)(crc << 1) ^ X8H7_CRC_POLY);
++      if (crc & 0x80000000u) {
++        crc = (uint32_t)((crc << 1) ^ X8H7_CRC_POLY);
+       } else {
+-        crc = (uint16_t)(crc << 1);
++        crc = (uint32_t)(crc << 1);
+       }
+     }
+   }
+@@ -915,12 +958,13 @@
+ {
+   static const uint8_t vector[9] = { '1','2','3','4','5','6','7','8','9' };
+   static uint8_t every[256];
+-  uint16_t got = x8h7_crc16(vector, sizeof(vector));
++  static uint8_t swapped[256];
++  uint32_t got = x8h7_crc32(vector, sizeof(vector));
+   unsigned int n;
+ 
+   if (got != X8H7_CRC_CHECK) {
+-    dev_err(dev, "x8h7: CRC-16/CCITT-FALSE selftest failed: got %04X over "
+-                 "\"123456789\", expected %04X; refusing to attach\n",
++    dev_err(dev, "x8h7: CRC-32/MPEG-2 selftest failed: got %08X over "
++                 "\"123456789\", expected %08X; refusing to attach\n",
+             got, (unsigned)X8H7_CRC_CHECK);
+     return -EINVAL;
+   }
+@@ -932,15 +976,48 @@
+     every[n] = (uint8_t)n;
+   }
+   for (n = 1; n <= sizeof(every); n++) {
+-    uint16_t tbl = x8h7_crc16(every, n);
+-    uint16_t ref = x8h7_crc16_ref(every, n);
++    uint32_t tbl = x8h7_crc32(every, n);
++    uint32_t ref = x8h7_crc32_ref(every, n);
+ 
+     if (tbl != ref) {
+       dev_err(dev, "x8h7: CRC table disagrees with the bit-serial form at "
+-                   "%u bytes: %04X against %04X; refusing to attach\n",
++                   "%u bytes: %08X against %08X; refusing to attach\n",
+               n, tbl, ref);
+       return -EINVAL;
+     }
++  }
++
++  /*
++   * AND THE WORD-REVERSED WALK, which is the one the exchange uses and the
++   * one no published vector covers.
++   *
++   * Checked against the property rather than against a number: walking each
++   * word backwards must equal walking a byte-swapped copy forwards. That is
++   * exactly what the coprocessor's register does to the same bytes, and it
++   * is checkable here without the coprocessor.
++   *
++   * It must also DIFFER from the straight walk, or the reversal is a no-op
++   * and this whole precaution is decoration - which is the failure a test of
++   * self-consistency alone would pass.
++   */
++  for (n = 0; n < sizeof(swapped); n += 4u) {
++    swapped[n + 0u] = every[n + 3u];
++    swapped[n + 1u] = every[n + 2u];
++    swapped[n + 2u] = every[n + 1u];
++    swapped[n + 3u] = every[n + 0u];
++  }
++  if (x8h7_crc32_words(every, sizeof(every) / 4u) !=
++      x8h7_crc32(swapped, sizeof(swapped))) {
++    dev_err(dev, "x8h7: the word-reversed check does not match a straight "
++                 "walk of byte-swapped data; refusing to attach\n");
++    return -EINVAL;
++  }
++  if (x8h7_crc32_words(every, sizeof(every) / 4u) ==
++      x8h7_crc32(every, sizeof(every))) {
++    dev_err(dev, "x8h7: the word-reversed check equals the straight walk, "
++                 "so the byte order is not being applied; refusing to "
++                 "attach\n");
++    return -EINVAL;
+   }
+   return 0;
+ }
+@@ -1277,6 +1354,23 @@
+   t.tx_buf = tx_buf;
+   t.rx_buf = rx_buf;
+   t.len    = len;
++  /*
++   * WORDS, NOT BYTES, and this was unset - which the serial
++   * peripheral core reads as 8.
++   *
++   * The width decides what the burst count means. This controller
++   * picks its burst by factorizing the transfer length and takes the
++   * largest count up to half its hardware queue; that count is in
++   * WORDS, so at 8 bits the largest burst was 32 bytes and at 32
++   * bits it is 128. The coprocessor's peripheral is set to the same
++   * width, and tools/linkpair.py asserts the pair because the two
++   * live in different trees.
++   *
++   * `t.len` stays a BYTE count - that is what the core expects - and
++   * it is a whole number of words because the validator requires a
++   * whole number of 32-word bursts.
++   */
++  t.bits_per_word = 32;
+   /* Read here rather than captured at attach, so a write to `link_hz` takes
+    * effect on the next transfer. The controller driver programs the rate per
+    * transfer, so this is the only place it has to be honored.
+@@ -1441,11 +1535,30 @@
+    * been placed in the buffer.
+    */
+   if (crc_enable) {
+-    uint16_t txc = x8h7_crc16(spidev->x8h7_txb, exch);
+-
+-    spidev->x8h7_txb[exch]     = (uint8_t)(txc >> 8);
+-    spidev->x8h7_txb[exch + 1] = (uint8_t)(txc & 0xFF);
+-    len += X8H7_CRC_BYTES;
++    /*
++     * THE LAST WORD OF THE TRANSFER, not two bytes past it.
++     *
++     * It used to be written at [exch] and [exch+1] with the length
++     * then grown by two, which made those two bytes the only ones on
++     * the wire that neither end's memory-access engine was
++     * programmed to move - and the place an unexplained fault
++     * appeared, where the received field came back as 0000 in seven
++     * of eight logged errors and twice as readable text out of the
++     * coprocessor's own announcement.
++     *
++     * So it covers every word except itself, and `len` does not
++     * move: the field is inside the length both engines were given.
++     */
++    const unsigned int body = exch - X8H7_CRC_BYTES;
++    uint32_t txc = x8h7_crc32_words(spidev->x8h7_txb,
++                                   body / 4u);
++
++    /* Little-endian, because the coprocessor reads it as a word out
++     * of its own register rather than as four bytes. */
++    spidev->x8h7_txb[body + 0] = (uint8_t)(txc & 0xFF);
++    spidev->x8h7_txb[body + 1] = (uint8_t)((txc >> 8) & 0xFF);
++    spidev->x8h7_txb[body + 2] = (uint8_t)((txc >> 16) & 0xFF);
++    spidev->x8h7_txb[body + 3] = (uint8_t)((txc >> 24) & 0xFF);
+   }
+ 
+   /*
+@@ -1469,7 +1582,7 @@
+       "x8h7: built %u bytes for an exchange that now carries %u, dropped;"
+       " the length changed between enqueue and send\n",
+       txhdr->size, exch - X8H7_HDR_BYTES);
+-    memset(spidev->x8h7_txb, 0, exch + X8H7_CRC_BYTES);
++    memset(spidev->x8h7_txb, 0, exch);
+     spidev->x8h7_txl = 0;
+     return -EMSGSIZE;
+   }
+@@ -1502,8 +1615,8 @@
+       "x8h7: transfer of %u bytes failed with %d, so this exchange carried"
+       " nothing; counting it against the length in force\n", len, ret);
+     x8h7_note_invalid();
+-    memset(spidev->x8h7_txb, 0, exch + X8H7_CRC_BYTES);
+-    memset(spidev->x8h7_rxb, 0, exch + X8H7_CRC_BYTES);
++    memset(spidev->x8h7_txb, 0, exch);
++    memset(spidev->x8h7_rxb, 0, exch);
+     spidev->x8h7_txl = 0;
+     return ret;
+   }
+@@ -1524,18 +1637,21 @@
+    * hide the error rate that is the whole point of having it.
+    */
+   if (crc_enable) {
+-    uint16_t want = x8h7_crc16(spidev->x8h7_rxb, exch);
+-    uint16_t got  = (uint16_t)
+-      (((uint16_t)spidev->x8h7_rxb[exch] << 8) |
+-        (uint16_t)spidev->x8h7_rxb[exch + 1]);
++    const unsigned int body = exch - X8H7_CRC_BYTES;
++    uint32_t want = x8h7_crc32_words(spidev->x8h7_rxb, body / 4u);
++    uint32_t got  =
++      ((uint32_t)spidev->x8h7_rxb[body + 0]) |
++      ((uint32_t)spidev->x8h7_rxb[body + 1] << 8) |
++      ((uint32_t)spidev->x8h7_rxb[body + 2] << 16) |
++      ((uint32_t)spidev->x8h7_rxb[body + 3] << 24);
+ 
+     x8h7_crc_checked++;
+     if (want != got) {
+       x8h7_crc_errors++;
+       printk_ratelimited(KERN_WARNING
+-        "x8h7: exchange check field %04X does not match %04X computed over "
++        "x8h7: exchange check field %08X does not match %08X computed over "
+         "%u bytes, discarded (%lu bad of %lu)\n",
+-        got, want, exch,
++        got, want, body,
+         x8h7_crc_errors, x8h7_crc_checked);
+       crc_bad = true;
+       /*
+@@ -1661,8 +1777,8 @@
+     unsigned int next = exchange_bytes;
+     unsigned int wipe = (next > exch) ? next : exch;
+ 
+-    memset(spidev->x8h7_txb, 0, wipe + X8H7_CRC_BYTES);
+-    memset(spidev->x8h7_rxb, 0, wipe + X8H7_CRC_BYTES);
++    memset(spidev->x8h7_txb, 0, wipe);
++    memset(spidev->x8h7_rxb, 0, wipe);
+   }
+   spidev->x8h7_txl = 0;
+ 
