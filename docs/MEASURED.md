@@ -15738,3 +15738,92 @@ So what this leaves is not a hypothesis to test but two things to build: a way
 for the far end to report its transmit state without needing the transmit path,
 and a bound on how long it may sit unable to send before it restarts itself.
 The restart is already observable, because `proto_epoch` counts them.
+
+### The route in, found by reading, and closed
+
+The application processor owns the clock. The coprocessor cannot send when it
+likes: it raises a request line, and the other end then clocks an exchange in
+which both directions cross at once. So a reply leaves this side only by
+raising that line and waiting to be clocked, or by riding an exchange the other
+side started anyway.
+
+Raising the line happened **only at the bottom of a pass**, and a pass begins
+only when an exchange completes. On a quiet link with the line already down,
+those two facts close a circle: a reply that becomes ready can never be
+announced, because asking for the wire is the last step of work that only
+starts once something has already been sent. A hand that goes up only when
+called on, and is called on only when it is up.
+
+The idle timer does wake the thread every 50 milliseconds, but when it finds
+nothing wrong it returns to sleep immediately - and that path never asked
+whether this side had anything to say. **It asks now**, and raises the line if
+the answer is yes. That is the fix, and it is four lines.
+
+The ring was audited on the way and is not leaking: `x8h7x_tx_claim` and
+`x8h7x_tx_built` have one caller each, `tx_full` has one increment and one
+decrement, and the decrement sits in the arming path under `if (x->tx_full !=
+0u)`, so every arming drains a built slot and an arming with nothing built
+re-arms the same slot with a zeroed header. A claim never followed by a build
+leaves `tx_fill` where it was and costs nothing.
+
+### A bound, so this can never again need a person
+
+`X8H7_MUTE_LIMIT` is 200 wake-ups of the 50 millisecond idle timer, so about
+ten seconds of holding a reply with no way to announce it. Past that the part
+stores a reason in a backup register the reset cannot clear and restarts
+itself. Ten seconds is far longer than any legitimate wait - a reply is built
+and announced inside one pass - and short enough that a bench session does not
+lose an afternoon.
+
+**A deliberate hold is excluded, and that matters more than the bound.** While
+this side holds its own flow-control line the other side is supposed to wait
+with no deadline, so a watchdog that fired during one would break the property
+the hold exists to test. The verb that takes a hold happens to cap at 5
+seconds against this 10 second limit, which is two unrelated constants not
+colliding rather than a reason, so the exclusion is written down instead.
+
+### Both directions of the watchdog were measured, not assumed
+
+With a planted build - the limit lowered to 2 seconds and the deliberate-hold
+exclusion bypassed - a 4 second hold produced:
+
+```
+restart    could not announce a waiting reply
+uptime     0d 00:00:15
+```
+
+So the whole chain works: the counter reached its limit, the reason reached a
+register that survived the reset, startup read it back, and it arrives in the
+**identity reply** - which is the only place it can, because the fault is that
+no verb is answered, and the identity reply is the first thing anybody asks
+for after a restart.
+
+With the plant removed, the same 5 second hold left uptime growing from 14 to
+37 seconds with `flow_holdoff` at 44 and the reason still "an ordinary start":
+the hold happened and the part did not restart. A watchdog that had only been
+seen not to fire would be worth nothing.
+
+### Soaking overnight at the one rate inside both parts' timing
+
+Started 2026-12-04 06:09 as a transient unit, `x8h7-soak`, logging to
+`/var/log/x8h7-soak.log` once a minute.
+
+| | |
+|---|---|
+| exchange length, bytes | 2048, established on both ends over the verb before the soak starts |
+| link clock, MHz | 12.5 |
+| why this clock | the only rate inside the published timing of BOTH parts - `docs/timing.md` closes the pair at about 16.4 MHz typical and 14.7 worst case, and 12.5 is the fastest the divider makes below that. It is also the fallback clock, so the link soaks at the rate it recovers to |
+| why this length | 319 exchanges with no check error in the 32 MHz sweep at 0.434 MB/s, the highest exchange rate of the long lengths - and more exchanges is more chances for a rare fault |
+
+First two minutes: 9901 writes with **no** write failures, 20410 exchanges all
+checked, check errors flat at the 41 the day's experiments left behind, no
+reverts, epoch steady, the verb answering. About 165 exchanges a second, so a
+night is roughly five million.
+
+**The soak does not set the length, and the first version did.** Writing this
+end's `exchange_bytes` moves one end only; the far end is commanded over the
+byte pipe, so a length written on one side alone is a mismatch that reverts
+the link within seconds - which is what the first attempt did, two seconds
+after starting, to the very link it was meant to soak. The host establishes
+the length and the soak reads what is in force, resizing its writes if the
+link reverts during the night rather than failing every write until morning.
