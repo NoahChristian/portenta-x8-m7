@@ -16225,3 +16225,135 @@ trip, which is why it has to be turned on for one second and off again.
 words and the check field outside the length, so whatever this is arrived with
 the word change. That is the strongest single clue available and it is
 recorded here rather than acted on.
+
+## 2026-12-04, third pass - the check field above the fallback, diagnosed
+
+Every exchange longer than 256 bytes fails its check field. Not most, not
+under load - **all of them, from the first one, at every bus clock**. The
+fallback is clean in the same runs. Four observations below, and together they
+say where the fault is.
+
+### One: the failure rate is 100% and the boundary is exactly 256 bytes
+
+The controller sampled locally every 100 ms after a switch to 512, with no
+traffic on the link at all:
+
+```
+t_ms     length   crc_err    checked    reverts
+0        512      13879      648242     48
+100      512      13881      648244     48
+200      512      13884      648247     48
+300      256      13886      648249     49
+400      256      13886      648251     49
+...
+2400     256      13886      648299     49
+```
+
+*Measured as:* the controller's own `crc_errors` and `crc_checked` module
+parameters, read from the board, one sample per 100 ms.
+
+Every exchange at 512 is checked and every one fails - `checked` and
+`crc_errors` advance by the same amount. Eight failures reach the idle limit
+and it retreats at t=300 ms, after which `crc_errors` stops dead while
+`checked` keeps climbing at about 25 exchanges a second. So the fallback has a
+0% failure rate and 512 has 100%, in one capture, seconds apart.
+
+384 bytes behaves identically. So the boundary is not "long lengths": it is
+immediately above the fallback.
+
+### Two: it is not a clock or a timing margin
+
+| length | 6.25 MHz | 12.5 MHz |
+|---:|---|---|
+| 256 | establishes, 0 errors | establishes, 0 errors |
+| 384 | establishes, then 100% | establishes, then 100% |
+| 512 | establishes, then 100% | establishes, then 100% |
+| 1024 | establishes, then 100% | establishes, then 100% |
+
+Halving the bus clock changes nothing, which rules out anything that is a
+matter of keeping up.
+
+### Three: the mismatch is the SAME every exchange
+
+```
+x8h7: exchange check field 1BF5B987 does not match 6B90801D computed over 508 bytes
+x8h7: exchange check field 1BF5B987 does not match 6B90801D computed over 508 bytes
+x8h7: exchange check field 1BF5B987 does not match 6B90801D computed over 508 bytes
+```
+
+Identical values, exchange after exchange. Corruption from noise or a late
+engine would vary. This is systematic.
+
+Both ends agree about the extent, incidentally: the controller says it
+computed over 508 bytes, which is 512 less the check word, and the
+coprocessor arms 127 words for the same 508.
+
+### Four: the check word position holds payload, as readable characters
+
+At 384 bytes:
+
+```
+x8h7: exchange check field 39353120 does not match 57E1CDD2 computed over 380 bytes
+```
+
+`39 35 31 20` is ASCII `"951 "`. The coprocessor's verb replies are plain
+key-and-value text, so what sits where the check word belongs is a fragment of
+the coprocessor's own announcement - digits and a space.
+
+**This is the signature patch 0022 was written to remove.** Its own comment
+records the old arrangement failing the same way: "the received field came back
+as 0000 in seven of eight logged errors and twice as readable text out of the
+coprocessor's own announcement." Moving the field inside the transferred
+length fixed it at the fallback and not above it.
+
+### What that adds up to
+
+The coprocessor's check word is **not landing in the last word of the
+transfer** once the exchange is longer than the fallback. Payload occupies
+that position instead, so the controller reads payload, computes a correct
+check over the body, and they disagree - every time, identically.
+
+256 bytes is 64 words at a 32-bit word, which is **exactly the controller's
+hardware queue depth** (`fifo_size` is 64 in `spi-imx.c`). It is the last
+length whose whole transfer fits the queue in one load and needs no refill
+part way through. Every length that fails needs one.
+
+So the arrangement under suspicion is the one patch 0022 introduced: arm the
+engines for N-1 words and let the peripheral append the Nth from its check
+register. That holds while the controller moves the exchange in a single
+queue load and stops holding when the transfer is chunked.
+
+### What is ruled out, by reading and by measurement
+
+| | |
+|---|---|
+| the region arithmetic | 512 - 4 - 4 = 504 on both ends, checked in the registers |
+| the extent of the check | 508 bytes both ends, stated in the controller's own message |
+| the armed count | 127 words, and `NDTR` was read counting down from it |
+| the burst | every length in the ladder is a whole number of 128 bytes, so all take the maximum |
+| the arena | slots carved for the ceiling, 65536 bytes each, confirmed in RAM |
+| the clock | identical behavior at 6.25 and 12.5 MHz |
+| noise | the mismatch is bit-identical across exchanges |
+
+### The next step, and the remedy to weigh
+
+A dump of one failing exchange would settle the mechanism outright, and the
+per-transfer dump exists for it. It produced nothing in two attempts here: the
+first time because the link was dead and there were no exchanges to dump, and
+the second because turning it on - about 326 ms an exchange - slowed the link
+enough that the byte pipe handed back a reply to a different request, which
+also exposed a loose string test in the board-side establish that read
+`sizes_refused` as a refusal. That test is fixed; the dump is not yet proved
+to work.
+
+**The remedy to weigh, if the append is confirmed to be the cause:** have the
+coprocessor write its check word into the buffer in software and arm the full
+N words, so the field's position is decided by the buffer rather than by the
+peripheral's append. That costs this core a check computation per exchange,
+which is exactly what the hardware unit was chosen to avoid - but
+`shared/linkframe.c` already carries a table-driven check measured at four
+times the bit-serial rate, so the cost is known rather than guessed.
+
+**What is not in doubt:** the fallback carries traffic at every bus clock in
+the table with no check errors, including 25 MHz, and the whole envelope above
+it is unreachable until this is closed.

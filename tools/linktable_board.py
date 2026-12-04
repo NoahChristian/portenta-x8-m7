@@ -377,7 +377,16 @@ def establish_locally(want_bytes, frame_hex, wire_hex):
         if reply is None:
             print("ESTABLISH want=%d error=no_reply_to_command" % want_bytes)
             return
-        if "refused" in reply:
+        # THE WORD "refused" ANYWHERE WAS TOO LOOSE. The verb answers
+        # "refused <n>" on its first line, but the byte pipe's receive queue
+        # can hand back a different reply than the one just asked for - and
+        # the `wire` verb's own report contains `sizes_refused`, which made
+        # this declare a refusal the coprocessor never made. Checked against
+        # 0 refusals in its counters afterwards. Only a line that STARTS with
+        # the word counts.
+        refused = any(line.strip().startswith("refused")
+                      for line in reply.splitlines())
+        if refused:
             print("ESTABLISH want=%d error=coprocessor_refused" % want_bytes)
             return
         # ---- the window opens here
