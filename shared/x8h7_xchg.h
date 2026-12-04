@@ -269,7 +269,7 @@ extern "C" {
  * region itself follows the length in force rather than a constant. It had no
  * users left when it was removed.
  *
- * The region is `x8h7x_exchange_size(x) - X8H7_HDR_BYTES`, computed where it
+ * The region is `x8h7x_exchange_words(x) * 4 - 8`, computed where it
  * is needed - and, in the receive path, from the length the completed exchange
  * was ARMED at rather than the length now in force. Those differ on every
  * size increase, which is precisely the bug a convenient constant would have
@@ -683,7 +683,21 @@ uint8_t x8h7x_tx_free(const struct x8h7x *x);
 int x8h7x_set_exchange(struct x8h7x *x, uint16_t n);
 
 /* The length in force now, which is what the other side has to be clocking. */
-uint16_t x8h7x_exchange_size(const struct x8h7x *x);
+/*
+ * The transferred length in WORDS, and the name says so.
+ *
+ * IT WAS `x8h7x_exchange_size` AND THAT NEARLY SHIPPED A BROKEN LINK. When
+ * the unit changed from bytes to words the fields were renamed but this
+ * accessor was not, so not one of its callers had to be re-read - and four
+ * of them went on treating the result as bytes. Every one was valid
+ * arithmetic, so the firmware compiled and linked clean: the arena was
+ * carved a quarter of the size it needed, and the builder was told it had 60
+ * bytes of region where it had 248.
+ *
+ * Renaming it is the guard. A caller that wants bytes now has to say so, and
+ * one that was never re-read does not compile at all.
+ */
+uint16_t x8h7x_exchange_words(const struct x8h7x *x);
 
 /*
  * Told by the layer above whether an exchange that COMPLETED carried

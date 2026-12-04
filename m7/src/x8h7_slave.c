@@ -246,7 +246,14 @@ PINCTRL_DT_DEFINE(BUS_NODE);
  * rounds the exchange maximum up to a line so buffer 1 starts on its own.
  */
 #define XCHG_LINE    32u
-#define XCHG_STRIDE  ROUND_UP(X8H7X_EXCHANGE_MAX, XCHG_LINE)
+/*
+ * IN BYTES, AND THE MULTIPLICATION IS THE WHOLE POINT. `X8H7X_EXCHANGE_MAX`
+ * counts WORDS now, so this was carving the arena for 16384 bytes where a
+ * maximum exchange needs 65536 - a quarter of the room, with a long exchange
+ * writing past the end of it. The expression was valid arithmetic and the
+ * firmware compiled and linked clean.
+ */
+#define XCHG_STRIDE  ROUND_UP(X8H7X_EXCHANGE_MAX * X8H7_WORD_BYTES, XCHG_LINE)
 
 /*
  * SPLIT, AND THE SPLIT IS MEASURED. Caching both directions was tried at a
@@ -322,7 +329,9 @@ static uint8_t *tx_slot_at[X8H7X_RX_DEPTH_MAX];
  * force is the state machine's, and these are the transport's view of it. */
 static uint8_t *rx_slot_at[X8H7X_RX_DEPTH_MAX];
 static uint32_t rx_stride;
-static uint16_t rx_carved_for;
+/* The byte count the arena is currently divided for. 32 bits, because the
+ * ceiling is 65536 bytes and a 16-bit field holds one less than that. */
+static uint32_t rx_carved_for;
 static uint8_t rx_slots;
 
 /*
@@ -336,9 +345,21 @@ static uint8_t rx_slots;
  * is the only reason a commanded length inside the protocol's own bounds can
  * be refused by this end.
  */
-static uint8_t rx_carve_plan(uint16_t len, uint32_t *stride_out)
+/*
+ * `len_bytes`, NOT `len`, AND 32 BITS WIDE.
+ *
+ * This divides an arena, so its argument has always been a byte count - but
+ * it was a `uint16_t`, which held every byte count while the ceiling was
+ * 65532 and holds none of 65536. A caller passing the maximum through a
+ * 16-bit parameter truncates it to zero and carves nothing.
+ *
+ * The unit is in the name because the length the link negotiates is counted
+ * in words now, and the two differ by four. Converting at the call is
+ * visible; converting nowhere was not.
+ */
+static uint8_t rx_carve_plan(uint32_t len_bytes, uint32_t *stride_out)
 {
-	uint32_t stride = ROUND_UP((uint32_t)len, XCHG_LINE);
+	uint32_t stride = ROUND_UP(len_bytes, XCHG_LINE);
 	uint32_t fits;
 
 	if (stride == 0u) {
@@ -360,7 +381,7 @@ static uint8_t rx_carve_plan(uint16_t len, uint32_t *stride_out)
 /* Divide both arenas. The caller has already had the depth accepted by both
  * rings, which is what guarantees no slot is outstanding while the addresses
  * underneath them change. */
-static void rx_carve_apply(uint16_t len, uint8_t depth, uint32_t stride)
+static void rx_carve_apply(uint32_t len_bytes, uint8_t depth, uint32_t stride)
 {
 	uint8_t i;
 
@@ -370,7 +391,7 @@ static void rx_carve_apply(uint16_t len, uint8_t depth, uint32_t stride)
 	}
 	rx_stride = stride;
 	rx_slots = depth;
-	rx_carved_for = len;
+	rx_carved_for = len_bytes;
 
 	/*
 	 * THE OUTGOING SLOT NOW ARMED DECLARES NOTHING. Its address survived
@@ -433,7 +454,7 @@ static K_SEM_DEFINE(exchange_done, 0, 1);
  *
  * THE LENGTH IN FORCE IS NOT THIS LENGTH once a size change is staged. The
  * completion handler applies a staged length and then wakes the thread, so by
- * the time the thread looks, `x8h7x_exchange_size` reports the length the NEXT
+ * the time the thread looks, `x8h7x_exchange_words` reports the length the NEXT
  * exchange will use. A thread that bounds the buffer it is holding by that
  * number bounds it by the wrong one, in the unsafe direction on every
  * increase. It is read from the peripheral's own transfer-size register, so it
@@ -872,7 +893,9 @@ static void arm_or_park(struct x8h7x_arm *a)
 	 * wire. MEASURED on 2026-12-02: eight exchanges of check field 0000
 	 * and both ends at the fallback, from exactly this.
 	 */
-	if (x8h7x_exchange_size(&xchg) > rx_carved_for) {
+	/* Words times four, because the arena is measured in bytes. */
+	if ((uint32_t)x8h7x_exchange_words(&xchg) * X8H7_WORD_BYTES >
+	    rx_carved_for) {
 		a->park = 1u;
 	}
 
@@ -1266,8 +1289,24 @@ static uint16_t build_into(uint8_t which)
 {
 	size_t total;
 	uint16_t payload;
-	uint16_t in_force = x8h7x_exchange_size(&xchg);
-	uint16_t region = (uint16_t)(in_force - X8H7_HDR_BYTES);
+	/*
+	 * THREE LENGTHS, AND THIS FUNCTION NEEDS TWO OF THEM IN BYTES.
+	 *
+	 * `x8h7x_exchange_words` reports the TRANSFERRED length in words. The
+	 * builder writes bytes, and it must not write into the last word -
+	 * that is the check field, which the peripheral fills from its own
+	 * register after the engine has read everything else.
+	 *
+	 * Both of these were wrong at once before the accessor was renamed:
+	 * the word count was used as a byte count, and the region subtracted
+	 * only the header. So the builder was handed a capacity of 64 where
+	 * it had 256, and whatever it did write would have run over the check
+	 * word. Either alone fails every exchange.
+	 */
+	uint16_t in_force = (uint16_t)(x8h7x_exchange_words(&xchg)
+				       * X8H7_WORD_BYTES);
+	uint16_t region = (uint16_t)(in_force - X8H7_HDR_BYTES
+				     - X8H7_CHECK_BYTES);
 
 	/*
 	 * THE CAPACITY IS THE LENGTH IN FORCE, and passing it here is what
@@ -1277,7 +1316,10 @@ static uint16_t build_into(uint8_t which)
 	 * declared cap is now the build's ceiling and is therefore the looser
 	 * of the two. See the minimum taken in x8h7_room.
 	 */
-	total = x8h7_build_outgoing(tx_slot_at[which], in_force);
+	/* The region, not the transferred length: the builder must stop short
+	 * of the check word. */
+	total = x8h7_build_outgoing(tx_slot_at[which],
+				    (size_t)region + X8H7_HDR_BYTES);
 	if (total < X8H7_HDR_BYTES) {
 		total = X8H7_HDR_BYTES;
 	}
@@ -1929,8 +1971,21 @@ static void slave_loop(void *a, void *b, void *c)
 			 * the hardware was told to move rather than what any
 			 * software copy believes.
 			 */
+			/*
+			 * `carried` IS IN WORDS, because it comes off the
+			 * peripheral's transfer-size register and that counts
+			 * DATA FRAMES - which are words at a 32-bit width.
+			 * The region is bytes, so it is four times that less
+			 * the header.
+			 *
+			 * The check word needs no subtraction here, unlike on
+			 * the build side: the engine never moved it, so the
+			 * count the register reports already excludes it.
+			 */
 			uint16_t carried = done_len;
-			uint16_t region = (uint16_t)(carried - X8H7_HDR_BYTES);
+			uint16_t region = (uint16_t)
+				((uint32_t)carried * X8H7_WORD_BYTES
+				 - X8H7_HDR_BYTES);
 
 			if (their_payload > region) {
 				/*
@@ -2341,11 +2396,14 @@ int x8h7_bus_start(void)
 	 * length did, and that is the thing that cannot be made safe - see
 	 * the note in `arm_or_park`.
 	 */
-	depth = rx_carve_plan((uint16_t)X8H7X_EXCHANGE_MAX, &stride);
+	/* The ceiling in BYTES, and the 16-bit casts that used to be here
+	 * truncated 65536 to zero - which carves nothing and reports it as a
+	 * depth of zero, so the failure at least announced itself. */
+	depth = rx_carve_plan(X8H7X_EXCHANGE_MAX * X8H7_WORD_BYTES, &stride);
 	if (depth == 0u) {
 		return -ENOMEM;
 	}
-	rx_carve_apply((uint16_t)X8H7X_EXCHANGE_MAX, depth, stride);
+	rx_carve_apply(X8H7X_EXCHANGE_MAX * X8H7_WORD_BYTES, depth, stride);
 
 	rc = configure_peripheral();
 	if (rc < 0) {
@@ -2503,12 +2561,12 @@ int x8h7_check_field(void)
  */
 uint16_t x8h7_exchange_words(void)
 {
-	return x8h7x_exchange_size(&xchg);
+	return x8h7x_exchange_words(&xchg);
 }
 
 uint16_t x8h7_exchange_bytes(void)
 {
-	return (uint16_t)(x8h7x_exchange_size(&xchg) * X8H7_WORD_BYTES);
+	return (uint16_t)(x8h7x_exchange_words(&xchg) * X8H7_WORD_BYTES);
 }
 
 /*
@@ -2828,7 +2886,9 @@ int x8h7_command_exchange(uint16_t n)
 	 * a RISE back until the ring is empty, so that arming is one where
 	 * every slot can be moved.
 	 */
-	if (n > rx_carved_for && rx_carve_plan(n, NULL) == 0u) {
+	/* `n` is a word count, the arena is bytes, so convert once here. */
+	if ((uint32_t)n * X8H7_WORD_BYTES > rx_carved_for &&
+	    rx_carve_plan((uint32_t)n * X8H7_WORD_BYTES, NULL) == 0u) {
 		return 0;
 	}
 

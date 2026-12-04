@@ -271,7 +271,7 @@ int x8h7x_set_exchange(struct x8h7x *x, uint16_t n)
 	return 1;
 }
 
-uint16_t x8h7x_exchange_size(const struct x8h7x *x)
+uint16_t x8h7x_exchange_words(const struct x8h7x *x)
 {
 	if (x == NULL) {
 		return 0u;
@@ -879,7 +879,7 @@ int x8h7x_selftest(void)
 	/* The default is in force from the start, so a build that never
 	 * negotiates behaves exactly as it did before this was added. */
 	x8h7x_init(&x, &a);
-	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_WORDS,
+	CHECK(x8h7x_exchange_words(&x) == X8H7X_EXCHANGE_WORDS,
 	      "the default length is in force after init");
 
 	/* A commanded length is STAGED, not applied. This is the property the
@@ -887,7 +887,7 @@ int x8h7x_selftest(void)
 	 * in flight when the command arrives, and it has to be judged against
 	 * the length it was armed at. */
 	CHECK(x8h7x_set_exchange(&x, 2048u) == 1, "a valid length is accepted");
-	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_WORDS,
+	CHECK(x8h7x_exchange_words(&x) == X8H7X_EXCHANGE_WORDS,
 	      "a commanded length does not take effect immediately");
 	CHECK(x.stats.sizes_taken == 0u, "nor is it counted before it is armed");
 
@@ -906,7 +906,7 @@ int x8h7x_selftest(void)
 	 * at a length nothing is listening at, and the acceptance the operator
 	 * was told to wait for would never arrive.
 	 */
-	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_WORDS,
+	CHECK(x8h7x_exchange_words(&x) == X8H7X_EXCHANGE_WORDS,
 	      "one arming of delay keeps the old length for the reply");
 	CHECK(a.len == X8H7X_EXCHANGE_WORDS - 1u,
 	      "so the reply is armed at the old length");
@@ -922,7 +922,7 @@ int x8h7x_selftest(void)
 	 */
 	rc = done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(rc == 1, "the reply exchange completes at the old length");
-	CHECK(x8h7x_exchange_size(&x) == 2048u, "the new length is now in force");
+	CHECK(x8h7x_exchange_words(&x) == 2048u, "the new length is now in force");
 	CHECK(a.len == 2048u - 1u, "and the arming uses it");
 	CHECK(a.park == 0u, "with nothing parked on account of it");
 	CHECK(x.stats.sizes_taken == 1u, "taking a length is counted once");
@@ -954,7 +954,7 @@ int x8h7x_selftest(void)
 	      "68 words is refused: above the fallback but not a burst "
 	      "boundary, which the old multiple-of-four rule allowed");
 	CHECK(x.stats.sizes_refused == 4u, "each refusal is counted");
-	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_WORDS,
+	CHECK(x8h7x_exchange_words(&x) == X8H7X_EXCHANGE_WORDS,
 	      "a refused command leaves the length in force alone");
 	CHECK(x.pending_words == 0u, "and stages nothing");
 
@@ -983,13 +983,13 @@ int x8h7x_selftest(void)
 	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command a larger length");
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
-	CHECK(x8h7x_exchange_size(&x) == 4096u,
+	CHECK(x8h7x_exchange_words(&x) == 4096u,
 	      "which comes into force two armings later");
 
 	for (unsigned i = 0u; i < (unsigned)X8H7X_IDLE_LIMIT - 1u; i++) {
 		CHECK(x8h7x_note_invalid(&x) == 0, "below the limit does not revert");
 	}
-	CHECK(x8h7x_exchange_size(&x) == 4096u, "and the length is unchanged");
+	CHECK(x8h7x_exchange_words(&x) == 4096u, "and the length is unchanged");
 
 	/* One more reaches the limit: the fallback is staged and counted. */
 	CHECK(x8h7x_note_invalid(&x) == 1, "the limit reverts, and says so once");
@@ -1001,7 +1001,7 @@ int x8h7x_selftest(void)
 	 * length already shown not to work buys nothing.
 	 */
 	(void)done_drained(&x, 4096u, &a);
-	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_FALLBACK,
+	CHECK(x8h7x_exchange_words(&x) == X8H7X_EXCHANGE_FALLBACK,
 	      "a fallback is in force after ONE arming");
 	CHECK(a.len == X8H7X_EXCHANGE_FALLBACK - 1u,
 	      "which is what gets armed");
@@ -1017,7 +1017,7 @@ int x8h7x_selftest(void)
 	CHECK(x.pending_words == X8H7X_EXCHANGE_FALLBACK,
 	      "the fallback replaces the staged command");
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
-	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_FALLBACK,
+	CHECK(x8h7x_exchange_words(&x) == X8H7X_EXCHANGE_FALLBACK,
 	      "and it is the fallback that comes into force");
 
 	/* x8h7x_rearm applies a staged length with no exchange having
@@ -1040,13 +1040,13 @@ int x8h7x_selftest(void)
 	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command a larger length");
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
-	CHECK(x8h7x_exchange_size(&x) == 4096u, "which comes into force");
+	CHECK(x8h7x_exchange_words(&x) == 4096u, "which comes into force");
 	for (unsigned i = 0u; i < (unsigned)X8H7X_IDLE_LIMIT; i++) {
 		(void)x8h7x_note_invalid(&x);
 	}
 	CHECK(x.pending_words == X8H7X_EXCHANGE_FALLBACK, "fallback staged");
 	x8h7x_rearm(&x, &a);
-	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_FALLBACK,
+	CHECK(x8h7x_exchange_words(&x) == X8H7X_EXCHANGE_FALLBACK,
 	      "rearm applies it without a completion");
 	CHECK(a.len == X8H7X_EXCHANGE_FALLBACK - 1u, "and arms it");
 	CHECK(a.offset == 0u, "from the start of the buffer");
@@ -1074,7 +1074,7 @@ int x8h7x_selftest(void)
 	      "sit at the fallback");
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
-	CHECK(x8h7x_exchange_size(&x) == X8H7X_EXCHANGE_FALLBACK, "in force");
+	CHECK(x8h7x_exchange_words(&x) == X8H7X_EXCHANGE_FALLBACK, "in force");
 	for (unsigned i = 0u; i < (unsigned)X8H7X_IDLE_LIMIT * 3u; i++) {
 		(void)x8h7x_note_invalid(&x);
 	}
@@ -1121,7 +1121,7 @@ int x8h7x_selftest(void)
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(x.tx_full != 0u, "superframes are still waiting to be clocked");
-	CHECK(x8h7x_exchange_size(&x) == 4096u,
+	CHECK(x8h7x_exchange_words(&x) == 4096u,
 	      "and the rise is in force anyway, because the slot addresses do "
 	      "not depend on the length");
 	CHECK(a.len == 4096u - 1u, "so that is what gets armed");
@@ -1298,7 +1298,7 @@ int x8h7x_selftest(void)
 	x8h7x_rx_release(NULL);
 
 	CHECK(x8h7x_set_exchange(NULL, 1024u) == 0, "a null machine refuses");
-	CHECK(x8h7x_exchange_size(NULL) == 0u, "a null machine has no length");
+	CHECK(x8h7x_exchange_words(NULL) == 0u, "a null machine has no length");
 	CHECK(x8h7x_note_invalid(NULL) == 0, "a null machine does not revert");
 
 	/* Null arguments are survivable, because this runs in an interrupt
