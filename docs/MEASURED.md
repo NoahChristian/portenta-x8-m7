@@ -15827,3 +15827,127 @@ the link within seconds - which is what the first attempt did, two seconds
 after starting, to the very link it was meant to soak. The host establishes
 the length and the soak reads what is in force, resizing its writes if the
 link reverts during the night rather than failing every write until morning.
+
+## 2026-12-04 - the two ends disagreed about the superframe region, and it would have cost a whole sweep
+
+Found on the host while finishing `tools/linktable.py` for the aligned length
+ladder, before anything was deployed. Not a measurement on the board: an
+arithmetic contradiction between the two trees, walked out on paper and then
+checked by script.
+
+### What was wrong
+
+The check field moved from two bytes past the transferred length into the last
+word inside it. Four bytes of every exchange therefore stopped being available
+to the superframe, and the quantity that says how much a superframe may use
+was written out in four separate places in the driver:
+
+| site | what it subtracted | what it should |
+|---|---|---|
+| `x8h7_pkt_enq`, the packing bound | the 4-byte header | header and check word |
+| the guard just before sending | the 4-byte header | header and check word |
+| that guard's own message | the 4-byte header | header and check word |
+| the receive-side oversize test | the 4-byte header | header and check word |
+
+All four were right while the check rode outside the length. None of them
+followed it inside.
+
+The coprocessor's two region sites were already correct, and for an
+instructive reason: its build side subtracts both terms explicitly, while its
+receive side subtracts only the header because the count it reads off the
+peripheral's transfer-size register **already excludes the check word** - the
+engine was never programmed to move it. Two different derivations of one
+number, which is what made the comparison below able to fail at all.
+
+### What it would have done
+
+The enqueue accepts a subframe while `packed + 4 + size < exch - 4`, so
+`hdr->size` reaches `exch - 5`. The coprocessor refuses anything above
+`exch - 8`. The band between is three bytes wide, and the largest write at
+every length in the ladder lands squarely in it:
+
+```
+exchange    write      hdr   co_max   margin  verdict
+     256      247      251      248       -3  REFUSED BY THE COPROCESSOR
+     512      503      507      504       -3  REFUSED BY THE COPROCESSOR
+    1024     1015     1019     1016       -3  REFUSED BY THE COPROCESSOR
+    2048     2035     2043     2040       -3  REFUSED BY THE COPROCESSOR
+    4096     4075     4091     4088       -3  REFUSED BY THE COPROCESSOR
+    8192     8155     8187     8184       -3  REFUSED BY THE COPROCESSOR
+   16384    16315    16379    16376       -3  REFUSED BY THE COPROCESSOR
+   32768    32635    32763    32760       -3  REFUSED BY THE COPROCESSOR
+   65536    65275    65531    65528       -3  REFUSED BY THE COPROCESSOR
+```
+
+**An oversize superframe is refused whole, not clamped**, which is a decision
+recorded earlier in this file and the right one - clamping marked a mismatched
+exchange valid and hid the only evidence a disagreement existed. The cost here
+is that every subframe in the superframe is lost, including the ones that fit.
+So the link would have exchanged its bytes at every point of every rung, the
+wire rate would have looked plausible, and the payload would have been zero,
+with an oversize counter on the far end as the only sign.
+
+After the fix the same walk leaves one byte of margin at every length. That
+byte is the driver's strictly-less test, documented in `linktable_board.py`
+since 2026-12-02 as a property of the test rather than of the wire.
+
+### What was changed
+
+- **`X8H7_REGION_BYTES(exch)` in the driver's header**, used at all four
+  sites. One definition, because four statements of one rule is what drifted.
+  Patch 0022 regenerated from the real post-0021 source, now 230 insertions
+  across 22 hunks; the module builds at 48066 bytes.
+- **`write_len` in `tools/linktable_board.py`** budgets from
+  `size - 4 - 4` where it budgeted from `size - 4`, and `wire_per` is the
+  exchange length rather than the exchange plus two.
+- **`tools/linkpair.py` gained the pair that was missing when it was needed**:
+  the region at the fallback, computed by each end's own route. It reports 248
+  from both. Planted the other way - the check word taken back out of the
+  driver's macro - it refuses.
+
+### The gate could not have caught it, and now can
+
+`linkpair` reported "both ends agree" on seven constants while this was in the
+tree, because the region was not one of them. Every constant agreed and the
+arrangement built from them did not. The lesson is the same one this file has
+recorded about word lists and about value scans: **a comparison is evidence
+only about the quantities it was given**, and a derived quantity has to be
+compared as well as its terms.
+
+### And the comparison found a wrong answer in its own arithmetic
+
+When the region pair was first added it printed `coprocessor 248  host 256` -
+the right verdict through a wrong figure. `evaluate` in `linkpair.py` split an
+expression at the **first** operator and nested the rest to the right, so
+`a - b - c` meant `a - (b - c)`. With both subtracted terms equal to 4 that is
+`a` exactly, so the host side read as the full length.
+
+Nothing in either tree had two same-level subtractions until the region macro
+did, which is why a parser whose docstring says it declines rather than
+guesses had been guessing undetected. It now splits at the **last** top-level
+operator, lowest precedence first, and the selftest carries thirteen
+arithmetic cases with no tree in them - including `256 - 4 - 4 = 248`,
+`100 - 4 * 5 = 80` and `(256) - (4) = 252`, the last because the outer
+characters of that expression are parentheses and are not a pair.
+
+### Also changed in the same pass, for the aligned ladder
+
+- **The ladders end at 65536 rather than 65532.** The old top was the largest
+  whole number of words that left room for a check field outside the length.
+  Rows in `sweep_log.csv` carrying 65532 were taken with a different
+  arrangement on the wire and are not the same point.
+- **`WIRE_EXTRA` is 0.** Kept as a name rather than deleted, so the rows taken
+  at 2 have something in the tree that says what the 2 was.
+- **`--sizes burst` is retired and refuses by name.** The matched ladder
+  `[308, 1052, 4152, 16428, 65532]` existed to hold the controller's burst
+  still while the length moved; every length in both default ladders is a
+  whole number of 32-word bursts now, so there is nothing left for it to hold.
+  A line out of a shell history would otherwise sweep the round lengths while
+  the operator believed otherwise.
+- **The `burst` column is in bytes, and that is what shows the word width.**
+  The controller's search returns 32 words at 256 bytes whether a word is one
+  byte or four. Only the byte figure distinguishes them: **128 means the
+  32-bit width took, and 32 means it did not.** The pre-change figures are
+  kept as selftest cases so a row written before today can still be explained
+  by the current file - 6 at 256, 2 at 512, 27 at 1024, 6 at 4096 and 16384,
+  31 at 65532.

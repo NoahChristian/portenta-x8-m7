@@ -51,16 +51,23 @@ BOARD_SCRIPT = HERE / "linktable_board.py"
 REMOTE = "/tmp/x8h7-linktable.py"
 PARAM = "/sys/module/x8h7_drv/parameters"
 
-# Powers of two from the fallback to the ceiling. 65532 rather than 65536
-# because a length is a whole number of four-byte words, and rather than
-# 65535 because that is not one.
+# Powers of two from the fallback to the ceiling.
+#
+# THE TOP OF THE LADDER IS 65536 AS OF 2026-12-04, where it was 65532. The
+# check field used to ride outside the length, two bytes of it, so a length
+# had to leave room for them and the largest whole number of words that did
+# was 65532. The check now occupies the last word INSIDE the length, so the
+# length is simply the transfer and 65536 bytes is 16384 words. Rows in
+# sweep_log.csv written before that date carry 65532 and were taken with a
+# different arrangement on the wire; they are not the same point.
+#
 # THE REFERENCE SET, and a bare run produces it. Five lengths across the
 # whole range by the six clocks below is the thirty-point table every
 # comparison in docs/MEASURED.md is made against, so it is the default
 # rather than something a caller has to remember to ask for. It was not,
 # and the consequence is the paragraph in `write_results` about point
 # counts: a two-point smoke test replaced the reference table.
-SIZES = [256, 1024, 4096, 16384, 65532]
+SIZES = [256, 1024, 4096, 16384, 65536]
 
 # The finer list, reachable as `--sizes fine`. It exists for the cost step at
 # 512 and 32768 bytes, which only shows up with the neighboring lengths
@@ -68,78 +75,95 @@ SIZES = [256, 1024, 4096, 16384, 65532]
 # because a list spelled on the command line is a list nobody can tell was
 # the same one next time.
 #
-# THE STEP AT 512 IS NO LONGER UNEXPLAINED, which is what this comment used
-# to call it. See SIZES_BURST below: the controller picks its transfer burst
-# from the wire length, and 512 is the worst length in this list - a burst of
-# two bytes against 27 at 1024 and 25 at 2048. The step is the burst, not the
-# length.
-SIZES_FINE = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65532]
+# THE STEP AT 512 WAS THE BURST, NOT THE LENGTH. The controller picks its
+# transfer burst from the length on the wire, and under the old arrangement
+# 512 was the worst length in this list - a burst of two bytes against 27 at
+# 1024 and 25 at 2048. Every length in this list now takes the largest burst
+# the controller has, so a step measured here from 2026-12-04 onward is the
+# length's own cost. Whether the old step survives the change is the first
+# thing to read off a re-sweep.
+SIZES_FINE = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
 
 # ===========================================================================
-# THE BURST-MATCHED LIST, reachable as `--sizes burst`, and the reason the
-# reference table above cannot answer the question it looks like it answers.
+# HOW THE CONTROLLER PICKS ITS BURST, and why that used to need a length
+# ladder of its own.
 # ===========================================================================
 #
-# THE CONTROLLER CHOOSES ITS BURST FROM THE WIRE LENGTH, not from anything
-# configured. In spi-imx.c, per transfer:
+# THE CONTROLLER CHOOSES ITS BURST FROM THE LENGTH ON THE WIRE, not from
+# anything configured. In spi-imx.c, per transfer:
 #
 #     for (i = fifo_size / 2; i > 0; i--)
 #         if (!(sg_dma_len(last_sg) % (i * bytes_per_word)))
 #             break;
 #     spi_imx->wml = i ? i : 1;
 #
-# which at a 64-entry queue and one byte per word is: the largest divisor of
-# the wire length that is 32 or less. The comment above it says what it is
-# for - "to ensure no tail data" - so a length that factorizes badly is
-# served in small bursts and the queue is refilled that many more times.
+# The largest divisor of the length, measured in words, that is 32 or less.
+# The comment above it says what it is for - "to ensure no tail data" - so a
+# length that factorizes badly is served in small bursts and the queue is
+# refilled that many more times.
 #
-# THE WIRE LENGTH IS THE EXCHANGE PLUS THE TWO CHECK BYTES, and the exchange
-# must be a multiple of four, so the wire length is always twice an odd
-# number. 32 is therefore never reachable and 31 is the practical best.
+# WHAT CHANGED ON 2026-12-04, and it retired a whole command-line option.
+# Two things moved together:
 #
-# WHAT THE REFERENCE LENGTHS ACTUALLY GET, which is the problem:
+#   - The check field moved inside the length, so the wire length is the
+#     exchange length and `WIRE_EXTRA` is zero.
+#   - A word became four bytes rather than one, so a burst of 32 words is
+#     128 bytes rather than 32.
 #
-#     exchange   wire    burst
-#        256      258      6
-#       1024     1026     27
-#       4096     4098      6
-#      16384    16386      6
-#      65532    65534     31
+# Under the old arrangement the wire length was the exchange plus two, the
+# exchange was a multiple of four, so the wire length was always twice an odd
+# number: 32 was unreachable and the reference lengths got three different
+# bursts - 6 at 256, 27 at 1024, 6 at 4096, 6 at 16384, 31 at 65532. A
+# row-to-row comparison in any table from before that date therefore mixes
+# the length being varied with a burst that varied with it, and
+# `SIZES_BURST = [308, 1052, 4152, 16428, 65532]` existed to hold the burst
+# at 31 while the length moved. It is retired because every length that is a
+# whole number of 32-word bursts - every multiple of 128 bytes, which both
+# ladders above now are - takes the largest burst the part has. The ladder
+# that was the workaround is the ordinary ladder now.
 #
-# Those are three different bursts across five lengths, so a row-to-row
-# comparison in any existing table mixes the length being varied with a
-# burst that varied with it. The lengths below hold the burst at 31
-# throughout - each is the nearest multiple of four to the round number whose
-# wire length divides by 31 - so the length axis is the only thing moving.
-#
-# KEEP BOTH. The round list is what every figure in docs/MEASURED.md was
-# taken against and is how a new run is compared to an old one; this list is
-# how the length's own cost is measured. Neither replaces the other.
-SIZES_BURST = [308, 1052, 4152, 16428, 65532]
+# `--sizes burst` is refused by name rather than silently ignored, because a
+# line out of a shell history would otherwise sweep the round lengths while
+# the operator believed it was sweeping the matched ones.
 
 # The controller's queue depth, from `fifo_size` for this part in spi-imx.c.
 # The burst search starts at half of it.
 CTRL_FIFO = 64
 
-# Two bytes of check field ride outside the exchange length, so the wire
-# carries this much more than the exchange. The burst is chosen from the WIRE
-# length, which is why it cannot be worked out from the exchange alone.
-WIRE_EXTRA = 2
+# How many bytes the controller moves per word, from `t.bits_per_word = 32`
+# in the driver. It is the multiplier between the burst the search finds,
+# which counts words, and the burst in bytes that gets reported.
+CTRL_WORD_BYTES = 4
+
+# The check field rides INSIDE the exchange length as of 2026-12-04, in the
+# last word of it, so the wire carries exactly the exchange length and
+# nothing more. It was two for as long as the field sat outside. Kept as a
+# name rather than deleted so the rows that were taken at two have something
+# in the tree that says what the two was.
+WIRE_EXTRA = 0
 
 
-def transfer_burst(size, fifo=CTRL_FIFO, bytes_per_word=1):
+def transfer_burst(size, fifo=CTRL_FIFO, bytes_per_word=CTRL_WORD_BYTES):
     """The burst the controller will use for an exchange of `size` bytes.
+
+    Returned in BYTES, which is what the `burst` column has always held and
+    what can be compared against a row taken before the word width changed.
+    The search itself counts words, so the two differ by the word size and
+    the distinction is the whole point: 256 bytes gives a search result of 32
+    whether a word is one byte or four, and only the byte figure - 32 against
+    128 - says which width the part is actually running.
 
     Transcribed from spi-imx.c's per-transfer loop rather than measured, so
     this is a restatement of the controller's rule and not an opinion about
-    it. One byte per word, because the transfer leaves bits_per_word at the
-    device default of eight.
+    it.
     """
     length = size + WIRE_EXTRA
     for i in range(fifo // 2, 0, -1):
         if length % (i * bytes_per_word) == 0:
-            return i
-    return 1
+            return i * bytes_per_word
+    # `spi_imx->wml = i ? i : 1` - one word when nothing divided, which is
+    # what a length that is not a whole number of words gets.
+    return bytes_per_word
 
 # The controller divides a 50 MHz root by an integer, so only 50/n exists and
 # there is nothing at all between 25 and 50. Each request is a little above
@@ -408,7 +432,7 @@ def selftest():
     """
     bad = 0
     line = ("ROW 1024 25000000 writes=100 transfers=200 wall_s=0.200000 "
-            "wire_bytes=205200 payload_bytes=102000 trx_n=200 "
+            "wire_bytes=204800 payload_bytes=102000 trx_n=200 "
             "trx_ns=180000000 crc_checked=200 crc_errors=0 reverts=0 "
             "ctl_errors=0 ctl_timeouts=0 cpu_ns=40000000 busy_ticks=16 "
             "irq_ticks=2 idle_ticks=64 cpus=4 co_isr_us=10000 "
@@ -420,9 +444,12 @@ def selftest():
     checks = [
         ("size", row["size"] == 1024),
         ("clock", row["hz"] == 25000000),
-        ("bytes per transfer", abs(row["bytes_per_xfer"] - 1026.0) < 1e-9),
+        # 1024, not 1026: the check field is the last word INSIDE the
+        # length as of 2026-12-04, so the wire carries the exchange and
+        # nothing more.
+        ("bytes per transfer", abs(row["bytes_per_xfer"] - 1024.0) < 1e-9),
         ("microseconds per transfer", abs(row["us_per_xfer"] - 1000.0) < 1e-6),
-        ("wire rate", abs(row["wire_mbs"] - 1.026) < 1e-9),
+        ("wire rate", abs(row["wire_mbs"] - 1.024) < 1e-9),
         ("payload rate", abs(row["payload_mbs"] - 0.51) < 1e-9),
         ("driver transfer time", abs(row["trx_us"] - 900.0) < 1e-6),
         ("error rate", row["err_rate"] == 0.0),
@@ -457,14 +484,14 @@ def selftest():
     # different results.
     nos = derive(parse_row(
         "ROW 256 25000000 writes=10 transfers=10 wall_s=0.010000 "
-        "wire_bytes=2580 payload_bytes=2470 trx_n=0 trx_ns=0 "
+        "wire_bytes=2560 payload_bytes=2470 trx_n=0 trx_ns=0 "
         "crc_checked=10 crc_errors=0 reverts=0 ctl_errors=0 ctl_timeouts=0 "
         "cpu_ns=1000000 busy_ticks=0 irq_ticks=0 idle_ticks=4 cpus=4 "
         "co_isr_us=-1 co_thread_us=-1 co_window_ms=-1 co_exchanges=-1 "
         "co_dropped=-1 co_overruns=-1 size_after=256"))
     checks.append(("an unanswered coprocessor leaves the load absent",
                    nos.get("co_pct") is None))
-    aborted = parse_row("ROW 65532 50000000 aborted no_transfers")
+    aborted = parse_row("ROW 65536 50000000 aborted no_transfers")
     checks.append(("an aborted point parses",
                    aborted.get("aborted") == "no_transfers"))
     checks.append(("a comment is not a row", parse_row("# size 256") is None))
@@ -477,6 +504,32 @@ def selftest():
     checks.append(("the fit finds the rate",
                    f is not None and abs(f["mbits"] - 8.0) < 1e-6))
     checks.append(("two points do not make a fit", fit(pts[:2]) is None))
+
+    # THE BURST RULE, BOTH ARRANGEMENTS, because the whole case for the word
+    # change rests on it and it was only ever checked through a CSV column.
+    # The old numbers are kept as cases so a row in sweep_log.csv from before
+    # 2026-12-04 can still be explained by this file.
+    for size, want in ((256, 128), (512, 128), (1024, 128), (2048, 128),
+                       (4096, 128), (8192, 128), (16384, 128),
+                       (32768, 128), (65536, 128)):
+        checks.append(("a length that is a whole number of 32-word bursts "
+                       "takes the largest burst: %d" % size,
+                       transfer_burst(size) == want))
+    # A length that is NOT a whole number of them, so the rule is seen to
+    # produce something other than the maximum.
+    checks.append(("192 bytes is 48 words, so 24 of them: a 96-byte burst",
+                   transfer_burst(192) == 96))
+    checks.append(("260 bytes is 65 words, so 13 of them: a 52-byte burst",
+                   transfer_burst(260) == 52))
+    # THE OLD ARRANGEMENT, reproduced by passing what it used: one byte per
+    # word and the two check bytes outside the length. These are the figures
+    # in docs/MEASURED.md and in every row written before the change.
+    old = [(256, 6), (512, 2), (1024, 27), (4096, 6), (16384, 6),
+           (65532, 31)]
+    for size, want in old:
+        checks.append(("the pre-2026-12-04 burst at %d was %d"
+                       % (size, want),
+                       transfer_burst(size + 2, bytes_per_word=1) == want))
 
     # The core clock reaches the row, because the Conditions block is the
     # only place a reader learns which one a sweep was taken at.
@@ -572,7 +625,7 @@ def selftest():
                        anon["image_sha256"] == ""))
         checks.append(("and the rest of that row is still a measurement",
                        anon["core_mhz"] == "480"
-                       and anon["wire_bytes"] == "1026"))
+                       and anon["wire_bytes"] == "1024"))
         # BOTH DIES, which is what the whole file is for comparing against.
         checks.append(("the application processor die is in the row",
                        byname["lin_temp_c"] == "61.000"))
@@ -587,7 +640,13 @@ def selftest():
                        byname["burst"] == str(transfer_burst(1024))))
         checks.append(("and the wire length, which is what the burst comes "
                        "from",
-                       byname["wire_bytes"] == "1026"))
+                       byname["wire_bytes"] == "1024"))
+        # THE BURST IS REPORTED IN BYTES, AND THAT IS WHAT DISTINGUISHES A
+        # 32-BIT WORD FROM AN 8-BIT ONE. The search returns 32 words at 1024
+        # bytes either way; 128 here says the part is moving four bytes per
+        # word, and 32 would mean the width did not take.
+        checks.append(("the burst is in bytes, so the word width shows",
+                       byname["burst"] == "128"))
 
         # A COLUMN ORDER THAT NO LONGER MATCHES MUST REFUSE. Appending under
         # a stale header is the one failure that makes the whole file lie,
@@ -731,10 +790,10 @@ def main(argv=None):
     ap.add_argument("--sizes",
                     help="comma-separated exchange lengths, or `fine` for "
                          "the nine-length list that resolves the cost step "
-                         "at 512 and 32768 bytes, or `burst` for five "
-                         "lengths that all take the controller's largest "
-                         "transfer burst, so the length is the only thing "
-                         "varying")
+                         "at 512 and 32768 bytes. `burst` is retired: every "
+                         "length in both lists now takes the controller's "
+                         "largest transfer burst, so there is nothing for a "
+                         "separate matched ladder to hold still")
     ap.add_argument("--clocks", help="comma-separated requested clocks in Hz")
     ap.add_argument("--seconds", type=float, default=1.5,
                     help="roughly how long each point drives traffic")
@@ -810,7 +869,16 @@ def main(argv=None):
     elif args.sizes == "fine":
         sizes = list(SIZES_FINE)
     elif args.sizes == "burst":
-        sizes = list(SIZES_BURST)
+        # REFUSED, NOT IGNORED. The matched ladder existed to hold the
+        # controller's burst still while the length moved; both default
+        # ladders hold it at the maximum now, so a run asking for it would
+        # get the round lengths while the operator believed otherwise.
+        print("linktable: --sizes burst is retired. The check field moved "
+              "inside the length and a word is four bytes, so every length "
+              "in `fine` and in the reference set already takes the largest "
+              "burst the controller has. Use `fine`, or name the lengths.",
+              file=sys.stderr)
+        return 2
     else:
         sizes = [int(s) for s in args.sizes.split(",")]
     clocks = ([int(c) for c in args.clocks.split(",")] if args.clocks
@@ -1378,7 +1446,7 @@ def write_results(path, rows, sizes, clocks, force=False):
         # lengths rather than left to be rediscovered. A table whose bursts
         # differ from row to row is not measuring the length alone, and
         # without this line nothing in the file says which kind it is.
-        fh.write("| controller burst per length, length:words | %s |\n"
+        fh.write("| controller burst per length, length:bytes | %s |\n"
                  % ", ".join("%d:%d" % (s, transfer_burst(s)) for s in sizes))
         fh.write("| requested link clock, MHz | %s |\n"
                  % ", ".join(NOMINAL.get(h, str(h)) for h in hz_set))

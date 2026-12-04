@@ -139,6 +139,56 @@ def insmod_arg(conf_text, name):
     return None
 
 
+def host_region(drv_text, length):
+    """What the driver leaves the superframe, in bytes, at `length`.
+
+    Read out of the patch's own `X8H7_REGION_BYTES(exch)` macro rather than
+    recomputed here, so this reports what the module will do and not what
+    this file believes it should.
+
+    WHY IT IS READ AT ALL. The same quantity is computed at the other end by
+    a different route - see `co_region` - and the two drifted apart the day
+    the check field moved inside the transferred length. Three sites in the
+    driver subtracted the four-byte header and nothing else, which was right
+    while the check rode outside the length, and none of them followed it
+    inside. The driver then built superframes three bytes past what the
+    coprocessor accepts; the coprocessor refuses an oversize superframe whole
+    rather than clamping it, so every subframe in it is lost and the link
+    exchanges its bytes while delivering no payload.
+    """
+    pat = re.compile(r"^\+?\s*#\s*define\s+X8H7_REGION_BYTES\s*\(\s*(\w+)\s*\)"
+                     r"\s*\\?\s*\n?\+?\s*(.+)$", re.MULTILINE)
+    m = pat.search(drv_text)
+    if not m:
+        return None
+    param, body = m.group(1), m.group(2).strip()
+    body = re.sub(r"\(\s*unsigned\s+int\s*\)", "", body)
+    body = re.sub(r"\b" + re.escape(param) + r"\b", str(length), body)
+    return evaluate(drv_text, body, 8)
+
+
+def co_region(wire_text, length):
+    """What the coprocessor leaves the superframe, in bytes, at `length`.
+
+    BY ITS OWN ROUTE, which is the whole value of comparing the two. This end
+    never subtracts the check word: its peripheral appends the field out of a
+    register and the transfer-size count it is armed with already excludes
+    that word, so the region is the armed word count times the word size,
+    less the header. The host end has no such register and has to subtract
+    the word explicitly.
+
+    Two different derivations of one number is what makes the comparison
+    able to fail. Recomputing the host's formula here would agree with itself
+    whatever either end does.
+    """
+    word = resolve(wire_text, "X8H7_WORD_BYTES")
+    hdr = resolve(wire_text, "X8H7_HDR_BYTES")
+    if not word or hdr is None or length % word:
+        return None
+    armed = length // word - 1
+    return armed * word - hdr
+
+
 def bits_per_word(text):
     """The width the controller is told to clock, in bits.
 
@@ -167,31 +217,74 @@ def evaluate(text, expr, depth):
     stays simple is the wrong trade.
 
     Deliberately not a general expression evaluator. It handles a name, a
-    decimal literal with an optional `u`, and one binary operator between two
-    of those, with optional parentheses. Anything else returns None, which
-    reports as not found rather than as a wrong number - a parser that
-    guesses is worse here than one that declines.
+    decimal literal with an optional `u`, and binary operators between those,
+    with parentheses. Anything else returns None, which reports as not found
+    rather than as a wrong number - a parser that guesses is worse here than
+    one that declines.
+
+    IT DID GUESS, AND IT RETURNED A WRONG NUMBER. Found 2026-12-04. The split
+    was `re.fullmatch(r"(.+?)\\s*([-+*/])\\s*(.+)")`, non-greedy on the left,
+    so it broke at the FIRST operator and nested everything after it to the
+    right: `a - b - c` was read as `a - (b - c)`. With two subtractions of
+    equal value that is `a`, exactly. The first expression in this tree to
+    have two - the driver's superframe region, `exch - X8H7_HDR_BYTES -
+    X8H7_CRC_BYTES`, where both terms are 4 - therefore evaluated to the
+    length itself: 256 instead of 248. The pair reporting on it printed
+    "coprocessor 248 host 256 DIFFER", which was the right verdict reached
+    through a wrong host figure, and had the two terms differed it would have
+    printed a plausible number instead.
+
+    So the split is now on the LAST operator at the top level, which is what
+    makes subtraction and division left-associative, and the two precedence
+    levels are tried in order so `a - b * c` groups the multiply first.
     """
     expr = expr.strip()
     while expr.startswith("(") and expr.endswith(")"):
-        expr = expr[1:-1].strip()
+        inner = expr[1:-1]
+        # Only strip a pair that actually wraps the whole expression. In
+        # `(a) - (b)` the outer characters are parentheses and are not a
+        # pair, and stripping them leaves `a) - (b`.
+        depth_scan = 0
+        wraps = True
+        for i, ch in enumerate(inner):
+            if ch == "(":
+                depth_scan += 1
+            elif ch == ")":
+                depth_scan -= 1
+                if depth_scan < 0:
+                    wraps = False
+                    break
+        if not wraps or depth_scan != 0:
+            break
+        expr = inner.strip()
 
-    m = re.fullmatch(r"(.+?)\s*([-+*/])\s*(.+)", expr)
-    if m:
-        left = evaluate(text, m.group(1), depth - 1)
-        right = evaluate(text, m.group(3), depth - 1)
-        if left is None or right is None:
-            return None
-        op = m.group(2)
-        if op == "/":
-            if right == 0:
+    # The last top-level operator, lowest precedence first, so the left side
+    # is the longer one and the grouping is left to right.
+    for ops in ("+-", "*/"):
+        level = 0
+        cut = -1
+        for i, ch in enumerate(expr):
+            if ch == "(":
+                level += 1
+            elif ch == ")":
+                level -= 1
+            elif level == 0 and ch in ops and i > 0:
+                cut = i
+        if cut > 0:
+            left = evaluate(text, expr[:cut], depth - 1)
+            right = evaluate(text, expr[cut + 1:], depth - 1)
+            if left is None or right is None:
                 return None
-            return left // right
-        if op == "*":
-            return left * right
-        if op == "-":
-            return left - right
-        return left + right
+            op = expr[cut]
+            if op == "/":
+                if right == 0:
+                    return None
+                return left // right
+            if op == "*":
+                return left * right
+            if op == "-":
+                return left - right
+            return left + right
 
     m = re.fullmatch(r"(\d+)[uU]?", expr)
     if m:
@@ -323,6 +416,26 @@ def gather(xchg_text, wire_text, drv_text, slave_text=""):
             "the width the peripheral clocks; at the same length and the "
             "same rate two ends with different widths read different frames "
             "out of the same wire",
+        ),
+        (
+            # THE PAIR THAT WAS MISSING WHEN IT WAS NEEDED, added 2026-12-04.
+            # Every pair above agreed while the two ends disagreed about how
+            # much of an exchange a superframe may occupy: this end left 248
+            # bytes at the fallback and the host filled 251. The host built
+            # it, this end refused it whole, and the link would have run
+            # every point of every sweep exchanging bytes and delivering no
+            # payload. Caught by walking the two formulas on the host, which
+            # is what this pair now does on every run.
+            "superframe region at the fallback, bytes",
+            co_region(wire_text, resolve_fallback(wire_text) or 0),
+            host_region(drv_text, define(drv_text,
+                                        "X8H7_EXCHANGE_FALLBACK") or 0),
+            "how much of one exchange the superframe may use. The two ends "
+            "reach it differently - this end's engine count already excludes "
+            "the check word while the host has to subtract it - so a "
+            "disagreement here is a superframe one end builds and the other "
+            "discards entire, with every subframe in it lost and only an "
+            "oversize counter to say so",
         ),
     ]
 
@@ -585,6 +698,52 @@ def selftest():
                      "#define X8H7_FALLBACK_BYTES     "
                      "X8H7_SUPERFRAME_NOT_A_THING"),
         drv, slave))
+
+    # A REGION THE HOST COMPUTES DIFFERENTLY FROM THE COPROCESSOR, which is
+    # the disagreement that was really in the tree on 2026-12-04 and that no
+    # case here could have caught, because no pair looked at it. Planted by
+    # taking the check word back out of the driver's macro, which is exactly
+    # the state the patch was in.
+    check("a superframe region that leaves out the check word", (
+        xchg, wire,
+        drv.replace("(exch) - X8H7_HDR_BYTES - X8H7_CRC_BYTES",
+                    "(exch) - X8H7_HDR_BYTES"),
+        slave))
+
+    # ==================================================================
+    # THE EXPRESSION EVALUATOR, on its own, because it returned a wrong
+    # number rather than refusing.
+    # ==================================================================
+    #
+    # It split at the FIRST operator and nested the rest to the right, so
+    # `a - b - c` meant `a - (b - c)`. Nothing in the tree had two
+    # same-level subtractions until the region macro did, and then the
+    # answer came back as the length itself. These cases are arithmetic
+    # with no tree in them, so they cannot be satisfied by a constant
+    # being renamed.
+    EVAL_CASES = [
+        ("two subtractions group left to right", "256 - 4 - 4", 248),
+        ("three of them", "100 - 10 - 20 - 30", 40),
+        ("subtraction is not commuted", "10 - 7", 3),
+        ("addition after subtraction", "10 - 7 + 5", 8),
+        ("a multiply binds tighter than a minus", "100 - 4 * 5", 80),
+        ("a divide binds tighter than a plus", "4 + 64 / 8", 12),
+        ("parentheses override that", "(100 - 4) * 5", 480),
+        ("a wrapped whole expression", "((256 - 4) - 4)", 248),
+        ("two wrapped terms are not an outer pair", "(256) - (4)", 252),
+        ("the u suffix", "64u * 4u", 256),
+        ("integer division truncates", "65536 / 7", 9362),
+        ("a divide by zero declines rather than raises", "4 / 0", None),
+        ("a name that is nowhere declines", "NOT_A_CONSTANT_HERE", None),
+    ]
+    for label, expr, want in EVAL_CASES:
+        state["cases"] += 1
+        got = evaluate("", expr, 8)
+        if got != want:
+            print(f"  FAIL: {label}: {expr} gave {got!r}, wanted {want!r}")
+            state["fails"] += 1
+        else:
+            print(f"  arithmetic: {label}  ({expr} = {got!r})")
 
     kept = state["cases"] - state["fails"]
     print(f"\nselftest: {kept} of {state['cases']} cases as expected")

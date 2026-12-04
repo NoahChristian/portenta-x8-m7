@@ -5,8 +5,8 @@ Subject: [PATCH] patch 0022
 
 ---
  x8h7.h     | 8 +-
- x8h7_drv.c | 196 +-
- 2 files changed, 196 insertions(+), 64 deletions(-)
+ x8h7_drv.c | 230 +-
+ 2 files changed, 230 insertions(+), 69 deletions(-)
 
 --- a/x8h7.h
 +++ b/x8h7.h
@@ -28,7 +28,7 @@ Subject: [PATCH] patch 0022
  
  /* The buffer, which is the exchange plus the check field.
   *
-@@ -179,7 +179,23 @@
+@@ -179,7 +179,46 @@
   * `crc_enable` in x8h7_drv.c - because the length on the wire is what the two
   * ends have to agree about.
   */
@@ -50,10 +50,33 @@ Subject: [PATCH] patch 0022
 + * in different trees with no shared header.
 + */
 +#define X8H7_BURST_BYTES (32 * 4)
++
++/*
++ * HOW MANY BYTES OF A TRANSFER THE SUPERFRAME MAY USE.
++ *
++ * The first four carry the superframe header and the last four carry
++ * the check field, so a superframe that declares more than this
++ * overlaps one of them. The coprocessor refuses such a superframe
++ * WHOLE - every subframe in it is lost, including the ones that fit -
++ * and counts it oversize, so the symptom is a link that exchanges
++ * bytes and delivers no payload at all.
++ *
++ * STATED ONCE BECAUSE IT WAS STATED TWICE AND THEY DRIFTED. The
++ * enqueue bounded its packing by the header alone and so did the
++ * check before sending, both written when the check field rode
++ * OUTSIDE the transferred length and the subtraction was right. The
++ * check moved inside in this same patch and neither bound followed
++ * it, which left the driver building a superframe three bytes past
++ * what the far end accepts at every length in the sweep ladder.
++ * Found on the host before the pair was deployed, by walking this
++ * end's packing loop against the other end's refusal.
++ */
++#define X8H7_REGION_BYTES(exch) \
++  ((unsigned int)(exch) - X8H7_HDR_BYTES - X8H7_CRC_BYTES)
  
  /* CRC-16/CCITT-FALSE: polynomial 0x1021, initial value 0xFFFF, most
   * significant bit first, no reflection of input or output and no final XOR.
-@@ -196,9 +212,9 @@
+@@ -196,9 +235,9 @@
   * function" a check rather than a claim: both ends are tested against a third
   * party instead of against each other, so they cannot agree on being wrong.
   */
@@ -315,7 +338,23 @@ Subject: [PATCH] patch 0022
    }
    return 0;
  }
-@@ -1277,6 +1354,23 @@
+@@ -1078,8 +1155,14 @@
+    * including the ones that did fit, and the only symptom is the other end's
+    * oversize counter climbing.
+    */
++  /*
++   * THE REGION, WHICH IS THE TRANSFER LESS THE HEADER AND THE
++   * CHECK WORD. It was the transfer less the header alone until
++   * the check field moved inside the length in this patch; see
++   * X8H7_REGION_BYTES in x8h7.h for what overshooting costs.
++   */
+   if ((hdr->size + sizeof(x8h7_subpkt_t) + size) <
+-      exchange_bytes - X8H7_HDR_BYTES) {
++      X8H7_REGION_BYTES(exchange_bytes)) {
+     ptr += sizeof(x8h7_pkthdr_t) + hdr->size;
+     pkt = (x8h7_subpkt_t*)ptr;
+     pkt->peripheral = peripheral;
+@@ -1277,6 +1360,23 @@
    t.tx_buf = tx_buf;
    t.rx_buf = rx_buf;
    t.len    = len;
@@ -339,7 +378,7 @@ Subject: [PATCH] patch 0022
    /* Read here rather than captured at attach, so a write to `link_hz` takes
     * effect on the next transfer. The controller driver programs the rate per
     * transfer, so this is the only place it has to be honored.
-@@ -1441,11 +1535,30 @@
+@@ -1441,11 +1541,30 @@
     * been placed in the buffer.
     */
    if (crc_enable) {
@@ -375,16 +414,23 @@ Subject: [PATCH] patch 0022
    }
  
    /*
-@@ -1469,7 +1582,7 @@
+@@ -1464,12 +1583,12 @@
+    * that fit. Refusing here costs one superframe and says why.
+    */
+   txhdr = (x8h7_pkthdr_t*)spidev->x8h7_txb;
+-  if (txhdr->size > exch - X8H7_HDR_BYTES) {
++  if (txhdr->size > X8H7_REGION_BYTES(exch)) {
+     printk_ratelimited(KERN_WARNING
        "x8h7: built %u bytes for an exchange that now carries %u, dropped;"
        " the length changed between enqueue and send\n",
-       txhdr->size, exch - X8H7_HDR_BYTES);
+-      txhdr->size, exch - X8H7_HDR_BYTES);
 -    memset(spidev->x8h7_txb, 0, exch + X8H7_CRC_BYTES);
++      txhdr->size, X8H7_REGION_BYTES(exch));
 +    memset(spidev->x8h7_txb, 0, exch);
      spidev->x8h7_txl = 0;
      return -EMSGSIZE;
    }
-@@ -1502,8 +1615,8 @@
+@@ -1502,8 +1621,8 @@
        "x8h7: transfer of %u bytes failed with %d, so this exchange carried"
        " nothing; counting it against the length in force\n", len, ret);
      x8h7_note_invalid();
@@ -395,7 +441,7 @@ Subject: [PATCH] patch 0022
      spidev->x8h7_txl = 0;
      return ret;
    }
-@@ -1524,18 +1637,21 @@
+@@ -1524,18 +1643,21 @@
     * hide the error rate that is the whole point of having it.
     */
    if (crc_enable) {
@@ -423,7 +469,25 @@ Subject: [PATCH] patch 0022
          x8h7_crc_errors, x8h7_crc_checked);
        crc_bad = true;
        /*
-@@ -1661,8 +1777,8 @@
+@@ -1601,7 +1723,7 @@
+         hdr->checksum, hdr->size, (uint16_t)(hdr->size ^ 0x5555),
+         spidev->rx_bad_checksum);
+       x8h7_note_invalid();
+-    } else if (hdr->size > exch - X8H7_HDR_BYTES) {
++    } else if (hdr->size > X8H7_REGION_BYTES(exch)) {
+       /*
+        * BOUNDED BY THE LENGTH IN FORCE, not by the buffer. The buffers are
+        * allocated for the ceiling, so a header declaring more than this
+@@ -1614,7 +1736,7 @@
+       printk_ratelimited(KERN_WARNING
+         "x8h7: header claims %u bytes, this exchange carried %u, discarded"
+         " (%lu so far)\n",
+-        hdr->size, exch - X8H7_HDR_BYTES, spidev->rx_oversize);
++        hdr->size, X8H7_REGION_BYTES(exch), spidev->rx_oversize);
+       x8h7_note_invalid();
+     } else {
+       /*
+@@ -1661,8 +1783,8 @@
      unsigned int next = exchange_bytes;
      unsigned int wipe = (next > exch) ? next : exch;
  

@@ -77,9 +77,18 @@ PIPE_MAX = 65532
 # How much a single write may carry at a given exchange length. The driver
 # packs a subframe only while
 #
-#     frame_so_far + 4 + size  <  exchange_bytes - 4
+#     frame_so_far + 4 + size  <  exchange_bytes - 4 - 4
 #
-# so a write has to be at most `exchange_bytes - 9` or it is never packed.
+# so a write has to be at most `exchange_bytes - 13` or it is never packed.
+#
+# THE SECOND FOUR IS THE CHECK WORD, and it was not there until 2026-12-04.
+# The check field used to ride outside the transferred length, so the region
+# was the transfer less the header alone. It now occupies the last word
+# inside the length. A write sized to the old budget overshoots the region by
+# three bytes at every length in the ladder, and the coprocessor refuses an
+# oversize superframe WHOLE rather than clamping it, so the symptom is a link
+# that exchanges its bytes and delivers no payload at all - at every point of
+# every sweep.
 #
 # A WRITE THAT IS TOO LARGE IS DROPPED WITH NO ERROR ANYWHERE THE CALLER CAN
 # SEE IT. The pipe's write handler passes the buffer on and returns the count
@@ -92,6 +101,12 @@ PIPE_MAX = 65532
 SUBPKT_MAX = 1020
 SUBHDR = 4
 SUPERHDR = 4
+
+# The check word, which sits in the last word of the transfer and is not
+# available to the superframe. It mirrors X8H7_CRC_BYTES in the driver's
+# header and X8H7_CHECK_BYTES in the coprocessor's, both 4 since 2026-12-04;
+# tools/linkpair.py asserts that pair across the two trees.
+CHECKWORD = 4
 
 
 def write_len(size):
@@ -129,7 +144,7 @@ def write_len(size):
     discontinuity at every multiple of SUBPKT_MAX and is easy to get wrong
     by one subframe in the direction that overflows.
     """
-    budget = size - SUPERHDR
+    budget = size - SUPERHDR - CHECKWORD
     if budget <= SUBHDR:
         return 1
     p = min(PIPE_MAX, budget)
@@ -734,7 +749,10 @@ def main():
         # exchange are unchanged while the parsing is not. That is what makes
         # this a discriminator rather than just a smaller test.
         pay_per = max(1, min(pay_per, args.payload_bytes))
-    wire_per = args.size + 2          # the check field rides on every exchange
+    # The wire carries exactly the exchange length: the check field is the
+    # last word inside it as of 2026-12-04, where it used to be two bytes
+    # past it and this read `args.size + 2`.
+    wire_per = args.size
 
     # ==================================================================
     # WHAT THE PAYLOAD IS MATTERS, AND THE FIRST VERSION GOT IT WRONG.
