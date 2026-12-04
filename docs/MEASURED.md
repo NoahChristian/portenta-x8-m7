@@ -15181,3 +15181,193 @@ was never evidence the fail-open was harmless. It engages under load, and
 - **The wait still polls** every 5 microseconds. The line is a GPIO, so an
   edge trigger and a wait queue would make the wake-up exact. Correctness item
   no longer; efficiency item now.
+
+## 2026-12-03: the burst rule confirmed, and the slow-rung errors are one corner of length by clock
+
+Two questions were asked and they came back with different answers. The burst
+rule is confirmed on a second, independent axis. The slow-rung check errors
+have nothing to do with burst count, and nothing to do with the clock on its
+own either: they are an interaction between one length and one clock, and the
+length is 256, the fallback.
+
+No firmware was built and nothing was flashed for any of this.
+
+### The burst rule, confirmed a second time
+
+Three transfer lengths at one clock, chosen to hold the byte count inside 12
+percent while the burst count spans 13 times. Wire time is subtracted at 0.64
+microseconds a byte, which is 8 bits at 12.5 MHz, so what remains is the cost
+that is not the clock.
+
+| exchange | transferred | burst | bursts | measured | wire | not the clock |
+|---:|---:|---:|---:|---:|---:|---:|
+| 288 B | 290 | 29 | **10** | 856.3 us | 185.6 | **670.7 us** |
+| 256 B | 258 | 6 | 43 | 842.9 us | 165.1 | 677.8 us |
+| 260 B | 262 | 2 | **131** | 907.2 us | 167.7 | **739.5 us** |
+
+**The residue is monotonic in burst count and not monotonic in length.**
+Ordered by bytes it runs 677.8, 739.5, 670.7 - the middle length is the most
+expensive, which no per-byte effect produces. Ordered by burst count it runs
+670.7, 677.8, 739.5, in order.
+
+The sharpest pair, and both of these had a full measurement window: **262
+bytes took 907 microseconds where 290 bytes took 856.** A transfer 10.7
+percent shorter took 5.9 percent longer; 28 fewer bytes cost 51 more
+microseconds. That works out to about **0.57 microseconds per extra burst
+event**, and it is the second confirmation the rule has had, on a different
+axis from the 16384 to 16428 pair.
+
+**The 256-byte row is a weak sample and is kept here only for its residue.**
+Its window closed after 372 exchanges and 0.31 seconds against a 1.5 second
+target, which is the `calibrate()` defect at `tools/linktable_board.py:409`
+firing for the third run running. It only ever hits 256, because 256 is the
+length already in force when a group starts, so establishing it is a no-op and
+the calibration times something other than what it goes on to measure. That
+defect should be fixed before any further error work at the slow rungs.
+
+### The check errors are one corner, and it is the fallback length
+
+Each cell below is 500 writes from one writer, the length established and read
+back before anything was timed.
+
+| | 12.5 MHz | 4.166 MHz |
+|---:|---|---|
+| **256 B** | 0 of 500, then 5 of 501 (1.00%) | **238 of 501 (47.50%)** |
+| **260 B** | 2 of 501 (0.40%) | 0 of 500 (0.00%) |
+
+**Four bytes of length is the whole difference.** Three of the four corners
+sit between nothing and one percent. The fourth is 47.5 percent. The 256-byte
+cell at the fast clock was driven twice, once at each end of the run, to show
+the dirty cell is the corner rather than the order the cells were driven in.
+
+**The same corner reproduces, and the first figure of the day understated it:**
+11.2 percent over 188 exchanges, then 42.66 percent over 504, then 47.50
+percent over 501. The 188-exchange figure came from a window the calibration
+defect had truncated.
+
+**And 1024 bytes is clean at the dirty clock.** Five passes at 4.166 MHz,
+1202 exchanges in total, **zero** check errors - while the writer count was
+raised from 1 to 16 and the exchange rate held between 107 and 164 a second.
+So the slow clock does not corrupt by itself, and the open question about the
+32 MHz rung has been asking about the clock.
+
+**Rate is not the mechanism either.** The clean 260-byte cell at 4.166 MHz ran
+at 894 exchanges a second; the filthy 256-byte cell at the same clock ran at
+610. The faster cell is the clean one.
+
+### What the failing check field actually carries, which is the lead
+
+The driver logs the field it received beside the one it computed, and those
+two readings are what name the fault.
+
+| received | what it means |
+|---|---|
+| `0000`, in 7 of 8 logged lines at the bad corner, and 72 of 106 in the run before it | the value the bus reads when nothing drives the line |
+| `706F` `'po'`, `6F63` `'oc'`, `7365` `'se'`, `6E73` `'ns'`, `6C69` `'li'`, `5F61` `'_a'`, `6974` `'it'` | two printable characters, so the bytes are text from somewhere else |
+
+A wrongly computed check value lands anywhere in 65536. Landing on zero in
+seven lines of eight does not, and landing on readable text does not. `'po'`
+and `'oc'` are both pairs out of **`epoch`**, which is the first word of the
+announcement the coprocessor sends; `'li'` is a pair out of `epoch_valid`.
+
+**So the last two bytes of the transfer are not reliably carrying the
+coprocessor's computed check value at that corner.** Either nothing drives
+them, or the announcement payload is sitting where the check field is read
+from. Both readings say the fault is in where the field lands, and the
+mechanism is at the far end, where this side cannot see it.
+
+This bears directly on the change under consideration. The check field sits
+**outside** the length the memory-access engine is given - the driver writes it
+at `[exch]` and `[exch+1]` and then adds two to the length, and the
+coprocessor's peripheral clocks its own two bytes beyond the count it armed.
+Moving the field inside the armed length removes the two bytes that are
+unaccounted for on both sides, so it is a cure for this class of fault and not
+only a throughput change. That is now the stronger argument for it.
+
+### The aborted 288-byte point was the fallback working, not a refused length
+
+`ROW 288 4166000 aborted write_failed [Errno 90] Message too long` is what the
+sweep recorded. The kernel log carries the whole sequence:
+
+```
+x8h7: exchange_bytes now 288
+x8h7: exchange check field 00F1 does not match C4AE computed over 288 bytes, discarded (915 bad of 602928)
+x8h7: exchange check field 0000 does not match 492B computed over 288 bytes, discarded (916 bad of 602929)
+   ... eight more, 0000 in seven of the ten ...
+x8h7: 8 exchanges carried nothing valid at 288 bytes, falling back to 256 (56 so far)
+x8h7_pkt_enq failed with -12
+x8h7_ui:------:x8h7_ui_write:ERROR:a 270 byte subframe does not fit an empty exchange
+```
+
+**The length was carried and then corrupted; the automatic fallback fired, and
+the write that failed was a 270-byte subframe arriving after the length had
+already dropped to 256.** So the message-too-long error is downstream of the
+revert and says nothing about whether the rung can carry 288 bytes. A length
+refused cleanly and a length that reverted under errors are different entries
+in the envelope, and the sweep's `aborted write_failed` label does not tell
+them apart.
+
+### `flow_pause` counts sends, not pauses
+
+The plan named the flow-control counters as the thread to pull if the errors
+turned out flat. Two findings there, and the first is that the thread cannot
+be pulled as written.
+
+**`flow_waits`, `flow_timeouts` and `flow_us` are absent, by decision.** Patch
+0019 removed all three and published `flow_pause` in their place. Asking for a
+name that is not there reports the question rather than the link.
+
+**And `flow_pause` does not measure what it is documented to measure.** It is
+declared as "transfers that found the coprocessor holding off, and paused", and
+`x8h7_flow_pause++` sits above the `while` that tests the line, so it counts
+every call that found a flow-control pin, whether the line was asserted or
+not. Measured over five passes at a fixed clock and length, its delta tracked
+the transfer delta: 603 of 604, 300 of 301, 164 of 166, 77 of 83, 43 of 48.
+
+**This also explains the 0 it read on 2026-12-02 and takes away what that
+zero was read as evidence for.** The function is reached from the send path
+only. At idle the coprocessor requests exchanges through its own interrupt and
+nothing is being sent, so the counter stays at 0 while the transfer count
+climbs - and it would stay at 0 whether back pressure engaged or not. The
+conclusion that back pressure does not engage at idle still stands on the
+coprocessor's own `flow_holdoff` and on the 45-against-400 microsecond timing;
+it does not stand on this counter.
+
+Reading 309329 against 602969 transfers at the start of the session is a count
+of sends, and it is the measurement to leave alone until the increment is moved
+inside the loop.
+
+### How it was driven
+
+The driver publishes the length at `exchange_bytes` mode 0644 and the clock at
+`link_hz`, so every cell above is two sysfs writes, a block of writes to
+`/dev/x8h7_ui`, and the deltas of `crc_errors`, `crc_checked`, `t_trx_n`,
+`size_reverts` and `flow_pause` either side. The received and computed fields
+were taken from the kernel log and tallied. Nothing in `sweep_log.csv` or any
+`measured_<N>MHz.md` was touched, because the rung is still unsorted.
+
+**One instrument note for whoever repeats this.** Concurrent writers to the
+byte pipe at 1024 bytes do not pack - they fail. Completed writes fell from
+600 at one writer to 48 at sixteen, each thread stopping at its first error,
+and the exchange rate never rose above 164 a second. The claim at
+`tools/linktable_board.py:347` that several writers pack 6.67 subframes an
+exchange was measured at 16384 bytes, so it is a statement about that length
+rather than about the mechanism, and every payload figure taken with several
+writers at a short length needs re-reading in that light.
+
+### Where this leaves the change
+
+- **The burst half is confirmed** and keeps its justification: the residue
+  orders with burst count, and a shorter transfer measurably costs more time
+  when it is cut into 13 times as many bursts.
+- **The error half is answered and it is not burst count.** The errors do not
+  order with burst count, with length, or with rate. They are one corner, and
+  the change addresses that corner for a different reason - the two check
+  bytes that sit outside the transferred length on both ends are where the
+  fault appears.
+- **The 256-byte fallback is the length that fails.** Every check-error run
+  recorded on 2026-12-03 used it, which is why this looked like a property of
+  the slow clock for a day. Moving the fallback is already in the change, and
+  it is now the part with direct evidence behind it.
+- **Still unexplained:** why that corner and not the three beside it. That
+  needs the coprocessor's arming path, which this side cannot see.
