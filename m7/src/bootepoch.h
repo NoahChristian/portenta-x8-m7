@@ -109,6 +109,24 @@ int bootepoch_kept(void);
  * so it restarted rather than stay silent until a person intervened. */
 #define BOOTEPOCH_REASON_MUTE 0x4D555445u   /* "MUTE" in a memory dump */
 
+/*
+ * Its exchanges stopped completing and no length it chose brought them back
+ * for about thirty seconds, so it restarted rather than stay wedged.
+ *
+ * THE FAULT THIS NAMES, measured 2026-12-04: returning from the longest
+ * exchange to the fallback left this side armed for 16383 words while the
+ * controller clocked 64. Nothing completes, so no completion arrives to arm
+ * the next exchange, and neither end's recovery can advance because advancing
+ * it needs an exchange to finish. The cure was a person reflashing the part,
+ * which is the outcome every reason code here exists to retire.
+ *
+ * Distinct from MUTE because the two want different reading. Mute is this side
+ * having something to say and no way to say it, with the link otherwise
+ * healthy from the far end's view. This is the exchanges themselves having
+ * stopped, which the far end can see.
+ */
+#define BOOTEPOCH_REASON_WEDGE 0x5745444Eu  /* "WEDN" in a memory dump */
+
 /* The raw code read at startup, or NONE. */
 uint32_t bootepoch_reason(void);
 

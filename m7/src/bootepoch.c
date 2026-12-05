@@ -145,8 +145,17 @@ void bootepoch_init(void)
 		 * domain lost power, and a reason register that was never
 		 * written holds whatever the bits came up as.
 		 */
+		/*
+		 * AN ALLOW LIST, so a register holding anything else is read
+		 * as "no reason" rather than as a code nobody wrote. Every
+		 * reason added to bootepoch.h has to be added here too, or the
+		 * part will restart for it and then report an ordinary boot -
+		 * leaving a restart the far end can see in the epoch with
+		 * nothing anywhere to explain it.
+		 */
 		s_reason = BOOTEPOCH_REASON_REG;
-		if (s_reason != BOOTEPOCH_REASON_MUTE) {
+		if (s_reason != BOOTEPOCH_REASON_MUTE &&
+		    s_reason != BOOTEPOCH_REASON_WEDGE) {
 			s_reason = BOOTEPOCH_REASON_NONE;
 		}
 	} else {
@@ -224,6 +233,8 @@ const char *bootepoch_reason_text(void)
 	switch (s_reason) {
 	case BOOTEPOCH_REASON_MUTE:
 		return "could not announce a waiting reply";
+	case BOOTEPOCH_REASON_WEDGE:
+		return "exchanges stopped completing and no length restored them";
 	case BOOTEPOCH_REASON_NONE:
 		return "no reason recorded, so an ordinary start";
 	default:

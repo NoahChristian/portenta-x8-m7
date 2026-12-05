@@ -211,26 +211,64 @@
  * refuses to sweep without it - so the length axis is proven again on this
  * code before any performance figure taken from it is believed.
  *
- * WHAT IT DOES NOT FIX, and the known hazard it ships with. The chip-select
- * test leaves a paused exchange alone for as long as the pause lasts, with no
- * bound. That is right while the controller refills its queue and wrong for
- * one state: the two ends at different lengths with chip select asserted on a
- * transfer that can never complete, where no completion arrives to arm the
- * next exchange and nothing else arms the engine.
- *
- * IT IS CORE-CLOCK DEPENDENT and the fast rung is the one that loses.
- * Reproduced twice at 480 MHz on the 65536-to-fallback return, each needing a
- * reflash; the same image passes that return at 64 MHz and passed it at every
- * rung of a full sweep. At 480 MHz this end applies a staged length within
- * microseconds of answering the verb, which places its arming earlier against
- * the controller's parameter write than any slower rung does.
- *
- * A bounded version of the test was tried and withdrawn - see
- * docs/MEASURED.md - because the bound fires during a legitimate length
- * change and spends the settling window until the length reverts, which cost
- * the ceiling its establishment.
+ * WHAT IT SHIPPED WITH is the wedge below, which 0.1.9 closes.
  */
-#define FW_VERSION "0.1.8"
+/*
+ * 0.1.9: THE WEDGE THAT NEEDED A REFLASH.
+ *
+ * 0.1.8's chip-select test left a paused exchange alone for as long as the
+ * pause lasted, with NO BOUND. That is right while the controller refills its
+ * queue and wrong for one state: the two ends armed at different lengths,
+ * where no completion arrives to arm the next exchange and nothing else arms
+ * the engine. Returning from 65536 bytes to the fallback the link wedged
+ * there, and the only cure was a person reflashing the part.
+ *
+ * IT IS A RACE, NOT A CLOCK. An earlier draft of this block said the fault was
+ * core-clock dependent and that the fast rung lost. It is not: 480 MHz failed
+ * that return 3 times in 4, 240 MHz 1 in 1, 120 MHz passed 2 of 2, 64 MHz
+ * failed one and passed two, and every rung below passed every time. The clock
+ * shifts the odds and does not decide the outcome. The counted table is in
+ * docs/MEASURED.md; the story it replaced was built from two failures in a row
+ * at one rung.
+ *
+ * THE FIX IS THAT THE BOUND IS PROGRESS RATHER THAN TIME. A refill pause ends
+ * by itself, so the question is not how long chip select has been asserted but
+ * whether the outstanding-frame count has moved since the last poll - and
+ * those polls are 50 milliseconds apart where a refill is microseconds. A
+ * count frozen across consecutive polls has stopped whatever the chip-select
+ * level says, so the level no longer decides anything and is kept as a
+ * counter. A pause the controller will end is still waited out without a
+ * bound, which is the property that must not be lost.
+ *
+ * AND THE VERDICT IS ONE PER RUN, NOT ONE PER POLL, which is where the
+ * withdrawn attempt went wrong rather than in its bound. That version called
+ * `x8h7x_note_stopped` on every firing; it spends a settling-window credit,
+ * the frozen condition recurs every poll for as long as the controller has not
+ * followed a change, and all 256 credits went in one switch - 261 were counted
+ * - so the length reverted before the controller could follow and 65536 bytes
+ * stopped establishing 3 attempts out of 3. Here a stop re-arms and asks for a
+ * clock, and the length is only abandoned once a run of recoveries has
+ * produced no valid exchange.
+ *
+ * AND IT CANNOT NEED A REFLASH AGAIN. If no length this end chooses restores
+ * exchanges within about thirty seconds, the part restarts with a reason in a
+ * register the reset does not clear, and `whoami` reports it. A wedge now
+ * explains itself after the fact instead of being rediscovered as a dead link.
+ * See BOOTEPOCH_REASON_WEDGE.
+ *
+ * `stall_frozen` and `stall_giveup` are published for the same reason the
+ * 0.1.8 counters were: the first climbing alone is the repair working, both
+ * climbing is a length the other end is not following to.
+ *
+ * NOT A PAIRING BUMP, for the same reasons 0.1.8 was not. The wire format, the
+ * word width, the check field and the fallback are untouched - this changes
+ * only when this end gives up on an exchange that has stopped. It takes a
+ * number because the length gate is keyed on the version, and a code change
+ * left at 0.1.8 would be swept on 0.1.8's attestation: `tools/linktable.py`
+ * accepts a pass recorded against another BUILD of the same version, which is
+ * right for a rung series differing by a clock divider and wrong for this.
+ */
+#define FW_VERSION "0.1.9"
 
 /*
  * The string the vendor's flashing script compares against what is in the
@@ -524,6 +562,7 @@ uint16_t x8h7_first_short_moved_words(void);
 uint16_t x8h7_first_short_in_force_words(void);
 uint32_t x8h7_stall_paused(void);
 uint32_t x8h7_build_unsized(void);
+void x8h7_stall_wedge(uint32_t *frozen, uint32_t *giveups);
 void x8h7_check_counts(uint32_t *errors, uint32_t *dropped);
 int x8h7_check_field(void);
 uint32_t x8h7_exchange_bytes(void);
@@ -959,10 +998,14 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	uint32_t consume_us = 0;
 	uint32_t build_us = 0;
 	uint32_t in_force = x8h7_exchange_bytes();
+	uint32_t wedge_frozen = 0;
+	uint32_t wedge_giveups = 0;
 	int n;
 
 	ARG_UNUSED(ctx);
 	ARG_UNUSED(args);
+
+	x8h7_stall_wedge(&wedge_frozen, &wedge_giveups);
 
 	if (args_len != 0u) {
 		return LINKV_S_BAD_ARGS;
@@ -1183,7 +1226,26 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	              * once the counters grew digits.
 	              */
 	             "spi_ovr %u\nspi_udr %u\nstall_paused %u\n"
-	             "build_unsized %u\n",
+	             "build_unsized %u\n"
+	             /*
+	              * THE WEDGE PATH, and these two are read together.
+	              *
+	              * `stall_frozen` climbing with `stall_giveup` at zero is
+	              * the repair working: an outstanding count confirmed
+	              * stopped across consecutive polls, re-armed, and the
+	              * link carried on. Both climbing is a length the other
+	              * end is not following to, which ends at the fallback.
+	              *
+	              * Four lines were added to this reply on 2026-12-04 after
+	              * eleven overflowed it: it is built in ONE frame and
+	              * refused whole with LINKV_S_TOO_BIG when it does not
+	              * fit, which presented as a dead link once the counters
+	              * grew digits. The measured margin was 883 bytes of 1016
+	              * with those four, so these two fit with room; anything
+	              * further added here needs that margin re-measured
+	              * rather than assumed.
+	              */
+	             "stall_frozen %u\nstall_giveup %u\n",
 	             (unsigned)exchanges, (unsigned)p->short_exchanges,
 	             (unsigned)p->tx_empty, (unsigned)x8h7_arm_failures(),
 	             /*
@@ -1257,7 +1319,8 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)g_rx.stats.parse_calls,
 	             (unsigned)x8h7_spi_ovr(), (unsigned)x8h7_spi_udr(),
 	             (unsigned)x8h7_stall_paused(),
-	             (unsigned)x8h7_build_unsized());
+	             (unsigned)x8h7_build_unsized(),
+	             (unsigned)wedge_frozen, (unsigned)wedge_giveups);
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}

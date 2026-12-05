@@ -213,6 +213,86 @@ FALLBACK = 256
 END_AT = FALLBACK
 
 
+# ==========================================================================
+# THE TIMED WINDOW SCALES WITH THE CORE CLOCK, INVERSELY.
+# ==========================================================================
+#
+# A fixed window measures a different thing at every rung. What each point
+# collects is a COUNT - transfers, exchanges serviced, checks passed, checks
+# failed - and a core running at a sixtieth of the reference clock services
+# roughly a sixtieth of the exchanges in the same wall time. So a 2-second
+# window that is a comfortable sample at 480 MHz is a thin one at 24 MHz and
+# a handful of events at 8 MHz, and every figure derived from those counts -
+# the error percentage above all - is correspondingly coarse.
+#
+# WHAT THAT COST, in the series taken on 0.1.8: the four fast rungs each
+# returned 54 points and zero bad checks out of 45,000 to 67,000, while
+# 16 MHz reported 19,104 bad of 23,851 and 8 MHz 19,131 of 21,121 over the
+# same window. The slow rungs are not only worse, they are measured less
+# precisely at the same time, which is the wrong way round: the interesting
+# boundary is down there.
+#
+# SO THE WINDOW IS THE REFERENCE WINDOW TIMES THE CLOCK RATIO. Two seconds
+# at 480 MHz, and a rung at a tenth of that clock gets ten times the wall
+# time, so each point collects about the same number of events wherever it
+# sits on the ladder. That is what makes the error percentages comparable
+# down the series rather than merely tabulated side by side.
+#
+# It is NOT a correction for the exchange length, which also changes the
+# event rate by two orders of magnitude across a sweep. Holding the event
+# count equal across lengths as well would stretch the 65536-byte points of
+# a slow rung into hours. The clock is the axis the series varies between
+# runs and the one whose rungs are compared against each other, so it is the
+# one that is normalized.
+SWEEP_REF_MHZ = 480.0
+SWEEP_REF_SECONDS = 2.0
+
+
+def board_timeout(clocks, seconds, floor=900):
+    """How long to let one board invocation run before giving up on it.
+
+    One invocation sweeps every clock at ONE length, so the work is
+    `clocks * seconds` of driven traffic plus per-point overhead -
+    calibration, the two verb round trips that bracket the coprocessor's
+    counters, and the park between clocks - which at a slow rung is itself
+    seconds a point. Three times the driven time plus five minutes covers
+    that with room to spare.
+
+    THE FLOOR IS WHAT THIS USED TO BE, a flat 900 seconds, and it is kept so
+    the fast rungs time out exactly as before. The scaling only ever raises
+    it. Without it the window scaling would have turned the slow rungs from
+    a thin measurement into a killed one: at 8 MHz six clocks at 120 seconds
+    is 720 seconds of traffic alone, and the 900 would have fired partway
+    through the last point of every length.
+    """
+    return max(floor, int(clocks * seconds * 3.0) + 300)
+
+
+def dwell_seconds(core_mhz_value, ref_seconds=SWEEP_REF_SECONDS,
+                  ref_mhz=SWEEP_REF_MHZ):
+    """How long one point should drive traffic at this core clock.
+
+    `(ref_seconds / core_mhz_value) * ref_mhz`, which is the reference
+    window scaled by how much slower this rung is.
+
+    Returns the reference window unchanged when the clock is not known. A
+    core clock that could not be read is `None` here and -1 from the board -
+    the sentinel `read_int_opt` writes - and -1 is truthy, so both are
+    rejected by the same positive test rather than by a falsiness check.
+    That sentinel has already been read as a second core clock once, which
+    overwrote a rung's table.
+    """
+    if core_mhz_value is None:
+        return ref_seconds
+    try:
+        mhz = float(core_mhz_value)
+    except (TypeError, ValueError):
+        return ref_seconds
+    if not mhz > 0.0:
+        return ref_seconds
+    return (ref_seconds / mhz) * ref_mhz
+
+
 def parse_row(line):
     """One ROW line from the board into a dictionary, or None."""
     if not line.startswith("ROW "):
@@ -786,6 +866,45 @@ def selftest():
         checks.append(("and the fallback is the length the tables call one",
                        FALLBACK == 256))
 
+        # ==============================================================
+        # THE TIMED WINDOW, which is now a function of the core clock.
+        # ==============================================================
+        checks.append(("the reference rung gets the reference window",
+                       abs(dwell_seconds(480) - 2.0) < 1e-9))
+        checks.append(("half the clock gets twice the window",
+                       abs(dwell_seconds(240) - 4.0) < 1e-9))
+        checks.append(("and a sixtieth of it gets sixty times",
+                       abs(dwell_seconds(8) - 120.0) < 1e-9))
+        # The whole point of the scaling, stated as the invariant rather
+        # than as three separate numbers: clock times window is constant,
+        # so the exchange count a point collects is too.
+        checks.append(("clock times window is the same at every rung",
+                       len({round(mhz * dwell_seconds(mhz), 6)
+                            for mhz in (480, 240, 120, 64, 32, 24, 16, 8,
+                                        4)}) == 1))
+        # THE SENTINEL AGAIN. `co_cpu_hz = -1` is the board's "could not
+        # read", -1 is truthy, and reading it as a clock once overwrote a
+        # rung's table. A window scaled from it would be NEGATIVE, which
+        # the board would take as a request to measure nothing.
+        checks.append(("a core clock that could not be read takes the "
+                       "reference window, not a negative one",
+                       dwell_seconds(-1) == SWEEP_REF_SECONDS))
+        checks.append(("and so does an absent one",
+                       dwell_seconds(None) == SWEEP_REF_SECONDS))
+        checks.append(("and so does a zero, which would divide",
+                       dwell_seconds(0) == SWEEP_REF_SECONDS))
+
+        # THE BOARD TIMEOUT HAS TO FOLLOW THE WINDOW, or the scaling
+        # converts a thin measurement into a killed one.
+        checks.append(("the fast rungs keep the flat timeout they had",
+                       board_timeout(6, 2.0) == 900))
+        checks.append(("a rung whose traffic alone exceeds it gets more",
+                       board_timeout(6, 120.0) > 6 * 120.0))
+        checks.append(("and the timeout never falls below the old floor",
+                       min(board_timeout(6, dwell_seconds(mhz))
+                           for mhz in (480, 240, 120, 64, 32, 24, 16, 8,
+                                       4)) == 900))
+
     for name, ok in checks:
         if not ok:
             print("  FAILED: %s" % name)
@@ -969,8 +1088,15 @@ def main(argv=None):
                          "largest transfer burst, so there is nothing for a "
                          "separate matched ladder to hold still")
     ap.add_argument("--clocks", help="comma-separated requested clocks in Hz")
-    ap.add_argument("--seconds", type=float, default=1.5,
-                    help="roughly how long each point drives traffic")
+    ap.add_argument("--seconds", type=float, default=None,
+                    help="roughly how long each point drives traffic. The "
+                         "default SCALES WITH THE CORE CLOCK - %.1f seconds "
+                         "at %d MHz and proportionally longer below it, so a "
+                         "point collects about the same number of exchanges "
+                         "at every rung and the error percentages are "
+                         "comparable down the series. Pass a number to hold "
+                         "the window fixed instead"
+                         % (SWEEP_REF_SECONDS, int(SWEEP_REF_MHZ)))
     ap.add_argument("--raw", help="write every board line to this file")
     ap.add_argument("--results", default=None,
                     help="markdown file to REWRITE with the tables; it is "
@@ -1133,6 +1259,27 @@ def main(argv=None):
             print("  the part reports %d MHz before any traffic, which names "
                   "the rows a slow rung cannot" % RUN_CORE_MHZ)
 
+        # AND IT SETS THE TIMED WINDOW, unless one was asked for. See
+        # dwell_seconds: the window is scaled so each point collects about
+        # the same number of exchanges whatever the rung, because every
+        # figure a point reports is derived from a count.
+        if args.seconds is None:
+            args.seconds = dwell_seconds(RUN_CORE_MHZ)
+            if RUN_CORE_MHZ is None:
+                print("  the window stays at the reference %.2f s a point, "
+                      "because the core clock could not be read and a guess "
+                      "at it would misstate what the window was"
+                      % args.seconds)
+            else:
+                print("  %.2f s a point, scaled from %.1f s at %d MHz, so "
+                      "this rung collects about as many exchanges a point as "
+                      "the fast ones do"
+                      % (args.seconds, SWEEP_REF_SECONDS,
+                         int(SWEEP_REF_MHZ)))
+        else:
+            print("  %.2f s a point, as asked for rather than scaled from "
+                  "the core clock" % args.seconds)
+
         # =============================================================
         # THE LENGTH AXIS MUST HAVE BEEN PROVEN ON THIS CODE, and there
         # is deliberately no flag to skip it.
@@ -1219,7 +1366,8 @@ def main(argv=None):
                                   ",".join(str(c) for c in run_clocks),
                                   args.seconds, frame_hex, filler_hex,
                                   args.writers, args.safe_hz),
-                               timeout=900)
+                               timeout=board_timeout(len(run_clocks),
+                                                     args.seconds))
             except Exception as exc:                        # noqa: BLE001
                 print("  the board-side run raised %s: %s"
                       % (type(exc).__name__, exc))
@@ -1727,6 +1875,20 @@ def write_results(path, rows, sizes, clocks, force=False):
                  % ", ".join("%.2f" % w for w in
                              sorted({round(r["wall_s"], 2) for r in good
                                      if r.get("wall_s")})))
+        # WHY THIS FILE'S WINDOW DIFFERS FROM THE NEXT RUNG'S, said here
+        # rather than left to be read as an inconsistency between two
+        # tables. Every cell in this file is derived from a COUNT, and a
+        # slow core services proportionally fewer exchanges in the same
+        # wall time, so an equal window would measure the slow rungs less
+        # precisely than the fast ones - at the end of the ladder where the
+        # boundary actually is. See dwell_seconds.
+        fh.write("| why that window | %.1f seconds at %d MHz, scaled by the "
+                 "core clock, so a point at any rung collects about the "
+                 "same number of exchanges. The window is therefore LONGER "
+                 "in a slow rung's file than in a fast one's, deliberately, "
+                 "and the counts are what is being held comparable rather "
+                 "than the time |\n"
+                 % (SWEEP_REF_SECONDS, int(SWEEP_REF_MHZ)))
         # THE BURST IS A PROPERTY OF THE LENGTH, so it is reported beside the
         # lengths rather than left to be rediscovered. A table whose bursts
         # differ from row to row is not measuring the length alone, and

@@ -17787,3 +17787,126 @@ above 64 MHz is solid, 32 MHz establishes the whole ladder and drops a few
 points of it, and 24 and below degrade in the order their clocks suggest.**
 Each markdown is one sweep and says so in its own header; the figures above
 are the sample in `sweep_log.csv`.
+
+## 2026-12-05, seventeenth pass - 0.1.9, the wedge closed and the bound made right
+
+The hazard the sixteenth pass shipped with is fixed, and the fix is the one
+the sixteenth pass said would be needed: the discriminator comes from
+whether the controller is making progress rather than from this end guessing
+at a level.
+
+### What the fault was
+
+Returning from 65536 bytes to the fallback, the coprocessor was left armed
+for 16383 words while the controller clocked 64. Nothing completes, so no
+completion arrives to arm the next exchange, and neither end's recovery can
+advance because advancing it needs an exchange to finish. The cure was a
+person reflashing the part.
+
+**The chip-select test is what left it there**, returning "paused, leave it
+alone" for as long as the line was asserted, with no bound. That verdict is
+right while the controller refills its queue and wrong for a pause it will
+never end - and the level is identical in both cases, so no reading of it
+can tell them apart.
+
+### The fix: the bound is progress, not time
+
+A refill pause ends by itself, so the question is not how long the pause has
+lasted but **whether the outstanding-frame count has moved since the last
+poll**. Those polls are 50 milliseconds apart where a queue refill is
+microseconds, so a count frozen across consecutive polls has stopped
+whatever the level says. Eight consecutive frozen polls - 400 milliseconds -
+is the bound, and a pause the controller will end is still waited out
+without one, which is the property that had to survive.
+
+The chip-select level is still read and still counted in `stall_paused`,
+because which shape a frozen count has is worth knowing. It no longer
+decides anything.
+
+### Why the withdrawn attempt failed, which was not its bound
+
+The bounded version of the sixteenth pass used this same eight. What was
+wrong with it was calling `x8h7x_note_stopped` on **every firing**. That
+function spends a credit from the settling window; the frozen condition
+recurs on every poll for as long as the controller has not followed a length
+change; so all 256 credits went inside one switch - 261 were counted - the
+length reverted before the controller could follow, and 65536 bytes stopped
+establishing three attempts out of three.
+
+So the verdict is now **one per run, not one per poll**. A stop re-arms and
+asks for a clock, which is free and is what a switch in progress needs, and
+the length is only abandoned after 64 consecutive recoveries have produced no
+valid exchange. The first valid exchange resets the run, exactly as it closes
+the settling window.
+
+### And it can no longer need a reflash
+
+If no length this end chooses restores exchanges for about thirty seconds,
+the part restarts with `BOOTEPOCH_REASON_WEDGE` in a register the reset does
+not clear, and `whoami` reports it. A commanded hold is exempt, as it is for
+the mute limit, because back pressure has no deadline. This is the last
+resort and the measurement below is that it was never reached.
+
+### Measured, 480 MHz, eleven full length ladders
+
+`tools/linklen.py` run eleven times on one flash of 0.1.9. The ladder ends
+by returning from 65536 bytes to the fallback, which is the transition that
+wedged.
+
+| | |
+|---|---|
+| ladders run | 11 |
+| **passed** | **11 of 11**, nine of nine lengths every time |
+| bad checks | 0, at every length of every run |
+| exchanges | 42952 |
+| length changes (`settles`) | 99 |
+| `short_exchanges` | 0 |
+| `size_reverts` | 0 |
+| `stall_frozen` | 1190 |
+| `stall_giveup` | 1 |
+| restart reason | none recorded, so the part never rebooted |
+
+**0.1.8 failed this same return 3 times in 4 at this same rung.** Eleven
+consecutive passes against that rate is about one chance in four million, so
+the transition is fixed rather than lucky.
+
+`stall_frozen 1190` over 99 length changes is the repair working, about
+twelve frozen stretches a change, each re-armed with the length kept.
+`size_reverts 0` is the number that separates this from the withdrawn
+attempt: **no length was abandoned at all.** `stall_giveup 1` is the
+escalation firing once in 99 changes, and it cost nothing - it landed while
+the link was already at the fallback, which is why no revert was counted.
+
+**The backstop was never reached.** `restart` reads "no reason recorded" after
+twelve minutes and eleven ladders, so every repair was the primary path.
+A last resort that has never fired is also a last resort that has not been
+tested on hardware, and that is stated rather than claimed otherwise.
+
+### What this does not change, and one thing it leaves open
+
+`spi_udr` reached 363 over 42952 exchanges. Transmit underruns are not new
+and 0.1.8 had them; with `short_exchanges 0` and no bad check at any length,
+none of them reached the data. Whether re-arming after a frozen count is
+itself producing some of them is open and is a question about cost rather
+than correctness.
+
+**The sweep log and the eight rung tables are still 0.1.8.** Every row in
+`sweep_log.csv` and every `measured_<N>MHz.md` was taken on the previous
+version, so the envelope is one version behind the firmware until a re-sweep
+is run. The length gate has a 0.1.9 pass, so a sweep is permitted; nothing
+has been swept.
+
+### A false clean found in the gate while using it, and NOT fixed
+
+`linklen.attest_lookup` selects the last row for a version whose `result` is
+`pass` and never looks at which lengths that row covered. So a one-length
+run - `--sizes 65536`, which is the natural way to exercise one transition
+repeatedly - records a pass that **shadows the nine-length pass** and makes
+`tools/linktable.py` report "the length axis was proven on this build" on the
+strength of a single length. That is the shape this tree keeps paying for: a
+list-based check that is evidence only about the entries it holds.
+
+It was avoided here by running the full ladder eleven times instead, which is
+why the trials above are ladders rather than single transitions. The defect
+is in the gate, is not fixed, and is recorded so the next person reaching for
+`--sizes` on the real attestation file knows what it does.
