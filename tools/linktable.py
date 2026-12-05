@@ -186,8 +186,31 @@ NOMINAL = {6300000: "6.25", 8400000: "8.33", 10000000: "10.0",
            50000000: "50.0"}
 
 SAFE_HZ = 25000000
-BOOT_DEFAULT = 1024
 FALLBACK = 256
+
+# WHERE A RUN LEAVES THE LINK, and it is the fallback rather than 1024.
+#
+# This was `BOOT_DEFAULT = 1024`, describing a driver that booted at 1024.
+# Driver patch 0021 retired that - `exchange_bytes` now defaults to
+# `X8H7_EXCHANGE_FALLBACK` - and the coprocessor has always booted at
+# `X8H7_DEFAULT_SUPERFRAME`, which is the fallback too. tools/linkpair.py
+# checks that pair across the two trees and reports it agreed at 256 while
+# this constant said otherwise.
+#
+# IT WENT UNNOTICED BECAUSE THE STEP USED TO FAIL. No length above the
+# fallback could be established, so "putting the link back to the boot
+# default" printed COULD NOT every time and left the link at 256 - which
+# happened to be right. The moment the length axis worked the step succeeded,
+# every sweep ended with the controller at 1024, and the next rung's flash
+# booted a coprocessor at 256 against it.
+#
+# A mismatch there costs the whole rung at a slow core clock. The driver
+# needs eight invalid exchanges to retreat, and at a 32 MHz core with a
+# 6.3 MHz park those exchanges are 3.2 SECONDS apart - measured
+# 2026-12-04 - so recovery takes about 26 seconds while `m7load gate` waits
+# 2 seconds for a verb. The 32 MHz rung failed to gate twice for this and
+# nothing about it was the rung.
+END_AT = FALLBACK
 
 
 def parse_row(line):
@@ -712,6 +735,30 @@ def selftest():
                        "among them",
                        core_mhz([dict(row), other, absent]) is None))
 
+        # WHERE A RUN LEAVES THE LINK. It has to be the length both ends boot
+        # into, because the next thing that happens to this board is often a
+        # reflash: the coprocessor comes up at the fallback and anything else
+        # left in the driver is a mismatch that costs a whole rung at a slow
+        # core clock. See END_AT.
+        # THE RUN-START READING NAMES ROWS THE POINTS CANNOT. A slow rung
+        # loses every coprocessor verb reply under load, and six such rows
+        # went into the log unattributable on 2026-12-04.
+        checks.append(("rows with no clock of their own take the run's "
+                       "reading",
+                       core_mhz([absent, dict(absent)], fallback=8) == 8))
+        checks.append(("rows that do carry one are unaffected by it",
+                       core_mhz([dict(row), absent], fallback=480) == 480))
+        checks.append(("and a run-start reading that DISAGREES with the rows "
+                       "names neither",
+                       core_mhz([dict(row)], fallback=8) is None))
+        checks.append(("with no reading either way it is still unnamed",
+                       core_mhz([absent], fallback=None) is None))
+
+        checks.append(("a run leaves the link at the fallback",
+                       END_AT == FALLBACK))
+        checks.append(("and the fallback is the length the tables call one",
+                       FALLBACK == 256))
+
     for name, ok in checks:
         if not ok:
             print("  FAILED: %s" % name)
@@ -1044,6 +1091,21 @@ def main(argv=None):
         print("=== which image is taking this sweep")
         ident = run_identity(board, client, m7load)
 
+        # THE CORE CLOCK, ONCE, WHILE THE LINK IS IDLE. See RUN_CORE_MHZ.
+        global RUN_CORE_MHZ                               # noqa: PLW0603
+        try:
+            _, rep = client.request(x8link.V_WIRE, b"")
+            for line in rep.decode("utf-8", "replace").splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == "cpu_hz":
+                    RUN_CORE_MHZ = round(int(parts[1]) / 1e6)
+        except Exception as exc:                          # noqa: BLE001
+            print("  the core clock could not be read before the sweep "
+                  "(%s); rows will carry whatever the points report" % exc)
+        if RUN_CORE_MHZ is not None:
+            print("  the part reports %d MHz before any traffic, which names "
+                  "the rows a slow rung cannot" % RUN_CORE_MHZ)
+
         # =============================================================
         # THE LENGTH AXIS MUST HAVE BEEN PROVEN ON THIS CODE, and there
         # is deliberately no flag to skip it.
@@ -1167,8 +1229,9 @@ def main(argv=None):
                 print("  (the board-side script exited %d)" % rc)
 
         print("")
-        print("=== putting the link back to the boot default")
-        why = establish(board, client, x8link, BOOT_DEFAULT, args.safe_hz)
+        print("=== putting the link back to the %d-byte fallback, which is "
+              "what both ends boot into" % END_AT)
+        why = establish(board, client, x8link, END_AT, args.safe_hz)
         if why is not None:
             print("  COULD NOT: %s" % why)
             print("  Write %d to %s/exchange_bytes and command the "
@@ -1198,7 +1261,25 @@ def main(argv=None):
     return 0
 
 
-def core_mhz(rows):
+# THE CORE CLOCK READ ONCE, OVER AN IDLE LINK, AT THE START OF THE RUN.
+#
+# `core_mhz` below takes it out of the rows, where it rides on a coprocessor
+# verb reply sampled around each timed point. At a slow rung that reply does
+# not arrive under load: the 8 MHz sweep on 2026-12-04 recorded six real
+# points and not one of them carried a clock, so every row went into
+# sweep_log.csv with the column empty and the table was named
+# measured_unknown-clock.md. Six rows that cannot be attributed to a rung are
+# six rows nobody can use.
+#
+# The verb DOES answer when the link is idle - `m7load gate` passed at that
+# same rung minutes earlier - so the clock is read once here and used when the
+# rows say nothing. Kept as a module global rather than threaded through four
+# signatures, and set only in main, so the selftest can drive `core_mhz`
+# directly without it.
+RUN_CORE_MHZ = None
+
+
+def core_mhz(rows, fallback=None):
     """The coprocessor core clock these rows were taken at, or None.
 
     REFUSED RATHER THAN GUESSED when the rows disagree. Two core clocks in
@@ -1219,9 +1300,24 @@ def core_mhz(rows):
     clock was unknown.
     """
     seen = {r["co_cpu_hz"] for r in rows if r.get("co_cpu_hz", -1) > 0}
-    if len(seen) != 1:
+    if len(seen) > 1:
+        # Two clocks in one file: refused, as above.
         return None
-    return round(seen.pop() / 1e6)
+    if not seen:
+        # NOTHING ANSWERED UNDER LOAD, so fall back to the reading taken over
+        # an idle link at the start of the run. A rung that carries traffic
+        # badly enough to lose every verb reply is exactly the rung whose
+        # rows most need attributing.
+        if fallback is None:
+            fallback = RUN_CORE_MHZ
+        return fallback
+    got = round(seen.pop() / 1e6)
+    want = fallback if fallback is not None else RUN_CORE_MHZ
+    if want is not None and got != want:
+        # THE TWO READINGS DISAGREE, which means the part was reflashed under
+        # the run. Named for neither, the same as two clocks among the rows.
+        return None
+    return got
 
 
 def results_path(given, rows):

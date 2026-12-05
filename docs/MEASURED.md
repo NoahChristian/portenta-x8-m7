@@ -17345,3 +17345,106 @@ mid-transfer" into that layer changes its interface and its selftests, which
 is a larger change than the behavior currently justifies. Recorded so the
 next person reaches for the right change rather than rediscovering the
 measurement.
+
+## 2026-12-04, twelfth pass - the envelope, nine rungs by nine lengths by six bus clocks
+
+The deliverable Stage B step 9 asked for. The old log was erased first: every
+row in it was taken at the 256-byte fallback, so it measured one length and
+read as an envelope. 318 rows now, one table per rung.
+
+### The envelope
+
+| core clock | points of 54 | checks bad | what it carries |
+|---:|---:|---|---|
+| **480 MHz** | 54 | 0 of 67278 | the whole ladder, 256 to 65536, clean |
+| **240 MHz** | 54 | 0 of 64539 | the whole ladder, clean |
+| **120 MHz** | 54 | 0 of 55061 | the whole ladder, clean |
+| **64 MHz** | 54 | 0 of 45172 | the whole ladder, clean |
+| **32 MHz** | 54 | 3 of 32368 | the whole ladder, 0.009% |
+| **24 MHz** | 35 | 7689 of 18591, 41% | eight of nine lengths; 4096 unreachable |
+| **16 MHz** | 6 | 20820 of 24824, 84% | the fallback only, and badly |
+| **8 MHz** | 6 | 19705 of 22415, 88% | the fallback only, and badly |
+| **4 MHz** | 0 | - | nothing. Zero transfers, no verb answers |
+
+**32 MHz is the slowest core clock that carries every length at every bus
+clock.** That is the headline number and it is four rungs below where this
+work started.
+
+**24 MHz is the degradation edge.** It establishes eight of the nine lengths -
+256, 512, 1024, 2048, 8192, 16384, 32768 and 65536 - and loses 4096 alone,
+which is a gap in the middle of the ladder rather than a ceiling. Two in five
+exchanges fail their check there and are retried, so it carries traffic at a
+cost rather than refusing it.
+
+**16 and 8 MHz are the same shape as each other.** Both answer `whoami`, both
+report their clock, both establish the fallback at all six bus clocks, and
+both fail about six exchanges in seven. They declare a capability and then
+cannot honor it, which is the condition the announcement fields exist to make
+visible.
+
+**4 MHz is the other kind of failure.** The gate does not answer at all -
+`crc_errors=0, resyncs=0`, so nothing reaches the host decoder - and the
+controller counts **zero transfers** while correctly parked at the 256-byte
+fallback, with `x8h7_h7_pkt_get: timeout expired` in the kernel log. The
+coprocessor does not service the bus at that clock. Reverted, and the board
+left on 480 MHz.
+
+### What this measures that the four archived rungs did not
+
+Those were taken with 8-bit words, the check field two bytes past the
+transferred length, and a controller burst that varied with the length. Every
+length here takes the controller's largest burst - 128 bytes - because the
+check field moved inside the transferred length and a word became four bytes,
+so the length axis is now the only thing varying along a row.
+
+### Two faults found by running it, both in the recording rather than the link
+
+**A stale boot default cost the 32 MHz rung two gate attempts.** Each sweep
+ended by restoring `BOOT_DEFAULT = 1024`, describing a driver that booted at
+1024 - which driver patch 0021 retired in favor of the fallback. The step had
+always FAILED while no length above the fallback could be established, so it
+printed COULD NOT and left the link at 256, which happened to be right. The
+moment the length axis worked it succeeded, and every reflash then booted a
+coprocessor at 256 against a controller at 1024. At a 32 MHz core with the
+6.3 MHz park those mismatched exchanges are **3.2 seconds apart**, so the
+driver needs about 26 seconds to reach its eight-strike revert while
+`m7load gate` waits 2. Nothing about it was the rung: re-gating after the
+driver retreated passed first time. Now ends at the fallback, with two
+selftests on it.
+
+**The 8 MHz run recorded six rows that no point could name.** The core clock
+rides on a coprocessor verb reply sampled around each timed point, and at that
+rung not one reply arrived under load - so every row went into the log with
+the column empty and the table was named `measured_unknown-clock.md`. The verb
+answers perfectly well when the link is idle, which `m7load gate` had just
+proved, so the clock is now read ONCE before any traffic and used when the
+rows say nothing. A run-start reading that disagrees with the rows still names
+neither, because that means the part was reflashed under the run. Four
+selftest cases, 78 to 82.
+
+The six rows were repaired in place from the rung the tool had already gated -
+`core_mhz` and the `-unknown` suffix on `run_id`, the only two columns derived
+from the per-point reading, with every other column verified byte-identical -
+and the table renamed. **Its own Conditions block still reads "coprocessor
+core clock | not reported by this image"**, which is true of that run and is
+left as it was rather than edited into agreement with the filename.
+
+### A known gap in the tables, not in the link
+
+Every rung has `n/a` in the two coprocessor-sourced tables at **256 and 512
+bytes on the 6.25 MHz bus only**, and never at 1024 or above. It is identical
+at a 480 MHz core and a 32 MHz one, so the coprocessor's speed is not in it.
+
+`ask_coprocessor` does ONE `os.read` of the byte pipe. The reply is about 880
+bytes and the pipe delivers it in chunks of `length - 8`: 248 bytes at a
+256-byte exchange, 504 at 512, 1016 at 1024. The two fields the sampler needs,
+`isr_us` and `thread_us`, are fields 18 and 19 of about 45, so a single chunk
+at 256 cannot hold them and at 512 the boundary falls beside them - which is
+why the slowest bus, where chunks arrive too far apart to coalesce before the
+read is serviced, is the one that loses them.
+
+The transfer, rate and check columns for those same points are present and
+clean. **It was left alone deliberately during the sweep**, because changing
+the sampler between rungs would make the finished rungs incomparable with the
+remaining ones. The repair is to loop the read until the reply is complete or
+the deadline expires.
