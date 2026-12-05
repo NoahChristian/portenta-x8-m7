@@ -17987,3 +17987,75 @@ the ladder the envelope is measured on.
 that had already stopped happening; the standing rule that a flash is not a
 debugging tool is what caught it - settle it from a counter the running image
 already publishes, and the `burst` column already published it.
+
+## 2026-12-05, nineteenth pass - 0.1.10 at 32 MHz, against the two versions before it
+
+The same rung, swept three times on three versions. The window scales with the
+core clock now, so 0.1.9 and 0.1.10 drove about fifteen times the traffic of
+0.1.8 at the same rung and **only the rates are comparable**; the counts are
+not.
+
+| | 0.1.8 | 0.1.9 | 0.1.10 |
+|---|---:|---:|---:|
+| points of 54 | 50 | 52 | 47 |
+| window a point | 1.5 s | 30 s | 30 s |
+| checks | 28095 | 590399 | **415961** |
+| bad checks | 9 | 737 | **157** |
+| **bad rate** | **0.0320%** | **0.1248%** | **0.0377%** |
+
+**0.1.10 restores 0.1.8's error rate while measuring fifteen times as much
+traffic.** 0.0377% against 0.0320% is the same number for this purpose - the
+difference is two bad checks' worth of rounding at this sample size - and the
+wedge fix is kept. That is what the version was for.
+
+### Where the errors are, which is the part that matters
+
+| fw | lengths carrying errors |
+|---|---|
+| 0.1.8 | 256 (one cell), 512 (one cell) |
+| 0.1.9 | 256 (all six clocks), **512 (four clocks, worst 1.405%)** |
+| 0.1.10 | **256 only.** 1024 through 65536 are clean at every clock |
+
+0.1.9's regression was concentrated at 512 bytes - two controller queue loads,
+so exactly one refill pause sitting mid-exchange - and 0.1.10 has no errors at
+any length above 256.
+
+### WHAT THIS DOES NOT PROVE, and it is the specific claim one would want
+
+**512 bytes did not run on 0.1.10.** Its first point aborted and the length
+was abandoned, so the run carries no 512-byte data at all. The regression was
+worst exactly there, so **this sweep does not demonstrate that 512 is fixed** -
+it demonstrates that nothing above 256 is broken, which is weaker. The
+argument that 512 is fixed rests on the mechanism and on the ladder gate,
+where 512 established and carried clean traffic on 0.1.10 at 480 MHz, not on
+this rung. A 32 MHz re-sweep that gets 512 to run is owed.
+
+### The aborts, which cost four points and are not check errors
+
+Two points ended `write_failed [Errno 90] Message too long`, which is
+`EMSGSIZE` from the byte pipe refusing a write:
+
+- 512 bytes at 6.25 MHz, which lost all six of that length's points
+- 1024 bytes at 12.5 MHz, which lost the three above it
+
+The driver sizes what it will accept from the exchange length in force, so a
+write refused as too long means the host's view of that length and the
+driver's disagreed at that instant. That is the establishment race surfacing
+as a refused write rather than as a corrupt exchange - which is the better of
+the two outcomes and still costs the point. 1024 has been the flakiest length
+on this rung across all three versions: 2 points, then 4, then 4.
+
+### A NEW observation, and not the peak closed in the pass above
+
+One cell stands out in the error rates, reproducibly across two versions:
+
+| 256 bytes | 6.3 | 8.4 | 10.0 | **12.5** | 16.7 | 25.0 MHz |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.1.9 | 0.024% | 0.029% | 0.016% | **0.099%** | 0.021% | 0.004% |
+| 0.1.10 | 0.027% | 0.012% | 0.027% | **0.249%** | 0.013% | 0.014% |
+
+**256 bytes at 12.5 MHz is ten to twenty times its neighbors in CHECK ERRORS**,
+on both versions. The pass above closed a single-cell peak in TIMING, measured
+as microseconds an exchange, and that closure stands - this is a different
+quantity on a different axis and must not be folded into it. It is recorded
+here as an observation with two runs behind it and no explanation.

@@ -517,28 +517,49 @@ static uint32_t stall_paused_n;
  *
  * `stall_frozen_passes` counts CONSECUTIVE stall polls in which the
  * peripheral's outstanding-frame count has not moved since the previous poll
- * while standing below the armed count. It is the whole discriminator: see the
- * stall classifier for why a count frozen across two polls cannot be the
- * refill pause that a single sample cannot tell it from.
+ * while standing below the armed count. Together with the chip-select level,
+ * which says whether cutting the exchange would cut a live one, it is the
+ * whole discriminator: see the stall classifier.
  *
- * `stall_runs` counts CONSECUTIVE stall recoveries that have not been followed
- * by a valid exchange. A legitimate length change produces one or two; a
- * length the other end never follows to produces them without end, and that is
- * what the fallback and then the restart are counted against.
- *
- * Both are reset by progress rather than by time, which is what keeps a slow
- * rung from being read as a wedge: at 8 MHz an exchange is slow, but its
+ * It is reset by PROGRESS rather than by time, which is what keeps a slow rung
+ * from being read as a wedge: at 8 MHz an exchange is slow, but its
  * outstanding count still falls from one poll to the next.
  */
 static uint32_t stall_frozen_passes;
 static uint16_t stall_last_remaining;
 static uint8_t stall_last_valid;
-static uint32_t stall_runs;
+
+/*
+ * POLLS SPENT FROZEN SINCE THE LAST VALID EXCHANGE, and this is the one the
+ * escalations are measured in.
+ *
+ * It counts the same polls as `stall_frozen_passes` and differs in what
+ * resets it: an arming clears that one, because a fresh exchange has no
+ * frozen history, while only a VALID EXCHANGE clears this one. So it survives
+ * the re-arming that recovery does, which is what makes it a measure of how
+ * long the link has been getting nowhere rather than of how long one arming
+ * sat still.
+ *
+ * COUNTED IN POLLS RATHER THAN IN RECOVERIES, because the two bounds above
+ * differ by twenty-five times: an asserted line waits 200 polls per recovery
+ * and a released one waits 8, so a limit expressed in recoveries would mean
+ * ten seconds down one path and four minutes down the other.
+ */
+static uint32_t stall_dead_polls;
+
+/* Whether the length has already been judged for THIS run of frozen polls.
+ * The poll count keeps climbing past the limit, and a verdict on every poll
+ * past it would spend the settling window exactly as the withdrawn attempt
+ * did. Cleared with the poll count, by a valid exchange. */
+static uint8_t stall_gave_up;
 
 /* Lifetime totals, for the report. `stall_frozen_n` is how often a frozen
- * count was confirmed across polls; `stall_giveups_n` how often one of those
- * runs went on long enough to abandon the length. */
+ * count was confirmed across polls; `stall_stranded_n` how many of those cut
+ * a transfer the controller still held, which is the only case that can cost
+ * an exchange; `stall_giveups_n` how often this went on long enough to
+ * abandon the length. */
 static uint32_t stall_frozen_n;
+static uint32_t stall_stranded_n;
 static uint32_t stall_giveups_n;
 
 /*
@@ -1668,13 +1689,15 @@ static void xchg_note_valid(void)
 
 	x8h7x_note_valid(&xchg);
 	/*
-	 * AND THE STALL RUN ENDS HERE, for the same reason the settling window
+	 * AND THE FROZEN RUN ENDS HERE, for the same reason the settling window
 	 * does: a valid exchange is proof the controller is clocking the length
 	 * this side is armed for, so whatever the recoveries before it were
-	 * chasing is over. Without this reset the run would accumulate across a
-	 * working link and eventually abandon a length nothing was wrong with.
+	 * chasing is over. This is the ONLY thing that clears these, which is
+	 * what makes them a measure of how long the link has been getting
+	 * nowhere - an arming clears `stall_frozen_passes` instead.
 	 */
-	stall_runs = 0u;
+	stall_dead_polls = 0u;
+	stall_gave_up = 0u;
 	irq_unlock(key);
 }
 
@@ -1868,17 +1891,45 @@ static void xchg_rx_release(void)
 #endif
 
 /*
- * HOW MANY UNPRODUCTIVE RECOVERIES BEFORE THE LENGTH ITSELF IS ABANDONED.
+ * THE SAME TEST WHILE THE CONTROLLER STILL HOLDS THE TRANSFER, and it waits
+ * twenty-five times as long because being wrong here destroys an exchange.
  *
- * A recovery is unproductive when no valid exchange has arrived since the last
- * one. A legitimate length change costs one or two of these - the controller
- * follows within microseconds when both writes come from one process on the
- * board, and the first valid exchange resets the run. A length the other end
- * never follows to costs them without end.
+ * Chip select asserted means the exchange is LIVE: re-arming calls
+ * dma_reload, which disables the stream, so the transmit engine stops
+ * supplying words while the controller is still clocking. The controller then
+ * receives a tail this side never sent and a check field computed over a
+ * different extent.
  *
- * Sixty-four of them is about three seconds of a link that re-arms, asks for a
- * clock and gets nothing valid back. That is far longer than any switch and
- * far shorter than the restart below, so the ordinary outcome of a hopeless
+ * MEASURED, 0.1.9's first form, 32 MHz: ignoring the level entirely produced
+ * 533 short exchanges, 544 transmit underruns and 535 check errors in one
+ * sweep - one event counted three ways. 512 bytes took it worst at 1.4% of
+ * checks bad, against 0.000% on 0.1.8 over enough traffic to have seen it.
+ * 512 bytes is two controller queue loads, so it has exactly one refill pause
+ * and that pause sits in the middle of a short exchange.
+ *
+ * Two hundred polls is about ten seconds. A queue refill is microseconds and
+ * the pauses that broke the first form were inside 400 milliseconds, so this
+ * is three orders of magnitude clear of both - and the fault it still catches
+ * needed a human with a flashing cable, so ten seconds is not a cost worth
+ * trading data integrity against.
+ */
+#ifndef X8H7_STALL_STRANDED_LIMIT
+#define X8H7_STALL_STRANDED_LIMIT 200u
+#endif
+
+/*
+ * HOW LONG THE LINK MAY GET NOWHERE BEFORE THE LENGTH ITSELF IS ABANDONED.
+ *
+ * Counted in POLLS SPENT FROZEN since the last valid exchange - see
+ * `stall_dead_polls` - rather than in recoveries, because the two bounds above
+ * differ by twenty-five times and a count of recoveries would mean wildly
+ * different amounts of time down the two paths.
+ *
+ * Four hundred polls is about twenty seconds of a link that re-arms, asks for
+ * a clock and gets nothing valid back. A legitimate length change is over in
+ * microseconds when both writes come from one process on the board, and the
+ * first valid exchange resets the count. That is far longer than any switch
+ * and shorter than the restart below, so the ordinary outcome of a hopeless
  * length is still the fallback rather than a reboot.
  *
  * `x8h7x_note_stopped` IS CALLED EXACTLY ONCE PER RUN, here, which is what
@@ -1888,7 +1939,7 @@ static void xchg_rx_release(void)
  * to be spent on.
  */
 #ifndef X8H7_STALL_GIVEUP
-#define X8H7_STALL_GIVEUP 64u
+#define X8H7_STALL_GIVEUP 400u
 #endif
 
 /*
@@ -1997,6 +2048,8 @@ static enum stall_reason stall_reason(void)
 	uint16_t armed = (uint16_t)LL_SPI_GetTransferSize(spi);
 	uint16_t first;
 	uint16_t second;
+	uint32_t limit;
+	int paused;
 
 	/*
 	 * A PARKED ENGINE IS NOT A FAULT, AND MUST NOT BE RECOVERED FROM.
@@ -2098,31 +2151,52 @@ static enum stall_reason stall_reason(void)
 	 * underneath a live transfer, not an engine that could not keep up.
 	 *
 	 * ======================================================================
-	 * AND THE LEVEL CANNOT DECIDE BETWEEN THEM, WHICH COST A REFLASH.
+	 * SO THE LEVEL CHOOSES THE BOUND, AND IT DOES NOT CHOOSE WHETHER.
 	 * ======================================================================
 	 *
-	 * This returned "paused, leave it alone" for as long as chip select was
-	 * asserted, with NO BOUND. That is right for a pause the controller
-	 * will end and wrong for one it will not, and the level is identical in
-	 * both - so returning from 65536 bytes the part could be left armed for
-	 * 16383 words against a controller clocking 64, with nothing able to
-	 * complete at either end. Recovered only by a reflash.
+	 * Two attempts got this wrong in opposite directions and both were
+	 * measured on hardware.
 	 *
-	 * WHAT DECIDES IT INSTEAD is whether the count has moved since the
-	 * previous poll. A refill pause ends by itself, and these polls are 50
-	 * milliseconds apart where a refill is microseconds - so a count that
-	 * is frozen across consecutive polls has stopped, whatever the level
-	 * says. See X8H7_STALL_FROZEN_LIMIT for why the bound has to be
-	 * progress rather than elapsed time, and for why the first attempt at
-	 * bounding this regressed.
+	 * 0.1.8 returned "paused, leave it alone" for as long as the line was
+	 * asserted, with NO BOUND. Returning from 65536 bytes that left the part
+	 * armed for 16383 words against a controller clocking 64, nothing able
+	 * to complete at either end, and a person reflashing it.
 	 *
-	 * The level is still READ, because which shape a frozen count has is
-	 * worth knowing and `stall_paused_n` is where it is reported. It no
-	 * longer decides anything.
+	 * 0.1.9's first form read the level and let it decide NOTHING, treating
+	 * a count frozen across consecutive polls as stopped either way. That
+	 * fixed the wedge and broke the data: at 32 MHz it produced 533 short
+	 * exchanges, 544 transmit underruns and 535 check errors, which are one
+	 * event counted three ways - this side re-arming under a live transfer,
+	 * exactly as the paragraph above describes. 512 bytes carried it worst,
+	 * at 1.4% of checks bad against 0.000% on 0.1.8 over enough traffic to
+	 * have seen it.
+	 *
+	 * WHAT THE LEVEL IS ACTUALLY EVIDENCE OF: whether cutting the exchange
+	 * now would cut a LIVE one. Asserted means the controller still holds
+	 * the transfer, so re-arming destroys it. Released means nothing is in
+	 * flight and re-arming costs nothing.
+	 *
+	 * So the level sets how long to wait, not whether to act:
+	 *
+	 *   RELEASED, frozen 8 polls (400 ms)   nothing is live, so recovery is
+	 *                                       free. A refill pause cannot be
+	 *                                       here at all - it holds the line.
+	 *   ASSERTED, frozen 200 polls (10 s)   cutting this costs an exchange,
+	 *                                       so the bound is three orders of
+	 *                                       magnitude past any refill, which
+	 *                                       is microseconds. Ten seconds of
+	 *                                       a frozen count under an asserted
+	 *                                       line is the wedge and nothing
+	 *                                       else.
+	 *
+	 * Both ends of that are measured rather than chosen: 400 ms is where the
+	 * refill pauses of a 512-byte exchange live, and the wedge needed human
+	 * intervention, so anything under a minute is an improvement on it.
 	 *
 	 * The line is active low, so 1 is asserted.
 	 */
-	if (gpio_pin_get_dt(&nss) == 1) {
+	paused = (gpio_pin_get_dt(&nss) == 1);
+	if (paused) {
 		stall_paused_n++;
 	}
 
@@ -2135,13 +2209,17 @@ static enum stall_reason stall_reason(void)
 	 */
 	if (stall_last_valid && second == stall_last_remaining) {
 		stall_frozen_passes++;
+		stall_dead_polls++;
 	} else {
 		stall_frozen_passes = 1u;
+		stall_dead_polls = 1u;
 	}
 	stall_last_remaining = second;
 	stall_last_valid = 1u;
 
-	if (stall_frozen_passes < (uint32_t)X8H7_STALL_FROZEN_LIMIT) {
+	limit = paused ? (uint32_t)X8H7_STALL_STRANDED_LIMIT
+		       : (uint32_t)X8H7_STALL_FROZEN_LIMIT;
+	if (stall_frozen_passes < limit) {
 		/*
 		 * Not yet. A pause this side must wait out looks exactly like
 		 * this for its first few polls, and the cost of being wrong
@@ -2150,6 +2228,9 @@ static enum stall_reason stall_reason(void)
 		return STALL_NONE;
 	}
 
+	if (paused) {
+		stall_stranded_n++;
+	}
 	stall_frozen_n++;
 	return STALL_STOPPED;
 }
@@ -2337,12 +2418,17 @@ static void slave_loop(void *a, void *b, void *c)
 			 * produced no valid exchange. The run is reset by the
 			 * first valid one. See X8H7_STALL_GIVEUP.
 			 */
-			if (why == STALL_STOPPED) {
-				stall_runs++;
-				if (stall_runs == (uint32_t)X8H7_STALL_GIVEUP) {
-					stall_giveups_n++;
-					(void)x8h7x_note_stopped(&xchg);
-				}
+			if (why == STALL_STOPPED &&
+			    stall_dead_polls >= (uint32_t)X8H7_STALL_GIVEUP &&
+			    !stall_gave_up) {
+				/* ONCE PER RUN, which `stall_gave_up` is what
+				 * makes true: the poll count keeps climbing
+				 * after the limit, and a verdict on every poll
+				 * past it would spend the settling window the
+				 * same way the withdrawn attempt did. */
+				stall_gave_up = 1u;
+				stall_giveups_n++;
+				(void)x8h7x_note_stopped(&xchg);
 			}
 			x8h7x_rearm(&xchg, &again);
 			arm_or_park(&again);
@@ -2366,8 +2452,10 @@ static void slave_loop(void *a, void *b, void *c)
 			 * exactly as the mute limit above exempts it.
 			 */
 			if (flow_hold_active) {
-				stall_runs = 0u;
-			} else if (stall_runs >= (uint32_t)X8H7_WEDGE_LIMIT) {
+				stall_dead_polls = 0u;
+				stall_gave_up = 0u;
+			} else if (stall_dead_polls >=
+				   (uint32_t)X8H7_WEDGE_LIMIT) {
 				bootepoch_set_reason(BOOTEPOCH_REASON_WEDGE);
 				sys_reboot(SYS_REBOOT_COLD);
 			}
@@ -3193,16 +3281,22 @@ uint32_t x8h7_build_unsized(void)
  * The wedge path's two figures, which are read together or not at all.
  *
  * `frozen` is how often an outstanding count was confirmed stopped across
- * consecutive polls - the repair working. `giveups` is how often such a run
- * went on long enough to abandon the length, which is the repair not being
- * enough. Frozen climbing with giveups at zero is the ordinary cost of a
- * length change; both climbing together is a length the other end is not
- * following to.
+ * consecutive polls - the repair working. `stranded` is how many of those cut
+ * a transfer the controller still held, which is the only case that can cost
+ * an exchange and should be zero on a healthy link. `giveups` is how often a
+ * frozen run went on long enough to abandon the length.
+ *
+ * Frozen climbing with the other two at zero is the ordinary cost of a length
+ * change. `stranded` climbing is the wedge being broken, and it should be
+ * accompanied by one short exchange each.
  */
-void x8h7_stall_wedge(uint32_t *frozen, uint32_t *giveups)
+void x8h7_stall_wedge(uint32_t *frozen, uint32_t *stranded, uint32_t *giveups)
 {
 	if (frozen != NULL) {
 		*frozen = stall_frozen_n;
+	}
+	if (stranded != NULL) {
+		*stranded = stall_stranded_n;
 	}
 	if (giveups != NULL) {
 		*giveups = stall_giveups_n;

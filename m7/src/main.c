@@ -267,8 +267,48 @@
  * left at 0.1.8 would be swept on 0.1.8's attestation: `tools/linktable.py`
  * accepts a pass recorded against another BUILD of the same version, which is
  * right for a rung series differing by a clock divider and wrong for this.
+ *
+ * WHAT 0.1.9 GOT WRONG, found by sweeping it: see 0.1.10 below.
  */
-#define FW_VERSION "0.1.9"
+/*
+ * 0.1.10: THE WEDGE FIX, WITHOUT THE DATA IT COST.
+ *
+ * 0.1.9 closed the wedge and broke the data. It read the chip-select level
+ * and let it decide NOTHING, treating a count frozen across consecutive polls
+ * as stopped whether or not the controller still held the transfer. Swept at
+ * 32 MHz that produced 533 short exchanges, 544 transmit underruns and 535
+ * check errors - one event counted three ways, this side re-arming under a
+ * live transfer, which `dma_reload` does by disabling the stream.
+ *
+ * 512 BYTES CARRIED IT WORST, which is the length that would: 128 words is
+ * two controller queue loads, so it has exactly one refill pause and that
+ * pause sits in the middle of a short exchange. Measured against 0.1.8 point
+ * for point at the same rung:
+ *
+ *   512 bytes, 16.7 MHz    0.000% of checks bad on 0.1.8    1.405% on 0.1.9
+ *   512 bytes, 12.5 MHz    0.000%                           0.544%
+ *
+ * 0.1.8 drove about 1500 checks at each of those points, where a 1.4% rate
+ * predicts twenty errors, so its zeros were a measurement and not a gap. The
+ * regression is real and it is this side's doing.
+ *
+ * THE CORRECTION IS THAT THE LEVEL CHOOSES THE BOUND AND NOT THE VERDICT.
+ * Chip select asserted means cutting the exchange cuts a live one, so that
+ * case waits 200 polls - about ten seconds, three orders of magnitude past
+ * any queue refill and past the 400 milliseconds that broke 0.1.9. Released
+ * means nothing is in flight, so 8 polls is enough and recovery is free.
+ * Neither end of that is a guess: both come from the two measurements above.
+ *
+ * AND THE ESCALATIONS ARE COUNTED IN POLLS, not in recoveries, because those
+ * two bounds differ by twenty-five times and a limit in recoveries would have
+ * meant twenty seconds down one path and eight minutes down the other.
+ *
+ * `stall_stranded` is published alongside `stall_frozen`, because it is the
+ * count of the only case that can still cost an exchange - and it is what
+ * would have shown 0.1.9's regression as it happened rather than a sweep
+ * later.
+ */
+#define FW_VERSION "0.1.10"
 
 /*
  * The string the vendor's flashing script compares against what is in the
@@ -562,7 +602,8 @@ uint16_t x8h7_first_short_moved_words(void);
 uint16_t x8h7_first_short_in_force_words(void);
 uint32_t x8h7_stall_paused(void);
 uint32_t x8h7_build_unsized(void);
-void x8h7_stall_wedge(uint32_t *frozen, uint32_t *giveups);
+void x8h7_stall_wedge(uint32_t *frozen, uint32_t *stranded,
+		      uint32_t *giveups);
 void x8h7_check_counts(uint32_t *errors, uint32_t *dropped);
 int x8h7_check_field(void);
 uint32_t x8h7_exchange_bytes(void);
@@ -999,13 +1040,14 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	uint32_t build_us = 0;
 	uint32_t in_force = x8h7_exchange_bytes();
 	uint32_t wedge_frozen = 0;
+	uint32_t wedge_stranded = 0;
 	uint32_t wedge_giveups = 0;
 	int n;
 
 	ARG_UNUSED(ctx);
 	ARG_UNUSED(args);
 
-	x8h7_stall_wedge(&wedge_frozen, &wedge_giveups);
+	x8h7_stall_wedge(&wedge_frozen, &wedge_stranded, &wedge_giveups);
 
 	if (args_len != 0u) {
 		return LINKV_S_BAD_ARGS;
@@ -1245,7 +1287,8 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	              * further added here needs that margin re-measured
 	              * rather than assumed.
 	              */
-	             "stall_frozen %u\nstall_giveup %u\n",
+	             "stall_frozen %u\nstall_stranded %u\n"
+	             "stall_giveup %u\n",
 	             (unsigned)exchanges, (unsigned)p->short_exchanges,
 	             (unsigned)p->tx_empty, (unsigned)x8h7_arm_failures(),
 	             /*
@@ -1320,7 +1363,8 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)x8h7_spi_ovr(), (unsigned)x8h7_spi_udr(),
 	             (unsigned)x8h7_stall_paused(),
 	             (unsigned)x8h7_build_unsized(),
-	             (unsigned)wedge_frozen, (unsigned)wedge_giveups);
+	             (unsigned)wedge_frozen, (unsigned)wedge_stranded,
+	             (unsigned)wedge_giveups);
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}
