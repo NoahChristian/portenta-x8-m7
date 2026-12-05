@@ -167,10 +167,34 @@ The granularity that matches the loss is the exchange, and an exchange-level
    type is skippable by an old peer, costs no retained buffers, and lets a
    tenant decide for itself whether to re-request. This is the item worth
    doing and it is not retransmission.
-2. **Attack the change window rather than its consequences.** The state
-   machine already holds a length RISE until both rings are idle. Whether a
-   FALL can be arranged the same way has not been tried, and if it can, the
-   window that produces these losses shrinks rather than being paid for.
+
+   **Half of it is already built, which this item failed to say.** The
+   generator behind `V_TXFILL` writes an incrementing byte into every byte of
+   fill it produces and never restarts the counter, so a duplicate or a gap on
+   the coprocessor-to-host direction is visible at the far end - and
+   `tools/linkfill.py` reads it. What that pattern cannot do is size a loss: it
+   is eight bits wide, so a 256-byte gap is invisible and a 65528-byte one
+   reads as a jump of 248, which is why the tool reads the generator's own
+   `fill_total` alongside it. A counter in a frame type is what a tenant's own
+   data would carry; the pattern belongs to the transport, and it exists on
+   the transmit side only.
+2. **Attack the change window rather than its consequences.** **The premise
+   of this item was wrong, and the correction is the useful part.** An earlier
+   draft said the state machine already holds a length RISE until both rings
+   are idle, and asked whether a FALL could be arranged the same way. Nothing
+   holds the length at all. It applies at one arming, two exchanges after the
+   command, and `arm_active` in `shared/x8h7_xchg.c` records the three
+   attempts at gating it and what each one cost: an arena divided for a length
+   that had not arrived; a deadlock from parking while waiting for a ring that
+   needs completed exchanges to drain; and, measured at 120 MHz, a coprocessor
+   that reached its invalid-exchange limit during the wait and replaced the
+   staged rise with the fallback, so no length above 256 could be established
+   at that rung at all. Two rungs of a sweep went into finding that out.
+
+   So there is no mechanism here to extend to a fall. The conclusion recorded
+   beside that code is that the division of the arena may not depend on the
+   length in force, because the length is negotiated with another processor on
+   a deadline neither end controls.
 3. **Only then consider retention**, and at the exchange rather than the
    frame, with the ratio above as the thing to be beaten.
 
