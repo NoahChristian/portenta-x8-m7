@@ -68,6 +68,7 @@ import argparse
 import os
 import pathlib
 import sys
+import time
 
 HERE = pathlib.Path(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, str(HERE))
@@ -469,6 +470,11 @@ def main():
                          "fallback afterwards")
     ap.add_argument("--park-hz", type=int, default=12500000,
                     help="link clock held while the length is moved")
+    ap.add_argument("--idle", action="store_true",
+                    help="with --ladder: hold each length for the window "
+                         "with the generator OFF and no reader, so that a "
+                         "revert can be attributed to the length rather "
+                         "than to the traffic")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
@@ -556,6 +562,31 @@ def capture(board, fill, seconds, cap, settle):
 LADDER_HEADER = ("  length    fill   received      lost  breaks  reverts  "
                  "bad_rx     udr")
 
+# ======================================================================
+# THE SECOND TABLE EXISTS BECAUSE THE FIRST ONE NAMES A LOSS AND NOT A
+# MECHANISM.
+# ======================================================================
+#
+# The columns above count bytes that did not arrive. These count the work
+# the coprocessor did per exchange and the exchanges each end completed,
+# which is what separates two readings of the same loss:
+#
+#   `cp_exch` against `drv_chk` - the coprocessor's completed exchanges
+#   against the driver's. They are read from different ends by different
+#   means, and a gap between them is one end running at a length the other
+#   is not.
+#
+#   `cyc/arm`, `bld us/x` and `lsu_sat` - the cost of getting the next
+#   exchange ready. The frame layer's check is bit-serial, so building
+#   65280 bytes of fill is about half a million bit operations, and if that
+#   runs past the gap between exchanges the engine is reloaded late.
+#
+# `forgiven` is the invalid exchanges the settling window excused after a
+# length came into force, which is how a revert's own cost separates from
+# the traffic's.
+MECH_HEADER = ("  length cp_exch armings drv_chk  missed cyc/arm bld us/x"
+               " csm us/x lsu_sat  tx_blk  rx_prk forgiven")
+
 
 def ladder(board, args, pw):
     """Walk the length ladder, measuring the pattern at every rung AND the
@@ -587,6 +618,49 @@ def ladder(board, args, pw):
     The establish waits for a reply it recognizes by the pipe going quiet, and
     a running generator fills every exchange and prevents that - so arming it
     through the change would break the thing being measured.
+
+    ==================================================================
+    WHAT THE TWO TABLES TOGETHER RESOLVED, 2026-12-05 AT A 480 MHz CORE
+    ==================================================================
+
+    The order of events is now fixed, and both of the constants in it were
+    read out of the counters rather than taken from the source:
+
+      1. Both ends establish at the length. It is STABLE: `--idle` holds
+         65536 for two seconds with nothing driving the return path and
+         costs 0 check errors, 0 underruns and 0 reverts. So the revert
+         belongs to the traffic.
+      2. The generator is armed and the coprocessor reverts to the
+         fallback. This step is the one still unexplained.
+      3. The driver then reverts too, after EIGHT invalid exchanges.
+      4. The rest of the window runs at 256, which is why the received
+         byte totals barely differ between rungs.
+
+    Step 3's eight is derived, not assumed. While the driver is still at
+    the length and the coprocessor is already at 256, one driver transfer
+    spans `size / 256` coprocessor exchanges, so
+
+        missed = (size / 256 - 1) * (long transfers the driver still did)
+
+    and `missed` across the rungs - 4, 19, 114, 496, 2031 - gives 4, 6.3,
+    7.6, 7.87 and 7.96 for that last factor. It converges on
+    `X8H7_IDLE_LIMIT`, which is 8. `forgiven` is 256 at every reverted
+    rung, which is `X8H7X_SETTLE_LIMIT` spent in full on a controller that
+    was never going to follow a length the coprocessor had already left.
+
+    WHAT WAS ELIMINATED, so it is not hypothesized again. The arming path
+    is not the cost: `cyc/arm` is flat at about 1361 cycles from 256 to
+    65536, and `lsu_sat` and `tx_blk` are zero at every rung. Nor is the
+    build: `--idle` measures it honestly at 3.6, 5.1, 8.7, 34.3, 136.7 and
+    546.5 microseconds, linear in the length at about 8.3 ns a byte - the
+    frame layer's bit-serial check - and a 512-byte exchange that costs
+    5.1 microseconds to build reverts while a 256-byte one costing 3.6
+    does not. Whatever step 2 is, it tracks the length and not the time.
+
+    The armed run's `bld us/x` reads about 6 microseconds at every rung
+    because almost every exchange in it happened at 256 after the
+    fallback, so that column is an average over the collapsed link and
+    `--idle` is where the per-length build cost is readable.
     """
     import linktable
     import linkcell
@@ -601,20 +675,75 @@ def ladder(board, args, pw):
                                   linktable) or ""
         return linkcell.parse_fields(text)
 
+    def dwt_now():
+        text = linkcell.read_verb(client, x8link, x8link.V_DWT, board,
+                                  linktable) or ""
+        return linkcell.parse_fields(text)
+
     def delta(before, after, name):
+        """What a counter moved by across the bracket.
+
+        EVERY COUNTER READ HERE IS A 32-BIT UNSIGNED ONE, and `build_us` is a
+        64-bit cycle total truncated to microseconds in a `uint32` - so it
+        wraps about every 71 minutes of uptime and a board that has been up
+        longer than that will straddle the wrap. Masking to 32 bits is
+        therefore the arithmetic that gives the right answer for a counter
+        that only ever rises, and `produced` above does the same for
+        `fill_total` and says why at more length.
+        """
         if not before or not after:
             return None
         if name not in before or name not in after:
             return None
-        return after[name] - before[name]
+        return (after[name] - before[name]) & 0xFFFFFFFF
+
+    def drv_now():
+        """The driver's own exchange counters, straight off sysfs.
+
+        READ BECAUSE NO VERB CAN ANSWER FOR THE OTHER END. `exchanges` from
+        the `wire` verb counts what the COPROCESSOR completed and
+        `crc_checked` counts what the DRIVER completed, and the whole question
+        under test is whether those two numbers are the same. One tool that
+        reads only one of them cannot tell.
+        """
+        got = {}
+        try:
+            out, _rc = board.sudo(
+                "for f in crc_errors crc_checked exchange_bytes; do "
+                "printf '%s ' $f; "
+                "cat /sys/module/x8h7_drv/parameters/$f 2>/dev/null "
+                "|| echo ABSENT; done", timeout=60)
+        except Exception:                                   # noqa: BLE001
+            return got
+        for line in out.splitlines():
+            bits = line.split()
+            for i in range(0, len(bits) - 1, 2):
+                try:
+                    got[bits[i]] = int(bits[i + 1])
+                except ValueError:
+                    pass
+        return got
 
     sizes = [int(s) for s in args.ladder.split(",") if s.strip()]
+    probe = dwt_now()
+    instrumented = "arm_n" in probe
     print("=== the counting pattern along the length ladder")
     print("    %d rungs, %.1f s a rung" % (len(sizes), args.seconds))
+    if instrumented:
+        hz = probe.get("cpu_hz") or 0
+        print("    the arming instrument answers; core %d MHz, one cycle "
+              "%.2f ns" % (hz // 1000000, (1e9 / hz) if hz else 0.0))
+    else:
+        # NAMED, because an instrument that is absent and one that measured
+        # nothing both print as blanks otherwise.
+        print("    NO ARMING INSTRUMENT in this image: X8H7_DWT_LSU is 0, or "
+              "the firmware predates the `dwt` verb. The mechanism table's "
+              "arming columns will be blank; every other column is real.")
     print("")
     print(LADDER_HEADER)
 
     rows = []
+    mech = []
     establish_cost = []
     for size in sizes:
         # THE REGION BOUNDS THE FILL, and the verb refuses a figure above it
@@ -637,12 +766,70 @@ def ladder(board, args, pw):
             rows.append((size, None, None, None, None, None, None))
             continue
 
-        res, prod, _meta, failed = capture(board, fill, args.seconds,
-                                           args.cap, args.settle)
+        # ==============================================================
+        # THE MECHANISM BRACKET IS READ AS CLOSE TO THE CAPTURE AS THE
+        # LINK ALLOWS, AND READING IT COSTS EXCHANGES OF ITS OWN.
+        # ==============================================================
+        #
+        # Each verb read is a request and a reply over the same link being
+        # measured, so the `exchanges` delta below includes the handful
+        # spent on these reads. At the thousands per rung this measures
+        # that rounds away; the figure to distrust on that account is a
+        # rung where the capture produced almost nothing.
+        armed_d = dwt_now() if instrumented else {}
+        armed_v = drv_now()
+
+        if args.idle:
+            # ==========================================================
+            # THE CONTROL THE LADDER DID NOT HAVE: THE SAME LENGTH, HELD
+            # FOR THE SAME WINDOW, WITH NOTHING DRIVING THE RETURN PATH.
+            # ==========================================================
+            #
+            # Every reverted rung was measured with the generator armed,
+            # so the revert was attributed to the traffic. The attribution
+            # rests on the length having been STABLE before the arming,
+            # and the only evidence for that was an establish that reads
+            # the length back within about fifty milliseconds. A length
+            # that collapses on its own two seconds later would produce
+            # the same table.
+            #
+            # So this mode establishes the length and then holds it with
+            # no fill, no reader and no writes, and reads the same
+            # counters across the same window. A revert here belongs to
+            # the length; a revert only in the armed run belongs to the
+            # traffic.
+            time.sleep(args.seconds)
+            res = {"counted": 0, "gaps": [], "frames": [], "tail": 0,
+                   "synced": True}
+            prod = 0
+            failed = None
+        else:
+            res, prod, _meta, failed = capture(board, fill, args.seconds,
+                                               args.cap, args.settle)
         post = wire_now()
+        post_d = dwt_now() if instrumented else {}
+        post_v = drv_now()
         rev = delta(armed, post, "size_reverts")
         bad = delta(armed, post, "check_errors")
         udr = delta(armed, post, "spi_udr")
+        mech.append({
+            "size": size,
+            "cp_exch": delta(armed, post, "exchanges"),
+            "drv_chk": delta(armed_v, post_v, "crc_checked"),
+            "drv_bad": delta(armed_v, post_v, "crc_errors"),
+            "build_us": delta(armed, post, "build_us"),
+            "consume_us": delta(armed, post, "consume_us"),
+            "tx_blocked": delta(armed, post, "tx_blocked"),
+            "rx_parked": delta(armed, post, "rx_parked"),
+            "short": delta(armed, post, "short_exchanges"),
+            "armfail": delta(armed, post, "arm_failures"),
+            "forgiven": delta(armed, post, "settle_forgiven"),
+            "arm_n": delta(armed_d, post_d, "arm_n"),
+            "arm_cyc": delta(armed_d, post_d, "arm_cyc_tot"),
+            "arm_cyc_max": post_d.get("arm_cyc_max"),
+            "nss": delta(armed_d, post_d, "nss_edges"),
+            "lsu_sat": delta(armed_d, post_d, "lsu_sat"),
+        })
         if failed:
             print("%8d %7d   SKIPPED: %s" % (size, fill, failed))
             rows.append((size, fill, None, None, rev, bad, udr))
@@ -659,6 +846,49 @@ def ladder(board, args, pw):
 
     linktable.establish(board, client, x8link, linktable.END_AT,
                         args.park_hz, verbose=False)
+
+    if mech:
+        print("")
+        print("=== what each end was doing while that loss happened")
+        print("")
+        print(MECH_HEADER)
+        for m in mech:
+            def per(total, count):
+                """A cost per exchange, or a dash when the divisor is absent.
+
+                A ratio printed as zero when its denominator never arrived
+                would be read as a measured zero cost, so an unavailable
+                figure is spelled rather than computed.
+                """
+                if total is None or not count:
+                    return "-"
+                return "%.1f" % (float(total) / count)
+
+            missed = "-"
+            if m["cp_exch"] is not None and m["drv_chk"] is not None:
+                missed = "%d" % (m["cp_exch"] - m["drv_chk"])
+
+            def cell(v):
+                return "-" if v is None else "%d" % v
+
+            print("%8d%8s%8s%8s%8s%8s%9s%9s%8s%8s%8s%9s"
+                  % (m["size"], cell(m["cp_exch"]), cell(m["arm_n"]),
+                     cell(m["drv_chk"]), missed,
+                     per(m["arm_cyc"], m["arm_n"]),
+                     per(m["build_us"], m["cp_exch"]),
+                     per(m["consume_us"], m["cp_exch"]),
+                     cell(m["lsu_sat"]), cell(m["tx_blocked"]),
+                     cell(m["rx_parked"]), cell(m["forgiven"])))
+        print("")
+        print("    cp_exch is the coprocessor's completed exchanges, drv_chk "
+              "the driver's checked ones,")
+        print("    and missed is the difference - exchanges one end completed "
+              "and the other did not.")
+        if instrumented:
+            print("    cyc/arm is core cycles inside the arming path; "
+                  "`arm_cyc_max` since boot is %s."
+                  % (mech[-1].get("arm_cyc_max") or "?"))
+
     print("")
     ran = [r for r in rows if r[2] is not None]
     if not ran:
