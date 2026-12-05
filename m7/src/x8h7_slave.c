@@ -511,6 +511,15 @@ static uint8_t first_short_seen;
 static uint32_t stall_paused_n;
 
 /*
+ * Builds asked for with no length in force yet. Published because the guard
+ * that counts it is load-bearing at every startup and silent otherwise: ONE
+ * is the ordinary startup call, and anything more says a build ran against an
+ * uninitialized transport somewhere this does not expect. See the guard in
+ * `build_into`.
+ */
+static uint32_t build_unsized_n;
+
+/*
  * Exchanges whose check field disagreed. THE QUALITY MEASUREMENT: a
  * throughput figure with no error count beside it says nothing about a link
  * running faster than its vendor configured it, which is what the clock
@@ -1453,10 +1462,51 @@ static uint16_t build_into(uint8_t which)
 	 * it had 256, and whatever it did write would have run over the check
 	 * word. Either alone fails every exchange.
 	 */
-	uint16_t in_force = (uint16_t)(x8h7x_exchange_words(&xchg)
-				       * X8H7_WORD_BYTES);
-	uint16_t region = (uint16_t)(in_force - X8H7_HDR_BYTES
-				     - X8H7_CHECK_BYTES);
+	/*
+	 * 32 BITS, AND IN 16 THIS WAS RIGHT BY ACCIDENT AT THE CEILING.
+	 *
+	 * At 16384 words the length is 65536 bytes, which is 0 in 16 bits, and
+	 * 0 - 4 - 4 wraps to 65528 - which is exactly the right region for a
+	 * 65536-byte exchange. So the builder produced correct superframes at
+	 * the ceiling through two canceling overflows. Widened so the number
+	 * comes from the arithmetic rather than from the wrap, because the
+	 * next length added to this ladder has no reason to be so lucky.
+	 */
+	uint32_t in_force = (uint32_t)x8h7x_exchange_words(&xchg)
+			    * X8H7_WORD_BYTES;
+	uint32_t region;
+
+	/*
+	 * ==================================================================
+	 * A LENGTH THAT CANNOT HOLD A HEADER AND A CHECK WORD IS NOT A
+	 * LENGTH, AND THIS IS REACHED AT EVERY STARTUP.
+	 * ==================================================================
+	 *
+	 * `build_into(0)` is called ONE LINE BEFORE `x8h7x_init`, because the
+	 * controller may clock an exchange the moment the peripheral is armed
+	 * and init is what arms it - so slot 0 has to carry a superframe
+	 * before then. At that point the transport still reports 0 words, so
+	 * `in_force` is 0 and the region below underflows.
+	 *
+	 * In 16 bits that underflow wrapped to 65528, which is a plausible
+	 * region and - because a slot is exactly 65536 bytes - a memset of it
+	 * stayed inside the arena. The fault was therefore invisible for as
+	 * long as these two were narrow. Widening them for the ceiling turned
+	 * it into a memset of 4294967288 bytes before the link had started:
+	 * the part came up idle, clocked 252 zero bytes with a zero check
+	 * field, and answered no verb. Measured 2026-12-04, twice.
+	 *
+	 * So the guard is explicit rather than left to a type's width. The
+	 * buffers are zeroed bss, so a header declaring no payload is a
+	 * complete and correct empty superframe for this one call.
+	 */
+	if (in_force < (uint32_t)(X8H7_HDR_BYTES + X8H7_CHECK_BYTES)) {
+		build_unsized_n++;
+		x8h7_write_header(tx_slot_at[which], 0u);
+		return 0u;
+	}
+
+	region = in_force - X8H7_HDR_BYTES - X8H7_CHECK_BYTES;
 
 	/*
 	 * THE CAPACITY IS THE LENGTH IN FORCE, and passing it here is what
@@ -2876,6 +2926,12 @@ uint32_t x8h7_stall_paused(void)
 	return stall_paused_n;
 }
 
+/* Builds asked for before any length was in force. One is startup. */
+uint32_t x8h7_build_unsized(void)
+{
+	return build_unsized_n;
+}
+
 /*
  * Exchanges the peripheral's check field rejected, and how many payloads were
  * dropped as a result. The two are reported separately rather than as one
@@ -2943,9 +2999,9 @@ uint16_t x8h7_exchange_words(void)
  * the ceiling needs a pass of its own that follows every byte-valued length
  * through both trees, not a type change at the accessor.
  */
-uint16_t x8h7_exchange_bytes(void)
+uint32_t x8h7_exchange_bytes(void)
 {
-	return (uint16_t)(x8h7x_exchange_words(&xchg) * X8H7_WORD_BYTES);
+	return (uint32_t)x8h7x_exchange_words(&xchg) * X8H7_WORD_BYTES;
 }
 
 /*

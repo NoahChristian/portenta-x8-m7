@@ -449,9 +449,10 @@ uint16_t x8h7_first_short_armed_words(void);
 uint16_t x8h7_first_short_moved_words(void);
 uint16_t x8h7_first_short_in_force_words(void);
 uint32_t x8h7_stall_paused(void);
+uint32_t x8h7_build_unsized(void);
 void x8h7_check_counts(uint32_t *errors, uint32_t *dropped);
 int x8h7_check_field(void);
-uint16_t x8h7_exchange_bytes(void);
+uint32_t x8h7_exchange_bytes(void);
 int x8h7_command_exchange(uint16_t n);
 void x8h7_rx_counts(uint32_t *oversize, uint32_t *dropped, uint32_t *parked);
 void x8h7_rx_ring(uint32_t *depth, uint32_t *stride, uint32_t *free_slots,
@@ -585,7 +586,7 @@ static bool status_build(void)
 	struct links_builder b;
 	k_spinlock_key_t key;
 	uint32_t epoch = bootepoch_count();
-	uint16_t now = x8h7_exchange_bytes();
+	uint32_t now = x8h7_exchange_bytes();
 	size_t len = 0u;
 	bool changed;
 
@@ -883,7 +884,7 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	uint32_t thread_iters = 0;
 	uint32_t consume_us = 0;
 	uint32_t build_us = 0;
-	uint16_t in_force = x8h7_exchange_bytes();
+	uint32_t in_force = x8h7_exchange_bytes();
 	int n;
 
 	ARG_UNUSED(ctx);
@@ -1099,7 +1100,16 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	              * accessors for the rest are still there and a verb of
 	              * their own is the place for them.
 	              */
-	             "spi_ovr %u\nspi_udr %u\nstall_paused %u\n",
+	             /*
+	              * MEASURED MARGIN, so the next line added here is a
+	              * decision rather than a surprise: this reply is 883
+	              * bytes with the four below and the cap is 1016, so
+	              * about 130 bytes remain. Eleven lines were added at
+	              * once before and the verb began refusing itself whole
+	              * once the counters grew digits.
+	              */
+	             "spi_ovr %u\nspi_udr %u\nstall_paused %u\n"
+	             "build_unsized %u\n",
 	             (unsigned)exchanges, (unsigned)p->short_exchanges,
 	             (unsigned)p->tx_empty, (unsigned)x8h7_arm_failures(),
 	             /*
@@ -1172,7 +1182,8 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)g_rx.stats.compactions,
 	             (unsigned)g_rx.stats.parse_calls,
 	             (unsigned)x8h7_spi_ovr(), (unsigned)x8h7_spi_udr(),
-	             (unsigned)x8h7_stall_paused());
+	             (unsigned)x8h7_stall_paused(),
+	             (unsigned)x8h7_build_unsized());
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}
@@ -1346,7 +1357,7 @@ static uint8_t verb_txfill(void *ctx, const uint8_t *args, uint16_t args_len,
 	uint16_t i;
 	int digits = 0;
 	int n;
-	uint16_t in_force = x8h7_exchange_bytes();
+	uint32_t in_force = x8h7_exchange_bytes();
 	/* Less the header AND the check word, which is the last word inside
 	 * the transferred length since 2026-12-04. Filling to the old figure
 	 * would write over the check field. */

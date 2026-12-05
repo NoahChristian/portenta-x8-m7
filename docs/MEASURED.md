@@ -17135,3 +17135,119 @@ dead link: `establish` reported "the coprocessor reads None after being told
 `spi_ovr`, `spi_udr`, `stall_paused`. The accessors for the rest remain, and a
 verb of their own is where they belong. A report that outgrows its frame is a
 verb that stops answering as a function of how long the link has been up.
+
+## 2026-12-04, tenth pass - the ceiling, and a narrow type that had been hiding a startup underflow
+
+The whole ladder establishes and carries clean traffic now, 256 bytes to
+**65536**, nine of nine with zero bad checks. What stood in the way was two
+faults stacked so that each hid the other.
+
+### The first fault: a byte count in sixteen bits
+
+At 16384 words the length is 65536 **bytes**, one past what 16 bits hold, so
+`x8h7_exchange_bytes` returned 0 and the exch verb reported a length of zero.
+The host read that back, saw it was not the length it asked for, and refused
+the change. `tools/linkcheck.py` has asserted the governing pair all along:
+the ceiling is past 16 bits of bytes, and the same length in words still fits,
+which is why the negotiation counts words.
+
+**The controller was never the problem**, checked separately before touching
+the firmware: writing 65536 to the driver's parameter is accepted, and 65528
+and 65532 are correctly refused as not multiples of 128. No
+`spi_max_transfer_size` ceiling intervenes.
+
+### The second fault: the widening crashed the part before the link started
+
+Widening that accessor and its three holders produced an image that answered
+no verb at all - twice, reproducibly - with zero check errors and zero
+resyncs on the controller's decoder. Read from the controller side, which is
+the half that was still working: **zero transfers in two seconds**, and the
+last two lines of the kernel log were
+
+```
+x8h7: exchange check field 00000000 does not match 7065399A computed over 252 bytes
+```
+
+`0x7065399A` is the check over 252 zero bytes. The coprocessor clocked an
+empty exchange with a zero check field and then stopped: the part came up
+idle and never armed.
+
+The cause is two lines of the transport's startup, in this order:
+
+```c
+	(void)build_into(0);
+	x8h7x_init(&xchg, &first);
+```
+
+**`build_into` runs one line before the transport is initialized**, so
+`x8h7x_exchange_words` still reports 0 and the builder computes
+`region = 0 - X8H7_HDR_BYTES - X8H7_CHECK_BYTES`.
+
+- In **16 bits** that underflow wraps to **65528**, which is a plausible
+  region, and because a slot is exactly 65536 bytes the `memset` of it stayed
+  inside the arena. Harmless, and invisible.
+- In **32 bits** it is **4294967288**, and the `memset` runs off the end of
+  the arena before anything is armed.
+
+So the narrow type was containing a real underflow by accident, and the
+build order the comment defends - "BUILD BEFORE ARMING", because the
+controller may clock an exchange the moment the peripheral is armed and
+`x8h7x_init` is what arms it - guarantees that underflow happens at every
+startup.
+
+**This is the fault docs/MEASURED.md already recorded as fixed.** The seventh
+pass of 2026-12-04 says `build_into(0)` before `x8h7x_init` gave "length 0 →
+`0-4` in 32 bits → BusFault, `BFAR=0x24080000`. Fixed order + a counted
+guard." The order was never changed and no guard was added; what changed was
+that the types went narrow, and the fault stopped being visible. **A fix
+written down as done is not looked at again**, so this one was read as closed
+for a day and was reached twice more by the work that followed.
+
+### The repair
+
+An explicit guard rather than a type's width, because the startup call really
+does have no length yet and refusing it is the correct answer:
+
+```c
+	if (in_force < (uint32_t)(X8H7_HDR_BYTES + X8H7_CHECK_BYTES)) {
+		build_unsized_n++;
+		x8h7_write_header(tx_slot_at[which], 0u);
+		return 0u;
+	}
+```
+
+The slots are zeroed bss, so a header declaring no payload is a complete and
+correct empty superframe for that one call. `build_unsized` is published and
+reads **1** on a running part - the startup call and nothing else, which is
+what says the guard is doing the job it was added for rather than sitting
+there.
+
+`build_into`'s own byte lengths are 32-bit now too. In 16 bits they were
+right at the ceiling by the same canceling overflow - `0 - 8` wrapping to
+65528 is exactly the correct region for a 65536-byte exchange - and a number
+that comes out right because two overflows cancel is not a number to build on.
+
+### Where the ladder stands
+
+```
+  256    ok    903 transfers, 0 of 903 checks bad
+  512    ok    ...
+  ...
+  32768  ok     11 transfers, 0 of 11 checks bad
+  65536  ok      5 transfers, 0 of 6 checks bad
+linklen: PASS. 9 of 9 lengths established and carried clean traffic.
+```
+
+`tools/linktable.py` will now take a real multi-length sweep: its gate has a
+recorded pass for the whole ladder at 64 MHz. **The seven rungs already in
+`sweep_log.csv` remain fallback-only and are not an envelope** - they were
+taken before any of this and the entry for the eighth pass says so.
+
+### The margin that is now written down
+
+The `wire` verb's reply is 883 bytes against a 1016-byte cap, so about 130
+remain. That number is in the source beside the format string, because adding
+eleven diagnostic lines at once earlier the same day made the verb refuse
+itself whole with `LINKV_S_TOO_BIG` - and only once the counters had grown
+enough digits, so it answered cleanly after a flash and stopped later in the
+same session.
