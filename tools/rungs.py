@@ -258,9 +258,21 @@ def running_mhz(host):
 
 def sweep(mhz, host, scratch):
     raw = scratch / ("raw%d.txt" % mhz)
+    # --force-results, AND IT IS SAFE ONLY FROM HERE.
+    #
+    # linktable.py refuses to let a short run replace a longer table, because
+    # a one-cell check after a firmware change is a run too and one of them
+    # overwrote a thirty-point reference sweep on 2026-12-01. That guard is
+    # about NARROW runs, and this driver has none: it always sweeps
+    # SWEEP_SIZES, the whole ladder. So a rung that comes back with fewer
+    # points than last time is a rung that got WORSE, and its new table is
+    # the current truth about it rather than an accident to be protected
+    # against - which is exactly what the 24 MHz rung did on 2026-12-04,
+    # dropping from 35 points to 29 and leaving the stale table in place.
+    # The guard stays in force for anything run by hand.
     return run([sys.executable, TOOLS / "linktable.py", "--host", host,
                 "--sizes", SWEEP_SIZES, "--safe-hz", PARK_HZ,
-                "--raw", raw],
+                "--force-results", "--raw", raw],
                cwd=str(REPO)) == 0
 
 
@@ -310,6 +322,16 @@ def selftest():
                    "alone",
                    len(linktable.SIZES_FINE) == 9
                    and SWEEP_SIZES == "fine"))
+    # WHAT MAKES --force-results SAFE FROM HERE. It is sound only because
+    # this driver never sweeps a narrow ladder, so a short result is a rung
+    # degrading rather than a one-cell check. If SWEEP_SIZES ever becomes a
+    # subset, the flag has to go with it.
+    checks.append(("the ladder is never a subset, which is what lets this "
+                   "force a shorter table over a longer one",
+                   SWEEP_SIZES == "fine"
+                   and sorted(linktable.SIZES_FINE)
+                   == sorted(set(linktable.SIZES_FINE) | {linktable.FALLBACK})
+                   ))
 
     # EVERY RUNG HAS A DIVIDER PAIR AND NO TWO NAME THE SAME CLOCK.
     checks.append(("every rung carries both dividers",

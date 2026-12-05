@@ -17484,3 +17484,81 @@ before this. Only the coprocessor-load and dropped-exchange columns at 256 and
 them was never touched by the sampler. Refilling them means reflashing each
 rung, so it is a re-sweep rather than a patch, and the envelope's conclusions
 do not depend on those cells.
+
+## 2026-12-04, fourteenth pass - the envelope re-swept with the sampler fixed
+
+The eight rungs that had rows were swept again, the 317 pre-fix rows removed
+from the log by run id, and every table rewritten. 351 rows now, all taken
+with `ask_coprocessor` reading until the byte pipe goes quiet.
+
+| core clock | points | checks bad | the whole ladder? |
+|---:|---:|---|---|
+| **480 MHz** | 54 | 0 of 67144 | yes, clean |
+| **240 MHz** | 54 | 0 of 64364 | yes, clean |
+| **120 MHz** | 54 | 0 of 54989 | yes, clean |
+| **64 MHz** | 54 | 0 of 45060 | yes, clean |
+| **32 MHz** | 54 | 9 of 32281, 0.03% | yes |
+| **24 MHz** | 69 over two sweeps | 15925 of 43835, 36% | no - varies, see below |
+| **16 MHz** | 6 | 20239 of 23166, 87% | the fallback only |
+| **8 MHz** | 6 | 17334 of 18953, 91% | the fallback only |
+| **4 MHz** | 0 | - | nothing; produced no row to re-sweep |
+
+The conclusions of the twelfth pass stand unchanged: **32 MHz is the slowest
+core clock that carries every length at every bus clock**, 24 MHz is the
+degradation edge, 16 and 8 declare the fallback and then fail most of it, and
+4 MHz does not service the bus.
+
+### The gap is closed on six rungs and is the RUNG on the other two
+
+256 and 512 bytes at 6.25 MHz now report the coprocessor's load and its
+dropped count on 480, 240, 120, 64, 32 and 24 MHz - 95.7% at the top rung,
+where all eight tables previously read `n/a`.
+
+**16 and 8 MHz still read `n/a` there, and that is not the sampler.** Their
+coprocessor row is `n/a` at nearly every bus clock, not only the slowest,
+because those rungs fail 87% and 91% of their exchanges and the verb round
+trip the sampler depends on does not survive that. A rung that cannot answer
+a question is a different thing from a reader that threw the answer away.
+
+### 24 MHz is not reproducible point for point, and that is the finding
+
+Three sweeps of it produced **35, 29 and 40** points. The stable rungs gave
+exactly 54 every time. So its entry is a range rather than a figure, and
+which lengths it carries moves between sweeps - the earlier pass recorded
+4096 as the one unreachable length, which was true of that sweep rather than
+of the rung.
+
+Both post-fix sweeps of it are kept in the log on purpose. The csv is the
+record ACROSS runs and the markdown is one run, so two runs of a rung that
+varies is what that split is for.
+
+### Two defects this exposed, one fixed and one left visible
+
+**A guard stopped the 24 MHz table being replaced, correctly, and silently as
+far as the operator was concerned.** `linktable.py` refuses to let a short run
+overwrite a longer table, because a two-point check destroyed a thirty-point
+reference sweep on 2026-12-01. The re-sweep came back with 29 points against
+the stale table's 35, so it appended its rows and left the table alone - and
+the only sign was the absence of a line nobody was looking for.
+
+`tools/rungs.py` passes `--force-results` now, and the reasoning is what makes
+it safe rather than the flag: that driver always sweeps the full ladder, so a
+short result is a rung degrading and its new table is the current truth about
+it. The guard stays in force for anything run by hand, and a selftest asserts
+the ladder is never a subset, because that assumption is the only thing
+holding the argument up.
+
+**A negative idle percentage, left in the table rather than clamped.**
+`measured_16MHz.md` reports **-129.5%** of the coprocessor left idle at a
+12.5 MHz bus. The figure is differenced from two counter reads bracketing the
+window, and on a rung failing most of its exchanges the busy time attributed
+to the window can exceed it. Clamping it would put a plausible number where
+there is no measurement; it is left as it is, with this entry as the
+explanation. The cell is on a rung that fails 87% of its checks, so nothing
+rests on it.
+
+### Also fixed by this pass, without being aimed at
+
+The 32 MHz rung gated **first time**, where it had failed twice before. That
+was the stale `BOOT_DEFAULT = 1024` of the twelfth pass: every sweep now ends
+at the fallback, so a reflash boots both ends into the same length.

@@ -95,7 +95,7 @@ URL_RE = re.compile(r'\b(?:https?|file)://\S+')
 NOT_ACRONYMS = {
     'A', 'I', 'AND', 'ANY', 'ALL', 'ARE', 'AS', 'AT', 'AXIS', 'BE', 'BOTH',
     'BUT', 'RUNGS', 'THESE', 'LAST', 'BUILD', 'ARMING', 'INSIDE', 'COULD',
-    'ONCE',
+    'ONCE', 'RUNG', 'ACROSS',
     'OUTSIDE',
     'BY', 'CAN', 'DID', 'DO', 'DOES', 'EVERY', 'FOR', 'FROM', 'HAD', 'HAS',
     'HAVE', 'HOW', 'IF', 'IN', 'IS', 'IT', 'ITS', 'MAY', 'MUST', 'NEVER',
