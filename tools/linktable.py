@@ -587,6 +587,33 @@ def selftest():
         # the file on another machine had the method only in this source.
         checks.append(("and the core clock is recorded in it, with its unit",
                        "| coprocessor core clock, MHz | 480 |" in after))
+
+        # A NEGATIVE IDLE FRACTION IS NOT PUBLISHED, and one was: -129.5 in
+        # measured_16MHz.md. A core whose busy time per serviced exchange
+        # exceeds the controller's exchange period has no idle time, so the
+        # cell reads 0.0 and the computed load is named underneath, where its
+        # excess over 100 can be read as the artifact it is.
+        # `co_pct` IS SET DIRECTLY, because it is what the writer consumes:
+        # scaling co_thread_us here changed nothing, since the percentage was
+        # derived before this point and carried on the row.
+        over = dict(row)
+        over["co_pct"] = 229.5
+        q = os.path.join(td, "over.md")
+        write_results(q, [over], [1024], [25000000], force=True)
+        with open(q, encoding="utf-8") as fh:
+            overtext = fh.read()
+        idle_rows = [ln for ln in overtext.splitlines()
+                     if ln.startswith("| 1024 |")]
+        checks.append(("no cell in the results carries a negative percent",
+                       not any("| -" in ln for ln in idle_rows)))
+        checks.append(("an oversubscribed core reads 0.0 idle",
+                       any("| 0.0 |" in ln for ln in idle_rows)))
+        checks.append(("and the computed load is named under the table",
+                       "computed load" in overtext
+                       and "no idle time left" in overtext))
+        # AND A HEALTHY POINT IS UNTOUCHED BY THE FLOOR.
+        checks.append(("a core with headroom still reports it",
+                       "computed load" not in after))
         # EVERY GRID NAMES ITS OWN CELLS. A table of bare integers under a
         # row of clock rates is the defect this guards: microseconds per
         # exchange and microseconds per byte look identical in one.
@@ -1771,9 +1798,37 @@ def write_results(path, rows, sizes, clocks, force=False):
         fh.write("## Processor idle: coprocessor\n\n")
         fh.write("Percent of the Cortex-M7 left idle by the link: its "
                  "exchange thread, over the exchanges it serviced.\n\n")
+        # ==============================================================
+        # AN IDLE FRACTION CANNOT BE NEGATIVE, AND ONE WAS PUBLISHED.
+        # ==============================================================
+        #
+        # measured_16MHz.md carried -129.5 percent idle at a 12.5 MHz bus on
+        # 2026-12-04. `co_pct` is the coprocessor's busy microseconds per
+        # exchange IT serviced, over the controller's microseconds per
+        # transfer - and on a rung failing most of its exchanges those two
+        # count different populations. The coprocessor completes few while
+        # the controller clocks many, so the numerator is inflated by that
+        # ratio and the quotient passes 100.
+        #
+        # FLOORED AT ZERO AND THE POINTS NAMED, rather than either published
+        # as a negative or dropped to `n/a`. Zero is not a guess: a core
+        # whose busy time per serviced exchange meets or exceeds the
+        # controller's exchange period has no idle time left, and that much
+        # the figure does establish. What it does NOT establish is how far
+        # past 100 the load really is, so the excess is reported as its own
+        # number under the table instead of being folded into the grid. An
+        # `n/a` is what the unanswered verb already writes into this column
+        # at the two slowest rungs, so a reader would take this cell for a
+        # question nobody asked rather than a core with no headroom left.
+        oversubscribed = []
         for r in rows:
-            if r.get("co_pct") is not None:
-                r["co_idle"] = 100.0 - r["co_pct"]
+            if r.get("co_pct") is None:
+                continue
+            idle = 100.0 - r["co_pct"]
+            if idle < 0.0:
+                oversubscribed.append((r["size"], r["hz"], r["co_pct"]))
+                idle = 0.0
+            r["co_idle"] = idle
         md_grid(fh, rows, sizes, clocks, "co_idle", "%.1f",
                 unit="percent of the core left idle",
                 measured="100 less the coprocessor's own exchange-thread "
@@ -1783,6 +1838,20 @@ def write_results(path, rows, sizes, clocks, force=False):
                          "count rather than by the window, because the two "
                          "verb round trips widen the window by a varying "
                          "amount that a percentage would hide.")
+
+        if oversubscribed:
+            fh.write("**A `0.0` above is a core with no idle time left, not "
+                     "a core doing nothing.** At %d point(s) the "
+                     "coprocessor's busy time per exchange it serviced met "
+                     "or exceeded the controller's exchange period, which "
+                     "means it was completing fewer exchanges than the "
+                     "controller clocked. The computed load, which is what "
+                     "the excess over 100 is worth rather than a reading of "
+                     "the core:\n\n" % len(oversubscribed))
+            for size, hz, pct in oversubscribed:
+                fh.write("- %d bytes at %s MHz: %.1f%% computed load\n"
+                         % (size, NOMINAL.get(hz, str(hz)), pct))
+            fh.write("\n")
 
         fh.write("## Packet size: payload a second through the byte pipe\n\n")
         fh.write("One write now fills the exchange, so this should track "

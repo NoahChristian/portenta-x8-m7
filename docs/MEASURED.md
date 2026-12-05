@@ -17562,3 +17562,85 @@ rests on it.
 The 32 MHz rung gated **first time**, where it had failed twice before. That
 was the stale `BOOT_DEFAULT = 1024` of the twelfth pass: every sweep now ends
 at the fallback, so a reflash boots both ends into the same length.
+
+## 2026-12-04, fifteenth pass - the negative idle percentage
+
+`measured_16MHz.md` published **-129.5 percent of the Cortex-M7 left idle**,
+and `measured_24MHz.md` carried five more negative cells. A fraction of a
+core's time cannot be negative, so the figure was not a reading.
+
+### Where it came from
+
+`co_pct` is the coprocessor's busy microseconds per exchange **it serviced**,
+divided by the controller's microseconds per **transfer**:
+
+```
+co_us_per_xfer = co_thread_us / co_exchanges      # the coprocessor's count
+co_pct         = co_us_per_xfer / us_per_xfer     # the controller's period
+co_idle        = 100 - co_pct
+```
+
+Those two denominators count different populations, and on a healthy link
+that does not matter because they are the same number. On a rung failing most
+of its exchanges it matters completely: the coprocessor COMPLETES few while
+the controller CLOCKS many, so the numerator is inflated by the ratio between
+them and the quotient passes 100.
+
+Dividing by the coprocessor's own exchange count rather than by the window is
+deliberate and still right - the window is widened by two verb round trips by
+a varying amount, which read as 7% to 97% across the long lengths before it
+was changed. The defect is not the divisor, it is that nothing checked the
+result was a fraction.
+
+### The repair, and why not the two obvious ones
+
+**Floored at zero, with the points named underneath.** A core whose busy time
+per serviced exchange meets or exceeds the controller's exchange period has no
+idle time, and that much the figure does establish. What it does not establish
+is how far past 100 the load truly is, so the computed load is printed under
+the table as its own number rather than folded into the grid:
+
+```
+| 256 | n/a | n/a | 0.0 | n/a | n/a | n/a |
+**A `0.0` above is a core with no idle time left, not a core doing nothing.**
+- 256 bytes at 10.0 MHz: 195.1% computed load
+```
+
+**Not published as the negative.** It reads as a measurement and there is no
+quantity it measures.
+
+**Not dropped to `n/a`.** That column is already full of `n/a` at the two
+slowest rungs because the verb the sampler needs does not survive them. An
+`n/a` here would be read as one of those, so a reader would conclude nobody
+had asked the question - when what happened is that the core answered and had
+no headroom left.
+
+Four selftest cases, 82 to 86: no cell in a results file carries a negative
+percent, an oversubscribed core reads 0.0, the computed load is named under
+the table, and a core with headroom is untouched by the floor.
+
+### Both tables regenerated on hardware
+
+24 MHz and 16 MHz were the only two affected - the mechanism needs a rung that
+fails most of its exchanges - and both were re-swept. No negative cell remains
+in any of the eight tables. 16 MHz now names one oversubscribed point at
+195.1% computed load, and 24 MHz one at 109.4%.
+
+### The log now holds several runs of the degraded rungs, on purpose
+
+| core clock | points | checks bad |
+|---:|---:|---|
+| 480 | 54 | 0 of 67144 |
+| 240 | 54 | 0 of 64364 |
+| 120 | 54 | 0 of 54989 |
+| 64 | 54 | 0 of 45060 |
+| 32 | 54 | 9 of 32281, 0.03% |
+| **24** | 103 over three sweeps | 23796 of 62695, 38% |
+| **16** | 12 over two sweeps | 38737 of 46434, 83% |
+| 8 | 6 | 17334 of 18953, 91% |
+
+The stable rungs give exactly 54 points every sweep. 24 MHz has given 35, 29,
+40 and 34, and which lengths it carries moves with them. Those repeats are
+left in the csv because that file is the record ACROSS runs and the spread is
+the honest description of a rung at the edge; each markdown is one sweep, as
+its own header says.
