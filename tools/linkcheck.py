@@ -578,6 +578,29 @@ def main(argv=None):
         print("linkcheck: %d of %d checks FAILED" % (len(r.fails), r.n))
         return 1
     print("linkcheck: %d checks passed, the fallback to the ceiling" % r.n)
+
+    # ==================================================================
+    # AND THE CLAIMS NOBODY HAS EXERCISED, on the way out.
+    # ==================================================================
+    #
+    # This gate must pass by hand before any flash, which makes it the one
+    # place a list of unexercised claims is certain to be read. The list
+    # lived in docs/NEXT.md and was deleted on 2026-12-05 for going stale
+    # faster than anyone opened it; a comment at the site of each claim fails
+    # the same way, because the recurring failure here is not opening the
+    # file. See tools/linkgaps.py.
+    #
+    # IT DOES NOT CHANGE THE EXIT STATUS. A gap is work not yet done, and a
+    # gate that refused a flash over one would be bypassed on the first flash
+    # anybody needed. Loud, not blocking.
+    try:
+        import linkgaps
+        linkgaps.report(quiet=args.quiet)
+    except Exception as exc:                                # noqa: BLE001
+        # NAMED RATHER THAN SWALLOWED. A reporter that silently does nothing
+        # is how this project's own hooks died twice.
+        print("linkcheck: the unexercised-claim list could not be read "
+              "(%s), so it was NOT shown" % exc)
     return 0
 
 
