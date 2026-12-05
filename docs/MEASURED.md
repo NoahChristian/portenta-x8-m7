@@ -17920,3 +17920,70 @@ It was avoided here by running the full ladder eleven times instead, which is
 why the trials above are ladders rather than single transitions. The defect
 is in the gate, is not fixed, and is recorded so the next person reaching for
 `--sizes` on the real attestation file knows what it does.
+
+## 2026-12-05, eighteenth pass - the single-cell peak is gone, and no instrument was built to find that out
+
+The open item asked for the core's own `DWT_LSUCNT` - "one firmware field, no
+probe" - to settle a cell of the length-by-clock grid costing three to eight
+times its neighbors. **The field was not built, because the peak is not there
+any more.**
+
+### Why the data already held the answer
+
+The peak was recorded when the controller's burst was a factorization accident
+of the transferred length. `spi-imx.c` picks its water mark as the largest
+value from 32 down that divides the transfer, and the transfer was then the
+exchange plus two - so the burst ranged from **2 at 512 bytes to 31 at 65532**
+across the ladder, and 512's two-byte burst was the worst case reachable.
+
+The word-unit change retired exactly that. The transferred length is now a
+whole number of 32-word bursts at every length, so the water mark is always
+the largest one. **That removed the dominant term in the peak's recorded
+cause-space without anybody looking for the peak.**
+
+### The test, on rows already in the log
+
+`sweep_log.csv`, every row taken on the current arrangement:
+
+| | |
+|---|---|
+| rows | 358 |
+| `burst` values present | **128, and nothing else** |
+| cells with a clock neighbor each side | 237 |
+| cells deviating 1.5x or more from the mean of their two neighbors | **0** |
+| largest deviation anywhere | **1.26x**, 256 bytes at 8 MHz core |
+
+The peak was three to eight times. The largest thing in the current data is
+1.26 times, at the shortest length on one of the degraded rungs, which is
+where ordinary noise lives.
+
+**The first form of this test was biased and said 1.8x five times over.** It
+compared each cell against the median of every other cell at that length -
+but time falls as the clock rises, so the slowest clock sits above that median
+on every row by construction. All five "findings" were the 6.30 MHz column of
+different lengths, which is the trend and not a peak. Comparing against the
+two ADJACENT clocks brackets the trend instead of ignoring it, and is also the
+comparison the original observation used: "three to eight times its
+neighbors". The biased form is recorded because its output looked like a
+result.
+
+### What this does and does not establish
+
+**Does:** no cell of the nine lengths by six bus clocks, on any of the eight
+core-clock rungs swept since the word-unit change, shows anything like the
+peak. The water-mark accident it lived in is gone and is gone by construction
+rather than by luck.
+
+**Does not:** prove no (length, clock) pair anywhere could show one. The peak
+moved with the length - 12.5 MHz at 16384 bytes, 10.0 MHz at 16428 - and
+**16428 is no longer a length this project sweeps.** It was part of
+`SIZES_BURST`, the ladder of odd lengths chosen to reach a high burst around
+the old problem, and that ladder was retired when every length started
+reaching the largest burst. So the claim is about the current ladder, which is
+the ladder the envelope is measured on.
+
+**The instrument stays unbuilt and the reason is written beside the item.**
+`DWT_LSUCNT` would have cost a flash and a firmware field to measure a thing
+that had already stopped happening; the standing rule that a flash is not a
+debugging tool is what caught it - settle it from a counter the running image
+already publishes, and the `burst` column already published it.

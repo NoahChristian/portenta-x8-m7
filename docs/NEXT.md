@@ -770,14 +770,19 @@ not capacity. What is needed:
 
 ## Still open, unchanged
 
-- **The single-cell (length by clock) peak**, three to eight times its
-  neighbors, reproducible, moving with the length. Ruled out by measurement:
-  the clock divider path, iteration count, sample size, payload volume, all
-  three memory layouts including everything in tightly-coupled memory, an
-  interrupt storm, resync churn, compaction, check failure, the stall path,
-  length renegotiation and the system tick. The instrument not yet used is
-  the core's own `DWT_LSUCNT`, which counts load and store stall cycles - one
-  firmware field, no probe.
+- ~~**The single-cell (length by clock) peak**, three to eight times its
+  neighbors, moving with the length, with `DWT_LSUCNT` named as the
+  instrument that would settle it.~~ **GONE, 2026-12-05, and no firmware
+  field was needed to establish it.** The peak lived inside the controller's
+  water-mark accident - a burst picked by factorizing length plus two, which
+  ranged from 2 to 31 across the ladder - and the word-unit change retired
+  that: every length now takes the largest burst. Across 358 swept rows the
+  `burst` column holds **one value, 128**, and of 237 cells with a clock
+  neighbor on each side **none deviates 1.5x from the mean of its two
+  neighbors**, the largest anywhere being 1.26x at 256 bytes. The measurement
+  is in `MEASURED.md`. **Do not build the `DWT_LSUCNT` field** without first
+  reproducing a peak on the current arrangement; its reason for existing was
+  this item.
 - **Driver patch 0017 is installed and untested.** `ui_rx_dropped` reads
   zero, which proves only that nothing overflowed: the coprocessor still
   builds replies into an 8 KB queue and emits subframes of at most 1020

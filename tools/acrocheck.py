@@ -97,6 +97,7 @@ NOT_ACRONYMS = {
     'BUT', 'RUNGS', 'THESE', 'LAST', 'BUILD', 'ARMING', 'INSIDE', 'COULD',
     'ONCE', 'RUNG', 'ACROSS', 'CLOCKS', 'WITHOUT', 'GOOD', 'LONGER',
     'RETRIED', 'SLOT', 'BEEN', 'CLOCKED', 'FRAME', 'TYPE', 'RISE', 'FALL',
+    'GONE',
     'OUTSIDE',
     'BY', 'CAN', 'DID', 'DO', 'DOES', 'EVERY', 'FOR', 'FROM', 'HAD', 'HAS',
     'HAVE', 'HOW', 'IF', 'IN', 'IS', 'IT', 'ITS', 'MAY', 'MUST', 'NEVER',
