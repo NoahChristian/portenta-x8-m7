@@ -162,6 +162,21 @@ def main():
 
     print("link round-trip cadence, measured on the board")
     print("one sample = one sysfs read = one request + one response on the link")
+    # THE IMAGE THIS WAS TAKEN ON, reported by the side that is running it.
+    #
+    # The capture header could not say this, which is why the 2026-11-23 link
+    # clock cannot be placed today: the reading exists and the image it was
+    # taken on does not. A measurement without a version is a measurement of
+    # nothing in particular, and this script is the one thing in the loop that
+    # can read the version for free.
+    #
+    # Printed as a line the capture keeps verbatim rather than passed back for
+    # the host to format, so there is one definition of it and the raw capture
+    # carries it whether or not anything parsed it.
+    fw = read_file("/sys/kernel/x8h7_firmware/version")
+    print("coprocessor firmware: %s"
+          % (fw.strip() if fw else "COULD NOT BE READ - this capture cannot "
+             "be placed against an image"))
     print("")
 
     t_start = temp_c()

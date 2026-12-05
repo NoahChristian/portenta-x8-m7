@@ -146,11 +146,25 @@ def run_over_ssh(host, user, password):
 
 
 def write_capture(lines, where):
+    """Write a capture. The firmware version is IN `lines`, from the board.
+
+    THE HEADER USED TO NAME ONLY HOW THE BOARD WAS REACHED, which is why the
+    2026-11-23 link clock cannot be placed today: the reading exists and the
+    image it was taken on does not, so the comparison has to be argued rather
+    than read off. `MEASURED.md`'s own preamble asks for the opposite.
+
+    The cure is in `linkbench_board.py`, which prints the coprocessor firmware
+    version as its third line - the side that is running the image is the one
+    that can read it for free, and a value read there cannot disagree with a
+    value formatted here. This function only has to not lose it, and since it
+    writes `lines` verbatim, it does not.
+    """
     CAPTURE_DIR.mkdir(exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     path = CAPTURE_DIR / ("linkbench-%s.capture.txt" % stamp)
     header = ["# captured by tools/linkbench.py",
               "# reached over: %s" % where,
+              "# the image this was taken on is named in the capture below",
               "# RAW CAPTURE. Curate into docs/MEASURED.md.",
               ""]
     path.write_text("\n".join(header + lines) + "\n", encoding="utf-8")

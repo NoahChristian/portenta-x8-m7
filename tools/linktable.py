@@ -2267,8 +2267,10 @@ def report(rows, sizes, clocks):
     print("    At one length, time against one-over-clock is a straight line:")
     print("    the slope is the bits actually clocked and the intercept is")
     print("    everything that does not depend on the clock. That intercept")
-    print("    is the per-byte cost docs/NEXT.md calls the largest open item")
-    print("    on the link, and one axis alone cannot reach it.")
+    print("    is the largest unexplained cost on this link: measured on THIS")
+    print("    end as wall time over transfers, it is not the processor")
+    print("    copying bytes and it is not cache maintenance. One axis alone")
+    print("    cannot reach it.")
     print("")
     print("  %-8s %-7s %-16s %-16s %s"
           % ("size", "points", "bits clocked", "expected", "clock-free us"))

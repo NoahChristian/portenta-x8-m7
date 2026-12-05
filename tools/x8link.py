@@ -112,6 +112,20 @@ V_PROTO = 0x16
 # once, in order, and without repetition. A duplicate reads as a step
 # backwards and a lost exchange as a jump forwards.
 V_TXFILL = 0x17
+# The arming's cost in core cycles and in load-store stall cycles, which is
+# the instrument for the transmit underruns at 512 bytes and a 32 MHz core.
+#
+# ITS OWN VERB BECAUSE `wire` IS FULL. That reply is built in one frame and
+# refused whole when it does not fit, and it measures 883 bytes of a
+# 1016-byte cap - six more lines whose counters grow digits would spend most
+# of the margin, which has already presented once as a dead link.
+#
+# READ IT AS DELTAS either side of one length's traffic. The figures are
+# lifetime totals and mix every length the link has carried, and the length is
+# the axis the defect lives on. Figures from two different IMAGES may not be
+# compared at all: the instrument perturbs the layout it measures, and layout
+# is the variable under suspicion.
+V_DWT = 0x18
 
 S_OK = 0x00
 S_UNKNOWN = 0x01
@@ -484,7 +498,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Talk to the coprocessor.")
     ap.add_argument("verb", nargs="?", default="whoami",
                     choices=["whoami", "stats", "wire", "exch", "crcpol",
-                             "flowhold", "proto", "txfill"])
+                             "flowhold", "proto", "txfill", "dwt"])
     ap.add_argument("length", nargs="?", type=int,
                     help="for exch: bytes per exchange, a multiple of 128 "
                          "from 256 to 65536. The host's own module parameter "
@@ -575,10 +589,11 @@ def main(argv=None):
     # than parsed. Parsing them here would put a second definition of their
     # field names on this side, and the firmware already owns that list.
     if args.verb in ("stats", "wire", "exch", "crcpol", "flowhold", "proto",
-                     "txfill"):
+                     "txfill", "dwt"):
         verb = {"stats": V_STATS, "wire": V_WIRE, "exch": V_EXCH,
                 "crcpol": V_CRCPOL, "flowhold": V_FLOWHOLD,
-                "proto": V_PROTO, "txfill": V_TXFILL}[args.verb]
+                "proto": V_PROTO, "txfill": V_TXFILL,
+                "dwt": V_DWT}[args.verb]
         payload = b""
 
         if args.verb in ("exch", "crcpol", "flowhold", "txfill"):

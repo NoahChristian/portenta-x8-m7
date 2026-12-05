@@ -98,7 +98,7 @@ NOT_ACRONYMS = {
     'ONCE', 'RUNG', 'ACROSS', 'CLOCKS', 'WITHOUT', 'GOOD', 'LONGER',
     'RETRIED', 'SLOT', 'BEEN', 'CLOCKED', 'FRAME', 'TYPE', 'RISE', 'FALL',
     'GONE', 'PROVE', 'CHECK', 'ERRORS', 'TIMING', 'RULE', 'KEPT', 'UNDER',
-    'LEAVES', 'ABOVE', 'FIXED', 'TREE', 'FLAT',
+    'LEAVES', 'ABOVE', 'FIXED', 'TREE', 'FLAT', 'SKIPPED',
     'OUTSIDE',
     'BY', 'CAN', 'DID', 'DO', 'DOES', 'EVERY', 'FOR', 'FROM', 'HAD', 'HAS',
     'HAVE', 'HOW', 'IF', 'IN', 'IS', 'IT', 'ITS', 'MAY', 'MUST', 'NEVER',

@@ -533,22 +533,38 @@ static uint16_t stall_last_armed;
 static uint8_t stall_last_valid;
 
 /*
- * POLLS SPENT FROZEN SINCE THE LAST VALID EXCHANGE, and this is the one the
- * escalations are measured in.
+ * ==========================================================================
+ * CONSECUTIVE DECLARED STOPS SINCE THE LAST VALID EXCHANGE.
+ * ==========================================================================
  *
- * It counts the same polls as `stall_frozen_passes` and differs in what
- * resets it: an arming clears that one, because a fresh exchange has no
- * frozen history, while only a VALID EXCHANGE clears this one. So it survives
- * the re-arming that recovery does, which is what makes it a measure of how
- * long the link has been getting nowhere rather than of how long one arming
- * sat still.
+ * This counted POLLS and it restarted an idle link every few minutes.
  *
- * COUNTED IN POLLS RATHER THAN IN RECOVERIES, because the two bounds above
- * differ by twenty-five times: an asserted line waits 200 polls per recovery
- * and a released one waits 8, so a limit expressed in recoveries would mean
- * ten seconds down one path and four minutes down the other.
+ * MEASURED 2026-12-05, 0.1.11 at a 32 MHz core, parked at the fallback with
+ * nothing driving it: boot epoch 148 to 151 in ten minutes, every restart
+ * reason "exchanges stopped completing and no length restored them", and
+ * `stall_frozen` reading 0 - so no stop had ever been declared and the
+ * backstop fired anyway.
+ *
+ * WHY. The poll count was cleared only by a valid exchange, while
+ * `stall_frozen_passes` is also cleared by the three early returns in
+ * `stall_reason` that mean "nothing is frozen": parked, nothing armed, and
+ * nothing clocked into this exchange yet. An idle link sits in the third of
+ * those. So the frozen run kept resetting while the poll count kept its
+ * value, nothing valid arrived to clear it, and it crept to the limit on a
+ * link with no fault at all.
+ *
+ * COUNTED IN DECLARED STOPS INSTEAD, which cannot happen on an idle link
+ * because declaring one requires the outstanding count to be BELOW the armed
+ * count and frozen across consecutive polls. An idle link reads
+ * `remaining == armed` and returns early.
+ *
+ * AND ONLY STALL_STOPPED COUNTS, never STALL_UNARMED. An arming that did not
+ * finish says nothing about the length - the recovery for it is to re-arm and
+ * leave the length alone - and at 32 MHz it fires on nearly every exchange:
+ * 430 of 444 on the image that measured this. Escalating on those would
+ * restart the part for the ordinary cost of running slowly.
  */
-static uint32_t stall_dead_polls;
+static uint32_t stall_stops;
 
 /* Whether the length has already been judged for THIS run of frozen polls.
  * The poll count keeps climbing past the limit, and a verdict on every poll
@@ -564,6 +580,10 @@ static uint8_t stall_gave_up;
 static uint32_t stall_frozen_n;
 static uint32_t stall_stranded_n;
 static uint32_t stall_giveups_n;
+/* Times the wedge limit was reached. With X8H7_WEDGE_RESTART at 0 this is
+ * the whole effect: the condition is counted and the part keeps running, so
+ * the number can be read on a link that is still up to answer it. */
+static uint32_t stall_wedges_n;
 
 /*
  * Builds asked for with no length in force yet. Published because the guard
@@ -792,6 +812,101 @@ void x8h7_work_us(uint32_t *iters, uint32_t *consume_us, uint32_t *build_us)
  */
 static volatile uint16_t tx_payload[X8H7X_RX_DEPTH_MAX];
 
+/*
+ * ==========================================================================
+ * X8H7_DWT_LSU - THE CORE'S OWN LOAD-STORE STALL COUNTER, over the arming.
+ * ==========================================================================
+ *
+ * WHAT IT IS FOR. 512 bytes at a 32 MHz core loses between 0.02% and 1.2% of
+ * its checks to transmit underruns, and which of those two it is depends on
+ * CODE LAYOUT: two images differing only in whether a diagnostic counter
+ * increments every poll or once on a crossing measured thirty times apart,
+ * each reproducible. A margin that thin is decided by cycles spent stalled on
+ * memory, and `DWT_LSUCNT` counts exactly that - cycles the core spends
+ * waiting on a load or a store, which no counter in this firmware could see.
+ *
+ * WHY THE ARMING IS WHERE IT IS MEASURED. The failure is a transmit FIFO that
+ * was not primed when the controller started clocking, and the arming is what
+ * primes it - the function's own comment says a reconfiguration that does not
+ * finish before the controller's next falling edge opens the next exchange
+ * with an unarmed engine. So the quantity wanted is how long an arming takes
+ * and how much of that is memory stall.
+ *
+ * ==========================================================================
+ * IT PERTURBS WHAT IT MEASURES, AND THAT GOVERNS HOW IT MAY BE READ.
+ * ==========================================================================
+ *
+ * Adding anything to this path changes its layout, and layout is the variable
+ * under suspicion. So:
+ *
+ *   A FIGURE FROM THIS BUILD MAY NOT BE COMPARED WITH A FIGURE FROM ANOTHER
+ *   BUILD. Two images are two layouts and the difference between them is the
+ *   effect, not the measurement.
+ *
+ *   WHAT IS VALID IS A COMPARISON ACROSS LENGTHS WITHIN ONE IMAGE. The layout
+ *   is fixed once the image is built, so 256 against 512 against 1024 on this
+ *   image isolates the length, which is the axis the defect lives on.
+ *
+ * The reads themselves are two debug-block register accesses inside the
+ * window - one cycle counter read and one write clearing the stall counter -
+ * and no cached memory is touched there. Every accumulator store happens
+ * AFTER the peripheral is enabled and the fence has run, which is outside the
+ * window that must not be widened. That placement is the whole reason this
+ * can be in the arming path at all.
+ *
+ * `LSUCNT` IS EIGHT BITS AND WRAPS AT 256 STALL CYCLES. An arming that reads
+ * 255 is counted in `lsu_sat` and its total is a floor rather than a figure,
+ * which is why that count is published beside the others instead of being
+ * left for a reader to wonder about.
+ *
+ * LEFT AT 1 WHILE 512 BYTES IS UNSORTED, which is also why the firmware
+ * version is parked. Set it to 0 to get the uninstrumented layout back; it is
+ * kept either way, like X8H7_ARM_ONCE above, because the question returns
+ * whenever this transport is changed.
+ */
+#define X8H7_DWT_LSU 1
+
+#if X8H7_DWT_LSU
+/*
+ * Armings measured, their cost in core cycles, and how much of it was spent
+ * stalled on memory. Read together through `x8h7_dwt_arming`, and read as
+ * DELTAS across one length's traffic rather than as lifetime totals - the
+ * tool brackets a point with two reads for exactly that reason.
+ */
+static uint32_t dwt_arm_n;
+static uint32_t dwt_arm_cyc_tot;
+static uint32_t dwt_arm_cyc_max;
+static uint32_t dwt_lsu_tot;
+static uint32_t dwt_lsu_max;
+static uint32_t dwt_lsu_sat;
+
+/*
+ * Enable the trace block and the two counters this uses.
+ *
+ * NOT Zephyr's `z_arm_dwt_init`, deliberately: that lives in
+ * `arch/arm/include/cortex_m/dwt.h`, which is an internal architecture header
+ * and not an interface an application may include. The registers are standard
+ * Armv7-M and the vendor's own CMSIS header already declares them, so this
+ * uses that and duplicates nothing of the kernel's.
+ *
+ * `CONFIG_CORTEX_M_DWT` is already y in this build, which compiles that
+ * header's users in; it does not by itself set the enable bit, because
+ * nothing in this image asks the kernel for timing functions.
+ */
+static void dwt_lsu_init(void)
+{
+	CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+	DWT->LSUCNT = 0u;
+	DWT->CYCCNT = 0u;
+	/*
+	 * The cycle counter for the duration and the load-store event enable
+	 * for the stall count. The other profiling counters are left alone:
+	 * each costs nothing to leave off and this measures one thing.
+	 */
+	DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk | DWT_CTRL_LSUEVTENA_Msk;
+}
+#endif
+
 /* ----------------------------------------------------------------- DMA */
 
 static const struct device *dma_tx_dev =
@@ -871,6 +986,34 @@ static void arm_exchange(const struct x8h7x_arm *a)
 	SPI_TypeDef *spi = SPI_REG;
 	const uint8_t *src = tx_slot_at[a->tx_buf] + a->offset;
 	int rc;
+	/*
+	 * ==================================================================
+	 * THE INSTRUMENT MUST BE DECIDED, NOT ASSUMED ABSENT.
+	 * ==================================================================
+	 *
+	 * `#if X8H7_DWT_LSU` on an UNDEFINED identifier is 0 in C, silently -
+	 * and the first version of this put the define 400 lines below here,
+	 * beside X8H7_ARM_ONCE where it read naturally. Both brackets compiled
+	 * out, the build was clean, the link ran normally, and the verb
+	 * reported `arm_n 0` as though nothing ever stalled. An instrument that
+	 * reports zero because it is not there is the false clean this tree
+	 * keeps paying for, so the condition is asserted rather than trusted.
+	 */
+#if !defined(X8H7_DWT_LSU)
+#error "X8H7_DWT_LSU must be defined above arm_exchange, or its brackets \
+compile out silently and the stall counters read zero forever."
+#endif
+#if X8H7_DWT_LSU
+	/*
+	 * TWO DEBUG-BLOCK ACCESSES AND NOTHING CACHED. The accumulate happens
+	 * at the bottom, after the peripheral is enabled and the fence has
+	 * run, so no store of this instrument's lands inside the window that
+	 * must not be widened. See X8H7_DWT_LSU.
+	 */
+	const uint32_t dwt_t0 = DWT->CYCCNT;
+
+	DWT->LSUCNT = 0u;
+#endif
 
 	/*
 	 * ------------------------------------------------------------------
@@ -1016,6 +1159,41 @@ static void arm_exchange(const struct x8h7x_arm *a)
 	 */
 	LL_SPI_Enable(spi);
 	barrier_dsync_fence_full();
+
+#if X8H7_DWT_LSU
+	/*
+	 * ==================================================================
+	 * EVERYTHING OF THE INSTRUMENT'S THAT WRITES MEMORY HAPPENS HERE,
+	 * below the enable and the fence, where a cache miss costs the
+	 * exchange nothing because the peripheral is already live.
+	 * ==================================================================
+	 *
+	 * Putting an accumulate above this point is the fault this instrument
+	 * exists to find: 0.1.10 cleared two statics between the transfer size
+	 * and the enable and lost 512 bytes between 0.3% and 3.3% of its
+	 * checks.
+	 */
+	{
+		const uint32_t cyc = DWT->CYCCNT - dwt_t0;
+		const uint32_t lsu = DWT->LSUCNT & 0xFFu;
+
+		dwt_arm_n++;
+		dwt_arm_cyc_tot += cyc;
+		if (cyc > dwt_arm_cyc_max) {
+			dwt_arm_cyc_max = cyc;
+		}
+		dwt_lsu_tot += lsu;
+		if (lsu > dwt_lsu_max) {
+			dwt_lsu_max = lsu;
+		}
+		/* Eight bits: 255 may be 255 or may be any multiple of 256
+		 * beyond it, so the total above is a floor whenever this
+		 * climbs. Published rather than hidden. */
+		if (lsu >= 255u) {
+			dwt_lsu_sat++;
+		}
+	}
+#endif
 }
 
 /*
@@ -1722,7 +1900,7 @@ static void xchg_note_valid(void)
 	 * what makes them a measure of how long the link has been getting
 	 * nowhere - an arming clears `stall_frozen_passes` instead.
 	 */
-	stall_dead_polls = 0u;
+	stall_stops = 0u;
 	stall_gave_up = 0u;
 	irq_unlock(key);
 }
@@ -1944,19 +2122,20 @@ static void xchg_rx_release(void)
 #endif
 
 /*
- * HOW LONG THE LINK MAY GET NOWHERE BEFORE THE LENGTH ITSELF IS ABANDONED.
+ * HOW MANY DECLARED STOPS BEFORE THE LENGTH ITSELF IS ABANDONED.
  *
- * Counted in POLLS SPENT FROZEN since the last valid exchange - see
- * `stall_dead_polls` - rather than in recoveries, because the two bounds above
- * differ by twenty-five times and a count of recoveries would mean wildly
- * different amounts of time down the two paths.
+ * Counted in STOPS - see `stall_stops` - and not in polls. Polls were tried
+ * and restarted an idle link every few minutes, because the poll count
+ * survived the early returns that mean "nothing is frozen" while the frozen
+ * run did not.
  *
- * Four hundred polls is about twenty seconds of a link that re-arms, asks for
- * a clock and gets nothing valid back. A legitimate length change is over in
- * microseconds when both writes come from one process on the board, and the
- * first valid exchange resets the count. That is far longer than any switch
- * and shorter than the restart below, so the ordinary outcome of a hopeless
- * length is still the fallback rather than a reboot.
+ * Each stop already costs the bound above it - eight polls with the line
+ * released, two hundred with it asserted - so eight stops is between three
+ * and eighty seconds of a link that re-arms, asks for a clock and gets
+ * nothing valid back. That span is wide and it does not matter: what the
+ * limit has to separate is a length change, which produces one or two stops
+ * before a valid exchange resets the count, from a length the other end never
+ * follows to, which produces them without end.
  *
  * `x8h7x_note_stopped` IS CALLED EXACTLY ONCE PER RUN, here, which is what
  * keeps the settling window intact. The window exists to forgive the
@@ -1965,7 +2144,7 @@ static void xchg_rx_release(void)
  * to be spent on.
  */
 #ifndef X8H7_STALL_GIVEUP
-#define X8H7_STALL_GIVEUP 400u
+#define X8H7_STALL_GIVEUP 8u
 #endif
 
 /*
@@ -1986,14 +2165,65 @@ static void xchg_rx_release(void)
  * dead link. This is the same mechanism and the same reasoning as the mute
  * limit above; only the fault being escaped differs.
  *
- * Six hundred polls is about thirty seconds, which is deliberately long: every
- * cheaper repair gets to run first, and a restart that fires while the link
- * would have recovered on its own costs the traffic of a boot for nothing.
- * Nothing legitimate reaches it - a commanded hold is exempt below, exactly as
- * it is for the mute limit, because back pressure has no deadline.
+ * Twenty-four DECLARED STOPS, which is three times the fallback limit above,
+ * so every cheaper repair runs first and the fallback gets a long run of
+ * exchanges to work before this is reached.
+ *
+ * COUNTED IN STOPS BECAUSE POLLS RESTARTED AN IDLE LINK. The first form of
+ * this counted polls spent frozen and cleared them only on a valid exchange,
+ * which on an idle link never comes - so the count crept to its limit with no
+ * stop ever declared and restarted a part that had nothing wrong with it,
+ * three times in ten minutes. A stop cannot be declared on an idle link at
+ * all, because declaring one needs the outstanding count BELOW the armed
+ * count and frozen across consecutive polls, and an idle link reads them
+ * equal.
+ *
+ * A commanded hold is exempt below, exactly as it is for the mute limit,
+ * because back pressure has no deadline.
  */
 #ifndef X8H7_WEDGE_LIMIT
-#define X8H7_WEDGE_LIMIT 600u
+#define X8H7_WEDGE_LIMIT 24u
+#endif
+
+/*
+ * ==========================================================================
+ * X8H7_WEDGE_RESTART - WITHDRAWN, 2026-12-05, AND LEFT AS A SWITCH.
+ * ==========================================================================
+ *
+ * THE RESTART IS OFF. The counters above still count, so the condition stays
+ * visible; nothing reboots the part.
+ *
+ * WHY IT WAS WITHDRAWN. It fired on an IDLE link at a 32 MHz core, parked at
+ * the fallback with nothing driving it, and it did so repeatedly: boot epoch
+ * 148 to 151 in ten minutes on the first form, then within twelve seconds of
+ * boot on the second. Every restart reason read "exchanges stopped completing
+ * and no length restored them". The part had nothing wrong with it that a
+ * restart could help, and a backstop that restarts a working link is worse
+ * than no backstop: it takes the link down on a schedule.
+ *
+ * TWO FORMS WERE TRIED AND BOTH WERE WRONG IN THE SAME WAY. The first counted
+ * POLLS spent frozen and cleared them only on a valid exchange, which an idle
+ * link never produces - so the count crept up while the frozen run itself
+ * kept resetting. The second counted DECLARED STOPS, which looked like the
+ * fix and is not: every poll at or above the frozen limit returns
+ * STALL_STOPPED, so stops and polls are the same thing once the limit is
+ * crossed, and a limit of 24 is 1.2 seconds rather than the minutes intended.
+ *
+ * WHAT HAS TO BE UNDERSTOOD BEFORE IT COMES BACK: why a frozen outstanding
+ * count below the armed count is being declared on an idle link at all. That
+ * is the condition the stall classifier exists to detect, and on an idle link
+ * it should not be reachable - `remaining == armed` returns early. Until that
+ * is answered, any limit is a guess about a condition nobody has explained.
+ *
+ * THE FAULT IT WAS BUILT FOR IS STILL REAL: the 65536-to-fallback return
+ * could leave the part armed against a controller clocking a different
+ * length, and before 0.1.10 that needed a reflash. The measurement is in
+ * docs/MEASURED.md under the sixteenth pass. It fired correctly for that
+ * once, which is why it is a switch
+ * rather than a deletion.
+ */
+#ifndef X8H7_WEDGE_RESTART
+#define X8H7_WEDGE_RESTART 0
 #endif
 
 static uint32_t stalls_n;
@@ -2247,10 +2477,8 @@ static enum stall_reason stall_reason(void)
 	if (stall_last_valid && second == stall_last_remaining &&
 	    armed == stall_last_armed) {
 		stall_frozen_passes++;
-		stall_dead_polls++;
 	} else {
 		stall_frozen_passes = 1u;
-		stall_dead_polls = 1u;
 	}
 	stall_last_remaining = second;
 	stall_last_armed = armed;
@@ -2474,8 +2702,19 @@ static void slave_loop(void *a, void *b, void *c)
 			 * produced no valid exchange. The run is reset by the
 			 * first valid one. See X8H7_STALL_GIVEUP.
 			 */
+			/*
+			 * COUNTED HERE, AND ONLY FOR A DECLARED STOP. An
+			 * arming that did not finish is STALL_UNARMED and
+			 * fires on nearly every exchange at 32 MHz - 430 of
+			 * 444 on the image that measured it - so counting
+			 * those would escalate on a link whose only fault is
+			 * running slowly.
+			 */
+			if (why == STALL_STOPPED) {
+				stall_stops++;
+			}
 			if (why == STALL_STOPPED &&
-			    stall_dead_polls >= (uint32_t)X8H7_STALL_GIVEUP &&
+			    stall_stops >= (uint32_t)X8H7_STALL_GIVEUP &&
 			    !stall_gave_up) {
 				/* ONCE PER RUN, which `stall_gave_up` is what
 				 * makes true: the poll count keeps climbing
@@ -2508,12 +2747,29 @@ static void slave_loop(void *a, void *b, void *c)
 			 * exactly as the mute limit above exempts it.
 			 */
 			if (flow_hold_active) {
-				stall_dead_polls = 0u;
+				stall_stops = 0u;
 				stall_gave_up = 0u;
-			} else if (stall_dead_polls >=
+			} else if (stall_stops >=
 				   (uint32_t)X8H7_WEDGE_LIMIT) {
+				/*
+				 * COUNTED EITHER WAY, so the condition stays
+				 * visible with the restart withdrawn. See
+				 * X8H7_WEDGE_RESTART.
+				 *
+				 * ON THE CROSSING, not on every stop past it.
+				 * The first form of this counted each one and
+				 * read 15, 46, 76 across eight seconds, which
+				 * is a poll rate wearing an event's name -
+				 * `flow_us` and `stall_frozen` have both been
+				 * that already.
+				 */
+				if (stall_stops == (uint32_t)X8H7_WEDGE_LIMIT) {
+					stall_wedges_n++;
+				}
+#if X8H7_WEDGE_RESTART
 				bootepoch_set_reason(BOOTEPOCH_REASON_WEDGE);
 				sys_reboot(SYS_REBOOT_COLD);
+#endif
 			}
 
 			/*
@@ -3160,6 +3416,11 @@ int x8h7_bus_start(void)
 		return rc;
 	}
 
+#if X8H7_DWT_LSU
+	/* Before the first arming, which is the first thing measured. */
+	dwt_lsu_init();
+#endif
+
 	rc = configure_dma();
 	if (rc < 0) {
 		return rc;
@@ -3346,6 +3607,100 @@ uint32_t x8h7_build_unsized(void)
  * change. `stranded` climbing is the wedge being broken, and it should be
  * accompanied by one short exchange each.
  */
+/*
+ * The arming's cost and how much of it was memory stall. Zero everywhere when
+ * X8H7_DWT_LSU is 0, which is how a reader tells "not instrumented" from
+ * "instrumented and nothing stalled".
+ *
+ * READ AS DELTAS over one length's traffic. A lifetime total mixes every
+ * length the link has carried, and the length is the axis the defect lives
+ * on. See X8H7_DWT_LSU for why figures from two different IMAGES may not be
+ * compared at all.
+ */
+void x8h7_dwt_arming(uint32_t *n, uint32_t *cyc_tot, uint32_t *cyc_max,
+		     uint32_t *lsu_tot, uint32_t *lsu_max, uint32_t *lsu_sat)
+{
+#if X8H7_DWT_LSU
+	if (n != NULL) {
+		*n = dwt_arm_n;
+	}
+	if (cyc_tot != NULL) {
+		*cyc_tot = dwt_arm_cyc_tot;
+	}
+	if (cyc_max != NULL) {
+		*cyc_max = dwt_arm_cyc_max;
+	}
+	if (lsu_tot != NULL) {
+		*lsu_tot = dwt_lsu_tot;
+	}
+	if (lsu_max != NULL) {
+		*lsu_max = dwt_lsu_max;
+	}
+	if (lsu_sat != NULL) {
+		*lsu_sat = dwt_lsu_sat;
+	}
+#else
+	if (n != NULL) {
+		*n = 0u;
+	}
+	if (cyc_tot != NULL) {
+		*cyc_tot = 0u;
+	}
+	if (cyc_max != NULL) {
+		*cyc_max = 0u;
+	}
+	if (lsu_tot != NULL) {
+		*lsu_tot = 0u;
+	}
+	if (lsu_max != NULL) {
+		*lsu_max = 0u;
+	}
+	if (lsu_sat != NULL) {
+		*lsu_sat = 0u;
+	}
+#endif
+}
+
+/*
+ * Times the wedge limit was reached. Reported by the `dwt` verb rather than
+ * by `wire`, which has 133 bytes of its one-frame cap left and has already
+ * overflowed once.
+ */
+uint32_t x8h7_stall_wedges(void)
+{
+	return stall_wedges_n;
+}
+
+/*
+ * WHAT THE CLASSIFIER ACTUALLY SEES, published because its premise is in
+ * doubt and no counter could show it.
+ *
+ * `edges` is chip-select RELEASES - physical rising edges on an active-low
+ * line - and it was incremented by `nss_rising` and read by NOTHING until
+ * 2026-12-05. A counter nothing reads is the defect this tree keeps finding
+ * in itself; this one happens to be the single number that says whether the
+ * controller releases chip select between transfers at all.
+ *
+ * `armed` and `remaining` are the last pair the stall classifier sampled. The
+ * classifier declares a stop when remaining sits strictly between zero and
+ * armed and does not move, and on an idle link at a 32 MHz core it declares
+ * them continuously - so either the controller leaves a transfer part-clocked
+ * forever, or these registers do not mean what the classifier assumes. The
+ * pair is published so that can be read rather than argued.
+ */
+void x8h7_stall_seen(uint32_t *edges, uint32_t *armed, uint32_t *remaining)
+{
+	if (edges != NULL) {
+		*edges = nss_edges_n;
+	}
+	if (armed != NULL) {
+		*armed = stall_last_armed;
+	}
+	if (remaining != NULL) {
+		*remaining = stall_last_remaining;
+	}
+}
+
 void x8h7_stall_wedge(uint32_t *frozen, uint32_t *stranded, uint32_t *giveups)
 {
 	if (frozen != NULL) {

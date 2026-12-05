@@ -359,11 +359,37 @@
  * where 24 short exchanges had happened - the `flow_us` defect again, a loop
  * count wearing another unit.
  *
- * **512 BYTES AT 32 MHz IS NOT FIXED.** This image measures about 0.9% there.
- * It is the live defect on this link and it is in `NEXT.md`, where the
- * instrument named for it is the core's own `DWT_LSUCNT`: a layout-sensitive
- * load-store stall is precisely what that counter measures, which revives it
- * for a different reason than the timing peak it was first asked for.
+ * **512 BYTES AT 32 MHz IS NOT FIXED**, and the cause is in doubt rather than
+ * located: the arming is exonerated by its own instrument - 1319 cycles mean
+ * against 1434 maximum over 116000 armings, no tail - so the two regimes
+ * track the image without a mechanism connecting them to an underrun. The
+ * better suspect is the stall classifier beside `X8H7_WEDGE_RESTART` in
+ * x8h7_slave.c, which declares stops continuously; a link carried by
+ * spurious re-arms is re-arming under live transfers, which is the documented
+ * way to produce this signature. Measure it again after that is fixed.
+ *
+ * ==========================================================================
+ * THE VERSION IS PARKED AT 0.1.11 UNTIL 512 BYTES AT 32 MHz IS SORTED.
+ * ==========================================================================
+ *
+ * Decided 2026-12-05. Images under this number will differ - the instrument
+ * below arrived after the first of them - and they are told apart by hash,
+ * which `m7load.py` records and `length_gate.csv` stores beside every pass.
+ * The number stops moving because a version is worth something only when it
+ * names an outcome, and the outcome being worked toward has not happened.
+ *
+ * WHAT THIS COSTS, AND IT IS ACCEPTED RATHER THAN OVERLOOKED: the length gate
+ * is keyed on the VERSION, and `tools/linktable.py` accepts a pass recorded
+ * against another BUILD of the same version with only a printed note. So
+ * while this is parked, a sweep can run on the strength of a gate pass taken
+ * from a different 0.1.11 image. That is the right trade for a number that
+ * would otherwise move three times in an afternoon, and it is why the note
+ * printed in that case names the attested image's digest.
+ *
+ * `X8H7_DWT_LSU` in x8h7_slave.c is the instrument, and the core's own
+ * `DWT_LSUCNT` is what it reads: a layout-sensitive load-store stall is
+ * precisely what that counter measures, which revives it for a different
+ * reason than the timing peak it was first asked for and then retired.
  */
 #define FW_VERSION "0.1.11"
 
@@ -434,6 +460,14 @@ static const char fw_version_string[] = "portenta-x8-m7 " FW_VERSION;
  * that end's business and is reported there.
  */
 #define V_TXFILL   0x17u
+
+/*
+ * The arming's cost in core cycles and in load-store stall cycles, which is
+ * the instrument for the 512-byte underruns at a 32 MHz core. Its own verb
+ * rather than more lines in `wire`, because that reply is one frame and has
+ * 133 bytes of a 1016-byte cap left. See `verb_dwt`.
+ */
+#define V_DWT      0x18u
 
 static struct acq_slot g_slot;
 static struct acq_stats g_acq_stats;
@@ -661,6 +695,10 @@ uint32_t x8h7_stall_paused(void);
 uint32_t x8h7_build_unsized(void);
 void x8h7_stall_wedge(uint32_t *frozen, uint32_t *stranded,
 		      uint32_t *giveups);
+void x8h7_dwt_arming(uint32_t *n, uint32_t *cyc_tot, uint32_t *cyc_max,
+		     uint32_t *lsu_tot, uint32_t *lsu_max, uint32_t *lsu_sat);
+uint32_t x8h7_stall_wedges(void);
+void x8h7_stall_seen(uint32_t *edges, uint32_t *armed, uint32_t *remaining);
 void x8h7_check_counts(uint32_t *errors, uint32_t *dropped);
 int x8h7_check_field(void);
 uint32_t x8h7_exchange_bytes(void);
@@ -1797,6 +1835,58 @@ static const char *peer_u32(char *buf, size_t cap, int have, uint32_t value)
  * holding the lock across a reply this long would put the formatting inside
  * the window the transport exists to keep empty.
  */
+/*
+ * THE ARMING'S COST, IN ITS OWN VERB RATHER THAN IN `wire`.
+ *
+ * `wire` is built into ONE frame and refused whole with LINKV_S_TOO_BIG when
+ * it does not fit. It measures 883 bytes of a 1016-byte cap, and six more
+ * lines whose counters grow digits would spend most of what is left - which
+ * has already presented once as a dead link, when eleven added lines
+ * overflowed it and the verb stopped answering. A verb of its own costs one
+ * table row and leaves that margin alone.
+ *
+ * Read as DELTAS across one length's traffic, and never compared against
+ * another image: see X8H7_DWT_LSU in x8h7_slave.c for why.
+ */
+static uint8_t verb_dwt(void *ctx, const uint8_t *args, uint16_t args_len,
+                        uint8_t *out, size_t out_cap, size_t *out_len)
+{
+	uint32_t n = 0;
+	uint32_t cyc_tot = 0;
+	uint32_t cyc_max = 0;
+	uint32_t lsu_tot = 0;
+	uint32_t lsu_max = 0;
+	uint32_t lsu_sat = 0;
+	uint32_t edges = 0;
+	uint32_t armed = 0;
+	uint32_t remaining = 0;
+	int len;
+
+	(void)ctx;
+	(void)args;
+	(void)args_len;
+
+	x8h7_dwt_arming(&n, &cyc_tot, &cyc_max, &lsu_tot, &lsu_max, &lsu_sat);
+	x8h7_stall_seen(&edges, &armed, &remaining);
+
+	len = snprintk((char *)out, out_cap,
+	               "arm_n %u\narm_cyc_tot %u\narm_cyc_max %u\n"
+	               "lsu_tot %u\nlsu_max %u\nlsu_sat %u\n"
+	               "stall_wedges %u\nnss_edges %u\n"
+	               "last_armed %u\nlast_remaining %u\ncpu_hz %u\n",
+	               (unsigned)n, (unsigned)cyc_tot, (unsigned)cyc_max,
+	               (unsigned)lsu_tot, (unsigned)lsu_max,
+	               (unsigned)lsu_sat,
+	               (unsigned)x8h7_stall_wedges(),
+	               (unsigned)edges, (unsigned)armed, (unsigned)remaining,
+	               (unsigned)sys_clock_hw_cycles_per_sec());
+	if (len < 0 || (size_t)len >= out_cap) {
+		return LINKV_S_TOO_BIG;
+	}
+	*out_len = (size_t)len;
+	return LINKV_S_OK;
+}
+
 static uint8_t verb_proto(void *ctx, const uint8_t *args, uint16_t args_len,
                           uint8_t *out, size_t out_cap, size_t *out_len)
 {
@@ -1885,6 +1975,7 @@ static const struct linkv_row verb_rows[] = {
 	{ V_FLOWHOLD,     LINKV_OPEN, "flowhold", verb_flowhold },
 	{ V_TXFILL,       LINKV_OPEN, "txfill", verb_txfill },
 	{ V_PROTO,        LINKV_OPEN, "proto",  verb_proto },
+	{ V_DWT,          LINKV_OPEN, "dwt",    verb_dwt },
 };
 
 static const struct linkv_table verb_table = {
