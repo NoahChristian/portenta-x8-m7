@@ -870,12 +870,39 @@ for a window of ONE exchange: a window deep enough to cover a burst would not
 fit at all. What is left over is what the acquisition tenant this platform
 exists to carry would have to live in.
 
-**Coprocessor time.** The frame check is bit-serial and is the dominant
-per-byte cost on that core. The 32 MHz sweep fits the clock-free cost at
-**1.028 microseconds a byte plus 103.5 microseconds charged whatever the
-length**, and reads 67469 microseconds for a 65536-byte exchange. So
-retransmitting one ceiling exchange costs about **67 milliseconds of that core
-at 32 MHz**, on top of having already paid it once.
+**Time, and the first draft of this attributed it to the wrong thing.** It
+said the frame check is bit-serial and the dominant per-byte cost on the
+coprocessor. Both halves are wrong:
+
+- **The frame check has been table-driven since 2026-12-01.** `linkframe.c`
+  carries a 256-entry table that `linkf_selftest` rebuilds from the bit-serial
+  definition and compares entry by entry. The bit-serial version is exactly
+  the fault that move fixed: it cost 934 microseconds against a
+  934-microsecond exchange and was dropping four received superframes in five.
+  Its per-byte cost now is a table lookup, so removing the frame check
+  entirely would save little.
+- **The per-byte cost is not known to be anything on the coprocessor.** The
+  figure - 1.028 microseconds a byte plus 103.5 fixed, 67469 microseconds for
+  a 65536-byte exchange at 32 MHz - is `us_per_xfer`, the APPLICATION
+  PROCESSOR's wall time divided by transfers. The coprocessor's own cost is
+  measured separately as `co_thread_us` and `co_isr_us` and is not this
+  number. What the per-byte term is spent on is the open item recorded above
+  in this file, where cache maintenance was ruled out by two orders of
+  magnitude and nothing has replaced it as the explanation.
+
+So the honest cost: re-sending one ceiling exchange costs **another 67
+milliseconds of link time at 32 MHz**, on top of having paid it once -
+whatever that time turns out to be spent on. Naming the frame check as the
+cause was a plausible chain rather than a traceable one.
+
+**And whether the frame check is still needed is its own open question**,
+separate from this one and not answered by the exchange check being on. The
+exchange check covers integrity, in hardware, for free. What the frame check
+still does is confirm a candidate frame start in a byte pipe that has no
+message boundaries of its own, which is what makes the one-byte resync safe: a
+two-byte preamble can occur inside payload data, and the check is what tells a
+real frame start from a coincidence. Retiring it would need that job reassigned
+rather than dropped.
 
 **The acknowledgment channel is the cheap part**, and worth saying because it
 is the part one expects to be expensive. An acknowledgment can be a NEW FRAME
