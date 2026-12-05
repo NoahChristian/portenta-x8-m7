@@ -265,7 +265,7 @@ def _alarm(signum, frame):
     raise ReadTimeout()
 
 
-def ask_coprocessor(frame_hex, seconds=3.0):
+def ask_coprocessor(frame_hex, seconds=3.0, quiet=0.25, cap=65536):
     """Send one prepared frame and return the reply's text, or None.
 
     THE FRAME IS BUILT BY THE HOST AND PASSED IN AS HEX, the same contract
@@ -281,6 +281,41 @@ def ask_coprocessor(frame_hex, seconds=3.0):
     THE READ NEEDS A DEADLINE DELIVERED BY A SIGNAL. The byte pipe ignores
     O_NONBLOCK and has no poll handler, so select returns at once and the
     read then blocks forever - the failure that made the relay hang.
+
+    ==================================================================
+    THE READ IS A LOOP, AND ONE READ WAS A DEFECT.
+    ==================================================================
+
+    This took a single `os.read` and returned whatever had arrived by then.
+    The reply is about 880 bytes and the byte pipe hands it over in chunks of
+    one exchange's payload - `length - 8`, so 248 bytes at a 256-byte
+    exchange, 504 at 512, 1016 at 1024 and above. So at the two shortest
+    lengths one read could return the first chunk alone, and the fields the
+    caller needs are spread across the whole report: `exchanges` is the first
+    line and `isr_us` is the eighteenth of about forty-five. A truncated
+    reply loses them, the differencing is skipped, and the cell prints n/a.
+
+    Measured over the 2026-12-04 envelope sweep: every rung lost the two
+    coprocessor-sourced columns at 256 and 512 bytes on the 6.25 MHz bus and
+    at no other point - identical at a 480 MHz core and a 32 MHz one, so the
+    coprocessor's speed was never in it. The slowest bus is simply where
+    consecutive chunks arrive too far apart to have coalesced in the pipe
+    before the first read is serviced.
+
+    SO IT READS UNTIL THE PIPE GOES QUIET. The first read waits `seconds` for
+    the whole round trip - the request still has to be clocked across, served
+    and clocked back. Every read after that waits only `quiet`, because a
+    reply already arriving continues at one chunk per exchange, which is
+    sub-millisecond at every rate this link runs. Silence for `quiet` means
+    the reply is complete.
+
+    WHY NOT PARSE THE FRAME HEADER to learn the exact length and stop there.
+    It would be exact, and it would put a second implementation of the frame
+    layout on the board for the host's tested one to drift from - the thing
+    the contract above exists to prevent. A quiet period needs no knowledge
+    of the format, and erring long only costs time: a window too short
+    truncates the reply and prints n/a, which is the same answer as before
+    rather than a wrong number.
     """
     try:
         payload = bytes.fromhex(frame_hex)
@@ -293,14 +328,34 @@ def ask_coprocessor(frame_hex, seconds=3.0):
     old = signal.signal(signal.SIGALRM, _alarm)
     try:
         os.write(fd, payload)
-        signal.setitimer(signal.ITIMER_REAL, seconds)
-        try:
-            data = os.read(fd, 4096)
-        except ReadTimeout:
+        deadline = time.monotonic() + seconds
+        chunks = []
+        total = 0
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                break
+            # The FIRST read waits for the round trip; later ones only for
+            # the next chunk of a reply already on its way.
+            budget = left if not chunks else min(quiet, left)
+            signal.setitimer(signal.ITIMER_REAL, budget)
+            try:
+                data = os.read(fd, 4096)
+            except ReadTimeout:
+                # Nothing more is coming. With chunks in hand that is a
+                # complete reply; with none it is no reply at all.
+                break
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            if not data:
+                break
+            chunks.append(data)
+            total += len(data)
+            if total >= cap:
+                break
+        if not chunks:
             return None
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-        return data.decode("utf-8", "replace")
+        return b"".join(chunks).decode("utf-8", "replace")
     except OSError:
         return None
     finally:

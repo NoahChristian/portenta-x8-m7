@@ -17448,3 +17448,39 @@ clean. **It was left alone deliberately during the sweep**, because changing
 the sampler between rungs would make the finished rungs incomparable with the
 remaining ones. The repair is to loop the read until the reply is complete or
 the deadline expires.
+
+## 2026-12-04, thirteenth pass - the sampler reads until the pipe goes quiet
+
+`ask_coprocessor` in `tools/linktable_board.py` took a single `os.read` and
+returned whatever had arrived. The reply is about 880 bytes and the byte pipe
+hands it over one exchange's payload at a time - `length - 8`, so 248 bytes at
+a 256-byte exchange, 504 at 512, 1016 at 1024 and above - and the fields the
+caller needs span the whole report, `exchanges` on the first line and
+`isr_us` eighteenth of about forty-five. One read at the two shortest lengths
+could return the first chunk alone, which loses them, so the differencing was
+skipped and the cell printed `n/a`.
+
+It now reads in a loop: the first read waits the full `seconds` for the round
+trip, and each read after it waits only `quiet` - 0.25 s - because a reply
+already arriving continues at one chunk per exchange, which is sub-millisecond
+at every rate this link runs. Silence for that long means the reply is
+complete.
+
+**Not by parsing the frame header**, which would be exact and would put a
+second implementation of the frame layout on the board for the host's tested
+one to drift from. A quiet period needs no knowledge of the format, and a
+window set too short truncates the reply and prints `n/a` - the same answer as
+before rather than a wrong number.
+
+**Measured, at the two points that had never reported:** 256 and 512 bytes on
+the 6.25 MHz bus now read 4.3% coprocessor load and 0.0 dropped, where both
+read `n/a` in all eight rung tables. 1024 and 65536 at 25 MHz still read 12.9%
+and 15.8%, so nothing that already worked changed. The cost is two extra quiet
+windows per point, about 27 seconds on a 54-point rung.
+
+**The eight tables in the tree still carry the gap**, because they were taken
+before this. Only the coprocessor-load and dropped-exchange columns at 256 and
+512 on the slowest bus are affected; every rate, timing and check figure in
+them was never touched by the sampler. Refilling them means reflashing each
+rung, so it is a re-sweep rather than a patch, and the envelope's conclusions
+do not depend on those cells.
