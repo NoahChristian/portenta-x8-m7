@@ -17373,8 +17373,18 @@ work started.
 **24 MHz is the degradation edge.** It establishes eight of the nine lengths -
 256, 512, 1024, 2048, 8192, 16384, 32768 and 65536 - and loses 4096 alone,
 which is a gap in the middle of the ladder rather than a ceiling. Two in five
-exchanges fail their check there and are retried, so it carries traffic at a
-cost rather than refusing it.
+exchanges fail their check there and are **discarded**, so it carries traffic
+at the cost of losing two fifths of it rather than refusing the length.
+
+**NOTHING IS RETRIED, and this sentence said it was until 2026-12-05.** There
+is no retransmission anywhere in this link. A failed check drops the superframe
+before its header is parsed and counts it; the outgoing slot is freed the
+instant it is clocked, before and regardless of what the far end made of it;
+and no acknowledgment ever travels back, so neither end can learn that a
+particular exchange was lost. The rung keeps carrying traffic because the
+writer keeps writing new data, not because anything resends the old. Two in
+five exchanges failing is therefore two fifths of the payload gone, which is a
+different statement from the one this line used to make.
 
 **16 and 8 MHz are the same shape as each other.** Both answer `whoami`, both
 report their clock, both establish the fallback at all six bus clocks, and
