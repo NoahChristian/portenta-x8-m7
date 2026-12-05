@@ -1324,6 +1324,19 @@ def main(argv=None):
                 print("    The last record for it is a FAILURE, %s, at "
                       "lengths: %s"
                       % (attested["stamp"], attested["lengths"]))
+            elif state == "partial":
+                # A REDUCED PASS IS NOT A PASS OF THIS GATE, and before
+                # 2026-12-05 it was accepted as one: the lookup took the last
+                # row whose result was `pass` without reading its lengths, so
+                # a single-length run shadowed the full ladder and this line
+                # printed "proven on this build".
+                print("    There IS a pass for it, %s, but only over these "
+                      "lengths: %s" % (attested["stamp"],
+                                       attested["lengths"]))
+                print("    It does not cover: %s"
+                      % ", ".join(str(s) for s in
+                                  linklen.missing_lengths(attested)))
+                print("    A pass over a subset attests to that subset.")
             print("    A sweep of the lengths that happen to work is a "
                   "measurement of those lengths, not of the envelope.")
             print("    Run this first, at 64 MHz or above:")

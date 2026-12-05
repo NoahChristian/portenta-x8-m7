@@ -105,34 +105,105 @@ def attest_rows(path=ATTEST):
     return rows
 
 
-def attest_lookup(fw, digest, path=ATTEST):
+def row_lengths(row):
+    """The lengths a recorded row actually covered, as a set of integers.
+
+    Anything unparsable is dropped rather than guessed at, so a malformed row
+    covers nothing and cannot attest to a length it does not name.
+    """
+    out = set()
+    for part in (row.get("lengths") or "").split():
+        try:
+            out.add(int(part))
+        except ValueError:
+            continue
+    return out
+
+
+def required_sizes():
+    """The ladder a pass has to cover before it attests to the length axis.
+
+    Read from linktable rather than restated here, because the gate's whole
+    job is to prove the axis the SWEEP is about to measure. Imported inside
+    the function so this module stays importable when linktable is not
+    needed.
+    """
+    import linktable
+    sizes = set(linktable.SIZES_FINE)
+    sizes.add(linktable.FALLBACK)
+    return sizes
+
+
+def attest_lookup(fw, digest, path=ATTEST, require=None):
     """What the gate record says about this image.
 
     Returns one of:
 
-      ("passed", row)      this exact build passed
-      ("version", row)     this VERSION passed, on another build
-      ("failed", row)      this version has a recorded failure and no pass
+      ("passed", row)      this exact build passed over the whole ladder
+      ("version", row)     this VERSION passed the whole ladder, another build
+      ("failed", row)      this version has a recorded failure
+      ("partial", row)     this version has only a pass over FEWER lengths
       ("absent", None)     nothing recorded
 
     A pass on another build of the same version is reported as its own answer
     rather than folded into "passed", because the operator is the one who
     knows whether the two builds differ in anything but a clock divider.
+
+    ======================================================================
+    COVERAGE IS CHECKED, AND IT WAS NOT BEFORE. THAT WAS A FALSE CLEAN.
+    ======================================================================
+
+    This selected the last row whose `result` was `pass` and never looked at
+    which lengths that row covered. So a one-length run - `--sizes 65536`,
+    which is the natural way to exercise a single transition repeatedly -
+    recorded a pass that SHADOWED the nine-length pass, and
+    `tools/linktable.py` then printed "the length axis was proven on this
+    build" on the strength of one length. The sweep's refusal is only as good
+    as this lookup, so a gate satisfied by a subset of what it gates lets a
+    sweep of nine lengths be believed when one length was proven. A
+    list-based check is evidence only about the entries it holds.
+
+    Found 2026-12-05 while repeating the 65536-to-fallback transition to prove
+    the wedge fix. It was avoided that day by running the full ladder eleven
+    times instead of the single transition, which is the slow way round the
+    defect rather than a fix for it.
+
+    `require` is the set of lengths a pass must cover, defaulting to the
+    sweep's own ladder. A reduced run is still recorded and still honest about
+    what it ran; it just no longer speaks for lengths it never drove.
     """
     if not fw:
         return ("absent", None)
+    if require is None:
+        require = required_sizes()
+    want = set(require)
+
     mine = [r for r in attest_rows(path) if r.get("fw") == fw]
-    exact = [r for r in mine
-             if r.get("result") == "pass" and r.get("image_sha256") == digest
-             and digest]
+    passes = [r for r in mine if r.get("result") == "pass"]
+    covering = [r for r in passes if want <= row_lengths(r)]
+
+    exact = [r for r in covering
+             if digest and r.get("image_sha256") == digest]
     if exact:
         return ("passed", exact[-1])
-    same = [r for r in mine if r.get("result") == "pass"]
-    if same:
-        return ("version", same[-1])
-    if mine:
-        return ("failed", mine[-1])
+    if covering:
+        return ("version", covering[-1])
+    # A RECORDED FAILURE OUTRANKS A REDUCED PASS. Both refuse the sweep, and
+    # naming the failure is what tells the operator the axis was tried and
+    # did not hold rather than merely under-tested.
+    fails = [r for r in mine if r.get("result") != "pass"]
+    if fails:
+        return ("failed", fails[-1])
+    if passes:
+        return ("partial", passes[-1])
     return ("absent", None)
+
+
+def missing_lengths(row, require=None):
+    """Which required lengths a row does not cover, ascending."""
+    if require is None:
+        require = required_sizes()
+    return sorted(set(require) - row_lengths(row))
 
 
 def record(fw, digest, core_mhz, hz, sizes, ok, path=ATTEST):
@@ -239,22 +310,75 @@ def selftest():
     # The attestation, against a file this writes and reads back, because the
     # sweep's refusal is only as good as the lookup under it.
     import tempfile
+    # The ladder these cases are judged against, stated here so the checks
+    # read as coverage questions rather than as facts about linktable's list.
+    want = [256, 1024]
     with tempfile.TemporaryDirectory() as tmp:
         path = pathlib.Path(tmp) / "length_gate.csv"
-        check(attest_lookup("0.1.7", "aa", path)[0] == "absent",
+        check(attest_lookup("0.1.7", "aa", path, want)[0] == "absent",
               "an image with no record is absent rather than passed")
         record("0.1.7", "aa", 64, GATE_HZ, [256, 1024], False, path)
-        check(attest_lookup("0.1.7", "aa", path)[0] == "failed",
+        check(attest_lookup("0.1.7", "aa", path, want)[0] == "failed",
               "a recorded failure is not a pass")
         record("0.1.7", "aa", 64, GATE_HZ, [256, 1024], True, path)
-        check(attest_lookup("0.1.7", "aa", path)[0] == "passed",
+        check(attest_lookup("0.1.7", "aa", path, want)[0] == "passed",
               "the build that passed is recognized")
-        check(attest_lookup("0.1.7", "bb", path)[0] == "version",
+        check(attest_lookup("0.1.7", "bb", path, want)[0] == "version",
               "another build of the same version is named, not assumed")
-        check(attest_lookup("0.1.8", "aa", path)[0] == "absent",
+        check(attest_lookup("0.1.8", "aa", path, want)[0] == "absent",
               "a version with no record of its own is absent")
         check(len(attest_rows(path)) == 2,
               "both lines were appended, so a result is never overwritten")
+
+    # ==================================================================
+    # COVERAGE, which is the false clean this gate had until 2026-12-05.
+    # Every check here fails against the lookup as it was written.
+    # ==================================================================
+    with tempfile.TemporaryDirectory() as tmp:
+        path = pathlib.Path(tmp) / "length_gate.csv"
+
+        # THE SHADOWING CASE, exactly as it would have happened: the full
+        # ladder passes, then a single-length run is recorded afterwards to
+        # repeat one transition. The later row must not speak for the axis,
+        # and the earlier one must still be what answers.
+        record("0.1.9", "aa", 480, GATE_HZ, [256, 1024], True, path)
+        record("0.1.9", "aa", 480, GATE_HZ, [65536], True, path)
+        state, row = attest_lookup("0.1.9", "aa", path, want)
+        check(state == "passed",
+              "a later one-length pass does not shadow the full ladder")
+        check(row_lengths(row) >= set(want),
+              "and the row that answers is the one that covered the ladder")
+
+        # A reduced pass ALONE is named rather than accepted.
+        record("0.2.0", "cc", 480, GATE_HZ, [65536], True, path)
+        state, row = attest_lookup("0.2.0", "cc", path, want)
+        check(state == "partial",
+              "a pass over fewer lengths than the sweep needs is partial")
+        check(missing_lengths(row, want) == [256, 1024],
+              "and the lengths it never drove are named, ascending")
+
+        # The same row, judged against what it did cover, is a pass. The rule
+        # is coverage of what is asked for, not a count of lengths.
+        check(attest_lookup("0.2.0", "cc", path, [65536])[0] == "passed",
+              "a reduced pass still attests to the subset it ran")
+
+        # A FAILURE OUTRANKS A REDUCED PASS, so the operator is told the axis
+        # was tried and did not hold rather than merely under-tested.
+        record("0.2.1", "dd", 480, GATE_HZ, [65536], True, path)
+        record("0.2.1", "dd", 480, GATE_HZ, [256, 1024], False, path)
+        check(attest_lookup("0.2.1", "dd", path, want)[0] == "failed",
+              "a recorded failure outranks a pass over a subset")
+
+        # A malformed lengths field attests to nothing, rather than to
+        # whatever an int() of it would have guessed.
+        record("0.2.2", "ee", 480, GATE_HZ, ["wibble"], True, path)
+        check(attest_lookup("0.2.2", "ee", path, want)[0] == "partial",
+              "a row whose lengths cannot be read covers nothing")
+
+        # And the real ladder is what the default requires, so the gate asks
+        # for the sweep's own list rather than a copy of it that can drift.
+        check(256 in required_sizes() and 65536 in required_sizes(),
+              "the default requirement is the sweep's own ladder")
 
     print("")
     print("selftest: %d of %d checks passed" % (checks - bad, checks))
