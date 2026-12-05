@@ -28,16 +28,16 @@ What one exchange costs end to end, which is set by the wire and the controller 
 *Measured as:* wall time of the timed window on the application processor, divided by the transfers the driver counted in that same window (`t_trx_n`). Includes the wire, the controller's per-transfer cost, and any pause waiting for the coprocessor to be ready.
 
 | exchange bytes \ microseconds per exchange | 6.25 MHz | 8.33 MHz | 10.0 MHz | 12.5 MHz | 16.67 MHz | 25.0 MHz |
-|---:|---:|---:|---:|---:|---:|---:|
-| 256 | 807 | 719 | 674 | 650 | 578 | 527 |
-| 512 | n/a | n/a | n/a | n/a | n/a | n/a |
-| 1024 | 2533 | 2179 | 1973 | n/a | n/a | n/a |
-| 2048 | 4964 | 4255 | 3840 | 3625 | 3299 | 2907 |
-| 4096 | 9830 | 8397 | 7561 | 7141 | 6491 | 5701 |
-| 8192 | 19533 | 16698 | 15018 | 14179 | 12841 | 11299 |
-| 16384 | 38950 | 33242 | 29854 | 28214 | 25606 | 22456 |
-| 32768 | 77680 | 66326 | 59648 | 56253 | 50993 | 44691 |
-| 65536 | 155190 | 132348 | 118845 | 112236 | 101796 | 89233 |
+| -----------------------------------------: | -------: | -------: | -------: | -------: | --------: | -------: |
+|                                        256 |      807 |      719 |      674 |      650 |       578 |      527 |
+|                                        512 |      n/a |      n/a |      n/a |      n/a |       n/a |      n/a |
+|                                       1024 |     2533 |     2179 |     1973 |      n/a |       n/a |      n/a |
+|                                       2048 |     4964 |     4255 |     3840 |     3625 |      3299 |     2907 |
+|                                       4096 |     9830 |     8397 |     7561 |     7141 |      6491 |     5701 |
+|                                       8192 |    19533 |    16698 |    15018 |    14179 |     12841 |    11299 |
+|                                      16384 |    38950 |    33242 |    29854 |    28214 |     25606 |    22456 |
+|                                      32768 |    77680 |    66326 |    59648 |    56253 |     50993 |    44691 |
+|                                      65536 |   155190 |   132348 |   118845 |   112236 |    101796 |    89233 |
 
 ## Clock: wire megabytes a second
 
