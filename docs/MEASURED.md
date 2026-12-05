@@ -17002,3 +17002,136 @@ reports. **The 24 MHz markdown is gone**; its six points are in the log.
 The class is the one this link keeps producing: a quantity that was a correct
 number in the wrong role. Eleven of those on 2026-12-04 were right numbers in
 the wrong unit; this is a sentinel in the wrong set.
+
+## 2026-12-04, ninth pass - the negotiation was never broken; the stall detector was destroying every exchange longer than one controller queue load
+
+### Two hypotheses, both wrong, both disproven by measurement
+
+**The driver has no settling window and the coprocessor does.** The
+coprocessor forgives up to 256 invalid exchanges after a length comes into
+force; the driver clears its idle run in the setter and then reverts after
+eight. That asymmetry is real and looked like the fault. **It is not.** The
+driver's log puts the order beyond doubt:
+
+```
+[45753.044590] x8h7: exchange_bytes now 512
+[45753.403418] x8h7: exchange check field 55F72363 does not match 11FF19FB computed over 508 bytes, discarded
+... eight of them ...
+[45755.667368] x8h7: 8 exchanges carried nothing valid at 512 bytes, falling back to 256
+```
+
+The driver moved to 512 and then received eight **complete** 512-byte
+exchanges, each with a parseable header and a check computed over the right
+extent, every one of them wrong. Reverting after that is the detector working
+correctly. **The negotiation delivered the length to both ends; what failed
+was every exchange at it.**
+
+**`dma_reload` is being called on a channel nothing ever stops.** There is no
+`dma_stop` anywhere in the transport. Read rather than assumed, in the Zephyr
+tree this board builds against: `dma_stm32_reload` calls
+`dma_stm32_disable_stream` first and returns `-EBUSY` if it cannot, then sets
+the length as `size / stream->src_size`. So the stream is disabled before the
+count is written, the byte-to-item conversion is the driver's own, and
+`arm_failures` was 0 throughout. Not the fault either.
+
+### The counter that would have named it was incremented and published nowhere
+
+`spi_spurious_n` counted overrun, underrun, frame error and mode fault as one
+number, cleared all four flags, and appeared in no verb. So the one reading
+that separates an engine fault from a length disagreement could not be taken
+from the link at all. Split into four, published, and with the magnitude of
+the first short exchange latched - the LAST one describes the recovery thrash,
+not the exchange that broke.
+
+One commanded length later:
+
+```
+short_exchanges 9     spi_udr 9     spi_ovr 0     spi_fre 0     spi_modf 0
+first_short_armed_words 63   first_short_moved_words 1   first_short_in_force_words 64
+```
+
+Every short exchange is a transmit **underrun**. And the first one happened
+while the length in force was still **64 words - the fallback** - armed
+correctly for 63 and having moved **one word**. One word moved with a correct
+count and a valid address is a stream disabled from underneath a live
+transfer, not an engine that could not keep up.
+
+### What was actually wrong
+
+`stall_classify` samples the peripheral's remaining-frame count twice, 200
+microseconds apart, and calls an unchanged count a stopped exchange - then
+re-arms, and a re-arm is a `dma_reload`, which disables the stream. An
+unchanged count has two causes and they want opposite treatment:
+
+- the controller **abandoned** the exchange, chip select released partway, and
+  the peripheral is stranded armed for frames that will never arrive. Re-arming
+  is the recovery.
+- the controller **paused** mid-exchange, chip select still asserted, because
+  it has clocked everything its queue held and is refilling. Re-arming stops
+  the transmit engine while the controller is still clocking: the peripheral
+  underruns, and the controller receives a tail this side never sent with a
+  check field computed over a different extent.
+
+**Only the second is reachable above the fallback, and that is why 256 bytes
+was the only length that worked.** The controller's queue is 64 words -
+`fifo_size` for this part in `spi-imx.c` - so a 256-byte exchange is exactly
+one load, clocked end to end with no pause. There is no instant at which a
+partial count can sit still, so that path could never see one. Every longer
+length is two or more loads and has a refill pause inside every exchange.
+
+`stalls` was 76655 against about 70000 exchanges, so this path was running on
+essentially every exchange and re-arming each time. At the fallback the window
+in which that lands inside a live transfer is vanishingly small. At twice the
+length it is not.
+
+**The repair is one test: chip select.** A paused transfer still has it
+asserted, an abandoned one does not. Asserted, the stall is left alone and
+`stall_paused` counts it.
+
+### What it bought
+
+| | before | after |
+|---|---|---|
+| lengths that establish | 256 only | **256 to 32768** |
+| `spi_udr` over a length change | 9 | **0** |
+| `short_exchanges` | 9 | **0** |
+| `size_reverts` | 1 per attempt | **0** |
+| check errors at 512 | 8 of 8 exchanges | **0 of 903** |
+
+`tools/linklen.py` now passes 8 of 8 from the fallback to 32768 bytes, every
+one with zero bad checks, and `stall_paused` climbs into the hundreds while
+`short_exchanges` stays at zero - which is the refill pause being waited out
+rather than turned into an underrun.
+
+### Still open: the ceiling, and a type change that is not the fix
+
+**65536 bytes is the one length that still refuses**, and the cause is known:
+at 16384 words the length is 65536 **bytes**, one past what 16 bits hold, so
+`x8h7_exchange_bytes` returns 0 and the verb reports a length of zero. The
+negotiation counts words precisely so the ceiling is expressible;
+`tools/linkcheck.py` already asserts the pair - the ceiling is past 16 bits of
+bytes and the same length in words still fits.
+
+**Widening that accessor alone is NOT the fix.** Changing its return and its
+three holders in `main.c` to 32 bits produced an image that answered no verb
+at all: no reply to `whoami`, with zero check errors and zero resyncs, so
+nothing was arriving rather than arriving corrupt. The cause was not found and
+the change was reverted rather than left in the tree. The ceiling needs a pass
+that follows every byte-valued length through both trees.
+
+Until then `tools/linklen.py --sizes 256,...,32768` records the pass for the
+ladder that works, and the full ladder is left failing on purpose so the
+ceiling cannot be forgotten.
+
+### And one defect introduced here, worth keeping
+
+The first version of the instrumentation added **eleven lines** to the `wire`
+verb. That reply is built in one 1024-byte frame and refused whole with
+`LINKV_S_TOO_BIG`, and the report was already close to the limit - so the verb
+answered cleanly straight after a flash and **refused later in the same
+session, once the counters had grown enough digits.** The symptom reads as a
+dead link: `establish` reported "the coprocessor reads None after being told
+512" for every length. Trimmed to the three lines that cannot be inferred -
+`spi_ovr`, `spi_udr`, `stall_paused`. The accessors for the rest remain, and a
+verb of their own is where they belong. A report that outgrows its frame is a
+verb that stops answering as a function of how long the link has been up.

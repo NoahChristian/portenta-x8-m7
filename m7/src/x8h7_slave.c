@@ -440,6 +440,77 @@ static uint32_t nss_edges_n;
 static uint32_t spi_spurious_n;
 
 /*
+ * THE FOUR FAULTS SPI_SPURIOUS_N USED TO LUMP TOGETHER, counted apart and
+ * published, added 2026-12-04.
+ *
+ * Every exchange above the 256-byte fallback fails its check field at the
+ * controller while the coprocessor reports the exchange SHORT - its engine
+ * moved a different number of frames than were armed. Those two facts
+ * together say the peripheral stopped before the armed count, and the next
+ * question is which fault stopped it. `spi_spurious_n` was incremented for
+ * all four and PUBLISHED NOWHERE, so the one counter that distinguishes an
+ * engine underrun from an overrun from a frame error could not be read at
+ * all. Four numbers, four different repairs:
+ *
+ *   ovr   the receive engine did not take a word before the next arrived -
+ *         this side was too slow to drain
+ *   udr   the transmit engine did not supply a word in time - this side was
+ *         too slow to fill, which is what a mid-transfer gap in the
+ *         controller's queue refill would produce
+ *   fre   the frame the controller clocked did not match what was expected
+ *   modf  the chip-select line moved when this side did not expect it
+ */
+static uint32_t spi_ovr_n;
+static uint32_t spi_udr_n;
+static uint32_t spi_fre_n;
+static uint32_t spi_modf_n;
+
+/*
+ * THE LAST SHORT EXCHANGE, BY HOW MUCH, so a short exchange is a diagnosis
+ * rather than a verdict.
+ *
+ * `short_exchanges` says one happened. These say what the peripheral was
+ * armed for and what it actually moved, in FRAMES, which at a 32-bit width
+ * are words. A `moved` that equals the fallback's armed count whatever length
+ * is in force would say the transfer size never followed the negotiation; a
+ * `moved` that stops partway through the new length says the engine ran out.
+ * The two want opposite repairs, and the counts are the only thing that tells
+ * them apart.
+ */
+static uint16_t short_armed_words;
+static uint16_t short_moved_words;
+
+/*
+ * THE FIRST SHORT EXCHANGE SINCE BOOT, LATCHED, and it is the reading that
+ * matters rather than the last one.
+ *
+ * A length above the fallback fails, both ends retreat, and the recovery
+ * itself produces further short exchanges - so the LAST short exchange
+ * describes the thrash and not the failure. The first one is from the
+ * exchange that actually broke, and nothing afterwards can overwrite it.
+ *
+ * What it decides: an `armed` of 63 words says the peripheral was still armed
+ * at the FALLBACK while a longer length was in force, so the transfer size
+ * never followed the negotiation. An `armed` of the new length with `moved`
+ * near it says the arming was right and the transmit engine ran out at the
+ * tail. Those want opposite repairs and no other counter separates them.
+ */
+static uint16_t first_short_armed_words;
+static uint16_t first_short_moved_words;
+static uint16_t first_short_in_force_words;
+static uint8_t first_short_seen;
+
+/*
+ * Exchanges the stall path found paused rather than stopped and LEFT ALONE.
+ *
+ * Published because the repair is invisible otherwise: this climbing while
+ * `short_exchanges` stays put is the mid-exchange refill pause being waited
+ * out instead of being turned into an underrun. See the chip-select test in
+ * the stall classifier.
+ */
+static uint32_t stall_paused_n;
+
+/*
  * Exchanges whose check field disagreed. THE QUALITY MEASUREMENT: a
  * throughput figure with no error count beside it says nothing about a link
  * running faster than its vendor configured it, which is what the clock
@@ -1106,6 +1177,22 @@ static void x8h7_spi_isr_body(const void *arg)
 		 * handler forever.
 		 */
 		spi_spurious_n++;
+		/* READ BEFORE CLEARING, and counted one by one. Clearing all
+		 * four and incrementing one total is what made this failure
+		 * unnameable: the flag that stopped the transfer was gone
+		 * before anything recorded which it had been. */
+		if (LL_SPI_IsActiveFlag_OVR(spi)) {
+			spi_ovr_n++;
+		}
+		if (LL_SPI_IsActiveFlag_UDR(spi)) {
+			spi_udr_n++;
+		}
+		if (LL_SPI_IsActiveFlag_FRE(spi)) {
+			spi_fre_n++;
+		}
+		if (LL_SPI_IsActiveFlag_MODF(spi)) {
+			spi_modf_n++;
+		}
 		LL_SPI_ClearFlag_OVR(spi);
 		LL_SPI_ClearFlag_UDR(spi);
 		LL_SPI_ClearFlag_FRE(spi);
@@ -1173,6 +1260,21 @@ static void x8h7_spi_isr_body(const void *arg)
 	rc = x8h7x_exchange_done(&xchg, moved, &next);
 
 	if (rc == X8H7X_SHORT) {
+		/* KEPT BEFORE THE RE-ARM, which overwrites the registers these
+		 * came out of. Published so a short exchange says by how much:
+		 * see short_armed_words. */
+		short_armed_words = armed;
+		short_moved_words = moved;
+		if (!first_short_seen) {
+			first_short_seen = 1u;
+			first_short_armed_words = armed;
+			first_short_moved_words = moved;
+			/* The length in force at that moment, so the three
+			 * numbers can be compared without assuming which
+			 * length the arming was using. */
+			first_short_in_force_words =
+				x8h7x_exchange_words(&xchg);
+		}
 		arm_or_park(&next);
 		return;
 	}
@@ -1745,7 +1847,54 @@ static enum stall_reason stall_reason(void)
 	 * this must never touch. At the slowest clock this link runs, 200
 	 * microseconds is several frames, so an unchanged count is a stopped
 	 * one rather than a slow one. */
-	return (second == first) ? STALL_STOPPED : STALL_NONE;
+	if (second != first) {
+		return STALL_NONE;
+	}
+
+	/*
+	 * ==================================================================
+	 * AN UNCHANGED COUNT IS NOT ENOUGH, AND CHIP SELECT IS WHAT DECIDES.
+	 * ==================================================================
+	 *
+	 * A count that has stopped falling has two causes and they want
+	 * opposite treatment:
+	 *
+	 *   the controller ABANDONED the exchange - chip select released
+	 *     partway - and the peripheral is stranded armed for frames that
+	 *     will never arrive. Re-arming is the recovery.
+	 *
+	 *   the controller PAUSED mid-exchange - chip select still asserted -
+	 *     because it has clocked everything its queue held and is
+	 *     refilling. Re-arming here calls dma_reload, which DISABLES the
+	 *     stream, so the transmit engine stops supplying words while the
+	 *     controller is still clocking: the peripheral underruns, the
+	 *     exchange is destroyed, and the controller receives a tail this
+	 *     side never sent and a check field computed over a different
+	 *     extent.
+	 *
+	 * ONLY THE SECOND IS REACHABLE ABOVE THE FALLBACK, AND THAT IS WHY
+	 * 256 BYTES WAS THE ONLY LENGTH THAT WORKED. The controller's queue
+	 * is 64 words - `fifo_size` for this part in spi-imx.c - so a 256-byte
+	 * exchange is exactly one load and is clocked end to end with no
+	 * pause. There is no instant at which a partial count can sit still,
+	 * so this path could never see one. Every longer length is two or more
+	 * loads and has a refill pause in the middle of every exchange, which
+	 * this read as a stop.
+	 *
+	 * Measured 2026-12-04: commanding 512 bytes produced nine transmit
+	 * underruns - `spi_udr` - and nine short exchanges, the first of them
+	 * armed for 63 words with ONE word moved while the length in force was
+	 * still the fallback. One word moved is a stream disabled from
+	 * underneath a live transfer, not an engine that could not keep up.
+	 *
+	 * The line is active low, so 1 is asserted.
+	 */
+	if (gpio_pin_get_dt(&nss) == 1) {
+		stall_paused_n++;
+		return STALL_NONE;
+	}
+
+	return STALL_STOPPED;
 }
 
 static void slave_loop(void *a, void *b, void *c)
@@ -2666,6 +2815,67 @@ uint32_t x8h7_arm_failures(void)
 	return arm_failures;
 }
 
+/* The peripheral's own fault flags, apart rather than lumped. See the
+ * declarations for which repair each one points at. */
+uint32_t x8h7_spi_spurious(void)
+{
+	return spi_spurious_n;
+}
+
+uint32_t x8h7_spi_ovr(void)
+{
+	return spi_ovr_n;
+}
+
+uint32_t x8h7_spi_udr(void)
+{
+	return spi_udr_n;
+}
+
+uint32_t x8h7_spi_fre(void)
+{
+	return spi_fre_n;
+}
+
+uint32_t x8h7_spi_modf(void)
+{
+	return spi_modf_n;
+}
+
+/* What the last short exchange was armed for and what it moved, in words. */
+uint16_t x8h7_short_armed_words(void)
+{
+	return short_armed_words;
+}
+
+uint16_t x8h7_short_moved_words(void)
+{
+	return short_moved_words;
+}
+
+/* The first short exchange since boot, which the recovery cannot overwrite.
+ * See first_short_armed_words for what the three numbers decide. */
+uint16_t x8h7_first_short_armed_words(void)
+{
+	return first_short_armed_words;
+}
+
+uint16_t x8h7_first_short_moved_words(void)
+{
+	return first_short_moved_words;
+}
+
+uint16_t x8h7_first_short_in_force_words(void)
+{
+	return first_short_in_force_words;
+}
+
+/* Exchanges found paused mid-transfer and left alone. See stall_paused_n. */
+uint32_t x8h7_stall_paused(void)
+{
+	return stall_paused_n;
+}
+
 /*
  * Exchanges the peripheral's check field rejected, and how many payloads were
  * dropped as a result. The two are reported separately rather than as one
@@ -2714,6 +2924,25 @@ uint16_t x8h7_exchange_words(void)
 	return x8h7x_exchange_words(&xchg);
 }
 
+/*
+ * THIS TRUNCATES AT THE CEILING AND THAT IS A KNOWN, OPEN FAULT.
+ *
+ * At 16384 words the length is 65536 BYTES, one past what 16 bits hold, so
+ * this returns 0 and the exch verb reports a length of zero - which is why
+ * 65536 is the one length tools/linklen.py still refuses while every length
+ * from 256 to 32768 carries the link clean. The negotiation itself counts
+ * words for exactly this reason; it is the byte-valued copies of it that are
+ * too narrow. tools/linkcheck.py already asserts the pair: the ceiling is
+ * past 16 bits of bytes and the same length in words still fits.
+ *
+ * WIDENING THIS ALONE IS NOT THE FIX, measured 2026-12-04. Changing this
+ * return and its three holders in main.c to 32 bits produced an image that
+ * answered no verb at all - no reply to whoami, with zero check errors and
+ * zero resyncs, so nothing was arriving rather than arriving corrupt. The
+ * cause was not found and the change was reverted rather than left in. So
+ * the ceiling needs a pass of its own that follows every byte-valued length
+ * through both trees, not a type change at the accessor.
+ */
 uint16_t x8h7_exchange_bytes(void)
 {
 	return (uint16_t)(x8h7x_exchange_words(&xchg) * X8H7_WORD_BYTES);

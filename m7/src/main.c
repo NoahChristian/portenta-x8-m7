@@ -434,6 +434,21 @@ static uint8_t verb_block(void *ctx, const uint8_t *args, uint16_t args_len,
 #include "x8h7_xchg.h"
 const struct x8h7x_stats *x8h7_xchg_stats(void);
 uint32_t x8h7_arm_failures(void);
+/* The peripheral's fault flags, counted apart, and the magnitude of the last
+ * short exchange. Added 2026-12-04 because the lumped counter behind them was
+ * incremented and published nowhere, so a length above the fallback failed
+ * with nothing on the link able to say which fault stopped the transfer. */
+uint32_t x8h7_spi_spurious(void);
+uint32_t x8h7_spi_ovr(void);
+uint32_t x8h7_spi_udr(void);
+uint32_t x8h7_spi_fre(void);
+uint32_t x8h7_spi_modf(void);
+uint16_t x8h7_short_armed_words(void);
+uint16_t x8h7_short_moved_words(void);
+uint16_t x8h7_first_short_armed_words(void);
+uint16_t x8h7_first_short_moved_words(void);
+uint16_t x8h7_first_short_in_force_words(void);
+uint32_t x8h7_stall_paused(void);
 void x8h7_check_counts(uint32_t *errors, uint32_t *dropped);
 int x8h7_check_field(void);
 uint16_t x8h7_exchange_bytes(void);
@@ -1052,7 +1067,39 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	              * would be as unreadable as the controller's flow
 	              * counters were when they lived on its device
 	              * structure. */
-	             "frame_compactions %u\nframe_parse_calls %u\n",
+	             "frame_compactions %u\nframe_parse_calls %u\n"
+	             /*
+	              * THE PERIPHERAL'S OWN FAULT FLAGS, apart rather than
+	              * lumped, and the magnitude of the last short exchange.
+	              *
+	              * Every length above the fallback fails its check at the
+	              * controller while this end reports the exchange short,
+	              * and the counter that said which fault stopped the
+	              * transfer was incremented and never published - so the
+	              * failure could not be named from the link at all. These
+	              * are read-only and cost one line each.
+	              */
+	             /*
+	              * THREE LINES, AND THE FIRST ELEVEN DRAFTS OF THIS WERE
+	              * NINE TOO MANY.
+	              *
+	              * This reply is built in one frame and refused whole with
+	              * LINKV_S_TOO_BIG when it does not fit. The report was
+	              * already close to 1016 bytes, so adding eleven
+	              * diagnostic lines made the verb stop answering ONCE THE
+	              * COUNTERS GREW ENOUGH DIGITS - it replied cleanly
+	              * straight after a flash and refused later in the same
+	              * session, which reads as a dead link rather than a
+	              * report that outgrew its frame.
+	              *
+	              * So only what cannot be inferred stays: `spi_udr` and
+	              * `spi_ovr` name which fault stopped a transfer, and
+	              * `stall_paused` is the only evidence that a paused
+	              * exchange was waited out rather than destroyed. The
+	              * accessors for the rest are still there and a verb of
+	              * their own is the place for them.
+	              */
+	             "spi_ovr %u\nspi_udr %u\nstall_paused %u\n",
 	             (unsigned)exchanges, (unsigned)p->short_exchanges,
 	             (unsigned)p->tx_empty, (unsigned)x8h7_arm_failures(),
 	             /*
@@ -1123,7 +1170,9 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)g_rx.stats.crc_accepted_bad,
 	             (unsigned)g_rx.stats.crc_unchecked,
 	             (unsigned)g_rx.stats.compactions,
-	             (unsigned)g_rx.stats.parse_calls);
+	             (unsigned)g_rx.stats.parse_calls,
+	             (unsigned)x8h7_spi_ovr(), (unsigned)x8h7_spi_udr(),
+	             (unsigned)x8h7_stall_paused());
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}
