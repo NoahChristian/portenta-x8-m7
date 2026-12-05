@@ -18059,3 +18059,103 @@ on both versions. The pass above closed a single-cell peak in TIMING, measured
 as microseconds an exchange, and that closure stands - this is a different
 quantity on a different axis and must not be folded into it. It is recorded
 here as an observation with two runs behind it and no explanation.
+
+## 2026-12-05, twentieth pass - 512 bytes at 32 MHz is decided by code layout
+
+Chasing the transmit underruns at 512 bytes and a 12.5 MHz bus produced a
+fix, and then refuted it. The refutation is the result.
+
+### The defect, measured against the version that did not have it
+
+| | window | bad of checked |
+|---|---|---|
+| 0.1.8 | 1.5 s | **0 of 1454** |
+| 0.1.10 | 1.5 s | 4, 10, 16, 35, 47 of about 1400 - **0.28% to 3.29%** |
+| 0.1.10 | 30 s | **0.94% to 2.85%**, five runs |
+
+**The longer window was ruled out first**, because it was the obvious
+explanation and the 0.1.8 reading had only 1454 checks behind it. At the same
+1.5 seconds 0.1.8 is clean and 0.1.10 is not, so the regression is real and
+not an artifact of measuring twenty times as much.
+
+**The stall path is not the cause.** `stall_frozen` and `stall_stranded` were
+FLAT across all five of the long runs, so the verdict never fired. The
+signature is one event in three counters - a transmit underrun, a short
+exchange and a check error, agreeing within a percent each run - which places
+the cost in the arming rather than in the recovery.
+
+### The explanation that looked conclusive
+
+0.1.10 cleared two stall-path statics inside `arm_exchange`, between the
+transfer size and the enable. Nothing else touches those lines between polls
+of the idle thread 50 milliseconds apart, so they are cold on every arming -
+two cache line fills from a 32 MHz bus inside the one window that function's
+own comment says must not be widened, because a reconfiguration that does not
+finish before the controller's next falling edge opens the next exchange with
+an unarmed engine.
+
+Removing them, and recovering the invalidation by comparing the ARMED count
+in `stall_reason` instead:
+
+    512 B, 12.5 MHz, 1.5 s     0 of 1456, 0 of 1454, 0 of 1457, 0 of 1455
+    512 B, 12.5 MHz, 30 s      0.038%, 0.035%, 0.000%
+
+Against 0.1.10's 0.94% to 2.85%. A seventy-fold improvement, four clean short
+runs, and a mechanism that reads correctly.
+
+### And then the control refuted it
+
+A second build with **those stores still removed**, differing only in whether
+two diagnostic counters increment on every poll past the limit or once on the
+crossing - a change inside the idle thread that cannot touch the arming path
+at all:
+
+| image | the only difference | 512 B, 12.5 MHz, 30 s |
+|---|---|---|
+| `5ae2cd02` | stores out of the arming window | **0.017%, 0.028%, 0.038%, 0.035%, 0.000%** |
+| `978331c5` | and the counters moved into an `if` | **0.813%, 0.900%, 1.215%** |
+
+**Each is reproducible.** `5ae2cd02` was measured, replaced by `978331c5`,
+and then re-flashed and measured again - clean both times, with the dirty
+image in between. So this is not drift, not temperature, and not the board
+settling.
+
+### What that means
+
+**The underrun rate at 512 bytes and 32 MHz is controlled by code layout.**
+The timing margin is thin enough that where the compiler places the hot path -
+instruction cache lines, branch alignment - moves the rate by thirty times.
+Two builds of the same logic straddle the defect.
+
+Three consequences, and the second is the uncomfortable one:
+
+- **512 bytes is the length that would show this.** 128 words is two
+  controller queue loads, so it is the shortest exchange with a refill pause
+  in the middle of it, and the only one where the pause lands in a short
+  exchange rather than being amortized.
+- **Both causal stories this project has told about 512 are suspect.** The one
+  for 0.1.9 survives on counter evidence of its own - 533 short exchanges with
+  `stall_frozen` actually firing - and the one above does not survive at all.
+  A fix measured on one image and believed on its improvement alone is a
+  layout lottery, and this is the second time today a plausible chain was
+  believed before it was tested.
+- **It revives `DWT_LSUCNT`, for a different reason than it was retired.**
+  The single-cell TIMING peak that counter was first asked for is gone, closed
+  earlier today against the burst column. A layout-sensitive load-store stall
+  is precisely what the same counter measures, so the instrument is wanted
+  again and the item in `NEXT.md` says so rather than pointing at the closed
+  one.
+
+### State left on the bench
+
+0.1.11 carries both changes, neither claimed as a fix: the stores are out of
+the arming window because cold-line stores do not belong in a window that
+races the controller's falling edge, and the frozen counters increment once
+per crossing because counting every poll past the limit reported 296 where 24
+short exchanges had happened - a loop count wearing another unit, which is the
+`flow_us` defect again.
+
+The board runs `978331c5`, which is the image the committed source builds, and
+**that is the dirtier of the two at about 0.9%**. Leaving the cleaner image on
+the board would have left the tree describing something else. 512 bytes at
+32 MHz is open.

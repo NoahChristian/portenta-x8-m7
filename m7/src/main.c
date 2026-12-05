@@ -307,8 +307,65 @@
  * count of the only case that can still cost an exchange - and it is what
  * would have shown 0.1.9's regression as it happened rather than a sweep
  * later.
+ *
+ * WHAT 0.1.10 STILL COST, found by sweeping it: see 0.1.11 below.
  */
-#define FW_VERSION "0.1.10"
+/*
+ * 0.1.11: TWO STORES OUT OF THE ARMING WINDOW.
+ *
+ * 0.1.9 and 0.1.10 both lost data at 512 bytes and the stall logic was not
+ * the reason. Measured at a 32 MHz core and a 12.5 MHz bus, five runs each in
+ * the SAME 1.5-second window 0.1.8 used:
+ *
+ *   0.1.8     0 bad checks of 1454
+ *   0.1.10    4, 10, 16, 35 and 47 of about 1400 - 0.28% to 3.29%
+ *
+ * So it was not the longer window exposing something old, which was the first
+ * explanation and had to be tested before anything else: the same window
+ * gives 0.1.8 a clean cell and 0.1.10 a dirty one. And `stall_frozen` and
+ * `stall_stranded` stayed FLAT across all five of the long runs, so the
+ * verdict never fired - the cost was in the arming, not the recovery.
+ *
+ * THE FIRST EXPLANATION WAS WRONG AND IS KEPT BECAUSE THE REFUTATION IS THE
+ * RESULT. 0.1.10 cleared two stall-path statics inside `arm_exchange`,
+ * between the transfer size and the enable, on cache lines that nothing else
+ * touches between polls 50 milliseconds apart - so two cold line fills inside
+ * the one window that function says must not be widened. Removing them
+ * measured 0.000% to 0.038% where 0.1.10 measured 0.94% to 2.85%, which
+ * looked conclusive.
+ *
+ * IT WAS NOT. A second build with those stores still removed, differing ONLY
+ * in whether two diagnostic counters increment on every poll past the limit
+ * or once on the crossing - a change in the idle thread that cannot touch the
+ * arming path at all - measured 0.81% to 1.22%. Each image is reproducible:
+ * the clean one was re-flashed after the dirty one and came back clean.
+ *
+ *   image 5ae2cd02   stores removed                      0.017 - 0.038%
+ *   image 978331c5   and the counters moved into an if   0.813 - 1.215%
+ *
+ * SO THE REAL FINDING IS THAT 512 BYTES AT THIS RUNG IS DECIDED BY CODE
+ * LAYOUT. The timing margin is thin enough that where the compiler puts the
+ * hot path - instruction cache lines, branch alignment - moves the underrun
+ * rate by thirty times. Both of this file's causal stories for 512 are
+ * therefore suspect, and the one for 0.1.9 survives only because it had
+ * counter evidence of its own: 533 short exchanges with `stall_frozen`
+ * actually firing.
+ *
+ * WHAT 0.1.11 IS, THEN. Two changes that are right by inspection and neither
+ * of which is claimed to fix 512: the stores are out of the arming window,
+ * because cold-line stores do not belong in a window that races the
+ * controller's falling edge; and the frozen counters increment once per
+ * crossing, because counting every poll past the limit made them report 296
+ * where 24 short exchanges had happened - the `flow_us` defect again, a loop
+ * count wearing another unit.
+ *
+ * **512 BYTES AT 32 MHz IS NOT FIXED.** This image measures about 0.9% there.
+ * It is the live defect on this link and it is in `NEXT.md`, where the
+ * instrument named for it is the core's own `DWT_LSUCNT`: a layout-sensitive
+ * load-store stall is precisely what that counter measures, which revives it
+ * for a different reason than the timing peak it was first asked for.
+ */
+#define FW_VERSION "0.1.11"
 
 /*
  * The string the vendor's flashing script compares against what is in the

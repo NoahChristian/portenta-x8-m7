@@ -527,6 +527,9 @@ static uint32_t stall_paused_n;
  */
 static uint32_t stall_frozen_passes;
 static uint16_t stall_last_remaining;
+/* The armed count the previous poll saw, so a re-arming between two polls is
+ * visible here instead of needing a store on the arming path. */
+static uint16_t stall_last_armed;
 static uint8_t stall_last_valid;
 
 /*
@@ -960,15 +963,38 @@ static void arm_exchange(const struct x8h7x_arm *a)
 	LL_SPI_SetTransferSize(spi, a->len_words);
 
 	/*
-	 * A FRESH EXCHANGE HAS NO FROZEN HISTORY. The outstanding count is
-	 * about to be reloaded, so a reading taken against the previous arming
-	 * would compare two different exchanges and could read a coincidence as
-	 * a frozen count. Every arming passes through here - completion,
-	 * consumer and stall recovery alike - so this is the one place that
-	 * sees them all.
+	 * ==================================================================
+	 * NOTHING OF THE STALL PATH'S IS TOUCHED HERE, AND THAT IS DELIBERATE.
+	 * ==================================================================
+	 *
+	 * 0.1.10 cleared `stall_frozen_passes` and `stall_last_valid` at this
+	 * point, between the transfer size and the enable below, on the
+	 * grounds that a fresh exchange has no frozen history. It cost 512
+	 * bytes its data.
+	 *
+	 * MEASURED 2026-12-05 at a 32 MHz core and a 12.5 MHz bus, five runs
+	 * each in the same 1.5-second window: 0.1.8 took 0 bad checks of 1454,
+	 * and 0.1.10 took 4 to 47 of about 1400 - between 0.28% and 3.29%,
+	 * with the stall path's own counters FLAT, so the verdict never fired
+	 * and the cost was in the arming rather than in the recovery.
+	 *
+	 * WHY TWO STORES COULD DO THAT. Both are to statics that nothing else
+	 * touches between polls of the idle thread, 50 milliseconds apart, so
+	 * their cache lines are cold on every arrival here - two line fills
+	 * from a 32 MHz bus inside the one window this function says must not
+	 * be widened: "a full reconfiguration between exchanges does not
+	 * finish before the controller's next falling edge, so the exchange
+	 * after it opens with an unarmed engine."
+	 *
+	 * AND THE INVALIDATION WAS NOT NEEDED ANYWAY. A new arming reloads the
+	 * outstanding count to the armed value, so the next poll takes the
+	 * `first >= armed` branch in `stall_reason` and clears both counters
+	 * there - on the thread's own time, where a cache miss costs nothing.
+	 * The only case the stores covered is a fresh exchange that has already
+	 * clocked down to exactly the remaining value the previous poll saw,
+	 * and `stall_last_armed` below covers that without spending anything
+	 * per exchange.
 	 */
-	stall_frozen_passes = 0u;
-	stall_last_valid = 0u;
 
 	/*
 	 * The completion interrupt, re-enabled per exchange because the abort
@@ -2207,7 +2233,19 @@ static enum stall_reason stall_reason(void)
 	 * `stall_last_remaining` would compare equal to nothing and the run would
 	 * start one short.
 	 */
-	if (stall_last_valid && second == stall_last_remaining) {
+	/*
+	 * THE ARMED COUNT IS PART OF THE COMPARISON, which is what lets the
+	 * arming path leave this alone entirely. A re-arming between two polls
+	 * changes the armed value whenever the length changed, and reloads the
+	 * outstanding count to it when the length did not - so the only way to
+	 * read two polls as one frozen stretch is for the armed count AND the
+	 * remaining count both to match, which across a re-arming at the same
+	 * length means the exchange has clocked back to the same point. That is
+	 * a coincidence worth one extra poll of patience, not a store in the
+	 * arming window. See the note in `arm_exchange`.
+	 */
+	if (stall_last_valid && second == stall_last_remaining &&
+	    armed == stall_last_armed) {
 		stall_frozen_passes++;
 		stall_dead_polls++;
 	} else {
@@ -2215,6 +2253,7 @@ static enum stall_reason stall_reason(void)
 		stall_dead_polls = 1u;
 	}
 	stall_last_remaining = second;
+	stall_last_armed = armed;
 	stall_last_valid = 1u;
 
 	limit = paused ? (uint32_t)X8H7_STALL_STRANDED_LIMIT
@@ -2228,10 +2267,27 @@ static enum stall_reason stall_reason(void)
 		return STALL_NONE;
 	}
 
-	if (paused) {
-		stall_stranded_n++;
+	/*
+	 * COUNTED ON THE CROSSING, NOT ON EVERY POLL PAST IT.
+	 *
+	 * `stall_frozen_passes` keeps climbing once it is over the limit,
+	 * because the recovery below re-arms and asks for a clock on every
+	 * poll until something valid arrives. Incrementing these there made
+	 * them count POLLS while their accessor called them exchanges: a first
+	 * reading of this build showed `stall_frozen 296` where 24 short
+	 * exchanges had happened, and the honest number is the one that can be
+	 * compared with those. Equality fires exactly once per frozen run,
+	 * because the counter only ever arrives at the limit from below.
+	 *
+	 * This is the `flow_us` lesson again - a loop count wearing
+	 * microseconds, which cost a figure in MEASURED.md a retraction.
+	 */
+	if (stall_frozen_passes == limit) {
+		if (paused) {
+			stall_stranded_n++;
+		}
+		stall_frozen_n++;
 	}
-	stall_frozen_n++;
 	return STALL_STOPPED;
 }
 

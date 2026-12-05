@@ -374,20 +374,31 @@ persistent gap is the loss. Both read 148 after the hold test above.
 
 ## Still open, unchanged
 
-- **Transmit underruns at 512 bytes, which is the live defect on this link.**
-  Measured 2026-12-05 at a 32 MHz core and a 12.5 MHz bus, five runs of 30
-  seconds: **0.94% to 2.85% of checks bad**, a threefold spread run to run.
-  The signature is one event in three counters - a transmit underrun, a short
-  exchange and a check error, matching within a percent each run - and
-  **`stall_frozen` and `stall_stranded` were flat across all five windows**,
-  so the stall path is not the cause and neither is the chip-select bound
-  added in 0.1.10. 512 bytes is two controller queue loads, so it is the
-  shortest length with a refill pause in the middle of it. The full table is
-  in `MEASURED.md`.
-- **Do not build the `DWT_LSUCNT` field** without first reproducing a
-  single-cell timing peak on the current arrangement. That item closed on
-  2026-12-05 - the measurement is in `MEASURED.md` - and the field's only
-  reason for existing was to settle it.
+- **512 bytes at 32 MHz is decided by code layout, and that is the live
+  defect on this link.** Measured 2026-12-05: two firmware images whose only
+  difference is whether two diagnostic counters increment on every poll or
+  once on the crossing - a change in the idle thread that cannot touch the
+  arming path - measure **0.017% to 0.038%** and **0.813% to 1.215%** of
+  checks bad at a 12.5 MHz bus. Each is reproducible, the clean one re-flashed
+  and re-measured with the dirty one in between. So the timing margin there is
+  thin enough that instruction-cache placement moves the underrun rate
+  thirtyfold.
+  - **The signature** is one event in three counters - a transmit underrun, a
+    short exchange and a check error, agreeing within a percent - with
+    `stall_frozen` and `stall_stranded` flat, so it is the arming and not the
+    recovery.
+  - **Why this length:** 128 words is two controller queue loads, the
+    shortest exchange with a refill pause in the middle of it.
+  - **What not to do:** measure a candidate fix on one image and believe it
+    because the number improved. That was done here and the control refuted
+    it. The full account is in `MEASURED.md`.
+- **`DWT_LSUCNT` is wanted again, for a different reason than it was
+  retired.** The single-cell TIMING peak it was first asked for is gone,
+  closed 2026-12-05 against the `burst` column, and that closure stands. A
+  layout-sensitive load-store stall is what the same counter measures, so the
+  item above is what justifies building it now - and it should be built as a
+  bracketed reading over a short fixed region, because the counter is 8 bits
+  and wraps in 256 stall cycles.
 - **Driver patch 0017 is installed and untested.** `ui_rx_dropped` reads
   zero, which proves only that nothing overflowed: the coprocessor still
   builds replies into an 8 KB queue and emits subframes of at most 1020
