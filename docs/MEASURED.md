@@ -17660,3 +17660,130 @@ and 34**, and which lengths it carried moved with them - the twelfth pass
 named 4096 as its one unreachable length, which was true of that sweep rather
 than of the rung. Its entry is a range and the figures above are one sample
 from it.
+
+## 2026-12-04, sixteenth pass - 0.1.8, and a bounded pause that was tried and withdrawn
+
+The version moves to **0.1.8**, which is the bump the standing rule reserved
+for the image that carries the link at the slow core clocks. The criterion and
+the reasoning are in the block above `FW_VERSION` in `m7/src/main.c`; the
+measurement is `sweep_log.csv` and the eight rung tables.
+
+**The gate reset proved itself.** `length_gate.csv` is keyed on the version
+rather than the image digest, so the bump invalidated the pass. A sweep was
+attempted immediately and refused:
+
+```
+linktable: REFUSED. The length axis has no recorded pass for fw '0.1.8'.
+    Run this first, at 64 MHz or above:
+```
+
+That is the whole point of keying it there: new code re-proves the length axis
+before any figure taken from it is believed.
+
+### The deadlock
+
+Running the gate on 0.1.8, all nine lengths passed with zero bad checks and
+then the **return to the fallback from 65536 bytes failed**: no reply to the
+exch verb, and the link never came back. Read from the controller, which was
+the half still working: `exchange_bytes` 256, and `transfers` **frozen** - no
+delta at all over two seconds.
+
+So the coprocessor was left armed for 16383 words while the controller clocked
+64, chip select asserted on a transfer that can never complete. Nothing
+completes, so no completion arrives to arm the next exchange, and neither
+end's idle run can advance because advancing it needs an exchange to finish.
+Recovered by a reflash.
+
+**The chip-select test of the ninth pass is what leaves it there.** It returns
+"paused, leave it alone" for as long as chip select is asserted, with no
+bound - and the stall thread's own comment says why that matters: "WITHOUT
+THIS THE LINK WOULD STOP FOR GOOD. Nothing else arms the engine." A pause the
+controller will end is right to wait out. A pause nothing will end is this.
+
+### The bounded fix, and why it is not in the tree
+
+Tried: count consecutive paused passes and, past eight of them - the thread
+polls every 50 ms, so about 400 ms, where a queue refill is microseconds -
+treat it as stranded and recover anyway.
+
+**It cost the ceiling its establishment.** With the bound in place, 65536
+bytes stopped establishing at all, three attempts out of three, with
+`stall_stranded` reaching 204. The bound fires during a legitimate length
+change, where a frozen count with chip select asserted is exactly the expected
+cost and the settling window exists to ride it out - and each firing spends a
+settle credit through `x8h7x_note_stopped`, so 261 of the window's 256 were
+spent and the length reverted before the controller could follow.
+
+Withdrawn rather than shipped. The configuration in the tree passed the
+nine-length gate twice with zero bad checks at every length; the bounded one
+could not establish the top length at all.
+
+**What a real fix has to separate**, which neither version does: a frozen
+count during a switch the other end will complete in milliseconds, from a
+frozen count after the other end has already settled somewhere else. Both look
+identical to the coprocessor. Suppressing the recovery while the settling
+window is open does not work either, because in a true strand no event ever
+spends the window, so it never closes and the wait is unbounded again. The
+discriminator probably has to come from the controller - which knows what
+length it is clocking - rather than from this end guessing.
+
+### The hazard as it ships: intermittent, and NOT cleanly clock-ordered
+
+Counted rather than characterized, because the first two observations
+suggested a clean "the fast rung loses" story and the next one contradicted
+it. Every occurrence is the same transition - the return from 65536 bytes to
+the fallback - and every one needed a reflash:
+
+| core clock | the return failed | the return worked |
+|---:|---:|---:|
+| 480 MHz | 3 (two gate runs, one sweep) | 1 sweep |
+| 240 MHz | 1 sweep | - |
+| 120 MHz | - | 2 sweeps |
+| 64 MHz | 1 sweep | 1 gate run, 1 sweep |
+| 32 and below | - | every sweep |
+
+So it is a **race, more frequent at the fast rungs and not confined to
+them** - 64 MHz both failed and passed it within half an hour, on the same
+image. A clock-ordered explanation does not survive that, and the honest
+statement is that the window this lands in is short and the core clock only
+shifts the odds.
+
+**It costs no data.** `tools/linktable.py` restores the fallback as its last
+act and writes the log rows and the table afterwards, so a rung whose return
+deadlocked still recorded its 54 points - which is why the 480 and 240 tables
+in this tree are complete despite both having hit it.
+
+**The gate is run at 64 MHz**, which `tools/linklen.py` recommends in its own
+refusal message, and the 0.1.8 pass in `length_gate.csv` was taken there. The
+480 MHz failure is in that file too rather than being quietly replaced: a gate
+whose result depends on which rung it ran at is worth leaving visible.
+
+### The envelope on 0.1.8, every row taken on this version
+
+All nine rungs rebuilt, flashed and swept again after the bump, the pre-0.1.8
+rows dropped, and one run kept per rung - the newest, which is the one its
+table describes.
+
+| core clock | points | checks bad | establishes |
+|---:|---:|---|---|
+| 480 | 54 | 0 of 67198 | all nine lengths |
+| 240 | 54 | 0 of 64271 | all nine lengths |
+| 120 | 54 | 0 of 55053 | all nine lengths |
+| 64 | 54 | 0 of 45085 | all nine lengths |
+| **32** | **50** | 9 of 28095, 0.03% | all nine; four points lost at 1024 bytes |
+| 24 | 33 | 7043 of 17286, 41% | eight of nine |
+| 16 | 6 | 19104 of 23851, 80% | the fallback |
+| 8 | 6 | 19131 of 21121, 91% | the fallback |
+| 4 | 0 | - | nothing; no verb answers |
+
+**32 MHz returned 50 points where the pre-bump sweep returned 54**, and the
+four it lost were all at 1024 bytes rather than at a length it could not
+reach. Nothing in 0.1.8 touches that; the rung is simply not reproducible
+point for point, which 24 MHz has been saying all day at 29, 33, 34, 35 and
+40. The four fast rungs return 54 every single sweep.
+
+So the envelope's boundary is a band rather than a line: **everything at and
+above 64 MHz is solid, 32 MHz establishes the whole ladder and drops a few
+points of it, and 24 and below degrade in the order their clocks suggest.**
+Each markdown is one sweep and says so in its own header; the figures above
+are the sample in `sweep_log.csv`.

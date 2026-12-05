@@ -156,7 +156,81 @@
  * image: 24 MHz and below are unswept and 32 MHz is unsorted. It takes a
  * number for the pairing reason above and for no other.
  */
-#define FW_VERSION "0.1.7"
+/*
+ * 0.1.8: THE RESERVED BUMP. This is the image that carries the link at the
+ * slow core clocks, which 0.1.5 through 0.1.7 each declined to claim.
+ *
+ * The criterion, and what met it. Every rung from 480 MHz down to 32 MHz
+ * establishes all nine exchange lengths, 256 bytes to 65536. 480, 240, 120
+ * and 64 MHz each take the full 54 points - nine lengths by six bus clocks -
+ * with ZERO bad check fields: 67198, 64271, 55053 and 45085 exchanges
+ * checked. 32 MHz establishes all nine too and took 50 of the 54 points,
+ * losing four at 1024 bytes alone, with 9 bad of 28095. It was recorded as
+ * unsorted when 0.1.7 took its number and is sorted now.
+ *
+ * THE POINT COUNT IS NOT REPRODUCIBLE BELOW 64 MHz and the figures above are
+ * one sweep rather than a constant. 32 MHz has returned 54 points and 50;
+ * 24 MHz has returned 29, 33, 34, 35 and 40. The four fast rungs return 54
+ * every time. A rung at the edge is a range, and `sweep_log.csv` holds the
+ * sample these numbers come from.
+ *
+ * Below 32 MHz the envelope is mapped rather than blank: 24 MHz took 33
+ * points with 41% of its checks bad, 16 MHz and 8 MHz reach the fallback
+ * alone and fail 80% and 91% of it, and 4 MHz answers no verb at all - zero
+ * transfers, with the controller correctly parked at the fallback.
+ * `sweep_log.csv` and the eight measured_<N>MHz.md files are that
+ * measurement, every row taken on this version.
+ *
+ * WHAT CHANGED TO EARN IT, and none of it is on the wire:
+ *
+ *   - the stall classifier no longer reads the controller's mid-exchange
+ *     queue refill as a stopped exchange. It was re-arming into a live
+ *     transfer, which disables the engines, and that is why 256 bytes - one
+ *     controller queue load, clocked with no pause - was the only length
+ *     that worked. Chip select tells a pause from an abandonment.
+ *   - the builder refuses a length too short to hold a header and a check
+ *     word, which is the startup call made one line before the transport is
+ *     initialized. The 16-bit types had been containing that underflow by
+ *     wrapping it to a plausible number.
+ *   - the byte-valued exchange length is 32 bits, so 65536 is expressible
+ *     and the ceiling is reachable.
+ *   - `spi_ovr`, `spi_udr`, `stall_paused` and `build_unsized` are published,
+ *     because the counter that named the first of these faults was being
+ *     incremented and read by nothing.
+ *
+ * SO THIS IS NOT A PAIRING BUMP, unlike 0.1.7's. The wire format, the word
+ * width, the check field's width, position and polynomial and the fallback
+ * are all unchanged, so a 0.1.7 driver pairing and a 0.1.8 image talk to each
+ * other correctly - they differ in which lengths they can be commanded to,
+ * not in how they clock any one of them. It takes a number because the
+ * standing rule reserved one for this result.
+ *
+ * AND IT RESETS THE LENGTH GATE, which is the point of keying that gate on
+ * the version rather than the digest. `length_gate.csv` has no pass for
+ * 0.1.8 until `tools/linklen.py` records one, and `tools/linktable.py`
+ * refuses to sweep without it - so the length axis is proven again on this
+ * code before any performance figure taken from it is believed.
+ *
+ * WHAT IT DOES NOT FIX, and the known hazard it ships with. The chip-select
+ * test leaves a paused exchange alone for as long as the pause lasts, with no
+ * bound. That is right while the controller refills its queue and wrong for
+ * one state: the two ends at different lengths with chip select asserted on a
+ * transfer that can never complete, where no completion arrives to arm the
+ * next exchange and nothing else arms the engine.
+ *
+ * IT IS CORE-CLOCK DEPENDENT and the fast rung is the one that loses.
+ * Reproduced twice at 480 MHz on the 65536-to-fallback return, each needing a
+ * reflash; the same image passes that return at 64 MHz and passed it at every
+ * rung of a full sweep. At 480 MHz this end applies a staged length within
+ * microseconds of answering the verb, which places its arming earlier against
+ * the controller's parameter write than any slower rung does.
+ *
+ * A bounded version of the test was tried and withdrawn - see
+ * docs/MEASURED.md - because the bound fires during a legitimate length
+ * change and spends the settling window until the length reverts, which cost
+ * the ceiling its establishment.
+ */
+#define FW_VERSION "0.1.8"
 
 /*
  * The string the vendor's flashing script compares against what is in the
