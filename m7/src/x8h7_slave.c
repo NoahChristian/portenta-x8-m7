@@ -2341,7 +2341,45 @@ static enum stall_reason stall_reason(void)
 
 	first = (uint16_t)LL_SPI_GetRemainingDataFrames(spi);
 
-	if (first == 0u || first >= armed) {
+	/*
+	 * ==================================================================
+	 * ONE, NOT ZERO, IS THE FLOOR THIS COUNT REACHES WHEN IT FINISHES.
+	 * ==================================================================
+	 *
+	 * This test was `first == 0u`, and it is why an idle link declared a
+	 * stopped exchange on every poll for ever.
+	 *
+	 * MEASURED IN TWO CONFIGURATIONS, YEARS APART IN THIS PROJECT'S OWN
+	 * RECORD, AND THE FLOOR IS 1 IN BOTH:
+	 *
+	 *   8-bit frames, TSIZE 256   CTSIZE read 1 - docs/MEASURED.md:1188
+	 *   32-bit words, TSIZE 63    CTSIZE reads 1 - the twenty-first pass
+	 *
+	 * So with the check field enabled the outstanding count stops at one
+	 * rather than at zero, and the last frame is the check unit's, which
+	 * never passes the memory-access engine - which is what this file
+	 * already says about the armed length being one less than the
+	 * transferred length.
+	 *
+	 * AND THE MANUAL SAYS WHY IT CANNOT BE READ BETWEEN TRANSFERS AT ALL.
+	 * `SR.CTSIZE` is "Number of data frames remaining in TSIZE" and
+	 * `CR2.TSIZE` is "Number of data at current transfer": both describe
+	 * the CURRENT transfer, and nothing reloads CTSIZE when TSIZE is
+	 * written. The vendor's own driver never reads it - zero occurrences
+	 * in 2600 lines of stm32h7xx_hal_spi.c - and decides "in progress"
+	 * from `CR1.CSTART`, which is a controller-mode bit this peripheral
+	 * never sets. There is therefore no in-progress signal available here,
+	 * and chip-select edges are not one either: a healthy 512-byte
+	 * exchange was measured at 22.7 releases.
+	 *
+	 * WHAT THIS COSTS, STATED: a genuine stall with exactly one frame
+	 * outstanding is read as a finished exchange here and will not be
+	 * recovered. That is accepted on measurement rather than on taste - the
+	 * test it replaces declared a stop on every poll of every idle link,
+	 * which restarted the part every few minutes until the restart was
+	 * withdrawn.
+	 */
+	if (first <= 1u || first >= armed) {
 		/*
 		 * Already finished, or nothing clocked into this exchange
 		 * yet. The second is an idle link - the controller has not

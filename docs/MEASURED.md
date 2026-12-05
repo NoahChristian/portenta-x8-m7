@@ -18159,3 +18159,108 @@ The board runs `978331c5`, which is the image the committed source builds, and
 **that is the dirtier of the two at about 0.9%**. Leaving the cleaner image on
 the board would have left the tree describing something else. 512 bytes at
 32 MHz is open.
+
+## 2026-12-05, twenty-second pass - the classifier read a register out of its window, and the debug port does not have to reset the part
+
+Two results, and the second corrects a belief this file established.
+
+### The stall classifier: `remaining == 0` was the wrong test for finished
+
+`stall_reason` treated an outstanding-frame count of zero as "already
+finished" and anything between zero and the armed count as "part of an
+exchange arrived and then the clock stopped". **The floor is one, not zero**,
+and this project had already measured that twice without the two readings
+being joined up:
+
+| configuration | TSIZE | CTSIZE read |
+|---|---|---|
+| 8-bit frames, 2026 era | 256 | **1** - this file, line 1188 |
+| 32-bit words, today | 63 | **1** |
+
+The last frame is the check unit's and never passes the memory-access engine,
+which is what the armed length being one less than the transferred length has
+always meant. So every poll of an idle link fell through the test and declared
+a stop.
+
+**AND THE MANUAL SAYS IT CANNOT BE READ BETWEEN TRANSFERS AT ALL.** `SR.CTSIZE`
+is "Number of data frames remaining in TSIZE"; `CR2.TSIZE` is "Number of data
+at current transfer". Both describe the CURRENT transfer, and nothing reloads
+CTSIZE when TSIZE is written. The vendor's own driver never reads it - zero
+occurrences in 2600 lines of `stm32h7xx_hal_spi.c` - and decides "in progress"
+from `CR1.CSTART`, a controller-mode bit this peripheral never sets.
+
+Two other candidate discriminators were measured out before settling on the
+floor:
+
+- **chip-select level**: reads asserted on essentially every poll of an idle
+  link.
+- **chip-select edges**: a healthy 512-byte exchange was measured at **22.7
+  releases**, so "an edge since arming" is always true. 668839 edges against
+  29464 exchanges.
+
+### What the one-line fix did, at a 32 MHz core
+
+`first <= 1u` in place of `first == 0u`:
+
+| | before | after |
+|---|---|---|
+| idle link `stalls` | 987 of 1020 exchanges | **0** |
+| restarts on an idle link | every few minutes | **none** |
+| 512 B at 12.5 MHz | 0.94% to 2.85% | **0.000, 0.014, 0.000, 0.000%** |
+| 256 B | 0.249% worst | 0.019% |
+| 1024 B | - | 0.000% |
+| 65536 B | - | **0.000%**, `size_reverts 0` |
+| underruns | hundreds | **9 in 191152 exchanges** |
+
+`stalls 0` across all of it: the classifier never fired once, idle or loaded.
+
+**AND IT GIVES THE LAYOUT CORRELATION A MECHANISM, which retires the claim
+that 512 bytes was decided by code layout.** Under load the misfire was
+smaller but present: +80 stalls alongside 146 bad checks, about two damaged
+exchanges each, and each stall re-arms - which calls `dma_reload`, disables
+the stream under a live transfer, and is the documented way to produce exactly
+this signature. Layout changed how often a poll landed in the bogus state.
+Remove the misfire and both numbers go to zero.
+
+### 8 MHz is a real limit, not this defect
+
+512 bytes established and then reverted three times. At the fallback,
+**40517 bad checks of 41763 completions - 97%** - and the link completes about
+one exchange a minute, which is why no verb answers inside its two-second
+timeout. `stalls 0` and `stall_frozen 0` throughout, so the classifier is not
+implicated. The recorded envelope had 8 MHz failing 91%; this is that, not an
+improvement and not a regression.
+
+### The debug port does not have to reset the part
+
+**This file says it does**, under the entry where counters read zero and a
+diagnosis was built on them: "They read zero because attaching resets the
+core." That was true of the invocation used and is **not a property of the
+debug port**.
+
+The vendor's `openocd_script-imx_gpio.cfg` ends with `init` / `targets` /
+**`reset halt`**, and drives the reset pin through `reset_config srst_only
+srst_push_pull`. Two changes and nothing else - `reset_config none`, and drop
+`reset halt`:
+
+```
+0x24040d30 (nss_edges_n)     362863  then  362869
+0x24040d14 (eot_n)            41763  then   41764
+```
+
+Non-zero, and MOVING. A reset would have zeroed both. Nothing was halted
+either: a Cortex-M7 serves debug memory reads through its own bus access port
+while the core runs, which matters twice over here because this file also
+records a running core that could not be halted at all.
+
+**Why it is worth having.** The link is the channel that breaks, and every
+counter this firmware publishes is read through a verb, so the whole
+diagnostic surface disappears with the thing being diagnosed. At 8 MHz that
+happened: no verb answered, and the 97% figure above was read out of memory
+instead. `tools/m7peek.py` and `tools/openocd_peek.cfg` are that channel.
+
+**Addresses are not hardcoded in it, deliberately.** The counters are
+`static`, so a different image moves them, and an address from one build read
+against another returns a plausible number from the wrong variable. The tool
+takes `--addr` and tells the caller to get them from `nm` on the ELF of the
+image that is actually running.

@@ -360,13 +360,20 @@
  * count wearing another unit.
  *
  * **512 BYTES AT 32 MHz IS NOT FIXED**, and the cause is in doubt rather than
- * located: the arming is exonerated by its own instrument - 1319 cycles mean
- * against 1434 maximum over 116000 armings, no tail - so the two regimes
- * track the image without a mechanism connecting them to an underrun. The
- * better suspect is the stall classifier beside `X8H7_WEDGE_RESTART` in
- * x8h7_slave.c, which declares stops continuously; a link carried by
- * spurious re-arms is re-arming under live transfers, which is the documented
- * way to produce this signature. Measure it again after that is fixed.
+ * located. Two suspects have been raised and both are now measured out:
+ *
+ *   THE ARMING, exonerated by its own instrument - 1319 cycles mean against
+ *   1434 maximum over 116000 armings, so no tail, and a sporadic failure
+ *   needs one.
+ *
+ *   THE STALL PATH, exonerated under load: across a 30-second 512-byte run
+ *   `exchanges` rose 29464 and `stalls` rose 80. Its misfire - declaring a
+ *   stop on every poll - is an IDLE-link effect, so a claim that spurious
+ *   re-arms carry this link was wrong and is withdrawn here.
+ *
+ * What is left is that the two regimes track the IMAGE, reproducibly, with
+ * no mechanism yet connecting layout to an underrun. Measure it again on one
+ * image across lengths with `tools/linkcell.py`, never between images.
  *
  * ==========================================================================
  * THE VERSION IS PARKED AT 0.1.11 UNTIL 512 BYTES AT 32 MHz IS SORTED.
