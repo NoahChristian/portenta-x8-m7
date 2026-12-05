@@ -17251,3 +17251,97 @@ eleven diagnostic lines at once earlier the same day made the verb refuse
 itself whole with `LINKV_S_TOO_BIG` - and only once the counters had grown
 enough digits, so it answered cleanly after a flash and stopped later in the
 same session.
+
+## 2026-12-04, eleventh pass - the residual underruns are one transition, and they are the ratio of the two lengths
+
+The ~4% short exchanges left after the stall repair are not a rate and not a
+link fault. They are a single transition, they reproduce exactly, and their
+count is the ratio of the length being left to the length being taken.
+
+### What they are not
+
+Measured with the coprocessor's counters differenced across a driven window,
+which is the only number a repair can be held to - the lifetime ratio
+describes the session, not the link:
+
+| driven traffic, 2 s per length | exchanges | short | underruns |
+|---:|---:|---:|---:|
+| 256 | 4551 | **0** | 0 |
+| 1024 | 1513 | **0** | 0 |
+| 4096 | 429 | **0** | 0 |
+| 16384 | 134 | **0** | 0 |
+| 32768 | 83 | **0** | 0 |
+| 65536 | 61 | **0** | 0 |
+
+Steady traffic at every length on the ladder is clean. So is an idle link - 30
+seconds with no reader on the byte pipe, 6 exchanges, zero short - and so is
+every upward length change.
+
+**Three of those measurements were worthless and had to be redone.** The first
+bracketed window put the `establish` call OUTSIDE the before-and-after
+readings, so the one event that produces these was the one event not being
+counted, and four lengths reported clean while the lifetime counter doubled
+underneath. A window that excludes the thing being measured reports zero and
+reads as a result.
+
+### What they are
+
+| transition | old / new | short exchanges |
+|---|---:|---:|
+| 65536 -> 256 | 256 | 201, 200 |
+| 65536 -> 512 | 128 | 111 |
+| 32768 -> 256 | 128 | 0 |
+| every upward change | - | 0 |
+| idle, and traffic at any length | - | 0 |
+
+**The count is the ratio.** Dropping from 65536 to 256 is a ratio of 256 and
+costs about 201 short exchanges plus the 23 that completed - 224 armings
+against a predicted 256. Dropping to 512 is a ratio of 128 and costs 111 plus
+30 - 141 against a predicted 128.
+
+The mechanism follows from that arithmetic. The controller clocks one
+65536-byte transfer as a single chip-select assertion, about 42 milliseconds
+at a 12.5 MHz bus. The coprocessor takes the new short length one arming after
+it answers the exch verb, which lands INSIDE that assertion - so it completes
+a 256-byte chunk, re-arms, completes another, and goes round about
+`old / new` times before the controller's one long transfer ends. The first
+chunk is valid and closes the settling window; the rest are short, and the
+transmit engine underruns on each because the slot it is re-armed with has
+already been clocked.
+
+**32768 -> 256 reads 0 and that is a timing margin rather than a different
+mechanism.** Its in-flight transfer is half as long, so the apply more often
+lands after the transfer has ended. Expect it to show the behavior
+occasionally.
+
+### Why this is not being repaired today
+
+It is bounded, it recovers with nothing lost, and it is a cost paid once per
+downward change rather than per exchange:
+
+- `size_reverts` **0** across every one of these transitions - neither end
+  abandons the length;
+- `arm_failures` 0, `rx_dropped` 0, `rx_oversize` 0, `spi_ovr` 0;
+- the establish reports **ok** every time, and `tools/linklen.py` passes 9 of
+  9 from the fallback to 65536 with zero bad checks;
+- the payload is not lost. The controller's long transfer fails its check and
+  is discarded, and the driver reissues it at the new length.
+
+The cost is one long transfer's wire time and about 200 wasted armings, on a
+step that a sweep takes once when it returns to the fallback.
+
+### The repair, identified and scoped, not applied
+
+**Do not apply a staged length while chip select is asserted.** The
+coprocessor would then take the new length at a real boundary instead of in
+the middle of the controller's transfer, and the transition would cost one
+exchange rather than `old / new`. It is the same discriminator that fixed the
+stall path earlier today, and it is already proved to work on this part.
+
+What stopped it being done here: the apply lives in `shared/x8h7_xchg.c`,
+which is platform-free by design and compiled for both ends with host
+selftests over it, so it cannot read a pin. Threading "the controller is
+mid-transfer" into that layer changes its interface and its selftests, which
+is a larger change than the behavior currently justifies. Recorded so the
+next person reaches for the right change rather than rediscovering the
+measurement.
