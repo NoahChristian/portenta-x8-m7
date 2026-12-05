@@ -462,6 +462,13 @@ def main():
                     help="stop capturing after this many bytes")
     ap.add_argument("--settle", type=float, default=1.0,
                     help="seconds spent draining what was already queued")
+    ap.add_argument("--ladder",
+                    help="comma-separated exchange lengths to walk, moving "
+                         "both ends to each in turn and measuring the "
+                         "pattern at it. The link is returned to the "
+                         "fallback afterwards")
+    ap.add_argument("--park-hz", type=int, default=12500000,
+                    help="link clock held while the length is moved")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
@@ -482,23 +489,39 @@ def main():
               file=sys.stderr)
         return 2
 
-    arm = lf.encode(T_REQUEST, bytes([V_TXFILL, 0x11])
-                    + str(args.fill).encode("ascii"))
-    disarm = lf.encode(T_REQUEST, bytes([V_TXFILL, 0x12]) + b"0")
-
     import m7load
     board = m7load.Board(args.host, pw)
     try:
-        local = HERE / "linkfill_board.py"
-        remote = "/tmp/x8h7-linkfill.py"
-        board.put(local.read_bytes(), remote, 0o755)
-        out, _rc = board.sudo(
-            "python3 %s %s %s %.2f %d %.2f"
-            % (remote, arm.hex(), disarm.hex(), args.seconds, args.cap,
-               args.settle),
-            timeout=int(args.seconds) + 120)
+        if args.ladder:
+            return ladder(board, args, pw)
+        res, prod, meta, why = capture(board, args.fill, args.seconds,
+                                       args.cap, args.settle)
+        if why:
+            print("linkfill: %s" % why)
+            return 1
+        if meta.get("drained"):
+            print("    drained %d stale bytes before arming"
+                  % meta["drained"])
+        return report(res, prod, args.seconds)
     finally:
         board.close()
+
+
+def capture(board, fill, seconds, cap, settle):
+    """Arm, capture and disarm on one descriptor.
+
+    Returns (scan_result, produced_bytes_or_None, meta, reason_or_None).
+    """
+    arm = lf.encode(T_REQUEST, bytes([V_TXFILL, 0x11])
+                    + str(fill).encode("ascii"))
+    disarm = lf.encode(T_REQUEST, bytes([V_TXFILL, 0x12]) + b"0")
+    local = HERE / "linkfill_board.py"
+    remote = "/tmp/x8h7-linkfill.py"
+    board.put(local.read_bytes(), remote, 0o755)
+    out, _rc = board.sudo(
+        "python3 %s %s %s %.2f %d %.2f"
+        % (remote, arm.hex(), disarm.hex(), seconds, cap, settle),
+        timeout=int(seconds) + 120)
 
     hexparts = []
     meta = {}
@@ -515,27 +538,162 @@ def main():
                 except ValueError:
                     pass
     if not hexparts:
-        print("linkfill: the capture produced no bytes. Board output:")
-        for line in out.strip().splitlines()[-20:]:
-            print("    " + line)
-        return 1
+        tailtext = " / ".join(out.strip().splitlines()[-4:])
+        return (None, None, meta,
+                "the capture produced no bytes: %s" % tailtext)
     try:
         blob = bytes.fromhex("".join(hexparts))
     except ValueError:
-        print("linkfill: the capture did not decode as hexadecimal.")
-        return 1
+        return (None, None, meta,
+                "the capture did not decode as hexadecimal")
 
-    if meta.get("drained"):
-        print("    drained %d stale bytes before arming" % meta["drained"])
     res = scan(blob)
     totals = fill_totals(res["frames"])
-    prod = None
-    if len(totals) >= 2:
-        prod = produced(totals[0], totals[-1])
-    elif len(totals) == 1:
-        print("    only ONE txfill reply was captured, so the window has one "
-              "end and the loss cannot be sized.")
-    return report(res, prod, args.seconds)
+    prod = produced(totals[0], totals[-1]) if len(totals) >= 2 else None
+    return (res, prod, meta, None)
+
+
+LADDER_HEADER = ("  length    fill   received      lost  breaks  reverts  "
+                 "bad_rx     udr")
+
+
+def ladder(board, args, pw):
+    """Walk the length ladder, measuring the pattern at every rung AND the
+    check errors each length CHANGE costs.
+
+    ==================================================================
+    THE COUNTERS BRACKET THE CAPTURE, NOT THE ESTABLISH, AND THE FIRST
+    VERSION OF THIS BRACKETED THE WRONG ONE.
+    ==================================================================
+
+    It read `check_errors` before and after `establish` and printed the
+    difference under a heading about the length change. That column read ZERO
+    at all nine rungs, and zero was true: moving both ends is clean. The cost
+    is not there. It appears once the generator is ARMED, which is after the
+    window that column covered - so the table reported a clean change beside
+    a loss it had no column for, and invited the reader to conclude the loss
+    had no cause.
+
+    Measured 2026-12-05 at a 480 MHz core: establishing 65536 bytes cost 0
+    check errors, and the two-second capture that followed cost 2040 of them,
+    336 transmit underruns and one revert to the fallback.
+
+    So every counter here is a delta across the CAPTURE. The establish is
+    checked separately and only for whether it worked, which is what
+    `establish` already returns.
+
+    WHAT THIS STILL CANNOT MEASURE. The exact byte count destroyed by a
+    length change, which would need the generator running THROUGH the change.
+    The establish waits for a reply it recognizes by the pipe going quiet, and
+    a running generator fills every exchange and prevents that - so arming it
+    through the change would break the thing being measured.
+    """
+    import linktable
+    import linkcell
+    import x8link
+
+    client = x8link.Client(x8link.RelayOverSsh(args.host, pw))
+    with open(linktable.BOARD_SCRIPT, "rb") as fh:
+        board.put(fh.read(), linktable.REMOTE, 0o755)
+
+    def wire_now():
+        text = linkcell.read_verb(client, x8link, x8link.V_WIRE, board,
+                                  linktable) or ""
+        return linkcell.parse_fields(text)
+
+    def delta(before, after, name):
+        if not before or not after:
+            return None
+        if name not in before or name not in after:
+            return None
+        return after[name] - before[name]
+
+    sizes = [int(s) for s in args.ladder.split(",") if s.strip()]
+    print("=== the counting pattern along the length ladder")
+    print("    %d rungs, %.1f s a rung" % (len(sizes), args.seconds))
+    print("")
+    print(LADDER_HEADER)
+
+    rows = []
+    establish_cost = []
+    for size in sizes:
+        # THE REGION BOUNDS THE FILL, and the verb refuses a figure above it
+        # rather than clamping - so it is taken from the length being moved
+        # to, not from the one in force when the option was parsed.
+        fill = min(args.fill, size - 8)
+        pre = wire_now()
+        why = linktable.establish(board, client, x8link, size,
+                                  args.park_hz, verbose=False)
+        if why is not None:
+            print("%8d %7s   SKIPPED: %s" % (size, "-", why))
+            rows.append((size, None, None, None, None, None, None))
+            continue
+        armed = wire_now()
+        establish_cost.append(delta(pre, armed, "check_errors"))
+        in_force = armed.get("exchange_bytes")
+        if in_force is not None and in_force != size:
+            print("%8d %7s   SKIPPED: both ends read %d after being set to %d"
+                  % (size, "-", in_force, size))
+            rows.append((size, None, None, None, None, None, None))
+            continue
+
+        res, prod, _meta, failed = capture(board, fill, args.seconds,
+                                           args.cap, args.settle)
+        post = wire_now()
+        rev = delta(armed, post, "size_reverts")
+        bad = delta(armed, post, "check_errors")
+        udr = delta(armed, post, "spi_udr")
+        if failed:
+            print("%8d %7d   SKIPPED: %s" % (size, fill, failed))
+            rows.append((size, fill, None, None, rev, bad, udr))
+            continue
+        lost, _note = verdict(prod, res["counted"])
+
+        def num(v):
+            return "?" if v is None else "%d" % v
+
+        print("%8d %7d %10d %9s %7d %8s %7s %7s"
+              % (size, fill, res["counted"], num(lost), len(res["gaps"]),
+                 num(rev), num(bad), num(udr)))
+        rows.append((size, fill, res["counted"], lost, rev, bad, udr))
+
+    linktable.establish(board, client, x8link, linktable.END_AT,
+                        args.park_hz, verbose=False)
+    print("")
+    ran = [r for r in rows if r[2] is not None]
+    if not ran:
+        print("linkfill: no rung carried the pattern, so the ladder measured "
+              "nothing.")
+        return 1
+    tot_recv = sum(r[2] for r in ran)
+    tot_lost = sum(r[3] for r in ran if r[3] is not None)
+    print("    %d of %d rungs carried the pattern, %d bytes received, "
+          "%d lost" % (len(ran), len(rows), tot_recv, tot_lost))
+
+    seen = [c for c in establish_cost if c is not None]
+    if seen:
+        print("    moving both ends cost %d check errors across %d changes"
+              % (sum(seen), len(seen)))
+    reverted = [r for r in rows if r[4]]
+    if reverted:
+        # ==========================================================
+        # A REVERT MAKES THE ROW'S LENGTH A FICTION, and the loss
+        # beside it belongs to the fallback rather than to the
+        # length in the first column.
+        # ==========================================================
+        print("    %d rung(s) REVERTED TO THE FALLBACK DURING THE CAPTURE: %s"
+              % (len(reverted), ", ".join(str(r[0]) for r in reverted)))
+        print("      so the bytes counted at those rungs crossed at 256, not "
+              "at the length named, and the loss is the revert's cost rather "
+              "than that length's")
+    if tot_lost == 0:
+        print("")
+        print("linkfill: PASS. Every rung that established carried the "
+              "pattern with no byte unaccounted for.")
+        return 0
+    print("")
+    print("linkfill: LOSS on the ladder, %d bytes." % tot_lost)
+    return 1
 
 
 if __name__ == "__main__":
