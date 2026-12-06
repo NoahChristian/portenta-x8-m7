@@ -584,8 +584,8 @@ LADDER_HEADER = ("  length    fill   received      lost  breaks  reverts  "
 # `forgiven` is the invalid exchanges the settling window excused after a
 # length came into force, which is how a revert's own cost separates from
 # the traffic's.
-MECH_HEADER = ("  length cp_exch armings drv_chk  missed cyc/arm bld us/x"
-               " csm us/x lsu_sat  tx_blk  rx_prk forgiven")
+MECH_HEADER = ("  length cp_exch armings drv_chk drv_bad  missed cyc/arm"
+               " bld us/x csm us/x lsu_sat  tx_blk  rx_prk forgiven")
 
 
 def ladder(board, args, pw):
@@ -871,9 +871,9 @@ def ladder(board, args, pw):
             def cell(v):
                 return "-" if v is None else "%d" % v
 
-            print("%8d%8s%8s%8s%8s%8s%9s%9s%8s%8s%8s%9s"
+            print("%8d%8s%8s%8s%8s%8s%8s%9s%9s%8s%8s%8s%9s"
                   % (m["size"], cell(m["cp_exch"]), cell(m["arm_n"]),
-                     cell(m["drv_chk"]), missed,
+                     cell(m["drv_chk"]), cell(m["drv_bad"]), missed,
                      per(m["arm_cyc"], m["arm_n"]),
                      per(m["build_us"], m["cp_exch"]),
                      per(m["consume_us"], m["cp_exch"]),
