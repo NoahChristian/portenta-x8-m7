@@ -273,8 +273,8 @@ int x8h7x_set_exchange(struct x8h7x *x, uint16_t n)
 	 * it invites, as one line - and silencing the warning would spend the
 	 * warning. So the check is kept and compiled when the bound is real.
 	 */
-#if X8H7X_EXCHANGE_MAX < UINT16_MAX
-	if (n > (uint16_t)X8H7X_EXCHANGE_MAX) {
+#if X8H7X_EXCHANGE_MAX_WORDS < UINT16_MAX
+	if (n > (uint16_t)X8H7X_EXCHANGE_MAX_WORDS) {
 		x->stats.sizes_refused++;
 		return 0;
 	}
@@ -1044,7 +1044,7 @@ int x8h7x_selftest(void)
 	 * tested from inside as well as outside. */
 	CHECK(x8h7x_set_exchange(&x, X8H7X_EXCHANGE_FALLBACK) == 1,
 	      "the fallback itself is a valid length");
-	CHECK(x8h7x_set_exchange(&x, X8H7X_EXCHANGE_MAX) == 1,
+	CHECK(x8h7x_set_exchange(&x, X8H7X_EXCHANGE_MAX_WORDS) == 1,
 	      "the maximum itself is a valid length");
 
 	/*

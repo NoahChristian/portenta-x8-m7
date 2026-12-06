@@ -261,13 +261,20 @@ PINCTRL_DT_DEFINE(BUS_NODE);
  */
 #define XCHG_BURST_BYTES  (1u * X8H7_WORD_BYTES)
 /*
- * IN BYTES, AND THE MULTIPLICATION IS THE WHOLE POINT. `X8H7X_EXCHANGE_MAX`
- * counts WORDS now, so this was carving the arena for 16384 bytes where a
- * maximum exchange needs 65536 - a quarter of the room, with a long exchange
- * writing past the end of it. The expression was valid arithmetic and the
- * firmware compiled and linked clean.
+ * IN BYTES, AND THE MULTIPLICATION IS THE WHOLE POINT.
+ * `X8H7X_EXCHANGE_MAX_WORDS` counts WORDS, so this was carving the arena for
+ * 16384 bytes where a maximum exchange needs 65536 - a quarter of the room,
+ * with a long exchange writing past the end of it. The expression was valid
+ * arithmetic and the firmware compiled and linked clean.
+ *
+ * THAT MAKES THREE SITES OF THIS ONE CONFUSION, found one at a time: here,
+ * the `wire` verb's two reported figures, and the status announcement in
+ * m7/src/main.c, which was still sending words under a key the driver sends
+ * bytes in until 2026-12-05. The constant carries its unit in its name now,
+ * so a fourth site cannot be written without the compiler naming it.
  */
-#define XCHG_STRIDE  ROUND_UP(X8H7X_EXCHANGE_MAX * X8H7_WORD_BYTES, XCHG_LINE)
+#define XCHG_STRIDE \
+	ROUND_UP(X8H7X_EXCHANGE_MAX_WORDS * X8H7_WORD_BYTES, XCHG_LINE)
 
 /*
  * SPLIT, AND THE SPLIT IS MEASURED. Caching both directions was tried at a
@@ -3202,10 +3209,14 @@ static int configure_peripheral(void)
 	 * THE CHECK FIELD, IN THE PERIPHERAL'S OWN REGISTER.
 	 *
 	 * It costs this core nothing: the shift register computes it as the
-	 * bits go past. Two bytes follow the payload on every exchange and are
-	 * NOT counted in the transfer size - the silicon vendor's own driver
-	 * writes the data count there and never adds for this, so the engines
-	 * stay programmed for the payload alone and never see these bytes.
+	 * bits go past. `X8H7_CHECK_BYTES` of it follow the payload on every
+	 * exchange - four at the 32-bit width this builds - and are NOT
+	 * counted in the transfer size, so the engines stay programmed for the
+	 * payload alone and never see these bytes.
+	 *
+	 * The count was written here as "two bytes" and stayed that way
+	 * through the move to a 32-bit check field, which is the one place a
+	 * reader goes to find out how far past the payload the check sits.
 	 *
 	 * Written while the peripheral is disabled, which is the only time the
 	 * enable bit may move, and left alone by `arm_exchange` afterwards.
@@ -3443,11 +3454,11 @@ int x8h7_bus_start(void)
 	/* The ceiling in BYTES, and the 16-bit casts that used to be here
 	 * truncated 65536 to zero - which carves nothing and reports it as a
 	 * depth of zero, so the failure at least announced itself. */
-	depth = rx_carve_plan(X8H7X_EXCHANGE_MAX * X8H7_WORD_BYTES, &stride);
+	depth = rx_carve_plan(X8H7X_EXCHANGE_MAX_WORDS * X8H7_WORD_BYTES, &stride);
 	if (depth == 0u) {
 		return -ENOMEM;
 	}
-	rx_carve_apply(X8H7X_EXCHANGE_MAX * X8H7_WORD_BYTES, depth, stride);
+	rx_carve_apply(X8H7X_EXCHANGE_MAX_WORDS * X8H7_WORD_BYTES, depth, stride);
 
 	rc = configure_peripheral();
 	if (rc < 0) {

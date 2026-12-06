@@ -145,7 +145,7 @@ extern "C" {
  * values are 65533, 65534 and 65535, and each fails the multiple-of-four test
  * before the bound is reached.
  */
-#define X8H7X_EXCHANGE_MAX   (X8H7_MAX_SUPERFRAME / X8H7_WORD_BYTES)
+#define X8H7X_EXCHANGE_MAX_WORDS   (X8H7_MAX_SUPERFRAME / X8H7_WORD_BYTES)
 
 /*
  * ==========================================================================

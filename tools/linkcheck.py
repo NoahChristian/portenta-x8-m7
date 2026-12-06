@@ -248,7 +248,7 @@ def constants(wire, xchg, drv):
         "ceiling": define(wire, "X8H7_MAX_SUPERFRAME"),
         "declared": define(wire, "X8H7_MAX_DECLARED"),
         "fb_bytes": define(wire, "X8H7_FALLBACK_BYTES"),
-        "co_max_words": define(xchg + "\n" + wire, "X8H7X_EXCHANGE_MAX"),
+        "co_max_words": define(xchg + "\n" + wire, "X8H7X_EXCHANGE_MAX_WORDS"),
         "co_fb_words": define(xchg + "\n" + wire, "X8H7X_EXCHANGE_FALLBACK"),
         "depth_min": define(xchg, "X8H7X_RX_DEPTH_MIN"),
         "drv_buf": define(drv, "X8H7_BUF_SIZE"),

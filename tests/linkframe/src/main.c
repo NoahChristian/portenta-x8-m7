@@ -227,10 +227,32 @@ int main(void)
 	 * reported as a range rather than a number, because the depth is
 	 * carved at the length in force and this build is not carving
 	 * anything. */
+	/*
+	 * BOTH UNITS, EVERY TIME, because one of these three was being
+	 * announced to the far end in the wrong one.
+	 *
+	 * These constants all count WORDS. The line below said "bytes" and
+	 * printed them raw, and the same confusion reached the wire: the
+	 * status announcement in m7/src/main.c sent the word-counted maximum
+	 * under a key the driver sends bytes in, so this end declared 16384
+	 * where it can carry 65536. Printing the pair is what makes a figure
+	 * in the wrong unit visible by reading the output.
+	 *
+	 * AND THIS FILE DID NOT COMPILE WHEN THAT WAS FOUND. It still named
+	 * `X8H7X_EXCHANGE_BYTES`, which became `X8H7X_EXCHANGE_WORDS` when
+	 * the length moved to words - so the simulated selftest, which is the
+	 * whole no-hardware half of this project's verification, had been
+	 * unbuildable since that rename and nothing said so.
+	 */
 	printk("x8h7_xchg selftest\n");
-	printk("  exchange     %u bytes at boot, %u max, %u fallback\n",
-	       (unsigned)X8H7X_EXCHANGE_BYTES, (unsigned)X8H7X_EXCHANGE_MAX,
+	printk("  exchange     %u words at boot, %u max, %u fallback\n",
+	       (unsigned)X8H7X_EXCHANGE_WORDS,
+	       (unsigned)X8H7X_EXCHANGE_MAX_WORDS,
 	       (unsigned)X8H7X_EXCHANGE_FALLBACK);
+	printk("               %u bytes at boot, %u max, %u fallback\n",
+	       (unsigned)X8H7X_EXCHANGE_WORDS * X8H7_WORD_BYTES,
+	       (unsigned)X8H7X_EXCHANGE_MAX_WORDS * X8H7_WORD_BYTES,
+	       (unsigned)X8H7X_EXCHANGE_FALLBACK * X8H7_WORD_BYTES);
 	printk("  rx depth     %u wanted, %u..%u served\n",
 	       (unsigned)X8H7X_RX_DEPTH_WANT, (unsigned)X8H7X_RX_DEPTH_MIN,
 	       (unsigned)X8H7X_RX_DEPTH_MAX);
