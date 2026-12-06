@@ -641,6 +641,43 @@ def selftest():
     checks.append(("an image that does not report it leaves it absent",
                    nos.get("co_cpu_hz") is None))
 
+    # READING THE RATE OUT OF THE ANNOUNCEMENT, in every form the emitter
+    # writes. `format_hz` has three, and the plain-hertz form is the one that
+    # would read as a rate a million times too high if the unit were assumed
+    # instead of matched.
+    class _Rep(object):
+        def __init__(self, value):
+            self.value = value
+
+        def get(self, label, default=None):
+            return self.value if label == "boot clock" else default
+
+    boot_cases = [
+        ("480 MHz", 480.0),
+        ("32 MHz", 32.0),
+        ("7.500 MHz", 7.5),
+        ("64000 kHz", 64.0),
+        ("63999999 Hz", 63.999999),
+        # NOT A RATE, so not a number. `unreported` is what the emitter
+        # writes for a zero, and a bare figure has no unit to trust.
+        ("unreported", None),
+        ("", None),
+        ("480", None),
+        ("480 megahertz", None),
+    ]
+    for text, want in boot_cases:
+        got = boot_mhz_of(_Rep(text))
+        ok = (got is None and want is None) or (
+            got is not None and want is not None and abs(got - want) < 1e-6)
+        checks.append(("the boot clock %r reads as %s"
+                       % (text, "absent" if want is None else want), ok))
+    checks.append(("no report at all reads as absent",
+                   boot_mhz_of(None) is None))
+    # A PART AT ITS BOOTED RATE EMITS NO SUCH FIELD, which is the ordinary
+    # case and the one that must not be read as a failure to look.
+    checks.append(("an announcement without the field reads as absent",
+                   boot_mhz_of(_Rep(None)) is None))
+
     # THE OVERWRITE GUARD, in both directions. A guard that has only been
     # seen to allow a write has not been tested.
     import tempfile
@@ -667,6 +704,50 @@ def selftest():
         # the file on another machine had the method only in this source.
         checks.append(("and the core clock is recorded in it, with its unit",
                        "| coprocessor core clock, MHz | 480 |" in after))
+
+        # ====================================================================
+        # HOW THE CLOCK WAS REACHED, BOTH WAYS. A row that has only been seen
+        # to stay away has not been tested, and this one is the whole reason
+        # a commanded rung's table can be told from a built one's.
+        # ====================================================================
+        checks.append(("a booted rung's table says nothing about reaching it",
+                       "how that clock was reached" not in after))
+        global RUN_BOOT_MHZ                               # noqa: PLW0603
+        saved_boot = RUN_BOOT_MHZ
+        try:
+            RUN_BOOT_MHZ = 480.0
+            c = os.path.join(td, "commanded.md")
+            write_results(c, [dict(row)], [1024], [25000000], force=True)
+            with open(c, encoding="utf-8") as fh:
+                commanded = fh.read()
+            checks.append(("a commanded rung's table says it was commanded",
+                           "| how that clock was reached | commanded over "
+                           "the link and held; this image booted at 480 MHz."
+                           in commanded))
+            # NO ALL-CAPITAL WORD IN THE ROW, because the abbreviation gate
+            # reads one as a term needing a glossary entry and refuses the
+            # commit by name. Asserted so the emphasis cannot creep back.
+            checks.append(("and carries no all-capital word for the gate",
+                           not re.search(r"\b[A-Z]{3,}\b",
+                                         commanded.split("how that clock")[1]
+                                         .split("|\n")[0])))
+            # AND IT REPORTS THE SCALE AS MEASURED, WITH THE REGISTERS. The
+            # first version of this row told a reader the die temperature was
+            # NOT comparable with a natively built rung's, on the reasoning
+            # that the runtime path leaves the scale where boot put it. The
+            # reasoning was sound and the premise was wrong: Zephyr pins the
+            # top scale at every built rate, so both kinds of run sit at VOS0
+            # and the column is comparable. Asserting the register values is
+            # what stops that row drifting back to a plausible story.
+            checks.append(("and it reports the scale with its registers",
+                           "| voltage scale | scale 0, overdrive" in commanded
+                           and "`PWR_D3CR` `VOS` `0b11`" in commanded
+                           and "`SYSCFG_PWRCR` `ODEN` 1" in commanded))
+            checks.append(("and says the die temperature IS comparable",
+                           "die temperature included, is comparable"
+                           in commanded))
+        finally:
+            RUN_BOOT_MHZ = saved_boot
 
         # A NEGATIVE IDLE FRACTION IS NOT PUBLISHED, and one was: -129.5 in
         # measured_16MHz.md. A core whose busy time per serviced exchange
@@ -1260,6 +1341,16 @@ def main(argv=None):
         print("=== which image is taking this sweep")
         ident = run_identity(board, client, m7load)
 
+        # WHETHER THE RUNG WAS COMMANDED OR BOOTED INTO. See RUN_BOOT_MHZ.
+        # Taken from the announcement `run_identity` has already read, so it
+        # costs no second round trip and cannot disagree with the version in
+        # the rows.
+        global RUN_BOOT_MHZ                               # noqa: PLW0603
+        RUN_BOOT_MHZ = ident.get("boot_mhz")
+        if RUN_BOOT_MHZ is not None:
+            print("  this image BOOTED at %.4g MHz, so the rung below was "
+                  "commanded at runtime and held" % RUN_BOOT_MHZ)
+
         # THE CORE CLOCK, ONCE, WHILE THE LINK IS IDLE. See RUN_CORE_MHZ.
         global RUN_CORE_MHZ                               # noqa: PLW0603
         try:
@@ -1482,6 +1573,23 @@ def main(argv=None):
 # directly without it.
 RUN_CORE_MHZ = None
 
+# AND THE RATE THE IMAGE BOOTED AT, WHICH IS A SECOND FACT SINCE 2026-12-06.
+#
+# The core clock is now commandable at runtime, so a rung is no longer a
+# property of the build and two images can both report 32 MHz while differing
+# in how they got there. The announcement carries `boot clock` beside `core
+# clock` only when the two differ, so the presence of that field is itself the
+# answer: a value here means this sweep was taken at a commanded rate that was
+# held, not at the rate the part came up at.
+#
+# WHY A TABLE NEEDS IT. A commanded rung keeps the voltage scale the BOOTED
+# rate required, because the runtime path does not lower it - so the die
+# temperature and the power at a commanded 32 MHz are those of a part
+# provisioned for 480, while the timing is that of 32. Without this line the
+# temperature section of one rung file would disagree with another's for a
+# reason the file does not contain.
+RUN_BOOT_MHZ = None
+
 
 def core_mhz(rows, fallback=None):
     """The coprocessor core clock these rows were taken at, or None.
@@ -1646,6 +1754,37 @@ CSV_COLUMNS = [
 ]
 
 
+def boot_mhz_of(report):
+    """The rate the running image BOOTED at, in megahertz, or None.
+
+    Read out of the identity announcement's `boot clock` field, which the
+    emitter writes only when the rate in force differs from the booted one
+    (`shared/whoami_app.c`). So None means "this part is running at the rate
+    it came up at", which is a fact rather than a failed read, and a number
+    means the rung was commanded and held.
+
+    THE UNIT IS IN THE TEXT AND IS NOT ASSUMED. `format_hz` emits `480 MHz`
+    for a whole number of megahertz, `7.500 MHz` when the thousands divide
+    and `63999999 Hz` when they do not - three forms, and reading the leading
+    integer of the third as megahertz would report a 64 MHz part as running
+    at sixty-four million megahertz. Anything else, `unreported` included,
+    returns None rather than a guess.
+    """
+    if report is None:
+        return None
+    try:
+        raw = report.get("boot clock", None)
+    except AttributeError:
+        return None
+    if not raw:
+        return None
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(MHz|kHz|Hz)\s*$", str(raw))
+    if m is None:
+        return None
+    scale = {"MHz": 1.0, "kHz": 1e-3, "Hz": 1e-6}[m.group(2)]
+    return float(m.group(1)) * scale
+
+
 def run_identity(board, client, m7load):
     """Which image is taking this sweep: its version and its digest.
 
@@ -1663,7 +1802,8 @@ def run_identity(board, client, m7load):
     # message and the identity line quote its head the way every other tool
     # on this bench does. `image_sha_tail` is the twelve hex that go in the
     # row - see the column list for why it is the tail.
-    ident = {"fw": "", "image_sha256": "", "image_sha_tail": ""}
+    ident = {"fw": "", "image_sha256": "", "image_sha_tail": "",
+             "boot_mhz": None}
 
     # THE VERSION COMES FROM THE RUNNING IMAGE, over the link, rather than
     # from the build directory on this machine. What was compiled here and
@@ -1677,6 +1817,11 @@ def run_identity(board, client, m7load):
         # a unit number was present.
         if appid:
             ident["fw"] = appid.split()[-1]
+        # AND WHETHER THE RUNG WAS COMMANDED. The emitter writes `boot clock`
+        # only on a part whose rate has been changed since it came up, so the
+        # field's presence is the fact and its absence is not a failure to
+        # read it. See RUN_BOOT_MHZ for what the distinction costs a table.
+        ident["boot_mhz"] = boot_mhz_of(report)
     except Exception as exc:                      # noqa: BLE001
         print("  the running image did not report its version (%s); the "
               "column is left empty" % exc)
@@ -1888,11 +2033,18 @@ def write_results(path, rows, sizes, clocks, force=False):
     hz_set = sorted({r["hz"] for r in good})
 
     # THE COPROCESSOR'S CORE CLOCK, as the SET of values seen rather than
-    # one of them. It is a build-time property of the running image, so one
-    # sweep can only ever see one value; collecting a set is what makes a
-    # second value visible if that assumption is ever wrong, instead of
-    # whichever row happened to be read last silently standing for all of
-    # them. A -1 is the board reporting that it could not read the field.
+    # one of them. Collecting a set is what makes a second value visible
+    # instead of whichever row happened to be read last silently standing for
+    # all of them. A -1 is the board reporting that it could not read the
+    # field.
+    #
+    # IT WAS A BUILD-TIME PROPERTY UNTIL 2026-12-06 and this comment said so,
+    # which is why the set was described as something that could only ever
+    # hold one value. The rate is commandable at runtime now, so a sweep CAN
+    # span two of them - a rung that returns to the booted rate mid-run
+    # because a trial deadline expired would do exactly that - and the set
+    # catching it is no longer a guard against an assumption being wrong but
+    # against a thing that happens.
     cpu_set = sorted({r["co_cpu_hz"] for r in good
                       if r.get("co_cpu_hz", -1) > 0})
 
@@ -1973,6 +2125,40 @@ def write_results(path, rows, sizes, clocks, force=False):
         else:
             fh.write("| coprocessor core clock | not reported by this "
                      "image |\n")
+        # HOW THAT CLOCK WAS REACHED, on the runs where it is a question.
+        # See RUN_BOOT_MHZ: the row appears only when the part booted at some
+        # other rate, so a file without it was taken on an image running the
+        # rung it came up at.
+        if RUN_BOOT_MHZ is not None:
+            # LOWER CASE ON `booted`, AND THAT IS NOT A STYLE CHOICE.
+            # `tools/acrocheck.py` reads an all-capital word as an
+            # abbreviation and refused the commit naming BOOTED, which is the
+            # emphasis false positive that rule warns about. The row's own
+            # label already carries the emphasis.
+            fh.write("| how that clock was reached | commanded over the link "
+                     "and held; this image booted at %.4g MHz. The runtime "
+                     "path moves the loop's output divider and the flash wait "
+                     "states, and nothing moves the voltage scale |\n"
+                     % RUN_BOOT_MHZ)
+            # AND THE SCALE IS THE SAME EITHER WAY, which is the line that
+            # keeps a reader from discounting this table against a natively
+            # built rung's. Measured 2026-12-06 rather than reasoned: the two
+            # registers read identically at 480 MHz and at a commanded 32.
+            # THE REGISTER FIELD NAMES STAY IN CODE SPANS. They are
+            # identifiers, which `acronyms.md` exempts, and the exemption is
+            # the code span - bare `VOS`, `VOSRDY` and `ODEN` are three more
+            # terms the glossary would have to carry.
+            fh.write("| voltage scale | scale 0, overdrive, at this rung AND "
+                     "at the boot rate - `PWR_D3CR` `VOS` `0b11` with "
+                     "`VOSRDY` set, `SYSCFG_PWRCR` `ODEN` 1, read off the "
+                     "running part at "
+                     "both rates. Zephyr pins the top scale at boot whatever "
+                     "the built rate and this firmware writes the regulator "
+                     "nowhere, so a natively built rung sits here too and "
+                     "EVERY column below, die temperature included, is "
+                     "comparable across the two. What it is not comparable "
+                     "with is a part whose scale tracks its clock, which no "
+                     "image on this board does yet |\n")
         if lin:
             fh.write("| application processor die, range over the run, C | "
                      "%.1f to %.1f |\n" % (min(lin), max(lin)))

@@ -18848,3 +18848,151 @@ The decision it raises is open: either the driver writes `0x5555` as the check
 for a zero size, or this end reads an all-zero header as nothing to say rather
 than as invalid. The first is a patch in `kernel/x8h7/`, the second is
 firmware.
+
+## 2026-12-06 - 32 MHz re-swept on 0.1.11, and the voltage scale read
+
+`measured_32MHz.md` is rewritten from this run. Commanded to the rung over the
+link rather than built for it, which is the first rung table taken that way.
+
+    python tools/linklen.py --host <board>
+    python tools/x8link.py clk 32 --host <board>
+    python tools/linktable.py --host <board> --sizes fine --safe-hz 6300000 \
+        --force-results --raw <scratch>/raw32.txt
+
+Gates first, all on the image that took the sweep: `linkcheck` 87 checks,
+`linkpair` both ends agreed, and `linklen` 9 of 9 lengths established and
+carried clean traffic. The last one mattered: `length_gate.csv` already held a
+pass for fw 0.1.11, but for image `c5ba84b2...`, and the running image is
+`6a42b41c...`. The sweep would have accepted that with a warning - the gate
+reports a pass on another build of the same version as its own answer - and a
+0.1.11 from 2026-12-05 differs from this one by the whole runtime-clock path,
+not by a clock divider. Re-run, so the attestation names the image.
+
+### 0.1.10 built for the rung against 0.1.11 commanded to it
+
+| | 0.1.10, built | 0.1.11, commanded |
+|---|---:|---:|
+| points of 54 | 45 | **48** |
+| lengths carried | 256, 1024-65536 | **256-32768** |
+| checks | 415961 | **1224530** |
+| bad checks | 157 | **0** |
+| dropped, reverts, control errors | 0 | 0 |
+| wire MB/s, 32768 B at 25 MHz | 0.733 | **1.374** |
+| us an exchange, 32768 B at 25 MHz | 44691 | **23843** |
+| coprocessor die, C | 40.0 to 41.9 | 39.96 to 42.53 |
+
+**Not one bad check in 1.22 million, against 157 in 416 thousand**, and the
+wire rate roughly doubled at every length. Both halves are the firmware
+between the two versions; the rung, the bus prescaler, the burst, the check
+policy and the window are the same, and the voltage scale is now known to be
+the same as well.
+
+**Two things it closes.** 512 bytes ran at all six clocks, which the
+nineteenth pass recorded as owed - on 0.1.10 its first point aborted
+`EMSGSIZE` and the length was abandoned, and the 0.1.9 regression had been
+worst exactly there. And the 256-byte peak at 12.5 MHz is gone: 0 of 99220
+where 0.1.10 read 115 of 46174, 0.249%, ten to twenty times its neighbors on
+two consecutive versions. 256 is clean at every clock now.
+
+### What it costs: the top of the ladder
+
+65536 was SKIPPED - "the coprocessor stopped answering at 65536: no reply to
+verb 0x12 within 2.0s". 0.1.10 carried it at all six clocks, so this is a
+loss, not a limit newly discovered.
+
+The part said why, which is the part worth keeping. Its restart reason read
+`could not announce a waiting reply` - `BOOTEPOCH_REASON_MUTE`, set by
+`mute_restart` in `x8h7_slave.c:2722` after `X8H7_MUTE_LIMIT` 200 passes
+holding a reply it cannot signal. So the coprocessor diagnosed itself, left
+the reason in a register the reset does not clear, and restarted; the sweep
+read the silence, recorded SKIPPED and went on. That is the designed path
+working, and it is also the only reason the cause is known at all.
+
+**It did not contaminate the table.** All 48 recorded rows carry
+`co_cpu_hz=32000000`, and the reset - which returns the part to its booted 480
+MHz - happened at the last length, after every recorded point. The conditions
+block reports one core clock because the set of values seen has one member.
+
+### The voltage scale, measured, because source cannot answer it
+
+Asked on the bench: why run the higher scale at the lower clock when it is
+uncalled for. Read off the running part with `tools/m7peek.py`, which does not
+halt it, at the boot rate and again at the commanded rung:
+
+| | `PWR_D3CR` | `SYSCFG_PWRCR` |
+|---|---|---|
+| 480 MHz, booted | `0x0000E000` | `0x00000081` |
+| 32 MHz, commanded | `0x0000E000` | `0x00000081` |
+
+`VOS` `0b11` with `VOSRDY` set, `ODEN` 1. **Scale 0, overdrive, at both
+rates, byte-identical.** The firmware contains no regulator write - the only
+`LL_PWR_*` calls in `m7/src` are backup-domain access in `bootepoch.c` - so
+there is nothing that could have moved it.
+
+**And a natively built rung sits in the same place**, which is why the table
+above compares die temperatures at all. Zephyr v4.5.0's
+`optimize_regulator_voltage_scale(uint32_t sysclk_freq)` takes the frequency
+and never reads it; its body sets the top scale unconditionally, and its own
+comments say "Needs some smart work to configure properly" and "Must be done
+in accordance to the Maximum allowed frequency vs `VOS`". On this line it
+cannot
+even do that much: `stm32h7xx_ll_pwr.h:196` has
+
+```c
+#if defined (SYSCFG_PWRCR_ODEN) /* STM32H74xxx and STM32H75xxx lines */
+#define LL_PWR_REGU_VOLTAGE_SCALE0      (PWR_D3CR_VOS_0 | PWR_D3CR_VOS_1)
+```
+
+so SCALE0 and SCALE1 are the same `D3CR` encoding and the overdrive
+difference lives in `SYSCFG_PWRCR.ODEN`, which that call does not touch. It
+rewrites what `prepare_regulator_voltage_scale` already set. The scale this
+board runs is whichever `prepare_` chose, and with `power-supply = "ldo"` at
+`arduino_portenta_x8-common.dtsi:81` that is the `ODEN` branch: overdrive.
+
+**So of the three quantities a frequency change owns, two scale and one does
+not.** The clock moves, the wait states move - `clk_waitstates` reads 0 at
+this rung, correct for a 16 MHz bus - and the voltage does not move at any
+rate, in any image, built or commanded.
+
+`docs/coreclock-runtime.md:200` justified leaving it by saying Zephyr "calls
+`optimize_regulator_voltage_scale()` for the rate the image was built at, so
+the boot voltage scale already covers the image's maximum frequency." The
+conclusion holds and the premise does not: the rate is passed and discarded.
+The same section's claim that lowering the scale is "an optimization, not a
+capability, and nothing here depends on it" is the one to retire - the rung
+ladder exists to find how little core this link needs, and every power figure
+behind "32 MHz is enough" is currently taken at the 480 MHz operating point.
+
+### Corrections this run forced
+
+- **Two predictions registered before the sweep were falsified.** The
+  coprocessor die was predicted to read higher than the built rung's because
+  of the voltage scale; it reads 39.96 to 42.53 against 40.0 to 41.9, the same
+  within a sweep's spread, because there is no scale difference to cause one.
+  And the 12.5 MHz check-error peak was predicted to reappear; it is gone.
+- **`co_overruns` in the raw capture is not an overrun.** It maps to the
+  firmware's `tx_empty` - an exchange armed with nothing built, so it carried
+  an empty superframe - and the column in `sweep_log.csv` is `co_empty`. It
+  tracks the
+  exchange count at every length because the sweep drives one direction and
+  the coprocessor has nothing to send back, which is correct and is what an
+  empty frame is for. The raw key keeps a name the firmware stopped using, and
+  reading that file without the mapping in `linktable.py:1885` invites exactly
+  the misreading it caused here.
+- **`measured_<N>MHz.md` now records how the rung was reached**, and the
+  voltage scale with the registers behind it, because a commanded rung and a
+  built one were previously indistinguishable in the file.
+
+### Unexplained, and unexplainable: the application processor rebooted
+
+The first `linklen` run died with its secure shell session reset. `who -b`
+put the boot three minutes earlier, so the host had restarted, which also
+reset the coprocessor through `x8h7-resync` at boot and returned its clock to
+480 MHz.
+
+No record survives. `/sys/fs/pstore/` does not exist, `journalctl
+--list-boots` is empty so the journal is volatile, and `/proc/sys/kernel/panic`
+is 5 - a panic reboots in five seconds and leaves precisely this. `dmesg`
+shows no oops this boot. `tools/x8pstore.py` exists for this case and its
+backend is not enabled in the running image, so the next one will be as
+unreadable as this one.
