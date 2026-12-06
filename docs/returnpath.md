@@ -545,6 +545,14 @@ and 32 MHz, so the measured boundary sits inside this range rather than at its
 edge - which also suggests 64 MHz was already marginal and was swept with
 traffic that did not saturate the link.
 
+**For scale, against the thing this platform exists to do.** The demonstration
+tenant is a four-channel converter streaming at up to about 32 kSPS, which is
+128,000 samples a second. The link takes **196,500 interrupts a second** to
+count chip-select edges at the fallback length, and about 318,000 at the
+ceiling. So the transport's bookkeeping interrupt fires more often than the
+acquisition it is carrying produces samples, and it does it to maintain one
+counter that no decision reads.
+
 **The semaphore is the part to be alarmed about.** It is correct code - the
 EXTI registers are shared between the two cores, so Zephyr serializes them -
 written on the assumption that an EXTI interrupt is an occasional event. Here
