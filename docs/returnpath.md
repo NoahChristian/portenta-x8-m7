@@ -480,21 +480,82 @@ healthy. The bold row is the last rung that works and the first that does not,
 and between them the budget falls from about 200-330 cycles an edge to about
 100-160.
 
-**What is measured and what is not.** The edge count, the edge rate and the
-one-edge-a-word law are measured. The cost of one `nss_rising` is NOT: a
-Cortex-M7 interrupt entry and exit is a couple of dozen cycles before any
-handler body, and this one arrives through the port's interrupt service
-routine, a callback list walk and a pin-status clear, so a hundred to a
-couple of hundred cycles is the plausible range rather than a figure from this
-bench. At 150 cycles the load is 6% of a 480 MHz core, 92% of a 32 MHz one,
-and more than all of a 32 MHz core once the traffic is long exchanges.
+#### What one edge costs, from the disassembly of the image that is running
 
-So this is arithmetic from two measured numbers and an assumed third, and it
-predicts the boundary that was already observed. **The test that would settle
-it is not a clock change at all: the interrupt does nothing but increment a
-counter and cannot detect what it is named for, so removing it is a one-line
-change with a quantified prediction - the 32 MHz rung carries traffic
-afterwards, or this account is wrong.**
+Asked directly: are these all single-cycle operations? The handler is. The
+path to it is not, and the path is almost all of the cost.
+
+**`nss_rising` is five instructions** and they are the cheap kind. Its
+counter is touched every five microseconds at this rate so its cache line
+stays resident, putting the body at something like six to ten cycles:
+
+```
+08001ec4 <nss_rising>:
+  ldr  r2, [pc, #8]      ; literal 0x24040d30
+  ldr  r3, [r2, #0]      ; nss_edges_n
+  adds r3, #1
+  str  r3, [r2, #0]
+  bx   lr
+```
+
+`gpio_stm32_isr` is about fifteen instructions of list walking, and
+`_isr_wrapper` about ten. All of that is tens of cycles.
+
+**The cost is `stm32_intc_gpio_isr`, and it is a loop over every line in the
+interrupt group.** The slave select is PA15, so line 15, so group EXTI15_10 -
+six lines, and line 15 is the LAST of them, so every interrupt walks all six
+before it finds the one that fired. Each iteration calls
+`stm32_exti_is_pending`.
+
+**And `stm32_exti_is_pending` takes a hardware semaphore.** Not a register
+read - `z_stm32_hsem_lock`, against the semaphore block at 0x58026400 that
+this part shares with its second core:
+
+```
+08004808 <z_stm32_hsem_lock.constprop.0>:
+  mov.w r3, #1048576       ; the spin limit
+  ldr   r1, 0x80000300     ; LOCK | COREID | PROCID
+  ldr.w r0, [r2, #0xa4]    ; read HSEM_RLR9 - the atomic take
+  cmp   r0, r1
+  beq   done               ; acquired
+  subs  r3, #1 / bne       ; else spin, up to 1048576 times
+```
+
+So one chip-select edge costs, in peripheral accesses on the D3-domain
+peripheral bus:
+
+| | reads | writes |
+|---|---:|---:|
+| `is_pending` x6 lines: semaphore take, EXTI pending, semaphore release | 12 | 6 |
+| `clear_pending` for the one line that fired | 1 | 2 |
+| **per edge** | **13** | **8** |
+
+**Thirteen blocking reads and eight writes, for one counter increment.** This
+bench's own figure for what a peripheral access costs here is
+`arm_exchange`'s measured 1360 cycles for its twenty-odd accesses plus two
+engine reloads, so tens of cycles each. Twenty-one accesses puts one edge in
+the hundreds of cycles, and the honest range is **300 to 900** rather than the
+150 guessed above.
+
+**That revises the load upward, not down.** At 196,500 edges a second and 400
+cycles an edge the interrupt alone wants 79 million cycles a second: 16% of a
+480 MHz core, 33% of 240, 66% of 120 and **more than all of a 64 MHz one**. At
+900 cycles it exceeds a 120 MHz core. The observed envelope stops between 64
+and 32 MHz, so the measured boundary sits inside this range rather than at its
+edge - which also suggests 64 MHz was already marginal and was swept with
+traffic that did not saturate the link.
+
+**The semaphore is the part to be alarmed about.** It is correct code - the
+EXTI registers are shared between the two cores, so Zephyr serializes them -
+written on the assumption that an EXTI interrupt is an occasional event. Here
+it is taken and released seven times per chip-select edge, about 1.4 million
+times a second, and if the second core ever holds it this handler spins up to
+a million iterations inside an interrupt.
+
+**The test that would settle it is not a clock change.** The interrupt
+increments one counter and cannot detect what it is named for, so removing it
+is a small change with a quantified prediction: the 32 MHz rung carries
+traffic afterwards, or this account is wrong.
 
 **Two: `stall_reason` decides its timeout from a coin flip.** It reads
 `gpio_pin_get_dt(&nss)` to tell an abandoned exchange from a controller

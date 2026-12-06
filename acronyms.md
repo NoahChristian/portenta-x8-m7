@@ -95,6 +95,8 @@ customization point; the checker is not.
 | `SDMA` | smart direct memory access — the i.MX DMA engine, a coprocessor running a per-peripheral script |
 | `wml` | water mark level — the controller's DMA burst threshold, `MX51_ECSPI_DMA_RX_WML` in the register and `spi_imx->wml` in its driver. Lowercase because it is that driver's own identifier, which is also why `acrocheck.py` cannot see it: the checker looks for capitalized terms |
 | `ECSPI` | enhanced configurable serial peripheral interface — the i.MX controller driving the inter-chip link |
+| `EXTI` | extended interrupts and events controller — the coprocessor's edge detector, which is what turns a chip-select edge into an interrupt. Its registers are shared between this part's two cores, so the driver serializes every access to them with a hardware semaphore |
+| `HSEM` | hardware semaphore — the block at 0x58026400 that arbitrates between the coprocessor's two cores; the EXTI driver takes and releases one per interrupt line it examines |
 | `UDC` | USB device controller — the side that answers a host rather than enumerating one |
 | `OTG` | on-the-go — a USB port able to take either role, selected at run time |
 | `FPU` | floating-point unit |
