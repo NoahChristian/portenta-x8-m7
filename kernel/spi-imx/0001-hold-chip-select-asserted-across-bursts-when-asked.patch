@@ -1,0 +1,118 @@
+Subject: spi: imx: let a board hold chip select asserted across bursts
+
+The controller negates chip select once per word on this link, and at a
+65536-byte exchange that is 16384 negations inside one transfer.
+
+WHY IT HAPPENS, read out of this driver rather than guessed. Two decisions
+meet:
+
+  spi_imx_can_dma() clears `dynamic_burst` whenever it returns true, so on
+  the memory-access path the burst length is never grown past one word:
+
+	if (transfer->len < spi_imx->devtype_data->fifo_size) {
+		spi_imx->dynamic_burst = 0;
+		return false;
+	}
+	...
+	spi_imx->dynamic_burst = 0;
+	return true;
+
+  and mx51_ecspi_prepare_message() sets SBBCTRL for every master-mode
+  device, which makes the controller frame each burst with a chip-select
+  pulse:
+
+	if (spi_imx->slave_mode)
+		cfg &= ~MX51_ECSPI_CONFIG_SBBCTRL(spi->chip_select);
+	else
+		cfg |= MX51_ECSPI_CONFIG_SBBCTRL(spi->chip_select);
+
+So mx51_ecspi_prepare_transfer() programs BL as `bits_per_word - 1` = 31,
+one 32-bit word a burst, and the line is asserted and released once per
+word for the whole transfer.
+
+GROWING THE BURST CANNOT FIX IT. MX51_ECSPI_CTRL_BL_MASK is twelve bits and
+MX51_ECSPI_CTRL_MAX_BURST is 512, so a burst reaches 512 bytes at best - a
+128th of this link's longest exchange. Only holding the line asserted scales
+with the length.
+
+MEASURED COST, on an i.MX 8M Mini driving an STM32H747 at 12.5 MHz with
+32-bit words. Exchange time against length, taken as a slope so the fixed
+per-transfer cost differences out, fits
+
+	per word = 3.126 us of wire + 104 core cycles
+
+across five coprocessor core clocks from 480 MHz down to 32, within 0.6% at
+every one. Thirty-two bits at 12.5 MHz is 2.56 us, so 0.57 us a word - 18%
+of the wire time - is per-burst overhead, and the only per-word event on the
+wire is the chip-select pulse and the turnaround that frames it.
+
+Chip select is also an interrupt source at the other end. The coprocessor
+took 196500 interrupts a second counting those edges before that handler was
+removed, which is more interrupts a second than the converter it carries
+produces samples.
+
+OPT-IN, AND PER CONTROLLER. `fsl,spi-ss-hold` on the controller node clears
+SBBCTRL for the chip select being addressed. The default is unchanged, so no
+existing board moves: a peripheral that uses the pulse to delimit words - one
+driven with SPI_CS_WORD, or one whose own slave select is in hardware mode -
+keeps it.
+
+It is a controller property rather than a per-device one, which is the
+limitation worth stating: SBBCTRL is per chip select in the register, so a
+controller carrying one device that wants the hold and another that does not
+is not expressible this way. The board this was measured on has a single
+device on that controller. A per-device property would need somewhere to
+cache the parsed value, because prepare_message runs per message and a
+device-tree lookup there would be charged to every exchange - which is the
+cost this patch exists to reduce.
+
+NOT YET MEASURED AFTER THE CHANGE. The prediction is that per-word wire time
+falls from 3.126 us toward 2.56 us, so about 18% more throughput at every
+core clock, and that the 104 core cycles a word fall as well if they are
+burst-triggered work rather than something else. If neither moves, the
+account above is wrong and the cost is elsewhere; that is the test.
+
+Signed-off-by: Noah Christian <noah@users.noreply.github.com>
+---
+ drivers/spi/spi-imx.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+--- a/drivers/spi/spi-imx.c
++++ b/drivers/spi/spi-imx.c
+@@ -114,6 +114,12 @@
+ 	const void *tx_buf;
+ 	unsigned int txfifo; /* number of words pushed in tx FIFO */
+ 	unsigned int dynamic_burst;
++	/*
++	 * Hold chip select asserted across bursts rather than pulsing it
++	 * once per burst. From "fsl,spi-ss-hold" on the controller node;
++	 * off by default, so no existing board changes behavior.
++	 */
++	bool ss_hold;
+ 	bool rx_only;
+
+ 	/* Slave mode */
+@@ -625,7 +631,14 @@
+ 	 * is not functional for imx53 Soc, config SPI burst completed when
+ 	 * BURST_LENGTH + 1 bits are received
+ 	 */
+-	if (spi_imx->slave_mode)
++	/*
++	 * A master-mode board may ask for the line to stay asserted too. On
++	 * the memory-access path spi_imx_can_dma() clears dynamic_burst, so
++	 * the burst is one word and the line would otherwise be asserted and
++	 * released once per word for the whole transfer - 16384 times in a
++	 * 65536-byte exchange.
++	 */
++	if (spi_imx->slave_mode || spi_imx->ss_hold)
+ 		cfg &= ~MX51_ECSPI_CONFIG_SBBCTRL(spi->chip_select);
+ 	else
+ 		cfg |= MX51_ECSPI_CONFIG_SBBCTRL(spi->chip_select);
+@@ -1860,6 +1873,7 @@
+ 	spi_imx->controller = controller;
+ 	spi_imx->dev = &pdev->dev;
+ 	spi_imx->slave_mode = slave_mode;
++	spi_imx->ss_hold = of_property_read_bool(np, "fsl,spi-ss-hold");
+ 	spi_imx->spi_bus_clk = MXC_SPI_DEFAULT_SPEED;
+
+ 	spi_imx->devtype_data = devtype_data;

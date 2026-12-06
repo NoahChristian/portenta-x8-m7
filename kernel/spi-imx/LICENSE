@@ -1,0 +1,10 @@
+GPL-2.0-or-later
+
+Every patch in this directory is a diff against source files carrying
+`SPDX-License-Identifier: GPL-2.0-or-later` - `drivers/spi/spi-imx.c` in the
+Linux kernel. A patch to a copyleft work travels under that work's license,
+so these files are GPL-2.0-or-later and not this tree's MIT.
+
+Nothing else in this repository is affected by it. The boundary is the same
+one `kernel/x8h7/LICENSE` draws, and the reason is the same: one answer per
+directory to "may I use this?".
