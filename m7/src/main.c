@@ -873,8 +873,32 @@ static bool status_build(void)
 
 	(void)links_add(&b, LINKS_KEY_CRC_POLICY,
 	                linkf_crc_policy_name(linkf_rx_crc_policy(&g_rx)));
+	/*
+	 * IN BYTES, BECAUSE THAT IS THE UNIT THE PEER ANNOUNCES THIS KEY IN.
+	 *
+	 * The driver writes `exchange_max` from its own byte-counted ceiling -
+	 * see the status package in
+	 * kernel/x8h7/0018-let-each-end-say-what-it-is-and-when-it-restarted
+	 * .patch - and this end sent the word-counted constant raw. Read off
+	 * the board on 2026-12-05: `peer_exchange_max 65536` from the driver
+	 * beside `pkg exchange_max 16384` from here, for one link with one
+	 * ceiling.
+	 *
+	 * The cost is that this end declares a quarter of what it can carry,
+	 * so a consumer that sizes its requests from the announcement - which
+	 * is what the announcement is for - would refuse every length above
+	 * 16384 as beyond the far end's ceiling.
+	 *
+	 * THE SAME FAULT WAS FOUND AND FIXED SIXTY LINES BELOW AND THIS SITE
+	 * WAS MISSED: see the note at the `wire` verb's `exchange_max`, where
+	 * two figures "were printed out of the word-counted constants and read
+	 * 16384 and 64". That pass corrected the sites it opened. The
+	 * constant now carries its unit in its name so the compiler walks
+	 * every use.
+	 */
 	(void)links_add_u32(&b, LINKS_KEY_EXCHANGE_MAX,
-	                    (uint32_t)X8H7X_EXCHANGE_MAX);
+	                    (uint32_t)X8H7X_EXCHANGE_MAX_WORDS
+	                    * X8H7_WORD_BYTES);
 
 	/*
 	 * LEFT OUT WHILE IT IS ZERO, which is its state at boot: the exchange
@@ -1416,7 +1440,7 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	             /* BYTES, like every other length in this report. These
 	              * two were printed out of the word-counted constants and
 	              * read 16384 and 64 beside an `exchange_bytes` of 256. */
-	             (unsigned)((uint32_t)X8H7X_EXCHANGE_MAX
+	             (unsigned)((uint32_t)X8H7X_EXCHANGE_MAX_WORDS
 	                        * X8H7_WORD_BYTES),
 	             (unsigned)((uint32_t)X8H7X_EXCHANGE_FALLBACK
 	                        * X8H7_WORD_BYTES),
@@ -1531,7 +1555,7 @@ static uint8_t verb_exch(void *ctx, const uint8_t *args, uint16_t args_len,
 		 * accept it.
 		 */
 		if (digits > 5
-		    || want > (uint32_t)X8H7X_EXCHANGE_MAX * X8H7_WORD_BYTES) {
+		    || want > (uint32_t)X8H7X_EXCHANGE_MAX_WORDS * X8H7_WORD_BYTES) {
 			return LINKV_S_BAD_ARGS;
 		}
 	}
@@ -1588,7 +1612,7 @@ static uint8_t verb_exch(void *ctx, const uint8_t *args, uint16_t args_len,
 	             "%s %u\nin_force %u\nmax %u\nfallback %u\n",
 	             ok ? "staged" : "refused", (unsigned)want,
 	             (unsigned)x8h7_exchange_bytes(),
-	             (unsigned)((uint32_t)X8H7X_EXCHANGE_MAX
+	             (unsigned)((uint32_t)X8H7X_EXCHANGE_MAX_WORDS
 	                        * X8H7_WORD_BYTES),
 	             (unsigned)((uint32_t)X8H7X_EXCHANGE_FALLBACK
 	                        * X8H7_WORD_BYTES));
