@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Refuse comments that compare two bad outcomes instead of naming a consequence.
+r"""Refuse comments that compare two bad outcomes instead of naming a consequence.
+
+RAW, AND IT HAS TO STAY RAW. This docstring quotes regular expressions, and
+`\W` is not a valid escape in an ordinary string: Python warns today and
+raises `SyntaxError` with warnings as errors, which means a future release
+would refuse to import this file and the gate would stop running. Found the
+day it was introduced, by reading the warning a commit printed.
 
     python tools/aphorismcheck.py                  every tracked text file
     python tools/aphorismcheck.py --staged         added lines only, for the hook
