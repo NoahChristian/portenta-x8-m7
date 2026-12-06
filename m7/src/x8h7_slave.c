@@ -441,6 +441,23 @@ static uint32_t arm_failures;
  *
  * eot_n climbing with nss_edges_n is a working link. nss_edges_n climbing
  * while eot_n stays put means exchanges are being started and not finished.
+ *
+ * ==========================================================================
+ * THAT LAST SENTENCE IS WITHDRAWN, AND `nss_edges_n` IS NOT COUNTED BY
+ * DEFAULT ANY MORE.
+ * ==========================================================================
+ *
+ * It describes a line that is released once an exchange. This controller
+ * releases it once per 32-bit WORD - about 17,200 times inside one
+ * 65536-byte exchange - so the two counters never move together and the
+ * difference says nothing about exchanges being started and not finished.
+ * Reading it that way cost a wrong diagnosis on 2026-12-05, where a normal
+ * 54-millisecond exchange was read as a chip-select storm.
+ *
+ * The edge is also the most expensive event in this firmware. See
+ * X8H7_NSS_COUNT below for the count, the cost and what turning it off
+ * predicts; it is 0, so `nss_edges_n` stays at 0 and `x8h7_nss_counted`
+ * exists so a reader of the verb is told that rather than shown a zero.
  */
 static uint32_t eot_n;
 static uint32_t nss_edges_n;
@@ -1331,8 +1348,6 @@ static void arm_or_park(struct x8h7x_arm *a)
 
 /* ------------------------------------------------ the exchange boundary */
 
-static struct gpio_callback nss_cb;
-
 /*
  * Slave-select went high: an exchange ended.
  *
@@ -1402,6 +1417,75 @@ static struct gpio_callback nss_cb;
  * changed.
  */
 #define X8H7_ARM_ONCE 0
+
+/*
+ * ==========================================================================
+ * COUNTING SLAVE-SELECT EDGES COSTS 196,500 INTERRUPTS A SECOND, SO IT IS OFF.
+ * ==========================================================================
+ *
+ * The controller negates chip select once per 32-bit word. That is its
+ * configuration, read out of its own registers on 2026-12-05 - `CONREG` holds
+ * a burst length of 31, so one burst is one word, and `CONFIGREG` has
+ * `SS_CTL` set, which negates the line between bursts. Counted at both ends
+ * of a 256-fold span of length to be sure of what the bit does: 63.99 rising
+ * edges an exchange at 256 bytes against 64 words, and about 17,200 at 65536
+ * against 16,384.
+ *
+ * `nss_edges_n` is incremented in exactly one place, inside the handler, so
+ * its delta is a count of handler ENTRIES rather than an estimate from the
+ * wire. Measured with the generator armed at the fallback length: 373,385
+ * entries in 1.9 seconds, which is 196,500 a second, and about 318,000 at the
+ * ceiling against a bus-imposed limit of 12.5e6/32 = 390,625.
+ *
+ * WHAT ONE ENTRY COSTS, from the disassembly of the image that was running.
+ * The handler itself is five instructions and cheap. The path is not: the
+ * slave select is PA15, so the group service routine is EXTI15_10, which
+ * LOOPS over all six lines in the group - and line 15 is the last of them, so
+ * every entry walks the whole group. Each iteration calls
+ * `stm32_exti_is_pending`, which takes and releases a HARDWARE SEMAPHORE
+ * shared with this part's second core before touching the pending register.
+ * Thirteen blocking peripheral reads and eight writes per edge, so hundreds
+ * of cycles, against this file's own measured 1360 cycles for `arm_exchange`
+ * and its twenty-odd accesses.
+ *
+ * AND IT CANNOT DO THE JOB IT WAS WRITTEN FOR. The handler exists for "the
+ * controller releasing chip select before the agreed length, which raises no
+ * completion at all" - but the controller releases after every word
+ * unconditionally, so a release carries no information about an exchange
+ * ending early. The peripheral is in software slave-select mode and ignores
+ * the pin, which is why a 65536-byte transfer survives 16,384 negations and
+ * why `short_exchanges` stays 0 through all of them.
+ *
+ * SO IT IS A SWITCH AND NOT A DELETION, for the reason this project has
+ * written down about configuration: the off form keeps the reasoning where a
+ * reader will meet it. Set it to 1 to get the counter back for a diagnosis;
+ * `X8H7_ARM_ONCE` needs the edge too and turns it on by itself.
+ *
+ * WHAT TURNING IT OFF PREDICTS. The edge rate does not fall with the core
+ * clock, because the bus clock sets it - so a slow rung pays the same
+ * interrupt load out of fewer cycles. At 400 cycles an entry this wants more
+ * than a 64 MHz core can supply, and 480, 240, 120 and 64 MHz are swept while
+ * 32 MHz answers nothing with its wire healthy. If that is why, the 32 MHz
+ * rung carries traffic with this at 0. If it still does not, this account is
+ * wrong and the cost is somewhere else.
+ */
+#define X8H7_NSS_COUNT 0
+
+/*
+ * THE EDGE IS WANTED BY TWO THINGS, so the brackets test this rather than
+ * either switch alone: the counter above, and `X8H7_ARM_ONCE`, whose
+ * measurement mode counts the edge instead of counting completions.
+ *
+ * DEFINED HERE, BELOW BOTH SWITCHES AND ABOVE EVERY BRACKET THAT TESTS IT.
+ * The first version had the define at this point and a bracket on it four
+ * hundred lines earlier, which compiled out silently - `#if` on an undefined
+ * identifier is 0 in C. The off form built and ran correctly anyway, because
+ * the accidental answer and the right one were both 0; setting
+ * `X8H7_NSS_COUNT` to 1 failed the build in one go and is how it was found.
+ * There is an `#error` on it beside the handler for the same reason
+ * `X8H7_DWT_LSU` has one.
+ */
+#define X8H7_NSS_IRQ (X8H7_NSS_COUNT || X8H7_ARM_ONCE)
 
 /*
  * End of transfer: the peripheral has moved every frame it was armed for.
@@ -1626,6 +1710,21 @@ static void x8h7_spi_isr_body(const void *arg)
 	}
 }
 
+/*
+ * THE CONDITION IS ASSERTED, NOT TRUSTED, for the reason recorded against
+ * `X8H7_DWT_LSU` above and paid for again on 2026-12-05: `#if` on an
+ * undefined identifier is 0 in C, silently, so a bracket whose switch is
+ * defined BELOW it compiles out with a clean build and no warning. The off
+ * form cannot show that, because the accidental answer and the right one are
+ * both 0. This is what makes the on form fail loudly instead.
+ */
+#if !defined(X8H7_NSS_IRQ)
+#error "X8H7_NSS_IRQ must be defined above every bracket that tests it, or \
+the slave-select handler silently vanishes from a build that asked for it."
+#endif
+#if X8H7_NSS_IRQ
+static struct gpio_callback nss_cb;
+
 static void nss_rising(const struct device *port, struct gpio_callback *cb,
 		       gpio_port_pins_t pins)
 {
@@ -1654,6 +1753,7 @@ static void nss_rising(const struct device *port, struct gpio_callback *cb,
 	 */
 	nss_edges_n++;
 }
+#endif /* X8H7_NSS_IRQ */
 
 /* -------------------------------------------------------- the request line */
 
@@ -3528,6 +3628,7 @@ int x8h7_bus_start(void)
 	 * framing away from the peripheral. Checked in `gpio_stm32.c`, which
 	 * programs only the interrupt controller here.
 	 */
+#if X8H7_NSS_IRQ
 	gpio_init_callback(&nss_cb, nss_rising, BIT(nss.pin));
 	rc = gpio_add_callback(nss.port, &nss_cb);
 	if (rc < 0) {
@@ -3546,6 +3647,19 @@ int x8h7_bus_start(void)
 	if (rc < 0) {
 		return rc;
 	}
+#else
+	/*
+	 * NOT CONFIGURED AT ALL, rather than configured and ignored. See
+	 * X8H7_NSS_COUNT: this edge arrives once per 32-bit word, so the
+	 * handler ran 196,500 times a second at the fallback length to keep a
+	 * counter no decision reads.
+	 *
+	 * THE PIN IS STILL AN INPUT AND IS STILL READ. `stall_reason` samples
+	 * its level, and nothing here re-muxes it - the note above is about
+	 * why there is no `gpio_pin_configure_dt` on this pin anywhere in this
+	 * file. Only the interrupt is gone.
+	 */
+#endif
 
 	/*
 	 * The peripheral's own interrupt, which is what drives the exchange
@@ -3737,6 +3851,19 @@ uint32_t x8h7_stall_wedges(void)
  * forever, or these registers do not mean what the classifier assumes. The
  * pair is published so that can be read rather than argued.
  */
+/*
+ * WHETHER THE EDGE COUNT MEANS ANYTHING IN THIS BUILD.
+ *
+ * `nss_edges_n` is zero when the interrupt that increments it is compiled
+ * out, and a counter reading zero because nothing touches it is the false
+ * clean this project keeps paying for. So the verb asks here and prints a
+ * word rather than a number when the answer is no. See X8H7_NSS_COUNT.
+ */
+int x8h7_nss_counted(void)
+{
+	return X8H7_NSS_IRQ ? 1 : 0;
+}
+
 void x8h7_stall_seen(uint32_t *edges, uint32_t *armed, uint32_t *remaining)
 {
 	if (edges != NULL) {

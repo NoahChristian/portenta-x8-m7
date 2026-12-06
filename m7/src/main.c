@@ -706,6 +706,8 @@ void x8h7_dwt_arming(uint32_t *n, uint32_t *cyc_tot, uint32_t *cyc_max,
 		     uint32_t *lsu_tot, uint32_t *lsu_max, uint32_t *lsu_sat);
 uint32_t x8h7_stall_wedges(void);
 void x8h7_stall_seen(uint32_t *edges, uint32_t *armed, uint32_t *remaining);
+/* Whether the edge count above is being kept at all - see X8H7_NSS_COUNT. */
+int x8h7_nss_counted(void);
 void x8h7_check_counts(uint32_t *errors, uint32_t *dropped);
 int x8h7_check_field(void);
 uint32_t x8h7_exchange_bytes(void);
@@ -1919,16 +1921,35 @@ static uint8_t verb_dwt(void *ctx, const uint8_t *args, uint16_t args_len,
 	x8h7_dwt_arming(&n, &cyc_tot, &cyc_max, &lsu_tot, &lsu_max, &lsu_sat);
 	x8h7_stall_seen(&edges, &armed, &remaining);
 
+	/*
+	 * `nss_edges` IS PRINTED AS A WORD WHEN IT IS NOT COUNTED.
+	 *
+	 * The slave-select interrupt that increments it is compiled out by
+	 * default, because it arrives once per 32-bit word and ran 196,500
+	 * times a second at the fallback length - see X8H7_NSS_COUNT in
+	 * m7/src/x8h7_slave.c. A zero here would read as "no edges", which is
+	 * the false clean this tree keeps paying for, and the host tools parse
+	 * `name value` pairs only when the value is an integer - so a word
+	 * makes the field absent to them rather than zero.
+	 */
+	char b_edges[12];
+
+	if (x8h7_nss_counted()) {
+		(void)snprintk(b_edges, sizeof(b_edges), "%u", (unsigned)edges);
+	} else {
+		(void)snprintk(b_edges, sizeof(b_edges), "off");
+	}
+
 	len = snprintk((char *)out, out_cap,
 	               "arm_n %u\narm_cyc_tot %u\narm_cyc_max %u\n"
 	               "lsu_tot %u\nlsu_max %u\nlsu_sat %u\n"
-	               "stall_wedges %u\nnss_edges %u\n"
+	               "stall_wedges %u\nnss_edges %s\n"
 	               "last_armed %u\nlast_remaining %u\ncpu_hz %u\n",
 	               (unsigned)n, (unsigned)cyc_tot, (unsigned)cyc_max,
 	               (unsigned)lsu_tot, (unsigned)lsu_max,
 	               (unsigned)lsu_sat,
 	               (unsigned)x8h7_stall_wedges(),
-	               (unsigned)edges, (unsigned)armed, (unsigned)remaining,
+	               b_edges, (unsigned)armed, (unsigned)remaining,
 	               (unsigned)sys_clock_hw_cycles_per_sec());
 	if (len < 0 || (size_t)len >= out_cap) {
 		return LINKV_S_TOO_BIG;
