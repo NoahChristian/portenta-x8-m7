@@ -11,11 +11,11 @@ first time it was driven, on 2026-12-05 at a 480 MHz core, firmware
 The headline is one sentence: **moving both ends to any length is
 clean, and no length above the 256-byte fallback holds up under
 sustained traffic on the coprocessor-to-host direction.** It is a
-margin rather than a structural fault - fifteen consecutive armed
-exchanges at 65536 are clean - and the signature of the collapse is
-the peripheral being re-armed six and a half times for every exchange
-that completes. One run took the part past a revert into silence, and
-it restarted itself and said why.
+margin rather than a structural fault - five armed exchanges at 65536
+are clean and nine have collapsed - and the signature of the collapse
+is the peripheral being re-armed six and a half times for every
+exchange that completes. One run took the part past a revert into
+silence, and it restarted itself and said why.
 
 ## The instrument, and why it needs two measurements
 
@@ -292,10 +292,36 @@ the rate degrades into failure.
     512     2.0s   1419759   3840        1      16     0     5942     5944     5936
 ```
 
-**It is a margin, not a structural fault.** Fifteen consecutive armed
-exchanges at 65536 completed with zero check errors, zero underruns, zero
-reverts and `armings` exactly equal to `cp_exch`. A quantity computed wrongly
-from the length would have failed the first one.
+**It is a margin, not a structural fault.** A quantity computed wrongly from
+the length would have failed the first armed exchange, and the first armed
+exchange is clean.
+
+**How clean was overstated here once, and the correction is the reason the
+bracket was fixed.** This paragraph read "fifteen consecutive armed exchanges
+at 65536" off the `cp_exch` column. Those fifteen span the whole capture call
+- the half-second drain before the generator is armed, the window, and the
+tail read after it is disarmed - so only about one of them was armed. Bracketing
+the driver's counters around the window alone, on the board, gives the real
+figures:
+
+```
+ window  armed exchanges in it  coprocessor bad_rx  reverts
+   0.1s                      1                   0        0
+   0.2s                      3                   0        0
+   0.3s                      5                   0        0
+   0.5s                      9                2062        1
+```
+
+**Clean through five armed exchanges at the ceiling, with zero check errors
+at either end, and collapsed by nine.** Both ends revert after eight
+consecutive invalid exchanges - `X8H7_IDLE_LIMIT` in the driver patch and
+`X8H7X_IDLE_LIMIT` at `shared/x8h7_xchg.h:259`, both 8 - and 2062 errors is
+far past that, so once it starts it cascades rather than tripping a threshold
+cleanly.
+
+**So what to look for is a resource that lasts five to eight exchanges at
+65536 bytes and does not run out at 256.** That is a much narrower question
+than the one this file opened with, and it is the useful residue of the day.
 
 **And the collapse has a signature nothing else in this tree reports:
 `armings` against `cp_exch`.** One arming an exchange is health - 15/15 at
@@ -306,15 +332,25 @@ something re-arms the peripheral repeatedly without an exchange completing,
 and that is where to look next rather than in the quantities the arming is
 given.
 
-**This sweep is partly confounded, and the fix is known.** Every counter here
-is bracketed around the whole capture call, which is the half-second drain,
-then the window, then a tail read of up to five seconds. At a two-second
-window that rounds away; at 0.1 seconds it does not, which is why 65536's
-"15 exchanges" span about 630 milliseconds of wire rather than the window.
-Comparing error rates per exchange between the two lengths is therefore not
-yet sound, and the cure is to have `tools/linkfill_board.py` read the
-driver's `crc_errors` and `crc_checked` out of sysfs either side of the body
-read alone - no link traffic, and it brackets the window exactly.
+**This sweep was confounded, and the fix is in.** Every counter above is
+bracketed around the whole capture call - the half-second drain, then the
+window, then a tail read of up to five seconds - so at a short window it
+describes the call and not the window. The worst of it: the 0.5-second run
+reports 29119 driver exchanges, which the link cannot carry at any length in
+half a second, because nearly all of them happened in the five-second tail
+after the collapse, flat out at 256.
+
+`tools/linkfill_board.py` now reads the driver's `crc_errors` and
+`crc_checked` out of sysfs either side of the body read alone. Those two
+bracket the window exactly, cost no link traffic, and are reported in their
+own table. **The coprocessor's exchange count cannot join them** - it is
+published by a verb, and a verb inside the window is traffic in the thing
+being measured - so the call-spanning pair is kept for the comparison against
+it rather than subtracting across two different intervals.
+
+Worth keeping from the confounded run even so: `armings` against `cp_exch` is
+a ratio of two counters over the same interval, whatever that interval was,
+so the six-and-a-half-to-one figure survives the correction.
 
 Closing the `length-gate-one-direction` gap in `tools/linkgaps.py` asks the
 other half: what those 43 errors a length do under host-driven traffic alone,
