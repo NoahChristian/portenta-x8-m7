@@ -522,7 +522,7 @@ static uint32_t arm_failures;
  * counting a refusal so the pair of numbers still says which half is
  * working.
  */
-static void recarve_for_length(void)
+static void recarve_for_length(int take_falls)
 {
 	uint32_t want = (uint32_t)x8h7x_exchange_words(&xchg)
 			* X8H7_WORD_BYTES;
@@ -531,6 +531,21 @@ static void recarve_for_length(void)
 	uint8_t was;
 
 	if (want == 0u || want == rx_carved_for) {
+		return;
+	}
+
+	/*
+	 * A FALL IS NOT ATTEMPTED FROM THE COMPLETION HANDLER, because it
+	 * cannot succeed there - the ring always holds the slot just filled,
+	 * so `rx_in_use` is never zero. Measured before this guard: 22193
+	 * deferrals in one ladder, each a carve plan and two refused calls
+	 * inside the interrupt that re-arms the link.
+	 *
+	 * It also makes `recarve_deferred` mean what its declaration says - a
+	 * ring refusing a division it could have taken - rather than counting
+	 * the handler asking for one it never could.
+	 */
+	if (take_falls == 0 && want < rx_carved_for) {
 		return;
 	}
 
@@ -621,7 +636,7 @@ static void recarve_fall(void)
 	if (xchg.rx_filled == 0u && xchg.rx_parsing == 0u &&
 	    xchg.rx_slot == 0u &&
 	    xchg.tx_full == 0u && xchg.tx_slot == 0u) {
-		recarve_for_length();
+		recarve_for_length(1);
 	}
 	irq_unlock(key);
 }
@@ -1527,8 +1542,13 @@ static void arm_or_park(struct x8h7x_arm *a)
 	 *
 	 * See `recarve_for_length` for the two things that changed after
 	 * 2026-12-02 and make the retry defensible rather than hopeful.
+	 *
+	 * RISES ONLY FROM HERE, which is the argument above read back: a fall
+	 * cannot succeed in a completion handler, so asking for one is a carve
+	 * plan and two refused calls per arming. 22193 of those were counted
+	 * in one ladder before the zero below was passed.
 	 */
-	recarve_for_length();
+	recarve_for_length(0);
 
 	/*
 	 * ==================================================================

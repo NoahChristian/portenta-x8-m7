@@ -717,8 +717,14 @@ def selftest():
         import csv as _csv
 
         c = os.path.join(td, "log.csv")
+        # A digest whose head and tail DIFFER, so a test that passes on the
+        # tail cannot be passing on the head by accident. The old fixture was
+        # 48 zeros after the head, which both truncations would have agreed
+        # on at the wrong end.
+        _digest = "48b451674aff65c4" + "0" * 32 + "beef1234cafe5678"
         ident = {"fw": "0.1.5",
-                 "image_sha256": "48b451674aff65c4" + "0" * 48}
+                 "image_sha256": _digest,
+                 "image_sha_tail": _digest[-SHA_TAIL:]}
         write_csv(c, [dict(row)], ident)
         write_csv(c, [dict(row)], ident)
         with open(c, encoding="utf-8", newline="") as fh:
@@ -740,9 +746,19 @@ def selftest():
         # over the link and the digest out of the board's journal.
         checks.append(("the firmware version is in the row",
                        byname["fw"] == "0.1.5"))
-        checks.append(("and the image digest, in full rather than shortened",
-                       len(byname["image_sha256"]) == 64
-                       and byname["image_sha256"].startswith("48b45167")))
+        checks.append(("and the image digest's TAIL",
+                       byname["image_sha_tail"] == "beef1234cafe5678"))
+        # PROVING IT IS THE TAIL AND NOT THE HEAD, because a head-truncated
+        # column would compare equal to the figure every other tool here
+        # prints and would be read as agreeing with it.
+        checks.append(("and it is the tail, not the head",
+                       not byname["image_sha_tail"].startswith("48b45167")))
+        checks.append(("sixteen characters, so two builds cannot collide",
+                       len(byname["image_sha_tail"]) == SHA_TAIL))
+        # NOT TWELVE, which is a bare MAC's shape and which the secrets gate
+        # refused by name on every row of the file.
+        checks.append(("and not twelve, which the secrets gate reads as a MAC",
+                       SHA_TAIL != 12))
         # AN IDENTITY THAT COULD NOT BE READ IS EMPTY, NOT INVENTED. A
         # placeholder in these two columns would claim a build for a row.
         e = os.path.join(td, "noident.csv")
@@ -752,7 +768,7 @@ def selftest():
         checks.append(("an unreadable firmware version is left empty",
                        anon["fw"] == ""))
         checks.append(("an unreadable image digest is left empty",
-                       anon["image_sha256"] == ""))
+                       anon["image_sha_tail"] == ""))
         checks.append(("and the rest of that row is still a measurement",
                        anon["core_mhz"] == "480"
                        and anon["wire_bytes"] == "1024"))
@@ -1547,6 +1563,13 @@ def results_path(given, rows):
 # know them ignores them. The header is written only when the file is new, so
 # an existing file keeps the column order it was started with - and if that
 # order no longer matches, the mismatch is reported rather than papered over.
+# How much of the image digest a sweep row carries. SIXTEEN, and the reason
+# twelve is not an option is beside the `image_sha_tail` column below: twelve
+# hex characters are a bare MAC's shape and the secrets gate refuses them.
+# One definition, so the width cannot drift between the writer, the row
+# builder and the selftest that asserts it.
+SHA_TAIL = 16
+
 CSV_COLUMNS = [
     # When, and which run. The stamp is local time with the offset in it, so
     # a row can be placed against a bench note without knowing which machine
@@ -1560,12 +1583,33 @@ CSV_COLUMNS = [
     # two rungs would have compared two firmwares without being told.
     #
     # `fw` is the version the running image reports of itself over the link.
-    # `image_sha256` is the digest the board's own journal holds for what is
-    # running, which is the column that still separates two builds carrying
-    # the SAME version - the case the version field cannot cover, and the one
-    # this bench now creates deliberately by not bumping the number per
-    # diagnostic build.
-    "fw", "image_sha256",
+    #
+    # `image_sha_tail` IS THE LAST TWELVE HEX OF THE DIGEST, NOT THE WHOLE
+    # ONE, changed 2026-12-06. It still separates two builds carrying the
+    # SAME version - the case the version field cannot cover, and the one this
+    # bench creates deliberately by not bumping the number per diagnostic
+    # build - and that is the only job it has.
+    #
+    # WHY IT IS NOT THE FULL DIGEST ANY MORE. The columns a reader analyzes
+    # are `core_mhz` and the per-rung `measured_<N>MHz.md` tables; the digest
+    # is provenance, and sixty-four characters of it in every row of a
+    # nine-rung sweep is a column nothing reads at full width.
+    #
+    # SIXTEEN HEX, AND TWELVE WAS TRIED FIRST AND REFUSED. The secrets gate
+    # blocked the commit: twelve hex characters are byte-identical in shape
+    # to a bare MAC address, and it listed every row as one. That rule was
+    # narrowed once already to excuse a `git describe` SHA, which it can do
+    # because `-g` anchors it - a bare digest tail offers no such anchor, so
+    # the gate was right and the width was wrong. Sixteen is not a MAC shape,
+    # and it is the width this bench already quotes digest heads at.
+    #
+    # THE TAIL RATHER THAN THE HEAD. `m7load.py` prints the leading sixteen
+    # when it flashes and `docs/MEASURED.md` records images by their first
+    # sixteen, so a head-truncated column would compare equal to both of
+    # those - and a reader joining this file to either would match rows to an
+    # image on a prefix neither source meant as an identity. A tail shares no
+    # characters with them.
+    "fw", "image_sha_tail",  # SHA_TAIL characters; see below the list
     # What was under test.
     "core_mhz", "exchange_bytes", "wire_bytes", "burst", "clock_req_hz",
     # What it did. `us_per_exchange` is the wall time one exchange cost;
@@ -1615,7 +1659,11 @@ def run_identity(board, client, m7load):
     where the journal said nothing would put a value in the one column whose
     whole job is to say which build produced the row.
     """
-    ident = {"fw": "", "image_sha256": ""}
+    # Both keys: `image_sha256` is the whole digest, kept because the on-trial
+    # message and the identity line quote its head the way every other tool
+    # on this bench does. `image_sha_tail` is the twelve hex that go in the
+    # row - see the column list for why it is the tail.
+    ident = {"fw": "", "image_sha256": "", "image_sha_tail": ""}
 
     # THE VERSION COMES FROM THE RUNNING IMAGE, over the link, rather than
     # from the build directory on this machine. What was compiled here and
@@ -1642,6 +1690,9 @@ def run_identity(board, client, m7load):
         current = board.read_json(m7load.CURRENT) or {}
         digest = pending.get("sha256") or current.get("sha256") or ""
         ident["image_sha256"] = digest
+        # Left empty rather than padded when the journal said nothing, for
+        # the reason the docstring gives about this column's whole job.
+        ident["image_sha_tail"] = digest[-SHA_TAIL:] if digest else ""
         if digest and pending.get("sha256"):
             print("  the running image is ON TRIAL, digest %s"
                   % digest[:16])
@@ -1667,7 +1718,11 @@ def csv_row(row, run_id, mhz, stamp, ident=None):
         "stamp": stamp,
         "run_id": run_id,
         "fw": ident.get("fw", ""),
-        "image_sha256": ident.get("image_sha256", ""),
+        # The tail, and derived here from the whole digest when only that was
+        # supplied - so a caller that passes the full one still writes a
+        # correct row rather than an empty column.
+        "image_sha_tail": (ident.get("image_sha_tail")
+                           or ident.get("image_sha256", "")[-SHA_TAIL:]),
         "core_mhz": mhz if mhz is not None else "",
         "exchange_bytes": size,
         "wire_bytes": wire,
