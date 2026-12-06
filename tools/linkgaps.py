@@ -41,6 +41,7 @@ entry that is "done" and still here is the rot this module exists to avoid, so
 `--selftest` refuses an entry that claims to be closed.
 """
 import argparse
+import re
 import sys
 
 # Each gap: a short key, the claim, and what would exercise it.
@@ -77,6 +78,30 @@ GAPS = [
                     "that the FIRST package carrying a rate goes out "
                     "unasked - that is the content-change rule working for a "
                     "field other than the one it was written for",
+    },
+    {
+        "key": "nss-interrupt-per-word",
+        "claim": "the slave-select interrupt exists to catch the controller "
+                 "releasing chip select before the agreed length, which "
+                 "raises no completion at all",
+        "why": "measured 2026-12-05 out of the controller's own registers: "
+               "`CONREG` holds a burst length of one 32-bit word and "
+               "`CONFIGREG` has `SS_CTL` set, so the controller negates chip "
+               "select after EVERY word. Counted either side: 63.5 rising "
+               "edges an exchange at 256 bytes against 64 words, and about "
+               "17200 at 65536 against 16384. So the handler runs about "
+               "300000 times a second and sees the same event in a healthy "
+               "exchange as in an abandoned one - it cannot do the job it is "
+               "named for, and the level `stall_reason` reads to choose "
+               "between a 400 ms bound and a 10 s one is a line toggling at "
+               "hundreds of kilohertz",
+        "exercise": "count `nss_edges_n` through `tools/m7peek.py` at the 32 "
+                    "MHz rung, where the edge rate is unchanged because the "
+                    "link clock is unchanged while the core has fifteen "
+                    "times fewer cycles to serve it. That rung answers "
+                    "nothing while its wire stays healthy, and a core "
+                    "spending every cycle on this interrupt would look "
+                    "exactly like that. Needs no verb and no flash",
     },
     {
         "key": "length-gate-one-direction",
@@ -194,12 +219,39 @@ def selftest():
     # AN ENTRY MAY NOT CLAIM TO BE CLOSED. The whole failure this replaces was
     # a document full of items marked done that nobody removed, so a gap that
     # says it is finished is refused rather than displayed.
+    #
+    # ==================================================================
+    # MATCHED ON WHOLE WORDS, BECAUSE A SUBSTRING FIRED ON `abandoned`.
+    # ==================================================================
+    #
+    # This tested `c in blob`, so "done" matched inside "abandoned" and
+    # refused an entry on 2026-12-05 that said nothing about being closed.
+    # `condone` and `pardoned` are the same shape, and so is `prefixed` for
+    # "fixed". This module is printed by the gate that must pass before every
+    # flash, and the recorded lesson about a gate that fires on correct work
+    # is that people learn to skip past it - which costs the control, not the
+    # entry.
     closed = ("closed", "done", "fixed", "verified", "exercised 20",
               "no longer")
     for g in GAPS:
         blob = (g["claim"] + " " + g["why"] + " " + g["exercise"]).lower()
-        check(not any(c in blob for c in closed),
-              "%s does not describe itself as closed" % g["key"])
+        hit = [c for c in closed
+               if re.search(r"\b" + re.escape(c) + r"\b", blob)]
+        check(not hit,
+              "%s does not describe itself as closed%s"
+              % (g["key"], (" (found %r)" % hit[0]) if hit else ""))
+
+    # AND IT MUST STILL FIRE. A narrowed check is exactly the edit that can
+    # turn a gate off silently, so the words are planted here and the
+    # substring case is asserted NOT to fire.
+    for word in closed:
+        planted = "this one is %s now" % word
+        check(bool(re.search(r"\b" + re.escape(word) + r"\b", planted)),
+              "a planted %r is still refused" % word)
+    check(not re.search(r"\bdone\b", "an abandoned exchange"),
+          "and `abandoned` is not read as `done`")
+    check(not re.search(r"\bfixed\b", "a prefixed value"),
+          "and `prefixed` is not read as `fixed`")
 
     # And the report has to actually name them, because a reporter that
     # prints a count and no names is how a list stops being read.
