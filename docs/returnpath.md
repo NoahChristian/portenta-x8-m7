@@ -11,12 +11,15 @@ first time it was driven, on 2026-12-05 at a 480 MHz core, firmware
 The headline is one sentence: **moving both ends to any length is
 clean, and no length above the 256-byte fallback holds up under
 sustained traffic on the coprocessor-to-host direction.** It is a
-margin rather than a structural fault - five armed exchanges at 65536
-are clean and nine have collapsed. What makes the sixth fail is NOT
-established; four candidate mechanisms have been eliminated and the
-file says which. Driving the ceiling takes the part to a self-restart
-reproducibly, three times on 2026-12-05, and it recorded its own
-reason each time and recovered.
+margin rather than a structural fault: 52 consecutive exchanges at
+65536 have run clean with every counter flat, and the collapse when it
+comes is abrupt - inside one 6.7-millisecond snapshot - with no
+precursor in completions, armings, errors, underruns or chip-select
+edges. The onset is stochastic rather than a count. What causes it is
+NOT established; five candidate mechanisms have been eliminated and
+the file says which. Driving the ceiling takes the part to a
+self-restart reproducibly, three times on 2026-12-05, and it recorded
+its own reason each time and recovered.
 
 ## The instrument, and why it needs two measurements
 
@@ -357,7 +360,65 @@ verdict needs a frozen count under an asserted line for 200 polls, which is
 ten seconds, so it is a responder to the collapse and far too late to be its
 cause.
 
-### Why the next step needs a flash
+### The debug-port measurement, taken 2026-12-05, and what it cost in retractions
+
+`tools/m7peek.py --samples` reads a set of addresses repeatedly inside ONE
+attach, because an attach costs about three seconds and the event lasts
+milliseconds. Measured: 1.7 ms a snapshot on an idle link, 6.7 ms under load,
+against a 65536-byte exchange that occupies 42 ms of wire. Run concurrently
+with `--ladder 65536`, sampling `eot_n`, `check_errors_n`, `spi_udr_n`,
+`dwt_arm_n` and `nss_edges_n`.
+
+**What the healthy regime looks like, which no verb could have shown.** One
+completion every eight snapshots - about 54 ms - with armings tracking
+completions one for one, and `check_errors_n` and `spi_udr_n` flat at zero
+across **52 consecutive exchanges at the ceiling**.
+
+**A structural fact that was not known before.** `nss_edges_n` climbs by about
+2150 per snapshot throughout, healthy or not, which is roughly 17,200
+chip-select edges for each 65536-byte exchange. The exchange is 16384 words.
+**So the controller asserts and releases chip select about once per 32-bit
+word**, not once per exchange, and does it sixteen thousand times inside a
+transfer the coprocessor sees as one. That is worth knowing on its own and it
+is why `short_exchanges` can be 0 while chip select is released constantly.
+
+**The collapse is abrupt and has no precursor in any of the five counters.**
+Between one snapshot and the next - 6.7 ms - `eot_n` jumps by 19, errors by 11
+and underruns by 3, and the regime becomes the fast short one. Every counter
+reads the same across the fifty milliseconds before it as it does fifty
+exchanges earlier, so nothing sampled here gives any warning of it.
+
+**And the onset is stochastic, not a count.** This run ran 52 clean exchanges
+at 65536 before breaking; the half-second window above broke inside 9. So the
+"clean through five, collapsed by nine" framing earlier in this file is
+**withdrawn**: those were short windows catching a random onset early, not a
+threshold being crossed. What is true is that the length runs clean until it
+does not.
+
+#### Three claims were made and withdrawn in one day, all the same mistake
+
+Recorded because the pattern matters more than any of them:
+
+- **Six and a half armings per exchange** - two counters read through two
+  separate verb round trips, so the gap between the reads was counted as
+  armings. Withdrawn above.
+- **Six armings before the first completion** - the four addresses in one
+  snapshot are read about 1.4 ms apart, and at 164 microseconds an exchange
+  that is eight exchanges. Falsified by reversing the address order, which
+  flipped which counter appeared to lead: with `dwt_arm_n` read last it led,
+  and with `eot_n` read last it led instead. No code change, and it settled
+  the question in one run.
+- **A chip-select storm before the collapse** - `nss_edges_n` climbing while
+  `eot_n` sat still for seven snapshots, which is the signature the counters'
+  own documentation names. It is also exactly what one normal 54-millisecond
+  exchange looks like when the only column moving is the edge count. The
+  healthy stretch fifty exchanges earlier reads identically.
+
+All three are the same error: **ordering read as causation.** The guard that
+works is the one applied in the second case - change the observation order and
+see whether the finding moves with it.
+
+### Why the next step needed a flash
 
 The missing measurement is the coprocessor's own `check_errors` and
 `exchanges` bracketed around the window, and **no verb can take it** - a verb
