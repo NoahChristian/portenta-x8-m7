@@ -176,7 +176,7 @@ extern "C" {
  * WHY THE WANTED DEPTH IS A WANT RATHER THAN THE DEPTH. The slots are carved
  * out of one fixed arena at the length in force, so the number that fits
  * depends on that length: at 1024 bytes there is room for far more than this,
- * and at the 65532-byte ceiling there is room for exactly two, which is where
+ * and at the 65536-byte ceiling there is room for exactly two, which is where
  * this transport started. The depth achieved is reported rather than assumed,
  * because a reader who derives it from this constant would be wrong at every
  * length where the arena binds first.

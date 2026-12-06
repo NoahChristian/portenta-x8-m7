@@ -585,9 +585,11 @@ LADDER_HEADER = ("  length    fill   received      lost  breaks  reverts  "
 #   is not.
 #
 #   `cyc/arm`, `bld us/x` and `lsu_sat` - the cost of getting the next
-#   exchange ready. The frame layer's check is bit-serial, so building
-#   65280 bytes of fill is about half a million bit operations, and if that
-#   runs past the gap between exchanges the engine is reloaded late.
+#   exchange ready. The frame layer's check is one table lookup a byte -
+#   table-driven since 2026-12-01, and this comment said bit-serial until
+#   2026-12-05 - so building 65280 bytes of fill is about 65280 lookups,
+#   and if that runs past the gap between exchanges the engine is reloaded
+#   late. Measured at 8.3 ns a byte at 480 MHz; see `ladder` below.
 #
 # `forgiven` is the invalid exchanges the settling window excused after a
 # length came into force, which is how a revert's own cost separates from
@@ -660,10 +662,11 @@ def ladder(board, args, pw):
     is not the cost: `cyc/arm` is flat at about 1361 cycles from 256 to
     65536, and `lsu_sat` and `tx_blk` are zero at every rung. Nor is the
     build: `--idle` measures it honestly at 3.6, 5.1, 8.7, 34.3, 136.7 and
-    546.5 microseconds, linear in the length at about 8.3 ns a byte - the
-    frame layer's bit-serial check - and a 512-byte exchange that costs
-    5.1 microseconds to build reverts while a 256-byte one costing 3.6
-    does not. Whatever step 2 is, it tracks the length and not the time.
+    546.5 microseconds, linear in the length at about 8.3 ns a byte, which
+    is about four core cycles and is what the frame layer's table-driven
+    check costs per byte - and a 512-byte exchange that costs 5.1
+    microseconds to build reverts while a 256-byte one costing 3.6 does
+    not. Whatever step 2 is, it tracks the length and not the time.
 
     The armed run's `bld us/x` reads about 6 microseconds at every rung
     because almost every exchange in it happened at 256 after the

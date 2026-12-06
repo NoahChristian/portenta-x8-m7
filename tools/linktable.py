@@ -1941,17 +1941,23 @@ def write_results(path, rows, sizes, clocks, force=False):
                          "any pause waiting for the coprocessor to be "
                          "ready.")
 
+        # THE CHECK FIELD IS INSIDE THE LENGTH SINCE 2026-12-04, so the
+        # transferred length IS the exchange length. This prose said "plus
+        # the two check bytes" until 2026-12-05, which contradicted the note
+        # on SIZES at the top of this file and put a wrong sentence into
+        # every measured_<N>MHz.md it wrote.
         fh.write("## Clock: wire megabytes a second\n\n")
         fh.write("Every byte the controller clocked, which is the exchange "
-                 "length plus the two check bytes.\n\n")
+                 "length - the check field is the last word inside it, not "
+                 "two bytes past it.\n\n")
         md_grid(fh, rows, sizes, clocks, "wire_mbs", "%.3f",
                 unit="megabytes per second, 10^6 bytes",
                 measured="transfers in the window times the transferred "
                          "length, divided by the window's wall time. The "
-                         "transferred length is the exchange length plus the "
-                         "two check bytes, so this is every byte the "
-                         "controller clocked rather than every byte "
-                         "delivered.")
+                         "transferred length is the exchange length, which "
+                         "carries the four-byte check word in its last "
+                         "word, so this is every byte the controller "
+                         "clocked rather than every byte delivered.")
 
         fh.write("## Processor idle: application processor\n\n")
         fh.write("Percent of ONE of the four Cortex-A53 cores left idle by "

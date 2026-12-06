@@ -149,8 +149,8 @@ always at the worst ratio above.**
 over running traffic.** On 0.1.10 at 480 MHz, one nine-length ladder produced
 256 check errors with `check_dropped` 256 and `settle_forgiven` 264 - every
 one of them inside the nine change windows, and none outside. A mechanism that
-recovers in-window losses at a 269:1 ratio is paying the worst price for the
-one case whose cause is addressable directly.
+recovers in-window losses at the 265:1 ratio counted above is paying the worst
+price for the one case whose cause is addressable directly.
 
 **And the frame is the wrong granularity even for random corruption.** A bad
 exchange check discards all 63 frames in that exchange, so per-frame

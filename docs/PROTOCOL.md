@@ -1,8 +1,12 @@
 # The application protocol
 
-**Status: designed, not yet implemented.** Nothing here has run. When a piece
-of it runs, its measurement goes in `MEASURED.md` and this page keeps only the
-design.
+**Status: part of this has run on hardware and part has not, and each section
+says which.** Implemented and measured: the frame layer, the verb table,
+identity negotiation, the fallback state, and the transport's own `0x0B`
+channel. Not implemented: every entry under "Frame types" except the verb
+request and reply pair. Running against a synthetic source and never driven
+over the link: the acquisition seam. When a piece of it runs, its measurement
+goes in `MEASURED.md` and this page keeps only the design.
 
 ## Where it rides, and why there
 
@@ -56,7 +60,7 @@ and exercise almost nothing in common.
 | what answers it | a single pending-reply slot in the coprocessor | the verb table, through `linkf_rx_feed` and the frame layer |
 | how large the answer is | a short string | the full identity report, 267 bytes, split across exchanges when it does not fit |
 | how long the caller waits | the driver's own reply timeout, about a tenth of a second, and a late reply is matched against a request that no longer exists and discarded | whatever the client chooses; the pipe imposes no timeout |
-| why it exists | the vendor's flashing script reads it to decide whether to reflash, so a replacement firmware must keep it | it is this project's whole protocol surface |
+| why it exists | **measured 2026-12-03:** exactly one installed file reads it, `/usr/arduino/extra/program-h7.sh`, and no service unit names it at all, so answering it is a compatibility courtesy rather than a requirement. This project's loader works over the debug port and never reads it. See `docs/PLAN.md` step 8 | it is this project's whole protocol surface |
 
 **The consequence, and it was paid for.** The verb named `whoami` rides `0x0A`;
 the vendor's firmware-version read rides `0x09`. Both come back carrying a
@@ -109,7 +113,7 @@ sample-block frames can be added later and an older host simply skips them.
 | Check value | `0x29B1` over `123456789` — asserted by both selftests |
 | Check coverage | the type byte, the length field **exactly as transmitted** (one byte or three), and the payload. **Not** the synchronization bytes, which are fixed and carry nothing to protect |
 | Byte order | little-endian, for both the extended length and the check field |
-| Largest frame | 1024 bytes — **this frame layer's own cap, no longer the transport's.** The transport's exchange length is negotiated at runtime between 256 and 65532, so an inner frame is capped here rather than by what one exchange can carry |
+| Largest frame | 1024 bytes — **this frame layer's own cap, no longer the transport's.** The transport's exchange length is negotiated at runtime between 256 and 65536, so an inner frame is capped here rather than by what one exchange can carry |
 | Largest payload | 1016 bytes = 1024 − 8 bytes of extended-form overhead |
 | Short form | payload 0 to 254 bytes; `0xFF` is the escape, so 254 is the most |
 
@@ -149,7 +153,9 @@ from whichever end of the link is not being debugged.
 ## Frame types
 
 Reserved now so that the numbers do not get reused as the design settles.
-Nothing below is implemented.
+**Two of these are implemented and the rest are not:** `0x83` is
+`LINKV_T_REQUEST` and `0x04` is `LINKV_T_REPLY` in `shared/linkverb.h`, and
+the verb pair has run on hardware since 2026-11-29. Nothing else below has.
 
 | Type | Direction | Purpose |
 |---|---|---|
@@ -254,7 +260,7 @@ talking to each other, and it is a triple:
 | | | |
 |---|---:|---|
 | length | 256 bytes | `X8H7_FALLBACK_BYTES`, `X8H7_EXCHANGE_FALLBACK` |
-| format | 8-bit words, 2-byte check field | `X8H7_FALLBACK_DATAWIDTH`, `X8H7_FALLBACK_CHECK` |
+| format | 32-bit words, 4-byte check field in the last word of the transfer | `X8H7_FALLBACK_DATAWIDTH`, `X8H7_FALLBACK_CHECK` |
 | clock | 12.5 MHz | `X8H7_FALLBACK_HZ` |
 
 Every path that can lose synchronization lands on exactly that triple, on
@@ -275,9 +281,9 @@ The other two thirds fail the same way and were also measured:
 
 - **Format.** Two ends at the same length and the same rate, one clocking
   8-bit words and the other 32-bit, read different frames out of the same
-  wire. The same applies to the check field, which rides past the payload: a
-  width disagreement moves where the payload ends, so every check fails on
-  correct data.
+  wire. The same applies to the check field, which occupies the last word of
+  the transfer and so sits past the payload region: a width disagreement moves
+  where that region ends, so every check fails on correct data.
 - **Clock.** The controller owns the clock, because the coprocessor is the
   peripheral and does not choose it. A revert that restored the length and
   left the rate alone could leave the link at a rate the coprocessor cannot
@@ -334,8 +340,16 @@ as one subframe.
     rate_bps 1100000
     rate_gen 12
     crc_policy mandatory
-    exchange_max 65532
-    exchange_now 16428
+    exchange_max 65536
+    exchange_now 16384
+
+**The two length keys are in bytes at both ends, and saying so cost a flash.**
+The coprocessor counts its lengths in words and was sending `exchange_max`
+raw, so one link with one ceiling announced `peer_exchange_max 65536` from the
+driver beside `pkg exchange_max 16384` from the coprocessor - a quarter of
+what it can carry, which a consumer sizing its requests from the announcement
+would have believed. Fixed 2026-12-05 by putting the unit in the constant's
+name, `X8H7X_EXCHANGE_MAX_WORDS`, so the compiler walks every use.
 
 Three rules make this extensible without a flag day, and each is tested in
 `shared/linkstatus_selftest.c` by a case that exists to show the refusal:

@@ -5,9 +5,10 @@ the rate it runs at is outside a published figure and works anyway.
 
 **Scope.** This is about the serial clock on the link between the i.MX 8M Mini
 (controller) and the STM32H747 (peripheral), in full duplex, mode 0. Measured
-throughput at each rate is in `sweep_results.md`; the history of how each
-figure was arrived at is in `MEASURED.md`. This document is the timing
-argument alone.
+throughput at each rate is in `sweep_results.md` for the 2026-12-01 sweep this
+document argues from, and in the per-rung `measured_<N>MHz.md` files for every
+sweep since; the history of how each figure was arrived at is in `MEASURED.md`.
+This document is the timing argument alone.
 
 ## The figures, from the two datasheets
 
@@ -89,8 +90,16 @@ the coprocessor's output valid time:
 | 10 MHz | 50 ns | 37.5 | 34 | **inside**, 16 to 19.5 ns spare. The factory image's setting |
 | 12.5 MHz | 40 ns | 27.5 | 24 | **inside**, 6 to 9.5 ns spare. The fastest rate that is |
 | 16.67 MHz | 30 ns | 17.5 | 14 | short by 0.5 to 4 ns |
-| 25 MHz | 20 ns | 7.5 | 4 | short by 10.5 to 14 ns. **What this link runs at** |
+| 25 MHz | 20 ns | 7.5 | 4 | short by 10.5 to 14 ns. **The fastest rate this link is driven at** |
 | 50 MHz | 10 ns | -2.5 | -6 | the data is not valid at all |
+
+**The rate is an axis, not a setting, and it was one when this table was
+written.** Driver patch 0013 made `link_hz` writable, so every sweep drives all
+six rates above and each timed point sets its own. What the link boots and
+recovers at is **12.5 MHz** - `X8H7_FALLBACK_HZ`, the fastest rate measured
+clean at the slowest core clock swept - and this table's row for it says why
+that choice costs nothing in margin: it is the fastest rate inside both
+worst-case budgets.
 
 ### 50 MHz is a different category from 25 MHz
 

@@ -417,11 +417,14 @@ extern "C" {
  * inner frames carry their own check field, but only our own traffic is
  * framed - a bridged peripheral's subframe has nothing over it at all.
  *
- * ALWAYS CLOCKED, CHECKED BY POLICY. The two bytes go out on every exchange
- * whatever either side intends to do about them, so the wire length is one
- * number plus a constant and the two ends cannot disagree about the framing
- * while disagreeing about the policy. What is configurable is the response to
- * a mismatch, which is the part that is safe to change at runtime.
+ * ALWAYS CLOCKED, CHECKED BY POLICY. The word goes out on every exchange
+ * whatever either side intends to do about it, so the wire length is the
+ * exchange length and the two ends cannot disagree about the framing while
+ * disagreeing about the policy. What is configurable is the response to a
+ * mismatch, which is the part that is safe to change at runtime. This said
+ * "the two bytes" and "one number plus a constant" until 2026-12-05, which
+ * described the field before it moved inside the transferred length and
+ * contradicted the two paragraphs below it in this same comment.
  *
  * WHERE IT IS COMPUTED. The coprocessor's serial peripheral has the register
  * for it, so that side costs nothing; the application processor's controller

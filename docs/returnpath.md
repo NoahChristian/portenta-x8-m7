@@ -1,7 +1,7 @@
 # The coprocessor-to-host direction, measured for the first time
 
 Why this file exists: the whole recorded envelope - every row in
-`sweep_log.csv` and all four `measured_<N>MHz.md` files - was taken
+`sweep_log.csv` and all eight `measured_<N>MHz.md` files - was taken
 driving the host-to-coprocessor direction, because that is the
 direction `tools/linktable.py` writes in. The deliverable is streaming
 acquisition, which is the other one. This file is what happened the
@@ -271,15 +271,50 @@ readable, and it is **linear in the length at about 8.3 ns a byte**:
 | 65536 | **546.5** |
 
 Four times the length, four times the cost, across the top three rungs.
-That is the frame layer's **bit-serial** check in `shared/linkframe.c`,
-which `d46af57` already named as the dominant per-byte cost on this core.
+That is the frame layer's check in `shared/linkframe.c`, which `d46af57`
+named as the dominant per-byte cost on this core.
 
-**This gives the planned table-driven frame check a measured number instead
-of an estimate.** 546 microseconds a 64 KiB exchange is 1.3% of the 42
-milliseconds that exchange occupies on the wire at 12.5 MHz, so it is not
-what breaks the link today - but the core clock is meant to descend to 32
-MHz and below, where the same work costs fifteen times as much and the wire
-does not get slower.
+**How that check was described here was wrong and is corrected.** This
+paragraph called it **bit-serial** and called a table-driven one *planned*.
+The table landed on 2026-12-01 in `c824563`, thirty-seven minutes after
+`d46af57` named the bit-serial version: `linkframe.c` carries a 256-entry
+table that `linkf_selftest` rebuilds from the bit-serial definition entry by
+entry, and `tools/crctable.py --check` asserts it from outside the build.
+`docs/retransmission.md` corrected the same claim on 2026-12-05 and this file
+repeated it.
+
+**It is not the frame check at all, and the second attribution was also
+wrong.** When the bit-serial claim was withdrawn the cost was re-attributed
+to the table lookup, on the reasoning that four cycles a byte is about what
+one costs. Settled by disassembly on 2026-12-06: `linkf_crc16_update` is nine
+instructions a byte in instruction-and-data tightly-coupled memory, and **it
+is not on the per-exchange path** - its only callers are `linkf_encode` from
+the verb reply and `linkf_rx_feed` from a subframe, so it runs per subframe
+and per verb, not over the superframe.
+
+The 8.3 ns is **`memset`**. Zephyr defaults to `CONFIG_SIZE_OPTIMIZATIONS`,
+which compiles everything `-Os`, which defines `__OPTIMIZE_SIZE__`, which is
+the macro picolibc tests to pick its byte-at-a-time string routines - four
+instructions and one byte an iteration, with the word-wide copier absent from
+the image. `build_into` clears the unused tail of every transmit slot, and
+that one call is the whole length-proportional cost. Four instructions, four
+cycles, which is why the arithmetic matched a lookup so well.
+
+Fixed by `CONFIG_SPEED_OPTIMIZATIONS` in `m7/prj.conf` on 2026-12-06:
+`memset` became sixteen bytes an iteration through paired double-word stores,
+and the measured build cost at a 32 MHz core fell from **55.6 to 32.1
+microseconds** an exchange at the fallback.
+
+**Two withdrawn attributions for one measurement is the lesson here.** Both
+were arrived at by asking what, among the code already in mind, costs about
+four cycles a byte - and a byte loop in the C library was not in mind either
+time. The reading that settled it came from the disassembly of the image,
+where the cost is visible without being guessed at.
+
+546 microseconds a 64 KiB exchange is 1.3% of the 42 milliseconds that
+exchange occupies on the wire at 12.5 MHz, so it is not what breaks the link
+today - but the core clock is meant to descend to 32 MHz and below, where the
+same work costs fifteen times as much and the wire does not get slower.
 
 ## What is still open
 
@@ -311,6 +346,13 @@ full armed length and the controller did not release chip select early - which
 retires the theory that above 64 words, the depth of the controller's own
 queue, it re-asserts chip select once a burst and cuts exchanges short.
 `arm_failures` is 0, so no arming was refused by the engines.
+
+**That first elimination holds at one core clock, added 2026-12-05.** Every
+run behind it was taken at a 480 MHz core. Measured at a 32 MHz core the same
+day, `short_exchanges` is **1610 against 1610 check errors** - one short
+exchange for every failed check. So exchanges being cut short is retired at
+480 MHz and is live at 32, and a counter read at one core clock settles
+nothing about another.
 
 What is left is the re-arm window, for the reasons under the withdrawn
 elimination above.
@@ -381,7 +423,9 @@ Four mechanisms eliminated, each against a counter rather than by argument:
   `continue`s before reaching the re-arm**, and `stalls`, which counts every
   non-quiet verdict, read 0 across the runs that collapsed.
 - **Exchanges being cut short.** `short_exchanges` is 0 in every run, before
-  and after three restarts.
+  and after three restarts - **at a 480 MHz core, which is every run in this
+  file.** At a 32 MHz core, measured 2026-12-05, it is 1610 against 1610
+  check errors, so this one is eliminated for this rung and not for that one.
 - **The receive ring, the transmit ring and the engines.** `rx_parked`,
   `tx_blocked`, `rx_dropped`, `rx_oversize`, `arm_failures` and `spi_ovr` are
   all 0; `rx_high` is 1, so the consumer never fell behind by a slot.
@@ -461,22 +505,34 @@ thousand times inside one exchange.
 
 #### Three things in this tree are built on a premise that is now wrong
 
-**One: the slave-select interrupt costs about 300,000 interrupts a second and
-cannot do the job it is there for.** It is configured
-`GPIO_INT_EDGE_RISING`, so `nss_rising` runs once per word: at 65536 bytes
+**The first of the three is closed, 2026-12-05, and the other two are not.**
+The interrupt was removed: `X8H7_NSS_COUNT` is 0, `X8H7_NSS_IRQ` brackets the
+configuration out, and the handler is not in firmware 0.1.11's image. What
+that measured is recorded above, under the elimination by removal - the
+exchange rate did not move and the return path collapsed to the same size and
+shape. The account below is kept as written, because it is what the removal
+was predicted from and the prediction is the part that did not hold.
+
+**One: the slave-select interrupt cost about 300,000 interrupts a second and
+could not do the job it was there for.** It was configured
+`GPIO_INT_EDGE_RISING`, so `nss_rising` ran once per word: at 65536 bytes
 that is 16384 per exchange and one exchange per 54 milliseconds, so about
 **303,000 interrupts a second**; at 256 bytes with the generator armed, about
 2000 exchanges a second times 64 edges, so about **128,000 a second**. The
-handler increments one counter.
+handler incremented one counter.
 
-Its stated purpose is the case completion cannot see - "the controller
+Its stated purpose was the case completion cannot see - "the controller
 releasing chip select before the agreed length, which raises no completion at
-all". **It cannot detect that.** The controller releases chip select after
+all". **It could not detect that.** The controller releases chip select after
 every word unconditionally, so a release carries no information about whether
-the exchange ended early - the handler sees the same event 16384 times in a
-healthy exchange. So the interrupt is expensive and its one purpose is void.
+the exchange ended early - the handler saw the same event 16384 times in a
+healthy exchange. So the interrupt was expensive and its one purpose was void.
 
-**AND IT IS A CANDIDATE FOR THE 32 MHz RUNG, which is still unsorted.**
+**It was aimed at the 32 MHz rung, and that rung was already working.** 32 MHz
+carries all nine lengths at all six bus clocks - 54 points, 9 bad checks of
+32281, `docs/MEASURED.md`, twelfth and fourteenth passes of 2026-12-04 - and
+it did so on firmware 0.1.8, which configured this interrupt. The envelope's
+edge is 24 MHz.
 
 The edges were counted. At 256 bytes with the generator armed, over 599
 snapshots in one attach: 5835 completions and 373,385 rising edges.
@@ -502,18 +558,27 @@ one edge; it only reduces the cycles available to serve each one:
 | 480 MHz | 2443 | 1509 | 1229 |
 | 240 | 1221 | 755 | 614 |
 | 120 | 611 | 377 | 307 |
-| **64** | **326** | **201** | **164** |
+| 64 | 326 | 201 | 164 |
 | **32** | **163** | **101** | **82** |
-| 24 | 122 | 75 | 61 |
+| **24** | **122** | **75** | **61** |
 | 16 | 81 | 50 | 41 |
 | 8 | 41 | 25 | 20 |
 | 4 | 20 | 13 | 10 |
 
-**The boundary of the recorded envelope is in this table.** 480, 240, 120 and
-64 MHz are swept, 54 points each; 32 MHz answers nothing while its wire stays
-healthy. The bold row is the last rung that works and the first that does not,
-and between them the budget falls from about 200-330 cycles an edge to about
-100-160.
+**The boundary of the recorded envelope is in this table.** 480, 240, 120, 64
+and 32 MHz are swept, 54 points each, and every one of them carries the whole
+ladder; 24 MHz is the degradation edge, 16 and 8 MHz establish the fallback
+alone and fail most of it, and 4 MHz does not service the bus at all. The bold
+rows are the last rung that carries every length and the first that does not,
+and between them the budget falls from about 80-160 cycles an edge to about
+60-120.
+
+**And this table over-predicts the cost, which is recorded here rather than
+resolved.** The 32 MHz rung was swept on firmware 0.1.8, which configured this
+interrupt, so it carried every length at every bus clock on the 82-to-163
+cycle budget its row gives - against the 300 to 900 cycles an edge the
+disassembly below charges for one. Both cannot be right, and which of them is
+wrong is not established.
 
 #### What one edge costs, from the disassembly of the image that is running
 
@@ -575,10 +640,11 @@ the hundreds of cycles, and the honest range is **300 to 900** rather than the
 **That revises the load upward, not down.** At 196,500 edges a second and 400
 cycles an edge the interrupt alone wants 79 million cycles a second: 16% of a
 480 MHz core, 33% of 240, 66% of 120 and **more than all of a 64 MHz one**. At
-900 cycles it exceeds a 120 MHz core. The observed envelope stops between 64
-and 32 MHz, so the measured boundary sits inside this range rather than at its
-edge - which also suggests 64 MHz was already marginal and was swept with
-traffic that did not saturate the link.
+900 cycles it exceeds a 120 MHz core. **The observed envelope does not agree.**
+It stops between 32 and 24 MHz, and 64 and 32 MHz both carried every length at
+every bus clock on an image that configured this interrupt. So the arithmetic
+here is an upper bound on what an edge costs that the measurement contradicts,
+and not a reading of where the boundary is.
 
 **For scale, against the thing this platform exists to do.** The demonstration
 tenant is a four-channel converter streaming at up to about 32 kSPS, which is
@@ -591,14 +657,19 @@ counter that no decision reads.
 **The semaphore is the part to be alarmed about.** It is correct code - the
 EXTI registers are shared between the two cores, so Zephyr serializes them -
 written on the assumption that an EXTI interrupt is an occasional event. Here
-it is taken and released seven times per chip-select edge, about 1.4 million
-times a second, and if the second core ever holds it this handler spins up to
-a million iterations inside an interrupt.
+it was taken and released seven times per chip-select edge, about 1.4 million
+times a second, and had the second core ever held it this handler would have
+spun up to a million iterations inside an interrupt.
 
-**The test that would settle it is not a clock change.** The interrupt
-increments one counter and cannot detect what it is named for, so removing it
-is a small change with a quantified prediction: the 32 MHz rung carries
-traffic afterwards, or this account is wrong.
+**The test that would settle it was not a clock change, and it has been run.**
+The interrupt incremented one counter and could not detect what it was named
+for, so removing it was a small change with a quantified prediction: the 32 MHz
+rung carries traffic afterwards, or this account is wrong. The prediction had
+no room to come true, because 32 MHz was carrying every length at every bus
+clock before the removal; and at 480 MHz afterwards the exchange rate moved
+0.4% and the return path collapsed to the same size and shape. So the removal
+is kept for the idle time it returns, and the edge interrupt is not the
+explanation this section offered it as.
 
 **Two: `stall_reason` decides its timeout from a coin flip.** It reads
 `gpio_pin_get_dt(&nss)` to tell an abandoned exchange from a controller
@@ -774,5 +845,3 @@ python tools/linkfill.py --host portenta-x8.local \
 `unsigned` cast of a 64-bit counter and wraps at 4 GiB, which is about 30
 seconds at the ceiling. The host works in modulo-2^32 deltas to survive the
 wrap; the format itself is a firmware fix waiting for the next flash batch.
-</content>
-</invoke>

@@ -171,7 +171,8 @@ Full detail, including the verb table and the acquisition seam, is in
 The link moves a fixed number of bytes per exchange, and **both ends must be
 set to the same number at every instant** — the coprocessor arms its transfer
 for exactly that many and Linux clocks exactly that many. The number is
-negotiable at runtime between 256 and 65532, in multiples of four.
+negotiable at runtime between 256 and 65536, in multiples of four, and
+`tools/linkcheck.py` asserts the arithmetic at every length in the ladder.
 
 It cannot be handshaked. The coprocessor has to be armed at the length Linux
 will clock, and it cannot know whether its acknowledgment arrived, so no
@@ -217,19 +218,27 @@ This tree is MIT except for one place, which has its own `LICENSE` saying so:
   out-of-tree kernel modules, applied during an image build; nothing in them is
   linked into or shipped with the MIT host tools.
 
-**The boundary is the binary.** The M7 image is one statically linked
-bare-metal binary, so anything compiled into it is governed by the GNU General
-Public License (GPL). The host tools are separate programs in separate
-processes talking through a device node, and the M4 firmware is a separate
-binary in a separate flash bank on a separate core — neither is covered.
+**The boundary is the binary**, and **this paragraph used to say the M7 image
+was the GNU General Public License (GPL) side of it.** That was written while
+the M7 was going to be a fork of the vendor's GPL-3.0 firmware. It is not:
+since the Zephyr decision the M7 image is one statically linked bare-metal
+binary built from this tree's own MIT sources and Zephyr's permissive ones,
+with nothing copyleft compiled into it. The GPL side of the boundary is
+`kernel/x8h7/` alone, which builds into Linux kernel modules on the other
+processor.
+
+The host tools are separate programs in separate processes talking through a
+device node, and the M4 firmware is a separate binary in a separate flash bank
+on a separate core.
 
 Copyleft triggers on distribution, not on use, so a bench proof of concept that
 is never conveyed to anyone carries no obligation at all.
 
-A `shared/` directory compiled into both the GPL M7 image and the MIT M4 image
-is legal and normal: we hold copyright on our own files and may license them
-under MIT in this tree while also linking them into the GPL binary. It is
-recorded here so that it stays a decision rather than becoming a discovery.
+A `shared/` directory compiled into both coprocessor images is therefore an
+ordinary MIT-to-MIT arrangement rather than the mixed one described before. It
+is recorded here so that it stays a decision rather than becoming a discovery,
+and so the next reader does not go looking for the GPL binary this section
+named.
 
 ## The documents
 
@@ -270,7 +279,7 @@ about how much it has been trusted.
 | `tools/crctable.py` | generates the frame checksum's lookup table from the polynomial, and `--check` asserts the committed table against it from outside the build |
 | `tools/linkfill.py` | reads the coprocessor's counting pattern on the return path and reconciles it against the generator's own byte total, since the pattern is eight bits wide and sizes a loss only modulo 256; `--ladder` walks the lengths with it armed and `--idle` holds each length with nothing driving it, which is what tells a length that fails from traffic that fails on it |
 | `tools/linkfill_board.py` | runs on the board: arms, captures and disarms on one descriptor, so the generator is never running with nothing reading |
-| `sweep_results.md` | **rewritten by `tools/linktable.py` on every run**: clock, processor idle on each core, packet size, drops, both die temperatures and the check errors for one sweep. A snapshot, not a history — the history is `docs/MEASURED.md` |
+| `measured_<N>MHz.md` | **rewritten by `tools/linktable.py` on every run, one file per coprocessor core clock**: clock, processor idle on each core, packet size, drops, both die temperatures and the check errors for one sweep. A snapshot, not a history — the history is `sweep_log.csv`, which is always appended, and `docs/MEASURED.md`. `sweep_results.md` is the last run written under the single-file name, 2026-12-01, kept because `docs/timing.md` argues from it |
 | `tools/x8relay_board.py` | runs on the board: one request and response against the byte pipe, with a bounded read, because the driver's own read ignores a non-blocking open |
 | `tools/x8m7frame_board.sh` | runs on the board: reads the bus, frame, verb and output counters either side of one write, so a request that goes unanswered says which handoff lost it |
 | `tools/x8m7rate_board.sh` | runs on the board: provokes a known number of transfers and reads the completion counter either side, so the completion rate is a measurement |
@@ -295,7 +304,7 @@ there.
 
 **There is no GPL-3.0 code here.** An earlier version of this line named an
 `m7-fw/` directory for a fork of the vendor's GPL-3.0 firmware. That fork was
-not taken: the coprocessor firmware is ours, written clean-room against the
-published wire format, and the directory has never existed. A license note
-naming a directory that is not in the tree tells a reader to look for a
-boundary they cannot find.
+not taken: the coprocessor firmware is ours, written against the published wire
+format - **not clean-room**, as `docs/PROVENANCE.md` sets out - and the
+directory has never existed. A license note naming a directory that is not in
+the tree tells a reader to look for a boundary they cannot find.

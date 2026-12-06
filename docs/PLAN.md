@@ -23,8 +23,11 @@ and the firmware agrees independently, capping the sum of all subframes at
 capacity figure taken from 1024-byte payloads described a frame this transport
 cannot send.
 
-The hard ceiling is a **65535-byte frame, 65527 of payload**, set identically
-by the protocol's 16-bit `size` field and the coprocessor's 16-bit `TSIZE`.
+The hard ceiling is a **65536-byte exchange, 65528 of payload**. It read 65535
+and 65527 until lengths moved to words on 2026-12-04: `TSIZE` counts data
+frames and a frame is a 32-bit word now, so its 16 bits hold 262140 bytes, and
+the protocol's 16-bit `size` bounds the payload region rather than the
+transfer. `X8H7_SUPERFRAME_CEILING` in `shared/x8h7.h` carries the reasoning.
 Between 248 and that is a free choice, and it is the main lever on streaming
 speed.
 
@@ -188,6 +191,17 @@ one cost and taught is in `docs/MEASURED.md`.
    whoever asked for the data - patch 0002's request-reply matching is what
    lets a caller see its reply never arrived - and a retry here would hide the
    error rate the field exists to measure.
+
+   **SUPERSEDED by driver patch 0022, 2026-12-04.** Everything above describes
+   a 16-bit field riding two bytes past the transferred length. It is one
+   32-bit word now, and it is the LAST word INSIDE the transfer:
+   `X8H7_CHECK_POLY` 0x04C11DB7 with an all-ones start, `X8H7_CHECK_BYTES`
+   equal to `X8H7_WORD_BYTES`. Nothing is appended, so the wire length is the
+   exchange length. `shared/x8h7.h` records why - two bytes that neither
+   memory-access engine was programmed to move had no owner, and that is where
+   the unexplained fault appeared. The frame layer one level up still carries
+   the CRC-16 with the published 0x29B1 vector; the two are different fields at
+   different layers, which `docs/MEASURED.md` separates on 2026-12-01.
 4. **The clock, and settle it.** 16.67 MHz now, where the vendor's own tree
    runs this link at **10**; the next rate the divider can produce is 25,
    because achievable rates are 50/n and 50/2 is 25 where 50/3 is 16.67.
@@ -199,6 +213,16 @@ one cost and taught is in `docs/MEASURED.md`.
    3 is the only instrument that separates a faster link from a corrupt one,
    which is why it comes first. If 25 does not hold, that is learned here and
    16.67 becomes permanent, with no table to redo.
+
+   **CLOSED 2026-12-01, and the answer moved the step rather than ending it.**
+   25 MHz held: it carries every length at a 480 MHz core with no check error,
+   which `docs/timing.md` argues from both datasheets and `docs/MEASURED.md`
+   records. So the rate stopped being a setting and became an axis - driver
+   patch 0013 makes it writable at runtime and every sweep drives six rates
+   from 6.25 to 25 MHz. The rate the link boots and recovers at is **12.5
+   MHz**, `X8H7_FALLBACK_HZ`, which is the fastest rate measured clean at the
+   slowest core clock swept, and the fallback carries the rate back with the
+   length because the coprocessor does not choose the clock.
 5. **Raise the frame, and take the tables.** The firmware's exchange constant
    is already `X8H7_SUPERFRAME_ONE_FRAME`, and the driver's `X8H7_BUF_SIZE`
    moves with it as driver patch 0008, **which is in the recipe's source list
@@ -220,19 +244,25 @@ one cost and taught is in `docs/MEASURED.md`.
    exchange above about 2 KB needs first. A per-device buffer allocated once
    beside the two that already exist.
 
-   **The arithmetic ceiling is a 65535-byte exchange** - both the protocol's
+   **~~The arithmetic ceiling is a 65535-byte exchange~~ - both the protocol's
    `size` and the coprocessor's transfer size are 16-bit - leaving 65531 of
    payload region and 65519 of application payload once the superframe,
-   subframe and extended-length framing are taken off. **The gain is gone long
-   before it.** Above about 16 KB there is roughly 3% of the wire left to
-   collect, while latency grows linearly to 21 ms for one exchange, which
-   every bridged peripheral read would also pay. So 16384 is the largest size
-   worth measuring, and the ceiling is an argument for step 7 rather than a
-   target.
-7. **Negotiation — built 2026-12-01, and not yet run on hardware**, and it was
-   built differently from the description this item used to carry. That
-   description is kept below, because four of its details turned out to be
-   wrong in ways worth recording.
+   subframe and extended-length framing are taken off. CORRECTED 2026-12-04,
+   when lengths moved to words:** the ceiling is **65536 bytes**, 16384 words,
+   leaving **65528** of payload region once the four-byte header and the
+   four-byte check word are taken off. Two of the three 16-bit limits behind
+   the old figure retired with it, because `TSIZE` counts data frames and a
+   frame is a word; `X8H7_SUPERFRAME_CEILING` in `shared/x8h7.h` carries the
+   reasoning and `tools/linkcheck.py` asserts the arithmetic. **The gain is
+   gone long before it.** Above about 16 KB there is roughly 3% of the wire
+   left to collect, while latency grows linearly to 21 ms for one exchange,
+   which every bridged peripheral read would also pay. So 16384 is the largest
+   size worth measuring, and the ceiling is an argument for step 7 rather than
+   a target.
+7. **Negotiation — built 2026-12-01, and running on hardware since
+   2026-12-04**, and it was built differently from the description this item
+   used to carry. That description is kept below, because four of its details
+   turned out to be wrong in ways worth recording.
 
    **What was built:** the host commands a length over the byte pipe with the
    `exch` verb and then writes its own `exchange_bytes` module parameter; the
@@ -265,9 +295,14 @@ one cost and taught is in `docs/MEASURED.md`.
      reason to have negotiation is now measurement and mismatch recovery
      rather than streaming throughput. See `docs/MEASURED.md`, 2026-12-01.
 
-   **Still to do:** the two-direction proof — a size change commanded and
-   used, then a command deliberately dropped and both ends observed to reach
-   256 on their own with no reset.
+   **Still to do, narrowed 2026-12-05.** A size change commanded and used is
+   proved: `tools/linkfill.py --ladder` moves both ends to each of six lengths
+   with 0 check errors across every change, and `tools/linklen.py` requires
+   establishment of nine lengths before any sweep is believed. Both ends have
+   also been seen to reach 256 on their own with no reset - that is what the
+   reverts recorded in `docs/returnpath.md` are. What has NOT been run is the
+   deliberate half: a command dropped on purpose, rather than the retreat
+   arriving as a consequence of traffic the far end could not carry.
 8. **Decide which bridged peripherals to answer**, and write up what was given
    up.
 
@@ -291,10 +326,10 @@ one cost and taught is in `docs/MEASURED.md`.
    defines.
 
    Note that
-   four of the seven driver patches fix silent-failure defects in the analog,
-   clock and input paths; if the firmware stops answering those peripherals,
-   those patches stay correct and stop mattering, which argues for
-   reimplementing the handlers actually used rather than none.
+   four of the first seven driver patches fix silent-failure defects in the
+   analog, clock and input paths; if the firmware stops answering those
+   peripherals, those patches stay correct and stop mattering, which argues
+   for reimplementing the handlers actually used rather than none.
 
 9. **Descend the core clock, and map an envelope rather than chase a peak.**
    Nine rungs from one divider table in `m7/boards/coreclock.overlay` - 480,
@@ -366,6 +401,29 @@ one cost and taught is in `docs/MEASURED.md`.
    the same board carrying 256 to 65532 bytes with zero check errors on
    2026-12-01, so this is a regression and the capability is not hypothetical.
 
+   **SUPERSEDED, later on 2026-12-04.** The three paragraphs above
+   describe the fallback-only state on fw 0.1.7, and the envelope was swept
+   that evening on fw 0.1.8 and then re-swept with the coprocessor sampler
+   fixed. What the log holds now, per `docs/MEASURED.md`'s twelfth and
+   fourteenth passes:
+
+   | core clock | points of 54 | checks bad | what it carries |
+   |---:|---:|---|---|
+   | 480, 240, 120, 64 MHz | 54 each | 0 | the whole ladder, 256 to 65536 |
+   | **32 MHz** | 54 | 9 of 32281 | the whole ladder |
+   | 24 MHz | 29 to 40 | 36% | most lengths, and which ones varies |
+   | 16 MHz | 6 | 87% | the fallback alone |
+   | 8 MHz | 6 | 91% | the fallback alone |
+   | 4 MHz | 0 | - | nothing; no transfers, no verb answers |
+
+   So **32 MHz is the slowest core clock that carries every length at every
+   bus clock**, 24 MHz is the degradation edge, 8 MHz is flashed rather than
+   unflashed, and 4 MHz is the only rung still unmeasurable. The negotiation
+   regression named above is closed **in the host-to-coprocessor direction**,
+   which is the direction these sweeps drive; the other direction is
+   `docs/returnpath.md`, where no length above the fallback yet survives
+   sustained traffic.
+
    **The version number stops moving per build at this point.** It went 0.1.0
    to 0.1.5 in one afternoon and four of those steps were wrong diagnoses of a
    single failure, each flashed and disproved. The trial-and-confirm path
@@ -379,7 +437,9 @@ the same symptom whatever caused it.
 **The licensing decision, taken 2026-11-29 in the expensive direction.**
 Zephyr for the coprocessor, so the firmware stays MIT. Patching the vendor's
 GPL-3.0 firmware would have been three constants and a check field; the
-clean-room path is more work and was chosen anyway. The reasoning, in the
+independent-implementation path is more work and was chosen anyway. It is **not
+clean-room** - `docs/PROVENANCE.md` records which copyleft works were read and
+what was taken from each. The reasoning, in the
 owner's terms: the firmware is the part another project might load onto this
 platform and it is worth more to them permissively licensed, the driver half is
 doing a different job and packages neatly as GPL on its own, and intermingling
@@ -400,9 +460,9 @@ not record because it was written when the directory was empty:
 | | |
 |---|---|
 | `boards/arduino/portenta_x8/` | the board definition, both cores: device trees, defconfigs, `Kconfig`, `board.cmake` |
-| `shared/x8h7.{c,h}` | the vendor wire format, clean-room from its published document, with a selftest |
-| `m7/src/x8h7_slave.c` | 572 lines driving the peripheral at register level, because Zephyr's peripheral-mode API has no slave-select callback and refuses direct memory access outright |
-| `m7/src/main.c` | 443 lines already wiring identity, the verb table, the frame layer and the acquisition seam together |
+| `shared/x8h7.{c,h}` | the vendor wire format, implemented from its published document, with a selftest. **Not clean-room** — the peripheral identifiers and the two length constants came from the vendor's kernel modules, per `docs/PROVENANCE.md` |
+| `m7/src/x8h7_slave.c` | drives the peripheral at register level, because Zephyr's peripheral-mode API has no slave-select callback and refuses direct memory access outright. 572 lines when this table was written on 2026-11-29; 4320 on 2026-12-05 |
+| `m7/src/main.c` | wires identity, the verb table, the frame layer and the acquisition seam together. 443 lines then; 2695 on 2026-12-05 |
 
 **~~None of it has run on hardware.~~ Out of date since 2026-11-29**, when
 the health gate passed on our own firmware; it has since run at 256, 1024 and
