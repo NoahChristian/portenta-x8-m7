@@ -49,6 +49,7 @@ sys.path.insert(0, str(HERE))
 
 CFG_LOCAL = HERE / "openocd_peek.cfg"
 CFG_REMOTE = "/tmp/x8h7-peek.cfg"
+SAMPLE_REMOTE = "/tmp/x8h7-peek-samples.cfg"
 
 # OpenOCD prints `0x24040d30: 00058a0f` for a word read.
 WORD_RE = re.compile(r"^(0x[0-9a-fA-F]+):\s+([0-9a-fA-F]+)")
@@ -68,6 +69,65 @@ def parse_words(text):
         if m:
             got[int(m.group(1), 16)] = int(m.group(2), 16)
     return got
+
+
+def parse_rows(text, addrs):
+    """The same output, read as a SEQUENCE of snapshots rather than one.
+
+    ==================================================================
+    WHY A SEQUENCE IS A DIFFERENT TOOL FROM A PAIR OF READS.
+    ==================================================================
+
+    Each attach costs about three seconds, and the event this was built to
+    watch - a 65536-byte exchange collapsing after five or six of them -
+    lasts about three hundred milliseconds. Two attaches cannot bracket it.
+    One attach issuing the same reads in a loop can, and every address in a
+    row is read microseconds from the others.
+
+    THAT CLOSENESS IS THE POINT, AND IT IS WHAT VERBS CANNOT GIVE. Reading
+    two counters through two verbs means two round trips, and on 2026-12-05
+    the gap between them was read as a mechanism: `wire` then `dwt` across a
+    collapse reported six and a half armings for every exchange, which was
+    the exchanges that happened between the two reads. A row here has no
+    such gap.
+
+    ROWS ARE CUT WHEN AN ADDRESS REPEATS, not by counting. A read that fails
+    prints an error instead of a line - which is exactly what `parse_words`
+    above is keyed on addresses to survive - so a row can be short, and
+    counting matches would then slide every later row onto the wrong
+    boundary and invent movement that never happened.
+    """
+    rows = []
+    cur = {}
+    for line in text.splitlines():
+        m = WORD_RE.match(line.strip())
+        if not m:
+            continue
+        a = int(m.group(1), 16)
+        if a in cur:
+            rows.append(cur)
+            cur = {}
+        cur[a] = int(m.group(2), 16)
+    if cur:
+        rows.append(cur)
+    return rows
+
+
+def changed_rows(rows, addrs):
+    """The rows that differ from the one before, with their index.
+
+    A sampling run is mostly a quiet link, and printing every identical row
+    buries the handful where something happened. The first row is always
+    kept, because it is the baseline the rest are read against.
+    """
+    out = []
+    last = None
+    for i, r in enumerate(rows):
+        now = tuple(r.get(a) for a in addrs)
+        if last is None or now != last:
+            out.append((i, r))
+        last = now
+    return out
 
 
 def selftest():
@@ -100,6 +160,46 @@ def selftest():
     check(parse_words("") == {}, "no output gives no readings")
     check(parse_words("targets\n  0* stm32h7x.cpu0\n") == {},
           "and neither does a target listing")
+
+    # ==============================================================
+    # THE SEQUENCE PARSER, INCLUDING THE SHORT-ROW CASE.
+    # ==============================================================
+    seq = ("0x24040d14: 00000005 \n"
+           "0x24040cf8: 00000000 \n"
+           "0x24040d14: 00000006 \n"
+           "0x24040cf8: 00000000 \n"
+           "0x24040d14: 00000007 \n"
+           "0x24040cf8: 00000021 \n")
+    pair = [0x24040d14, 0x24040cf8]
+    rows = parse_rows(seq, pair)
+    check(len(rows) == 3, "three snapshots are read out of one session")
+    check(rows[0][0x24040d14] == 5 and rows[2][0x24040d14] == 7,
+          "and they are in the order they were taken")
+    check(rows[2][0x24040cf8] == 0x21,
+          "the counter that moved is on the row it moved in")
+
+    # A FAILED READ MUST NOT SLIDE THE ROWS. The second snapshot loses its
+    # second address; counting matches would put the third snapshot's first
+    # value into it and report movement that never happened.
+    gappy = ("0x24040d14: 00000005 \n"
+             "0x24040cf8: 00000000 \n"
+             "0x24040d14: 00000006 \n"
+             "Error: Failed to read memory at 0x24040cf8\n"
+             "0x24040d14: 00000007 \n"
+             "0x24040cf8: 00000000 \n")
+    rows = parse_rows(gappy, pair)
+    check(len(rows) == 3, "a short row is still its own snapshot")
+    check(rows[1].get(0x24040cf8) is None,
+          "the failed read leaves a hole rather than a wrong value")
+    check(rows[2][0x24040d14] == 7,
+          "and the row after it is not shifted")
+
+    quiet = [{0x1: 4, 0x2: 0}, {0x1: 4, 0x2: 0}, {0x1: 9, 0x2: 0},
+             {0x1: 9, 0x2: 0}]
+    cut = changed_rows(quiet, [0x1, 0x2])
+    check(len(cut) == 2, "identical snapshots collapse to the one that moved")
+    check(cut[0][0] == 0 and cut[1][0] == 2,
+          "and each keeps the index it was sampled at")
 
     check(CFG_LOCAL.is_file(),
           "the reader configuration is beside this tool")
@@ -153,6 +253,12 @@ def main():
                          "one when every counter is static")
     ap.add_argument("--gap", type=float, default=2.0,
                     help="seconds between the two reads of --twice")
+    ap.add_argument("--samples", type=int, default=0,
+                    help="read every address this many times inside ONE "
+                         "attach, printing the snapshots that differ from "
+                         "the one before. An attach costs seconds and this "
+                         "is the only way to watch something that lasts "
+                         "milliseconds")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
@@ -182,6 +288,88 @@ def main():
     try:
         board.put(CFG_LOCAL.read_bytes(), CFG_REMOTE, 0o644)
         cmds = " ".join("-c 'mdw 0x%08x'" % a for a in addrs)
+
+        if args.samples > 0:
+            # ======================================================
+            # ONE ATTACH, THE READS IN A LOOP INSIDE IT.
+            # ======================================================
+            #
+            # The loop is the debugger's own, so the three seconds an
+            # attach costs are paid once instead of once a snapshot.
+            # The reads run as fast as the bit-banged transport goes,
+            # which is what puts consecutive snapshots close enough
+            # together to sit inside a single exchange.
+            #
+            # NO TIMESTAMP IS TAKEN, deliberately: the embedded
+            # interpreter's clock support varies by build, and a
+            # timestamp that silently came back empty would be worse
+            # than none. The snapshot index is the ordering, the
+            # counters themselves say what moved between two of them,
+            # and the host times the whole run.
+            #
+            # ======================================================
+            # THE READS GO IN A FILE, AND THERE IS NO LOOP IN IT.
+            # ======================================================
+            #
+            # The first form passed the debugger a `for` loop through
+            # `-c`, and it produced an attach with NO readings and no
+            # error: the loop's `$i` does not survive the quoting
+            # between here and a remote shell, and what arrived was
+            # not valid script. A silent attach that reads nothing is
+            # the shape this whole tool exists to avoid.
+            #
+            # So the commands are written to a file and sourced, which
+            # is how the configuration beside this tool already
+            # travels, and the file holds the reads spelled out rather
+            # than a loop - no variable, nothing for a shell to
+            # expand, and the count is fixed when the file is written.
+            #
+            # ======================================================
+            # AND EVERY READ IS WRAPPED IN `echo`, WHICH IS NOT
+            # DECORATION.
+            # ======================================================
+            #
+            # Sourcing a file echoes the script's FINAL result and
+            # nothing else. A file of six plain `mdw` lines performed
+            # all six reads and printed one - measured here, and it
+            # looked exactly like a loop that had not run. Three forms
+            # were tried against the part: a bare `mdw` prints
+            # nothing, `read_memory` does not exist in this build, and
+            # `echo [mdw ...]` prints the debugger's own
+            # `0xADDRESS: value` line that `parse_words` already
+            # matches.
+            script = "".join("echo [mdw 0x%08x]\n" % a
+                             for _ in range(args.samples) for a in addrs)
+            board.put(script.encode("ascii"), SAMPLE_REMOTE, 0o644)
+            t0 = time.monotonic()
+            out, _rc = board.sudo(
+                "openocd -f %s -f %s -c shutdown 2>&1"
+                % (CFG_REMOTE, SAMPLE_REMOTE),
+                timeout=600)
+            took = time.monotonic() - t0
+            rows = parse_rows(out, addrs)
+            if not rows:
+                print("m7peek: the attach produced no readings. Raw output:")
+                for line in out.strip().splitlines()[-20:]:
+                    print("    " + line)
+                return 1
+            cut = changed_rows(rows, addrs)
+            print("%d snapshots in one attach, %.1f s of wall time including "
+                  "the attach" % (len(rows), took))
+            print("%d of them differ from the snapshot before"
+                  % len(cut))
+            print("")
+            head = "%7s" % "sample"
+            for a in addrs:
+                head += " %12s" % ("0x%08x" % a)
+            print(head)
+            for i, r in cut:
+                line = "%7d" % i
+                for a in addrs:
+                    v = r.get(a)
+                    line += " %12s" % ("-" if v is None else "%d" % v)
+                print(line)
+            return 0
 
         def once():
             out, _rc = board.sudo(
