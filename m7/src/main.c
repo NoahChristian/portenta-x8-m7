@@ -470,9 +470,18 @@ static const char fw_version_string[] = "portenta-x8-m7 " FW_VERSION;
 
 /*
  * The arming's cost in core cycles and in load-store stall cycles, which is
- * the instrument for the 512-byte underruns at a 32 MHz core. Its own verb
- * rather than more lines in `wire`, because that reply is one frame and has
- * 133 bytes of a 1016-byte cap left. See `verb_dwt`.
+ * the instrument for the 512-byte underruns at a 32 MHz core, and the
+ * magnitude of the short exchanges those underruns turn out to be. Its own
+ * verb rather than more lines in `wire`, because that reply is one frame and
+ * refused whole when it does not fit: MEASURED at 973 bytes of a 1016-byte
+ * cap on 2026-12-05, so 43 bytes are left and five more lines there would
+ * have stopped the verb answering. See `verb_dwt`.
+ *
+ * The figure in this comment was 133 bytes until it was measured off the
+ * wire, and the one beside `spi_ovr` in `verb_wire` said 883 bytes with
+ * about 130 left. Both were taken when they were written and neither was
+ * retaken as the counters grew digits, which is the whole mechanism this
+ * margin exists to guard against.
  */
 #define V_DWT      0x18u
 
@@ -698,6 +707,7 @@ uint16_t x8h7_short_moved_words(void);
 uint16_t x8h7_first_short_armed_words(void);
 uint16_t x8h7_first_short_moved_words(void);
 uint16_t x8h7_first_short_in_force_words(void);
+int x8h7_short_seen(void);
 uint32_t x8h7_stall_paused(void);
 uint32_t x8h7_build_unsized(void);
 void x8h7_stall_wedge(uint32_t *frozen, uint32_t *stranded,
@@ -1389,11 +1399,20 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	              */
 	             /*
 	              * MEASURED MARGIN, so the next line added here is a
-	              * decision rather than a surprise: this reply is 883
-	              * bytes with the four below and the cap is 1016, so
-	              * about 130 bytes remain. Eleven lines were added at
-	              * once before and the verb began refusing itself whole
-	              * once the counters grew digits.
+	              * decision rather than a surprise: RE-MEASURED off the
+	              * wire on 2026-12-05 this reply is 973 bytes of a
+	              * 1016-byte cap, leaving 43. It read 883 bytes with
+	              * about 130 left when the four below were added, and
+	              * the ninety bytes went into digits the counters grew -
+	              * so this figure has to be retaken rather than quoted.
+	              *
+	              * AT 43 BYTES THERE IS NO ROOM FOR A FIELD HERE. The
+	              * five short-exchange figures asked for on 2026-12-05
+	              * would have needed about 138 and went to `verb_dwt`,
+	              * which is a fifth of its cap. Eleven lines were added
+	              * at once before and the verb began refusing itself
+	              * whole once the counters grew digits, which reads from
+	              * the host as a link that has died.
 	              */
 	             "spi_ovr %u\nspi_udr %u\nstall_paused %u\n"
 	             "build_unsized %u\n"
@@ -1940,16 +1959,74 @@ static uint8_t verb_dwt(void *ctx, const uint8_t *args, uint16_t args_len,
 		(void)snprintk(b_edges, sizeof(b_edges), "off");
 	}
 
+	/*
+	 * THE SHORT EXCHANGE'S MAGNITUDE, which named the failure at a 32 MHz
+	 * core and could not be read over the link at all until now.
+	 *
+	 * Five accessors existed, were declared in this file, and were called
+	 * by nothing - so the figures had to be lifted out of memory over the
+	 * debug port to answer a question the link was carrying the whole
+	 * time. They are here rather than in `wire` because that reply is
+	 * built in ONE frame and refused whole when it does not fit: measured
+	 * 2026-12-05 it is 973 bytes of a 1016-byte cap, so five more lines
+	 * would push it past and the verb would stop answering. This reply is
+	 * about 180 bytes, and `last_armed` and `last_remaining` beside them
+	 * come off the same two registers.
+	 *
+	 * ALL FIVE PRINT AS A WORD WHEN NOTHING IS SHORT YET, for the reason
+	 * x8h7_short_seen states: the first short exchange measured moved
+	 * ZERO words, which is also what the field holds before any short
+	 * exchange, so a number there cannot say which of the two it is.
+	 *
+	 * THE ARMED FIELDS ARE GATED ON THE SAME FLAG rather than on their
+	 * own value, although a real short exchange is always armed for at
+	 * least one word and a zero there could therefore have served as its
+	 * own sentinel. Reasoning that a reading cannot occur is what put the
+	 * ambiguity in the moved fields; one flag read by all five of them
+	 * leaves nothing for a reader to infer.
+	 */
+	char b_s_armed[12];
+	char b_s_moved[12];
+	char b_fs_armed[12];
+	char b_fs_moved[12];
+	char b_fs_force[12];
+
+	if (x8h7_short_seen()) {
+		(void)snprintk(b_s_armed, sizeof(b_s_armed), "%u",
+		               (unsigned)x8h7_short_armed_words());
+		(void)snprintk(b_s_moved, sizeof(b_s_moved), "%u",
+		               (unsigned)x8h7_short_moved_words());
+		(void)snprintk(b_fs_armed, sizeof(b_fs_armed), "%u",
+		               (unsigned)x8h7_first_short_armed_words());
+		(void)snprintk(b_fs_moved, sizeof(b_fs_moved), "%u",
+		               (unsigned)x8h7_first_short_moved_words());
+		(void)snprintk(b_fs_force, sizeof(b_fs_force), "%u",
+		               (unsigned)x8h7_first_short_in_force_words());
+	} else {
+		(void)snprintk(b_s_armed, sizeof(b_s_armed), "none");
+		(void)snprintk(b_s_moved, sizeof(b_s_moved), "none");
+		(void)snprintk(b_fs_armed, sizeof(b_fs_armed), "none");
+		(void)snprintk(b_fs_moved, sizeof(b_fs_moved), "none");
+		(void)snprintk(b_fs_force, sizeof(b_fs_force), "none");
+	}
+
 	len = snprintk((char *)out, out_cap,
 	               "arm_n %u\narm_cyc_tot %u\narm_cyc_max %u\n"
 	               "lsu_tot %u\nlsu_max %u\nlsu_sat %u\n"
 	               "stall_wedges %u\nnss_edges %s\n"
-	               "last_armed %u\nlast_remaining %u\ncpu_hz %u\n",
+	               "last_armed %u\nlast_remaining %u\n"
+	               "short_armed_words %s\nshort_moved_words %s\n"
+	               "first_short_armed_words %s\n"
+	               "first_short_moved_words %s\n"
+	               "first_short_force_words %s\n"
+	               "cpu_hz %u\n",
 	               (unsigned)n, (unsigned)cyc_tot, (unsigned)cyc_max,
 	               (unsigned)lsu_tot, (unsigned)lsu_max,
 	               (unsigned)lsu_sat,
 	               (unsigned)x8h7_stall_wedges(),
 	               b_edges, (unsigned)armed, (unsigned)remaining,
+	               b_s_armed, b_s_moved,
+	               b_fs_armed, b_fs_moved, b_fs_force,
 	               (unsigned)sys_clock_hw_cycles_per_sec());
 	if (len < 0 || (size_t)len >= out_cap) {
 		return LINKV_S_TOO_BIG;

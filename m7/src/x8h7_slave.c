@@ -1464,10 +1464,22 @@ static void arm_or_park(struct x8h7x_arm *a)
  * WHAT TURNING IT OFF PREDICTS. The edge rate does not fall with the core
  * clock, because the bus clock sets it - so a slow rung pays the same
  * interrupt load out of fewer cycles. At 400 cycles an entry this wants more
- * than a 64 MHz core can supply, and 480, 240, 120 and 64 MHz are swept while
- * 32 MHz answers nothing with its wire healthy. If that is why, the 32 MHz
- * rung carries traffic with this at 0. If it still does not, this account is
- * wrong and the cost is somewhere else.
+ * than a 64 MHz core can supply.
+ *
+ * THAT PREDICTION HAD NOTHING LEFT TO PREDICT, corrected 2026-12-05. It was
+ * written as "480, 240, 120 and 64 MHz are swept while 32 MHz answers nothing
+ * with its wire healthy", and that was the state on fw 0.1.7. The envelope
+ * sweeps of 2026-12-04 put 480, 240, 120, 64 AND 32 MHz at 54 points each,
+ * every one of them carrying all nine lengths at all six bus clocks - on
+ * fw 0.1.8, which configured this interrupt. So the rung this switch was
+ * aimed at was already working with the handler present, and the arithmetic
+ * above over-predicts what an edge costs by an amount nothing here has
+ * measured. The envelope's edge is 24 MHz.
+ *
+ * WHAT WAS MEASURED AFTER THE REMOVAL, at 480 MHz: the exchange rate moved
+ * 0.4% and the return path collapsed to the same size and shape. The switch
+ * is kept at 0 for the idle time it returns, not because it fixed a rung.
+ * docs/MEASURED.md, 2026-12-05, carries both cells.
  */
 #define X8H7_NSS_COUNT 0
 
@@ -3743,6 +3755,22 @@ uint16_t x8h7_first_short_moved_words(void)
 uint16_t x8h7_first_short_in_force_words(void)
 {
 	return first_short_in_force_words;
+}
+
+/*
+ * WHETHER A SHORT EXCHANGE HAS HAPPENED AT ALL, which the three figures
+ * above cannot say for themselves.
+ *
+ * `first_short_moved_words` is 0 before the first short exchange and was
+ * also 0 at the first one measured on 2026-12-04 - an exchange armed for 63
+ * words that moved none. So the reading and the initial value are the same
+ * number, and a reader of that field alone cannot tell a link that has never
+ * cut an exchange short from one whose first failure moved nothing. The verb
+ * prints the group as a word rather than a number when this returns 0.
+ */
+int x8h7_short_seen(void)
+{
+	return first_short_seen ? 1 : 0;
 }
 
 /* Exchanges found paused mid-transfer and left alone. See stall_paused_n. */
