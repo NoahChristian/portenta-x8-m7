@@ -18264,3 +18264,89 @@ instead. `tools/m7peek.py` and `tools/openocd_peek.cfg` are that channel.
 against another returns a plausible number from the wrong variable. The tool
 takes `--addr` and tells the caller to get them from `nm` on the ELF of the
 image that is actually running.
+
+## 2026-12-05, evening: a flash carrying two unit and width fixes, and the ELF kept so the debug port can be used
+
+Flashed from commit `bd53fb8`, built Dec 5 2026 17:24:47, still `fw 0.1.11` -
+the version moves on a met criterion and this is not one. Built, flashed,
+verified, gated and confirmed by `tools/rungs.py 480 --no-sweep`; `--no-sweep`
+so no row entered `sweep_log.csv`, which is checked and did not move.
+
+Gates run by hand first: `tools/linkcheck.py` 87 checks passed, exit 0;
+`tools/linkpair.py` both ends agree on all fourteen paired constants. The
+coprocessor build and the simulated-target build both compile.
+
+**Fix one: the status announcement was sending words under a byte-valued
+key.** `X8H7X_EXCHANGE_MAX` counts words, and `links_add_u32` sent it raw
+where the driver sends that key in bytes. Before, from the `proto` verb on
+one link with one ceiling:
+
+```
+peer_exchange_max 65536      <- the driver, in bytes
+pkg exchange_max  16384      <- this end, in words
+```
+
+After the flash:
+
+```
+peer_exchange_max 65536
+pkg exchange_max  65536
+```
+
+The constant is now `X8H7X_EXCHANGE_MAX_WORDS`, which made the compiler walk
+all thirteen uses. It was the third site of that one confusion - the arena
+carve and the `wire` verb's two reported figures had each been found and fixed
+separately, and each pass corrected the sites it opened.
+
+**Fix two: `fill_total` was printed through a 32-bit cast of a 64-bit
+counter.** It is the only measure of how many bytes this side produced, and
+the host sizes every loss against it. At the ceiling this link carries about
+1.5 MB a second, so the cast wrapped after roughly forty-five minutes of
+saturated traffic. Read back after the flash, armed and then disarmed:
+
+```
+fill_bytes 240  ... fill_total 0
+fill_bytes 0    ... fill_total 4630726
+```
+
+**And `tests/linkframe/` compiles again.** It still named
+`X8H7X_EXCHANGE_BYTES`, renamed to `..._WORDS` when the length moved to
+words, so the simulated-target selftest had been unbuildable since - the whole
+no-hardware half of this project's verification, with nothing saying so. It
+now prints every exchange constant in words AND in bytes on adjacent lines,
+which is what would have shown fix one by reading the output. **It still
+cannot RUN here**: `qemu-system-arm` is not installed in the build distro, and
+a native build additionally needs the tightly-coupled-memory section
+attributes to degrade off-target.
+
+**The ELF is kept, which is the point of flashing now.** The missing
+measurement on `docs/returnpath.md`'s open question is the coprocessor's own
+counters bracketed around a capture window, and no verb can take it because a
+verb is link traffic inside the window being measured. `tools/m7peek.py` can,
+and needs `nm` on the ELF of the running image. Both are outside the
+repository, beside the signing material:
+
+```
+bin/x8images/m7-480-bd53fb8.elf     1158916 bytes
+bin/x8images/m7-480-bd53fb8.bin       48240 bytes
+  raw image sha256 0b24f580a314a61e621a9879fa04226fa9383a19fb0013633f72f74b9f0f6dd4
+```
+
+Addresses resolved out of it, and read back off the running part through the
+debug port with no reset and no halt:
+
+```
+address             first       second    moved
+0x24040cf8              0            0        0   check_errors_n
+0x24040d04          19328        19328        0   dwt_arm_n
+0x24040db4              0            0        0   spi_udr_n
+0x24040dc4              0            0        0   stall_paused_n
+```
+
+`dwt_arm_n` non-zero at a plausible value is the address set being right.
+**Nothing moved because nothing was happening** - the controller owns the
+clock and had nothing to send, so no exchange occurred in those two seconds.
+That is the state this tool reports as "up but idle", and it is the correct
+reading here rather than a failure: a fresh boot with `check_errors_n`,
+`spi_udr_n` and `stall_paused_n` all at zero. Sampling it under load is the
+next measurement and needs no further flash.
