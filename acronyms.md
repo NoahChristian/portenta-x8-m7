@@ -97,6 +97,12 @@ customization point; the checker is not.
 | `ECSPI` | enhanced configurable serial peripheral interface — the i.MX controller driving the inter-chip link |
 | `EXTI` | extended interrupts and events controller — the coprocessor's edge detector, which is what turns a chip-select edge into an interrupt. Its registers are shared between this part's two cores, so the driver serializes every access to them with a hardware semaphore |
 | `HSEM` | hardware semaphore — the block at 0x58026400 that arbitrates between the coprocessor's two cores; the EXTI driver takes and releases one per interrupt line it examines |
+| `RCC` | reset and clock control — the coprocessor block holding the oscillator enables, the loop multipliers and dividers, and the bus prescalers. Shared between this part's two cores, so every write to it is guarded by a hardware semaphore |
+| `PLL` | phase-locked loop — the frequency multiplier the coprocessor's core clock is derived from. This part has three; only the first drives the core |
+| `SYSCLK` | system clock — the loop output after its own divider, before the bus prescalers. On this board it equals the core clock, because the core prescaler is one |
+| `HCLK` | the bus clock, `SYSCLK` divided by the bus prescaler. It is the frequency the flash wait states are chosen against, which is why it and `SYSCLK` must not be confused |
+| `DIVP` | the first loop's output divider, the field that sets `SYSCLK` from the loop frequency. It is what `m7/boards/coreclock.overlay` varies to make the nine core-clock rungs |
+| `HSI` | high-speed internal oscillator — the coprocessor's own 64 MHz source. It feeds the loop on this board, and is what the system clock parks on while the loop is reconfigured |
 | `UDC` | USB device controller — the side that answers a host rather than enumerating one |
 | `OTG` | on-the-go — a USB port able to take either role, selected at run time |
 | `FPU` | floating-point unit |
