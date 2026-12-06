@@ -116,8 +116,28 @@ no fill, no reader and no writes:
 ```
 
 **65536 bytes held for two seconds: zero check errors, zero underruns, zero
-reverts.** The length is stable on its own. The revert belongs to the
-traffic.
+reverts.**
+
+**That result is narrower than it first appears, and reading the arming path
+afterwards is what caught it rather than any gate.** Look at
+`cp_exch`: six to ten exchanges, against 5146 in the armed run at the same
+length. The control holds the length for two seconds of elapsed time and
+about eight exchanges. So what it establishes is that a length survives eight
+exchanges, not that it survives two seconds of them, and the armed run
+differs from it in two ways at once - there is payload, and there are some
+seven hundred times as many exchanges. This control separates neither.
+
+What does separate them is already on record. `tools/linklen.py` drives
+host-to-coprocessor traffic at every length and does NOT revert -
+`size_reverts` 0 across 9 of 9 lengths - while the coprocessor's own
+`check_errors`, which that gate never reads, took **about 43 a length**. So
+errors at length are present without the generator. Driving the return path
+multiplies them by about fifty, which is what puts eight of them
+consecutively and trips the idle limit.
+
+**The question is therefore not what the generator breaks.** It is why any
+length above 256 is marginal in both directions at all, with those 43 as the
+baseline that was always there and was never read.
 
 ## The sequence, with both of its constants read out of the counters
 
@@ -161,10 +181,30 @@ late. It is wrong, and three columns say so:
   since boot is 1642.
 - **Nothing saturated and nothing blocked.** `lsu_sat`, `tx_blocked` and
   `rx_parked` are zero at every rung in both tables.
-- **The build cost is real and is not the trigger.** A 512-byte exchange
-  costs 5.1 microseconds to build and reverts; a 256-byte one costs 3.6 and
-  does not. The difference in cost is 1.5 microseconds against an exchange
-  that occupies 164 microseconds of wire at 12.5 MHz.
+- **The build does not sit in the window that matters.** `build_into` runs on
+  the thread, into a slot `x8h7x_tx_claim` hands out and never the armed one,
+  with the interrupt lock held across the claim alone. The re-arm is done by
+  the completion handler, and the work in it is length-independent.
+
+**One elimination in this list was wrong and is withdrawn.** It read: "a 512-byte
+exchange costs 5.1 microseconds to build and reverts; a 256-byte one costs
+3.6 and does not. The difference is 1.5 microseconds against an exchange that
+occupies 164 microseconds of wire" - and concluded that a timing margin was
+ruled out. **The comparison is against the wrong interval.** What a late
+arming races is not the exchange's own duration but the gap between one
+exchange completing and the controller's next falling edge, and that gap does
+not scale with the length. `arm_exchange` states the consequence directly: "a
+full reconfiguration between exchanges does not finish before the
+controller's next falling edge, so the exchange after it opens with an
+unarmed engine."
+
+The same comment carries a precedent with this run's signature. 0.1.10 added
+**two stores** between the transfer size and the enable, and measured at a 32
+MHz core it cost 512 bytes between 0.28% and 3.29% of its checks, with the
+stall path's counters flat. The 512 rung above is 73 bad of 5921, 1.2%, stall
+counters flat. Microseconds in that window are known to cost percent-level
+check errors on this board, so a timing margin is the leading candidate
+rather than an excluded one.
 
 Two earlier hypotheses were also disposed of along the way. **Host-side
 queue overflow** - `ui_rx_dropped` is 0. **Driver-side corruption** - at
@@ -201,25 +241,43 @@ does not get slower.
 
 ## What is still open
 
-**Step 2: why arming the generator reverts the coprocessor at any length
-above the fallback.**
+**Why any exchange length above 256 takes check errors at all**, which is
+the question the generator made visible rather than the one it created.
 
-The one thing now known about it is the shape: **it tracks the length and
-not the time.** A 512-byte exchange fails, and at 512 there is no race to
-lose - the build is 5.1 microseconds inside a 164-microsecond exchange,
-nothing is saturated, and the arming cost is identical to the fallback's.
-That rules out a timing margin and points at a quantity computed from the
-length in force somewhere in the path that arms the outgoing transfer.
+**The arming path was read on 2026-12-05 and is not where it is.** Recorded
+so it is not read again for the same reason:
 
-Candidates, to be read rather than guessed, and all of them source-only
-work needing no board and no flash:
+- `arm->offset` is 0 at every arming and has been since the two-phase
+  exchange was retired; three selftests assert it.
+- `arm->len_words` is `exchange_words - 1`, derived in one place, with the
+  one-word difference explained where it is taken - the check unit appends
+  that word out of a register and the engines never see it.
+- The two units are separated and named. `len_bytes` goes to both engines
+  because Zephyr's reload counts bytes; `len_words` goes to the transfer-size
+  register because it counts data frames. They were once both given the same
+  number, and the field rename is what keeps them apart.
+- The slots are fixed at the largest length the build allows, so no division
+  depends on the length in force. `arm_active` carries why, and what the
+  three attempts to make it depend on the length cost.
+- `tools/linkpair.py` passes: both trees agree on all fourteen paired
+  constants, including the 32-bit word, the 4-byte check field, the 256-byte
+  fallback and the idle limit of 8.
 
-- the builder's region bound, `in_force - X8H7_HDR_BYTES`
-- the tail clear in `m7/src/x8h7_slave.c`
-- the outgoing slot stride against `XCHG_STRIDE`, which is carved once for
-  the largest length the build allows and never re-divided - see
-  `x8h7x_rx_depth` and the note in `arm_active` explaining why the division
-  may not depend on the length in force
+**And two attractive explanations are dead by a counter already in the
+table.** `short_exchanges` is 0 in every run, so every exchange completed its
+full armed length and the controller did not release chip select early - which
+retires the theory that above 64 words, the depth of the controller's own
+queue, it re-asserts chip select once a burst and cuts exchanges short.
+`arm_failures` is 0, so no arming was refused by the engines.
+
+What is left is the re-arm window, for the reasons under the withdrawn
+elimination above. The next measurement is to find out whether the FIRST
+armed exchange at a non-fallback length fails or whether the rate degrades
+into failure, which `--seconds` can ask directly since it takes a fraction:
+a window holding one or two exchanges separates a structural fault from a
+margin. Closing the `length-gate-one-direction` gap in `tools/linkgaps.py`
+asks the other half - what those 43 errors a length do under host-driven
+traffic alone, with the counter that can see them.
 
 **A smaller open blemish, recorded so it is not mistaken for a pass.** The
 256-byte control has lost exactly 240 bytes - one exchange's worth of fill,
