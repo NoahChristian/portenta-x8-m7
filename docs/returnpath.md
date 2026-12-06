@@ -395,6 +395,83 @@ at 65536 before breaking; the half-second window above broke inside 9. So the
 threshold being crossed. What is true is that the length runs clean until it
 does not.
 
+### The chip-select edges are not a fault. The controller negates it once per word
+
+Read straight out of the running controller's own registers on 2026-12-05 -
+`ecspi3` is `30840000.spi` per `/proc/iomem`, mapped and read while the link
+was up:
+
+```
+CONREG     0x01f030f1      BURST_LENGTH field 31, so one burst is 32 bits
+CONFIGREG  0x00000100      SS_CTL = 0x1
+```
+
+`BURST_LENGTH` is `bits_per_word - 1`, so **one SPI burst is one 32-bit
+word**, and `SS_CTL = 1` means chip select is **negated between bursts**. Put
+together: chip select is asserted and released once per word, at every
+length.
+
+**Confirmed behaviorally rather than taken from the field definitions.** At
+256 bytes - 64 words - with the generator armed, 59 exchanges produced 3749
+rising edges: **63.5 edges an exchange against 64 words.** At 65536 bytes it
+is about 17,200 against 16384 words. The relation holds across a 256-fold
+span of length, so no manual is needed to settle what the bit means.
+
+**Why a 65536-byte transfer survives 16384 chip-select negations.** The
+coprocessor's peripheral is in software slave-select mode -
+`LL_SPI_SetNSSMode(spi, LL_SPI_NSS_SOFT)` - so it ignores the pin completely.
+The transfer is bounded by the transfer-size register and nothing else, which
+is also why `short_exchanges` can be 0 while the line toggles sixteen
+thousand times inside one exchange.
+
+#### Three things in this tree are built on a premise that is now wrong
+
+**One: the slave-select interrupt costs about 300,000 interrupts a second and
+cannot do the job it is there for.** It is configured
+`GPIO_INT_EDGE_RISING`, so `nss_rising` runs once per word: at 65536 bytes
+that is 16384 per exchange and one exchange per 54 milliseconds, so about
+**303,000 interrupts a second**; at 256 bytes with the generator armed, about
+2000 exchanges a second times 64 edges, so about **128,000 a second**. The
+handler increments one counter.
+
+Its stated purpose is the case completion cannot see - "the controller
+releasing chip select before the agreed length, which raises no completion at
+all". **It cannot detect that.** The controller releases chip select after
+every word unconditionally, so a release carries no information about whether
+the exchange ended early - the handler sees the same event 16384 times in a
+healthy exchange. So the interrupt is expensive and its one purpose is void.
+
+**AND IT IS A CANDIDATE FOR THE 32 MHz RUNG, which is still unsorted.** The
+link clock does not change with the core clock, so the edge rate stays near
+300,000 a second while the core has fifteen times fewer cycles to serve it.
+At a plausible 150 to 200 cycles an interrupt that is 45 to 60 million cycles
+a second against 32 million available. The rung that "answers nothing while
+its wire stays healthy" is what a core spending all of itself on an interrupt
+would look like. **Not measured, and it is a prediction with a cheap test:
+count `nss_edges_n` at that rung over the debug port, which needs no verb.**
+
+**Two: `stall_reason` decides its timeout from a coin flip.** It reads
+`gpio_pin_get_dt(&nss)` to tell an abandoned exchange from a controller
+pausing mid-exchange, and chooses 8 polls or 200 polls on the answer. That is
+an instantaneous level of a line toggling at hundreds of kilohertz, so the
+choice between a 400-millisecond bound and a 10-second one is made at random.
+It explains `stall_paused` reading 400 in one run and 0 in another with the
+same load.
+
+**Three: the refill-pause reasoning in `arm_exchange` has the wrong premise.**
+It says a 256-byte exchange "is exactly one load and is clocked end to end
+with no pause", and that every longer length "has a refill pause in the middle
+of every exchange, which this read as a stop" - concluding that only the
+paused case is reachable above the fallback. Chip select is negated per word
+at 256 as well, 64 times an exchange. What differs between the lengths is how
+many negations happen, not whether any do. The conclusion that 256 was the only
+length that worked may still be right, but this is not the reason.
+
+Also flagged for re-measurement: the note that "a healthy 512-byte exchange
+was measured at 22.7 releases". 512 bytes is 128 words and would be about 128
+releases now. That figure predates the move to 32-bit words and fits neither
+the old width nor the new one.
+
 #### Three claims were made and withdrawn in one day, all the same mistake
 
 Recorded because the pattern matters more than any of them:
