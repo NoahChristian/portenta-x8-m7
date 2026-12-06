@@ -79,6 +79,43 @@ reads tracked files cannot see the place it happened either time first. The
 pressure that produces it is the pull toward a sentence that sounds settled
 before the content is settled.
 
+THIRD SPECIMEN, 2026-12-06, AND WITH IT THE TEST THAT FINDS THIS CLASS BY
+HAND. Said in conversation again, about a hardware semaphore whose identifier
+is defined to zero when the Kconfig option guarding it is absent:
+
+    a lock that protects nothing and says so to no one
+
+This checker passed it, and passed it correctly: no phrase from the lists
+below appears in it. It was then defended on the grounds that both halves are
+true - which they are, because the vendor's inline function keeps its entire
+body inside an `#if` and nothing warns when the option is off. Truth was never
+the question this file asks. The sentence names no symbol to look at and
+nothing to do.
+
+THE OWNER SUPPLIED THE TEST, AND IT IS THE INVERSE OF THE ONE ABOVE. Rather
+than deleting a comparison, INSERT one:
+
+    indistinguishable from a lock that protects nothing and says so to no one
+
+The meaning does not change. So the sentence already was that comparison, and
+it reached the page only because the marker words had been left off - which is
+why no pattern can catch it. A sentence that carries a mechanism refuses the
+insertion by failing to parse:
+
+    indistinguishable from CFG_HW_RCC_SEMID is 0U unless
+    CONFIG_STM32H7_DUAL_CORE is set, so a build without it takes a lock that
+    returns immediately
+
+That second sentence is the cure as well as the diagnostic: it names the
+symbol, the condition it depends on, and what the other core is then free to
+do to the registers being written.
+
+So the two tests answer different questions, and the new one is the test to
+reach for when this checker reports clean. Deleting a comparison asks whether
+what remains explains anything, and needs the marker words to be present.
+Inserting one asks whether the sentence was ever more than a comparison, and
+works on the unmarked case - which is the only case that gets this far.
+
 DELIBERATE QUOTING IS EXEMPT, or this file could not describe its own rule.
 A line beginning with ">" is a quotation, and a line containing the marker
 "aphorism-ok" is an author saying they meant it. The marker is deliberately
@@ -175,6 +212,35 @@ def strip_spans(line):
     return CODE_SPAN.sub(lambda m: " " * len(m.group(0)), line)
 
 
+# A COMMENT MARKER OPENING THE CONTINUATION LINE. The two-line window below
+# used to join the next line verbatim, so its own prefix landed in the middle
+# of the window and a phrase straddling the wrap read as "is worse  * than
+# none", matching nothing. Cross-line matching therefore reached unindented
+# prose only, and every C, Python and shell comment in this tree - which is
+# most of the prose in it - could carry a wrapped comparison past the gate.
+# Five were doing so when this was fixed on 2026-12-06, one of them a
+# verbatim phrase from the list above.
+#
+# Only genuine comment markers are stripped. A markdown list marker is left
+# alone: a wrapped list item indents its continuation instead of repeating
+# the bullet, so collapsing whitespace already joins it, and stripping a
+# leading "-" would splice two separate list items into one sentence.
+CONT_PREFIX = re.compile(r"^\s*(?:\*|#|//|--)\s*")
+
+
+def prose(line, continuation=False):
+    """A line reduced to what phrase matching should see.
+
+    Runs of whitespace collapse to a single space, so an indent sitting
+    inside the window cannot separate two words a reader sees as adjacent.
+    On a continuation line the opening comment marker goes as well.
+    """
+    s = strip_spans(line)
+    if continuation:
+        s = CONT_PREFIX.sub("", s)
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
 def exempt(line):
     s = line.strip()
     # A quotation, in markdown or in a C or shell comment.
@@ -184,7 +250,14 @@ def exempt(line):
 
 
 def has_reason(lines, i):
-    window = " ".join(strip_spans(l) for l in lines[i:i + 1 + LOOKAHEAD]).lower()
+    # Normalized the same way as the matching window. A reason word is one
+    # word rather than two, so a marker could not split it here - but a
+    # second join written to different rules is one that drifts from the
+    # first, and this one already shared its defect.
+    parts = [prose(lines[i])]
+    for l in lines[i + 1:i + 1 + LOOKAHEAD]:
+        parts.append(prose(l, continuation=True))
+    window = " ".join(parts)
     return any(r in window for r in REASONS)
 
 
@@ -201,10 +274,15 @@ def scan_lines(lines, label, out):
         # file written in the same session that fixed the rule, and was caught
         # by reading. Comments here are wrapped at 79 columns, so a two-word
         # phrase straddling the wrap is routine rather than unlucky.
-        head = strip_spans(line).lower()
+        # NORMALIZED ON BOTH SIDES, and the head as well as the continuation.
+        # The position test below reads `len(head)` to decide whether a match
+        # begins on this line, so a head measured before collapsing and a
+        # window measured after would put that boundary in the wrong place
+        # and report the finding against the previous line.
+        head = prose(line)
         window = head
         if i + 1 < len(lines) and not exempt(lines[i + 1]):
-            window = head + " " + strip_spans(lines[i + 1]).lower()
+            window = head + " " + prose(lines[i + 1], continuation=True)
 
         for phrase in ALWAYS:
             pos = window.find(phrase)
@@ -364,6 +442,50 @@ def selftest():
               "flagged", file=sys.stderr)
         fails += 1
     fires += 1
+
+    # THE SAME WRAP, BEHIND A COMMENT MARKER. The case above is unindented
+    # and unprefixed, which is the one shape the old join already handled -
+    # so it could not fail and reported nothing about the other shapes. Each
+    # of these four exists only to show the gate now fires on them, and each
+    # was confirmed to pass the gate before the join was normalized.
+    for prefix, what in ((" * ", "a C comment"),
+                         ("# ", "a shell or Python comment"),
+                         ("    ", "an indented block"),
+                         ("  ", "a wrapped list item")):
+        extra += 1
+        fires += 1
+        found = []
+        scan_lines([prefix + "an option honored for two steps is worse",
+                    prefix + "than none, and the rest keep the old tree"],
+                   "case", found)
+        if not found:
+            print("selftest FAIL: a comparison split across a line wrap in "
+                  "%s was not flagged" % what, file=sys.stderr)
+            fails += 1
+
+    # THE JOIN REACHES ONE LINE, NOT TWO. A blank line between the halves
+    # leaves them unjoined, so collapsing whitespace cannot assemble a
+    # comparison out of two separate paragraphs.
+    extra += 1
+    found = []
+    scan_lines(["the counter ranks worse", "", "than nothing at all"],
+               "case", found)
+    if found:
+        print("selftest FAIL: halves separated by a blank line were joined: "
+              "%r" % (found,), file=sys.stderr)
+        fails += 1
+
+    # A LIST MARKER IS NOT A COMMENT MARKER. Two list items, the first
+    # ending and the second opening on words that would form a phrase if the
+    # bullet were stripped. Stripping it would splice two separate items.
+    extra += 1
+    found = []
+    scan_lines(["- the first option is no different",
+                "- from the start it refused the write"], "case", found)
+    if found:
+        print("selftest FAIL: two list items were spliced into one "
+              "sentence: %r" % (found,), file=sys.stderr)
+        fails += 1
 
     # And it must be reported ONCE, from the line the phrase starts on.
     extra += 1

@@ -11,9 +11,10 @@
 # arrives, and a probe that hangs on an idle board is a probe nobody runs.
 #
 # A MISSING FILE IS INFORMATION, NOT A REASON TO SKIP. Every lookup prints
-# either its content or the word ABSENT. Silence would be indistinguishable
-# from a lookup that was never attempted, and "the probe printed nothing about
-# remote processors" is exactly the ambiguity this is written to avoid.
+# either its content or the word ABSENT. Two different states would
+# otherwise produce the same empty output - a lookup that found no file, and
+# a lookup that never ran - and "the probe printed nothing about remote
+# processors" is exactly the ambiguity this is written to avoid.
 #
 # Exit status is always 0. This script reports; it does not judge.
 

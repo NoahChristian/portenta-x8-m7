@@ -2640,8 +2640,8 @@ static void xchg_rx_release(void)
  * 148 to 151 in ten minutes on the first form, then within twelve seconds of
  * boot on the second. Every restart reason read "exchanges stopped completing
  * and no length restored them". The part had nothing wrong with it that a
- * restart could help, and a backstop that restarts a working link is worse
- * than no backstop: it takes the link down on a schedule.
+ * restart could help, and a backstop that restarts a working link takes the
+ * link down on a schedule.
  *
  * TWO FORMS WERE TRIED AND BOTH WERE WRONG IN THE SAME WAY. The first counted
  * POLLS spent frozen and cleared them only on a valid exchange, which an idle
@@ -3136,8 +3136,11 @@ static void slave_loop(void *a, void *b, void *c)
 			 * Interrupts held off across the whole recovery. A
 			 * completion arriving midway would arm the next
 			 * exchange from the handler while this is arming it
-			 * here, and two armings of the same peripheral is the
-			 * failure that cost this project a day.
+			 * here, and two armings of one peripheral at once
+			 * tear down a transfer that is still running, which
+			 * leaves the engines reloaded under a live exchange
+			 * and nothing crossing afterwards in either
+			 * direction.
 			 */
 			key = irq_lock();
 			/*

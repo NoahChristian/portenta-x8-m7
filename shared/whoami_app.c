@@ -23,8 +23,8 @@ static char s_cpu[24];
  * this appends the separator.
  *
  * OVERFLOW TRUNCATES AT A LINE BOUNDARY AND RECORDS THAT IT DID. A report cut
- * mid-line would be parsed by position and silently misread, which is worse
- * than a short one - so the sink stops cleanly and the caller can tell.
+ * mid-line would be parsed by position and silently misread, so the sink
+ * stops cleanly and the caller can tell.
  *
  * THE BUFFER IS ALWAYS TERMINATED, AND ONE BYTE IS RESERVED FOR IT. The first
  * version of this returned a length and left the buffer unterminated, which

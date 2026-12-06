@@ -1,10 +1,23 @@
 # Changing the core clock at runtime
 
-**Status, 2026-12-06: designed and grounded, NOT implemented.** The half that
-is done is `CONFIG_SYSTEM_CLOCK_HW_CYCLES_PER_SEC_RUNTIME_UPDATE`, committed
-in `44edc26`. Nothing calls the update yet, and the register sequence below
-is not written. This file exists so the next session starts from a design
-rather than from the reading that produced it.
+**Status, 2026-12-06: implemented, flashed, confirmed and working.** The
+kernel half is `CONFIG_SYSTEM_CLOCK_HW_CYCLES_PER_SEC_RUNTIME_UPDATE`,
+committed in `44edc26`. The register sequence described below is
+`m7/src/coreclock.c`, with its planner beside it and the `clk` verb reaching
+it, committed in `bf9acd3`. Four changes were verified on hardware - 480 to
+240, 240 to 480, 480 to 120 and 120 to 480 - with no fault at any rung, and
+32 MHz has since been reached the same way. This file exists so the next
+session starts from a design rather than from the reading that produced it.
+
+**This header said "NOT implemented" and "the register sequence below is not
+written" for the rest of 2026-12-06, while the body already carried
+measurements of that sequence running on hardware - a hard fault, an accepted
+divider and a cycle cost.** It was committed and pushed in that state. A
+reader who trusts a status line takes the tables below it for predictions and
+re-derives work that is finished, which is the one outcome this file was
+written to prevent. The head is what a reader checks first and stops at, so
+updating a document's body without its head leaves the stale half in the
+place that gets believed.
 
 ## Why the coprocessor does the conversion, not the host
 

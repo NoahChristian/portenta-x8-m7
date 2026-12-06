@@ -301,9 +301,9 @@ def main():
             # together to sit inside a single exchange.
             #
             # NO TIMESTAMP IS TAKEN, deliberately: the embedded
-            # interpreter's clock support varies by build, and a
-            # timestamp that silently came back empty would be worse
-            # than none. The snapshot index is the ordering, the
+            # interpreter's clock support varies by build, and an
+            # empty timestamp would sit in the column a time belongs
+            # in and be read as one. The snapshot index is the ordering, the
             # counters themselves say what moved between two of them,
             # and the host times the whole run.
             #
