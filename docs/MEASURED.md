@@ -18350,3 +18350,97 @@ That is the state this tool reports as "up but idle", and it is the correct
 reading here rather than a failure: a fresh boot with `check_errors_n`,
 `spi_udr_n` and `stall_paused_n` all at zero. Sampling it under load is the
 next measurement and needs no further flash.
+
+## 2026-12-05 - the slave-select interrupt removed, and 480 MHz unchanged by it
+
+Firmware 0.1.11, raw image sha256
+`3323718e1f7c1cb195af7a459db3e5f9106f9853f24d4d668e40f660133a0d30`, flashed at
+the 480 MHz rung and confirmed. `X8H7_NSS_COUNT` is 0, so the edge interrupt
+is never configured and the handler is not in the image. The pin stays an
+input.
+
+**It is off on the wire, not merely in the source.** The `dwt` verb reports a
+word where every other field is a number, so a host tool that parses
+`name value` pairs sees the field as absent rather than zero:
+
+```
+arm_n 19          lsu_tot 2077      nss_edges off
+arm_cyc_tot 27245 lsu_max 142       last_armed 0
+arm_cyc_max 1535  lsu_sat 0         cpu_hz 480000000
+```
+
+**The exchange rate did not move, and that is the result.** One cell,
+480 MHz core, 256-byte exchange, 12.50 MHz link, five runs of thirty seconds
+through `tools/linkcell.py`, which records nothing:
+
+```
+ length     MHz   armings   cyc/arm   cyc max  lsu/arm  lsu max     sat    bad/checked    bad %
+    256   12.50     98866    1391.7      1559   107.84      147       0      0/98828      0.000
+    256   12.50     99180    1391.8      1559   107.89      147       0      0/99142      0.000
+    256   12.50     99043    1391.7      1559   107.84      147       0      0/99004      0.000
+    256   12.50     98716    1391.8      1559   107.87      147       0      0/98676      0.000
+    256   12.50     99060    1391.8      1559   107.85      147       0      0/99020      0.000
+```
+
+98866 armings in 30 s is **303.5 us an exchange**, against the **304.679 us**
+recorded for the same cell on 2026-12-04 with the interrupt present - 0.4%
+apart, and the five runs here spread 0.5% among themselves. Zero bad checks
+in 494670.
+
+**So 196500 interrupts a second were coming out of idle, not out of
+throughput.** The controller owns the clock and sets the pace; the
+coprocessor was keeping up with the edge load at 480 MHz and the rate was
+never the thing it limited. What the removal returns is 13% to 40% of the
+core at this rung, from 210880 edges a second at 300 to 900 cycles each.
+
+**That arithmetic is also why 32 MHz is the rung this change was made for.**
+The edge rate inside a transfer is set by the link clock alone:
+12.5 MHz / 32 bits is 390625 words a second, one negation each, so 117M to
+352M cycles a second of handler. At 32 MHz the core has 32M, and the 54%
+transfer duty cycle gives it at most a 1.85x recovery factor in the gaps - a
+net shortfall of 2x to 6x. **The core could not service the interrupt at the
+rate the wire produced it**, whatever else is also wrong at that rung.
+
+### The return path is unchanged, which eliminates the interrupt as its cause
+
+`tools/linkfill.py --ladder 256,512,1024,65536 --seconds 5`, same tool and
+same 240-byte fill as the armed ladder in `docs/returnpath.md`:
+
+```
+  length    fill   received      lost  breaks  reverts  bad_rx     udr
+     256     240    3789526         0       0        0       0       0
+     512     240    3674799     19680       1        1      82      39
+    1024     240    3696159      7920       1        1      32       0
+   65536     240    3005520    494799       1        1    2062     360
+```
+
+Three of three non-fallback rungs reverted during the capture, one revert
+each, and 0 check errors across the four length changes. **256 is still a
+clean control.** The pre-fix table reverted 5 of 5, 8 of 8 and 5 of 5 on
+three runs. Nothing about the collapse moved.
+
+### The symbol addresses moved, and the stale set would have read clean
+
+`tools/m7peek.py` resolves counters by name out of the ELF, and the two
+counters that sat above the removed one each slid down sixteen bytes:
+
+```
+                   bd53fb8      28073af
+check_errors_n    24040cf8     24040cf8
+dwt_arm_n         24040d04     24040d04
+eot_n             24040d14     24040d14
+nss_edges_n       24040d30     (absent)
+spi_udr_n         24040db4     24040da4
+stall_paused_n    24040dc4     24040db4
+```
+
+**The new `stall_paused_n` is exactly where the old `spi_udr_n` was.** Reusing
+the previous address set against this image would have read one counter under
+the other's name, and because both are normally zero the substitution would
+have reported a clean link rather than an error. The ELF is kept beside the
+signing material for that reason:
+
+```
+bin/x8images/m7-480-28073af.elf     1157272 bytes
+bin/x8images/m7-480-28073af.bin       48180 bytes
+```

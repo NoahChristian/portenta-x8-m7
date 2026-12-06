@@ -219,6 +219,41 @@ queue overflow** - `ui_rx_dropped` is 0. **Driver-side corruption** - at
 while the coprocessor logged 2062; the damage is overwhelmingly at the
 coprocessor's receiver.
 
+**And the slave-select edge interrupt, eliminated 2026-12-05 by removing
+it.** 196500 handler entries a second was the largest single load on the
+coprocessor and the obvious candidate for a core with no time left. Firmware
+0.1.11 does not configure the interrupt at all. Run against it with the same
+tool, the same fill and a longer window:
+
+```
+  length    fill   received      lost  breaks  reverts  bad_rx     udr
+     256     240    3789526         0       0        0       0       0
+     512     240    3674799     19680       1        1      82      39
+    1024     240    3696159      7920       1        1      32       0
+   65536     240    3005520    494799       1        1    2062     360
+```
+
+Three of three non-fallback rungs reverted, one revert each, 0 check errors
+across the four length changes, 256 still clean. **The collapse is the same
+size and the same shape**: 2062 coprocessor check errors at the ceiling here
+against 2041 in the armed table above, with a quarter of a million interrupts
+a second no longer being taken.
+
+**The exchange rate did not move either**, which is what says the core was
+keeping up with the edges rather than drowning in them. One cell at 480 MHz,
+256 bytes, 12.50 MHz, five runs of thirty seconds: 303.5 us an exchange
+against 304.679 us recorded the day before with the interrupt present, and
+zero bad checks in 494670. The controller owns the clock and sets the pace;
+the handler was costing idle time, not throughput. `docs/MEASURED.md` carries
+the cell.
+
+**What that frees is still worth having, and it is a different rung's
+problem.** 13% to 40% of the core at 480 MHz, from 210880 edges a second at
+300 to 900 cycles each. At 32 MHz the same arithmetic runs the other way: the
+link clock alone produces 390625 edges a second inside a transfer, needing
+117M to 352M cycles against a 32M budget, so the core could not service the
+handler at the rate the wire produced it whatever else is wrong there.
+
 ## A separate finding: the honest per-exchange build cost
 
 The armed table's `bld us/x` reads about 6 microseconds at every rung,
