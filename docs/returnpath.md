@@ -9,10 +9,13 @@ first time it was driven, on 2026-12-05 at a 480 MHz core, firmware
 0.1.11, image `c5ba84b2`.
 
 The headline is one sentence: **moving both ends to any length is
-clean, and no length above the 256-byte fallback survives two seconds
-of traffic on the coprocessor-to-host direction.** The sequence that
-produces that is now fully traced; one step in it is still
-unexplained, and that step is named at the end.
+clean, and no length above the 256-byte fallback holds up under
+sustained traffic on the coprocessor-to-host direction.** It is a
+margin rather than a structural fault - fifteen consecutive armed
+exchanges at 65536 are clean - and the signature of the collapse is
+the peripheral being re-armed six and a half times for every exchange
+that completes. One run took the part past a revert into silence, and
+it restarted itself and said why.
 
 ## The instrument, and why it needs two measurements
 
@@ -271,13 +274,85 @@ queue, it re-asserts chip select once a burst and cuts exchanges short.
 `arm_failures` is 0, so no arming was refused by the engines.
 
 What is left is the re-arm window, for the reasons under the withdrawn
-elimination above. The next measurement is to find out whether the FIRST
-armed exchange at a non-fallback length fails or whether the rate degrades
-into failure, which `--seconds` can ask directly since it takes a fraction:
-a window holding one or two exchanges separates a structural fault from a
-margin. Closing the `length-gate-one-direction` gap in `tools/linkgaps.py`
-asks the other half - what those 43 errors a length do under host-driven
-traffic alone, with the counter that can see them.
+elimination above.
+
+## The window sweep, which answered one question and raised two
+
+Run the same capture at 65536 and at 512 with the window set to 0.1, 0.5 and
+2.0 seconds, to find out whether the first armed exchanges fail or whether
+the rate degrades into failure.
+
+```
+ length   window  received   lost  reverts  bad_rx   udr  cp_exch  armings  drv_chk
+  65536     0.1s       720      0        0       0     0       15       15       15
+  65536     0.5s      1920      ?        1    2056   591     2320    15376    26231
+  65536     2.0s       the coprocessor stopped answering; see below
+    512     0.1s      2400   3840        1      16     0       36       39       31
+    512     0.5s    268560  12000        1      50    42     1179     1182     1175
+    512     2.0s   1419759   3840        1      16     0     5942     5944     5936
+```
+
+**It is a margin, not a structural fault.** Fifteen consecutive armed
+exchanges at 65536 completed with zero check errors, zero underruns, zero
+reverts and `armings` exactly equal to `cp_exch`. A quantity computed wrongly
+from the length would have failed the first one.
+
+**And the collapse has a signature nothing else in this tree reports:
+`armings` against `cp_exch`.** One arming an exchange is health - 15/15 at
+65536, 1182/1179 and 5944/5942 at 512. The collapsing run is **15376 armings
+for 2320 exchanges**, six and a half re-armings for every exchange that
+completed, with the stall path's own counters flat and `arm_failures` at 0. So
+something re-arms the peripheral repeatedly without an exchange completing,
+and that is where to look next rather than in the quantities the arming is
+given.
+
+**This sweep is partly confounded, and the fix is known.** Every counter here
+is bracketed around the whole capture call, which is the half-second drain,
+then the window, then a tail read of up to five seconds. At a two-second
+window that rounds away; at 0.1 seconds it does not, which is why 65536's
+"15 exchanges" span about 630 milliseconds of wire rather than the window.
+Comparing error rates per exchange between the two lengths is therefore not
+yet sound, and the cure is to have `tools/linkfill_board.py` read the
+driver's `crc_errors` and `crc_checked` out of sysfs either side of the body
+read alone - no link traffic, and it brackets the window exactly.
+
+Closing the `length-gate-one-direction` gap in `tools/linkgaps.py` asks the
+other half: what those 43 errors a length do under host-driven traffic alone,
+with the counter that can see them.
+
+## The coprocessor restarted itself, and the recovery path worked
+
+The 65536 run at a two-second window ended with no reply to the disarm verb
+and **7,662,127 frame resyncs** - the frame layer shifting one byte at a time
+through continuous garbage. The next read showed `uptime_ms 102433` against a
+cumulative exchange count that had gone from over 71000 to 7414.
+
+It left a note. `whoami` reports:
+
+```
+restart    could not announce a waiting reply
+```
+
+That is `BOOTEPOCH_REASON_MUTE`, set by `mute_restart` in
+`m7/src/x8h7_slave.c:2280` and stored in a register the reset does not clear.
+The condition is `X8H7_MUTE_LIMIT` idle-timer wake-ups - about ten seconds -
+with a reply built and the request line never clocked. The comment beside it
+says why a restart rather than a retry: being mute cannot be inspected from
+inside, because every counter that would name the stuck queue is published by
+a verb and a verb needs the channel that is broken.
+
+**So the last-resort recovery fired in anger for the first time, and it
+worked.** The boot epoch reached 170, the reason survived the reset, and the
+three 512-byte runs taken afterwards all completed. Before this bound existed
+the only cure was a person resetting the part by hand.
+
+Two things follow that the ladder did not show. **Driving the return path at
+65536 can take the link past a revert into silence**, which is a worse
+outcome than the reverts tabulated above and did not happen in any of the
+three earlier ladder runs - so it is intermittent, which is itself the margin
+signature. And **a restart is now a thing a measurement can cause**, so an
+exchange count or an uptime that has gone backwards between two runs is to be
+read as a restart rather than as a counter being misread.
 
 **A smaller open blemish, recorded so it is not mistaken for a pass.** The
 256-byte control has lost exactly 240 bytes - one exchange's worth of fill,
