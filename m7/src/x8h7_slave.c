@@ -4593,13 +4593,12 @@ uint32_t x8h7_stalls(void)
 /*
  * Times the back-pressure line was asserted, and whether it is asserted now.
  *
- * REPORTED BECAUSE A LINE NOBODY READS LOOKS EXACTLY LIKE A LINE NOBODY
- * DRIVES. The controller's driver ignores this pin today, so without a
- * counter the only observable effect of the mechanism would be the drop count
- * staying at zero - which it already does, for a different reason. This
- * number says the firmware asserted back pressure N times; comparing it
- * against the controller's behavior is what shows whether the other half is
- * listening.
+ * REPORTED BECAUSE NOTHING ELSE OBSERVES IT. The controller's driver ignores
+ * this pin today, so without a counter the only observable effect of the
+ * mechanism would be the drop count staying at zero - which it already does,
+ * for a different reason. This number says the firmware asserted back
+ * pressure N times; comparing it against the controller's behavior is what
+ * shows whether the other half is listening.
  */
 uint32_t x8h7_flow_holdoff(void)
 {

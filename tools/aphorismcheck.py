@@ -116,6 +116,51 @@ what remains explains anything, and needs the marker words to be present.
 Inserting one asks whether the sentence was ever more than a comparison, and
 works on the unmarked case - which is the only case that gets this far.
 
+REVIEW CLOSED OUT 2026-12-06, and the decisions are here so the sweep does
+not get run again to re-derive them. The tree was swept against this rule:
+6 findings a pattern could reach, 4 only the insertion test could, 1 false
+mechanism, 15 arguable, 8 dated captures, 24 inspected and cleared.
+
+WHAT WAS FIXED:
+
+- The join, below, which had confined cross-line matching to unindented
+  prose. Four of the six pattern findings were that one defect, and it was
+  hiding five wrapped comparisons in tracked files.
+- Those five: four rewritten to name a consequence, one judged a false
+  positive and reworded to say the same thing without a listed phrase.
+- The false mechanism, at the head of `docs/coreclock-runtime.md` - a
+  sentence that REFUSED the insertion test, read as a hard constraint and
+  was not true. No checker can reach that class; it is the one where a clean
+  report is the problem, because a design document opens on it.
+- One decoration headline on a sound comment, in `m7/src/x8h7_slave.c`,
+  deleted rather than rewritten: the sentences under it already carried the
+  mechanism.
+
+WHAT WAS CONSIDERED AND REFUSED - four synonyms, `looks exactly like`,
+`looks identical to`, `is the same as`, and `indistinguishable` with no
+preposition. Measured against this tree before deciding: 15 hits, 1 of them
+a real finding. The reason is in the rule itself rather than in the tree.
+This gate's own message asks for the wrong conclusion a reader would draw,
+and naming one generally requires saying that two things look alike - so the
+construction the rule demands and the construction these patterns match are
+the same construction. What separates them is whether either side is
+OBSERVABLE, which is the test `notes.md` already records: two unobservables
+being indistinguishable is true by definition. No pattern can see
+observability. Fourteen false positives to reach one mild finding is how a
+gate stops being run.
+
+WHAT IS LEFT, DELIBERATELY:
+
+- A bounded gap for intervening words, `worse(?:\W+\w+){0,4}\W+than`, which
+  reaches the remaining two pattern findings. It fires on
+  `tests/linkframe/src/main.c:47`, where the shape comparison is the point
+  and is the same case the credential gate was narrowed for, so it needs its
+  exemption decided in the same change.
+- Stripping emphasis markers (`*`, `_`) alongside backticks.
+- Four findings only the insertion test reaches: `nothing to say it with`,
+  `of no use to anyone`, `a number nobody asked for`, and the headline
+  deleted above. They share no marker, stopword or shape.
+
 DELIBERATE QUOTING IS EXEMPT, or this file could not describe its own rule.
 A line beginning with ">" is a quotation, and a line containing the marker
 "aphorism-ok" is an author saying they meant it. The marker is deliberately
