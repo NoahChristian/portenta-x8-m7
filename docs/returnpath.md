@@ -12,10 +12,11 @@ The headline is one sentence: **moving both ends to any length is
 clean, and no length above the 256-byte fallback holds up under
 sustained traffic on the coprocessor-to-host direction.** It is a
 margin rather than a structural fault - five armed exchanges at 65536
-are clean and nine have collapsed - and the signature of the collapse
-is the peripheral being re-armed six and a half times for every
-exchange that completes. One run took the part past a revert into
-silence, and it restarted itself and said why.
+are clean and nine have collapsed. What makes the sixth fail is NOT
+established; four candidate mechanisms have been eliminated and the
+file says which. Driving the ceiling takes the part to a self-restart
+reproducibly, three times on 2026-12-05, and it recorded its own
+reason each time and recovered.
 
 ## The instrument, and why it needs two measurements
 
@@ -323,6 +324,58 @@ cleanly.
 65536 bytes and does not run out at 256.** That is a much narrower question
 than the one this file opened with, and it is the useful residue of the day.
 
+### What the sixth exchange does is still unknown, and here is what it is not
+
+Four mechanisms eliminated, each against a counter rather than by argument:
+
+- **The arming path's length arithmetic.** Read in full; `offset` is 0,
+  `len_words` is derived once, the two units are separated, the slots are
+  fixed at the maximum. `tools/linkpair.py` passes on all fourteen paired
+  constants.
+- **The stall detector falsely re-arming under a live transfer.** This was
+  the best theory of the day: `X8H7_STALL_MS` is 50 and a 65536-byte
+  exchange at 12.5 MHz takes 41.9 milliseconds, so a fixed-period poller and
+  the exchange duration are within 20% of each other, where at 256 bytes the
+  exchange is 300 times shorter than the poll. The file's own comment
+  describes the damage exactly - `dma_reload` disables the stream under a
+  clocking controller, giving an underrun, a destroyed exchange and a check
+  field over a different extent. **It is wrong because the quiet verdict
+  `continue`s before reaching the re-arm**, and `stalls`, which counts every
+  non-quiet verdict, read 0 across the runs that collapsed.
+- **Exchanges being cut short.** `short_exchanges` is 0 in every run, before
+  and after three restarts.
+- **The receive ring, the transmit ring and the engines.** `rx_parked`,
+  `tx_blocked`, `rx_dropped`, `rx_oversize`, `arm_failures` and `spi_ovr` are
+  all 0; `rx_high` is 1, so the consumer never fell behind by a slot.
+
+**What was confirmed, and is worth keeping.** `stall_paused` reached 400,
+which is the controller pausing mid-exchange with chip select still
+asserted - the refill pause this file predicted from `spi-imx.c`'s 64-word
+queue, now observed rather than inferred, and reachable only above the
+fallback. `stall_stranded` reached 2, matching the two collapses: that
+verdict needs a frozen count under an asserted line for 200 polls, which is
+ten seconds, so it is a responder to the collapse and far too late to be its
+cause.
+
+### Why the next step needs a flash
+
+The missing measurement is the coprocessor's own `check_errors` and
+`exchanges` bracketed around the window, and **no verb can take it** - a verb
+is link traffic inside the window being measured, which is the same trap the
+driver-side bracket just had to be moved to avoid.
+
+`tools/m7peek.py` is the instrument for it: it reads coprocessor memory over
+the debug port with `reset_config none` and no `reset halt`, so it neither
+resets nor halts the part and it works when the link does not. Sampling those
+two counters through it costs the link nothing at all.
+
+What it needs is addresses, and addresses come from `nm` on the ELF of the
+image that is actually running - the counters are `static`, so an address from
+one build read against another returns a plausible number from the wrong
+variable. The running image is 0.1.11 and this tree no longer matches it. So
+the flash that carries the announcement unit fix and the `fill_total` format
+fix is also what makes this measurement possible, by leaving a matching ELF.
+
 **And the collapse has a signature nothing else in this tree reports:
 `armings` against `cp_exch`.** One arming an exchange is health - 15/15 at
 65536, 1182/1179 and 5944/5942 at 512. The collapsing run is **15376 armings
@@ -348,9 +401,25 @@ published by a verb, and a verb inside the window is traffic in the thing
 being measured - so the call-spanning pair is kept for the comparison against
 it rather than subtracting across two different intervals.
 
-Worth keeping from the confounded run even so: `armings` against `cp_exch` is
-a ratio of two counters over the same interval, whatever that interval was,
-so the six-and-a-half-to-one figure survives the correction.
+**And the six-and-a-half-to-one arming ratio is withdrawn too.** It was
+defended here on the grounds that a ratio of two counters over the same
+interval survives not knowing the interval. They are not over the same
+interval. `wire` and `dwt` are separate verb round trips taken one after the
+other, and during a collapse a verb read retries for seconds while the link
+runs flat out at the fallback - so the `dwt` bracket closes strictly later
+than the `wire` one, and the extra armings are the exchanges that happened
+between two reads. The same skew explains the negative `missed`.
+
+The arithmetic that should have caught it at once: 16199 armings against 2532
+exchanges needs 13667 armings from somewhere, and there is nowhere for them to
+come from. Every exchange completion arms exactly once, `short_exchanges` is
+0, `arm_failures` is 0, `rx_parked` is 0, and `stalls` is 2 - so no caller of
+`arm_exchange` can account for them. A figure with no mechanism available to
+produce it is a measurement fault, and it was read as a finding instead.
+
+`tools/linkfill.py` now takes a second `wire` read after the `dwt` one and
+prints the arming count only when the exchanges between them are under 2% of
+the delta being reported.
 
 Closing the `length-gate-one-direction` gap in `tools/linkgaps.py` asks the
 other half: what those 43 errors a length do under host-driven traffic alone,
