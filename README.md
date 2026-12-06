@@ -240,6 +240,7 @@ recorded here so that it stays a decision rather than becoming a discovery.
 | `docs/HARDWARE_FROM_MANUAL.md` | read from a datasheet, never seen on hardware |
 | `docs/timing.md` | what governs the link's clock: both parts' published figures, the single edge-to-edge budget they compose into, what each achievable rate costs, and why the rate in use is outside a published number and works |
 | `docs/PROTOCOL.md` | frame format, verb table, acquisition seam |
+| `docs/returnpath.md` | the coprocessor-to-host direction, which the whole recorded envelope was swept without driving: the counting pattern and its reader, the measured per-exchange build cost, and the traced sequence by which no length above the fallback survives traffic on it |
 | `docs/OTA.md` | updating both halves of the board, what the image can and cannot do, and the decision the Linux side needs |
 | `notes.md` | the running log — wrong turns, and the order facts arrived in |
 | `acronyms.md` | the glossary, and the list `tools/acrocheck.py` reads |
@@ -267,6 +268,8 @@ about how much it has been trusted.
 | `tools/linkbench.py` | the link cadence measurement, with die temperature |
 | `tools/linktable.py` | the exchange length by link clock table, with a check-error count in every cell; drives `linktable_board.py` on the board and fits the clock-dependent and clock-free parts apart |
 | `tools/crctable.py` | generates the frame checksum's lookup table from the polynomial, and `--check` asserts the committed table against it from outside the build |
+| `tools/linkfill.py` | reads the coprocessor's counting pattern on the return path and reconciles it against the generator's own byte total, since the pattern is eight bits wide and sizes a loss only modulo 256; `--ladder` walks the lengths with it armed and `--idle` holds each length with nothing driving it, which is what tells a length that fails from traffic that fails on it |
+| `tools/linkfill_board.py` | runs on the board: arms, captures and disarms on one descriptor, so the generator is never running with nothing reading |
 | `sweep_results.md` | **rewritten by `tools/linktable.py` on every run**: clock, processor idle on each core, packet size, drops, both die temperatures and the check errors for one sweep. A snapshot, not a history — the history is `docs/MEASURED.md` |
 | `tools/x8relay_board.py` | runs on the board: one request and response against the byte pipe, with a bounded read, because the driver's own read ignores a non-blocking open |
 | `tools/x8m7frame_board.sh` | runs on the board: reads the bus, frame, verb and output counters either side of one write, so a request that goes unanswered says which handoff lost it |

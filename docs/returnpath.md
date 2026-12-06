@@ -1,0 +1,252 @@
+# The coprocessor-to-host direction, measured for the first time
+
+Why this file exists: the whole recorded envelope - every row in
+`sweep_log.csv` and all four `measured_<N>MHz.md` files - was taken
+driving the host-to-coprocessor direction, because that is the
+direction `tools/linktable.py` writes in. The deliverable is streaming
+acquisition, which is the other one. This file is what happened the
+first time it was driven, on 2026-12-05 at a 480 MHz core, firmware
+0.1.11, image `c5ba84b2`.
+
+The headline is one sentence: **moving both ends to any length is
+clean, and no length above the 256-byte fallback survives two seconds
+of traffic on the coprocessor-to-host direction.** The sequence that
+produces that is now fully traced; one step in it is still
+unexplained, and that step is named at the end.
+
+## The instrument, and why it needs two measurements
+
+**The counting pattern has existed since the verb table was written and had
+no reader until this day.** `V_TXFILL` (0x17) tells the coprocessor to fill
+every outgoing exchange with an incrementing byte. `g_fill_next` is never
+reset between exchanges and never restarted on re-arming - deliberately,
+because restarting it would look exactly like the duplicated exchange the
+pattern exists to detect - and `g_fill_total` is a cumulative byte count
+beside it.
+
+`tools/linkfill.py` reads it. Two measurements, because neither is enough
+alone:
+
+- **The pattern locates and counts events.** A discontinuity in the
+  incrementing byte is a gap or a duplicate, at a known offset in the
+  stream.
+- **`fill_total` sizes them.** The pattern is eight bits wide, so a gap of
+  exactly 256 bytes is invisible and a lost 65528-byte region reads as a
+  jump of 248. Only the generator's own byte total says how much went
+  missing.
+
+Both are read inside one capture on one descriptor - the arming frame, the
+stream and the disarming frame all cross the same open file - because three
+separate round trips would leave two intervals in which the generator runs
+with nothing reading, and the loss measured would be dominated by the tool.
+`tools/linkfill_board.py` carries that reasoning at length.
+
+**Verb-layer proof before any ladder was walked:** 1,519,846 bytes captured
+at 256 bytes and 480 MHz, zero loss, pattern unbroken, the two independent
+measures agreeing exactly. 3171 exchanges a second, about 760 kB/s of
+payload. `check_errors` and `spi_udr` did not move across 1.5 MB of
+saturated traffic.
+
+## The ladder, armed
+
+`tools/linkfill.py --ladder` moves both ends to each length in turn,
+arms the generator, captures for the window, and brackets every counter
+across **the capture**. Six rungs, two seconds each, 240 bytes of fill:
+
+```
+  length    fill   received      lost  breaks  reverts  bad_rx     udr
+     256     240    1511199         0       0        0       0       0
+     512     240    1393090     17520       1        1      73      42
+    1024     240    1371490     30480       1        1     127      42
+    4096     240    1325170     69600       1        1     291      83
+   16384     240    1234930    127200       2        1     529     210
+   65536     240     763330    489360       1        1    2041     292
+```
+
+**Moving both ends cost 0 check errors across all six changes.** Five of
+five non-fallback rungs reverted to the fallback during the capture, one
+revert each. Reproduced: a nine-rung run reverted 8 of 8, and two later
+six-rung runs reverted 5 of 5.
+
+**256 is a clean control under the same tool and the same fill**, which is
+what separates an instrument defect from a link one.
+
+The loss accounting closes. Lost bytes divided by 240 against `bad_rx`:
+73/73, 127/127, 290/291, 530/529, 2039/2041 - five rungs spanning 28x in
+loss. Every lost exchange's worth of fill corresponds to one coprocessor
+receive check error.
+
+#### The first version of this table was a false clean, and the lesson is
+#### about where a bracket goes
+
+Its one counter column was headed `check_errors at the change` and
+bracketed the **establish**. It printed zero at all nine rungs, and zero
+was true: moving both ends really is free. The cost appears once the
+generator is armed, which is after the window that column covered - so the
+table reported a clean change beside a loss it had no column for, and
+invited the reader to conclude the loss had no cause. Every counter in the
+table above is a delta across the capture.
+
+**The same error retired an earlier conclusion.** It had been recorded that
+767 check errors from a `tools/linklen.py` run "live in the length-change
+windows". They do not. Establishing costs zero. Those 767 accrued during
+`linklen`'s own per-length traffic, about 43 a length, in the
+host-to-coprocessor direction, with `size_reverts` at 0 throughout, so no
+revert was involved either.
+
+## The control that was missing, and what it settled
+
+Everything above was measured with the generator armed, so the revert was
+attributed to the traffic. That attribution rested on the length having been
+stable beforehand, and the only evidence for it was an establish that reads
+the length back within about fifty milliseconds. **A length that collapsed on
+its own two seconds later would have produced exactly the same table.**
+
+`--idle` establishes each length and then holds it for the same window with
+no fill, no reader and no writes:
+
+```
+  length cp_exch drv_chk  missed cyc/arm bld us/x  reverts  bad_rx  udr
+     256      10      10       0  1387.0      3.6        0       0    0
+     512       7       7       0  1429.4      5.1        0       0    0
+    1024       6       6       0  1434.8      8.7        0       0    0
+    4096       6       6       0  1436.3     34.3        0       0    0
+   16384       6       6       0  1412.2    136.7        0       0    0
+   65536       8       8       0  1421.8    546.5        0       0    0
+```
+
+**65536 bytes held for two seconds: zero check errors, zero underruns, zero
+reverts.** The length is stable on its own. The revert belongs to the
+traffic.
+
+## The sequence, with both of its constants read out of the counters
+
+1. Both ends establish at the length. It is stable, per the control above.
+2. The generator is armed, and the coprocessor reverts to the fallback.
+   **This step is the one still unexplained.**
+3. The driver then reverts too, after **eight** invalid exchanges.
+4. The rest of the window runs at 256 - which is why the received byte
+   totals differ so little between rungs.
+
+**Step 3's eight is derived, not looked up.** While the driver is still at
+the length and the coprocessor has already left it, one driver transfer
+spans `size / 256` coprocessor exchanges, so
+
+```
+missed = (size / 256 - 1) * (long transfers the driver still completed)
+```
+
+where `missed` is the coprocessor's completed exchanges minus the driver's
+checked ones. Measured `missed` of 4, 19, 114, 496 and 2031 gives that last
+factor as 4, 6.3, 7.6, 7.87 and **7.96**. It converges on `X8H7_IDLE_LIMIT`,
+which `kernel/x8h7/0014-negotiate-the-exchange-length-at-runtime.patch:109`
+defines as 8.
+
+**And `forgiven` is exactly 256 at every reverted rung** - the coprocessor's
+`X8H7X_SETTLE_LIMIT` (`shared/x8h7_xchg.h:312`) spent in full, waiting for a
+controller to follow a length that this end had already abandoned.
+
+So two independent constants, one in each tree, were recovered from counter
+deltas taken at opposite ends of the link. That is also what makes the
+sequence a measurement rather than a story.
+
+## What was eliminated, so it is not hypothesized again
+
+The leading hypothesis when this started was that building a long fill
+payload ran past the gap between exchanges and the engine was reloaded
+late. It is wrong, and three columns say so:
+
+- **The arming path does not scale.** `cyc/arm` is flat at about 1361 core
+  cycles from 256 bytes to 65536, a 256x span of length. `arm_cyc_max`
+  since boot is 1642.
+- **Nothing saturated and nothing blocked.** `lsu_sat`, `tx_blocked` and
+  `rx_parked` are zero at every rung in both tables.
+- **The build cost is real and is not the trigger.** A 512-byte exchange
+  costs 5.1 microseconds to build and reverts; a 256-byte one costs 3.6 and
+  does not. The difference in cost is 1.5 microseconds against an exchange
+  that occupies 164 microseconds of wire at 12.5 MHz.
+
+Two earlier hypotheses were also disposed of along the way. **Host-side
+queue overflow** - `ui_rx_dropped` is 0. **Driver-side corruption** - at
+65536 the driver checked 3117 exchanges and found 30 bad, under one percent,
+while the coprocessor logged 2062; the damage is overwhelmingly at the
+coprocessor's receiver.
+
+## A separate finding: the honest per-exchange build cost
+
+The armed table's `bld us/x` reads about 6 microseconds at every rung,
+because almost every exchange in it happened at 256 after the fallback. That
+column is an average over a collapsed link. `--idle` is where the figure is
+readable, and it is **linear in the length at about 8.3 ns a byte**:
+
+| length | build, microseconds |
+|---:|---:|
+| 256 | 3.6 |
+| 512 | 5.1 |
+| 1024 | 8.7 |
+| 4096 | 34.3 |
+| 16384 | 136.7 |
+| 65536 | **546.5** |
+
+Four times the length, four times the cost, across the top three rungs.
+That is the frame layer's **bit-serial** check in `shared/linkframe.c`,
+which `d46af57` already named as the dominant per-byte cost on this core.
+
+**This gives the planned table-driven frame check a measured number instead
+of an estimate.** 546 microseconds a 64 KiB exchange is 1.3% of the 42
+milliseconds that exchange occupies on the wire at 12.5 MHz, so it is not
+what breaks the link today - but the core clock is meant to descend to 32
+MHz and below, where the same work costs fifteen times as much and the wire
+does not get slower.
+
+## What is still open
+
+**Step 2: why arming the generator reverts the coprocessor at any length
+above the fallback.**
+
+The one thing now known about it is the shape: **it tracks the length and
+not the time.** A 512-byte exchange fails, and at 512 there is no race to
+lose - the build is 5.1 microseconds inside a 164-microsecond exchange,
+nothing is saturated, and the arming cost is identical to the fallback's.
+That rules out a timing margin and points at a quantity computed from the
+length in force somewhere in the path that arms the outgoing transfer.
+
+Candidates, to be read rather than guessed, and all of them source-only
+work needing no board and no flash:
+
+- the builder's region bound, `in_force - X8H7_HDR_BYTES`
+- the tail clear in `m7/src/x8h7_slave.c`
+- the outgoing slot stride against `XCHG_STRIDE`, which is carved once for
+  the largest length the build allows and never re-divided - see
+  `x8h7x_rx_depth` and the note in `arm_active` explaining why the division
+  may not depend on the length in force
+
+**A smaller open blemish, recorded so it is not mistaken for a pass.** The
+256-byte control has lost exactly 240 bytes - one exchange's worth of fill,
+one break - in two runs of three, with `bad_rx`, `udr` and `missed` all at
+zero and no counter moving at either end. Nothing on the wire failed, so the
+capture boundary is the place to look first: the disarming frame can be
+written while fill is still in flight. It is 240 bytes in 1.5 million and it
+is not the ladder's finding, but a tool that reports a loss nothing caused
+needs its boundary settled before the next figure is believed.
+
+## Reproducing it
+
+Both modes need `X8_PASSWORD` and leave the link at the fallback.
+
+```
+python tools/linkfill.py --selftest
+
+python tools/linkfill.py --host portenta-x8.local \
+    --ladder 256,512,1024,4096,16384,65536 --seconds 2 --fill 240
+
+python tools/linkfill.py --host portenta-x8.local \
+    --ladder 256,512,1024,4096,16384,65536 --seconds 2 --idle
+```
+
+`--seconds` is bounded at 30, because `fill_total` is printed through an
+`unsigned` cast of a 64-bit counter and wraps at 4 GiB, which is about 30
+seconds at the ceiling. The host works in modulo-2^32 deltas to survive the
+wrap; the format itself is a firmware fix waiting for the next flash batch.
+</content>
+</invoke>
