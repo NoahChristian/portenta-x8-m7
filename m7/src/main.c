@@ -1720,11 +1720,30 @@ static uint8_t verb_txfill(void *ctx, const uint8_t *args, uint16_t args_len,
 		k_spin_unlock(&g_out_lock, key);
 	}
 
+	/*
+	 * `fill_total` IS SIXTY-FOUR BITS WIDE AND WAS PRINTED THROUGH A
+	 * THIRTY-TWO BIT CAST.
+	 *
+	 * It is the only measurement of how many bytes this side produced, and
+	 * the host reconciles the pattern against it to size a loss - so the
+	 * figure wrapping silently is a loss reported against a total that
+	 * went backwards. At the ceiling this link reaches about 1.5 MB a
+	 * second, which is four gibibytes in roughly forty-five minutes of
+	 * saturated traffic, and the uptime here has passed thirty minutes
+	 * routinely today.
+	 *
+	 * `tools/linkfill.py` works in modulo-2^32 deltas, so it survives one
+	 * wrap inside a capture, and its `--seconds` is bounded at 30 for the
+	 * same reason. Neither of those is a reason to keep printing a
+	 * truncated number: the host's arithmetic cannot tell a wrap from a
+	 * counter that was reset, and `%llu` is already used for `gap_us`
+	 * sixty lines above, so the width costs nothing to carry.
+	 */
 	n = snprintk((char *)out, out_cap,
 	             "fill_bytes %u\nexchange_bytes %u\npayload_bytes %u\n"
-	             "fill_total %u\n",
+	             "fill_total %llu\n",
 	             (unsigned)want, (unsigned)in_force, (unsigned)region,
-	             (unsigned)total_now);
+	             (unsigned long long)total_now);
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}
