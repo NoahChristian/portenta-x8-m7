@@ -95,13 +95,19 @@ GAPS = [
                "named for, and the level `stall_reason` reads to choose "
                "between a 400 ms bound and a 10 s one is a line toggling at "
                "hundreds of kilohertz",
-        "exercise": "count `nss_edges_n` through `tools/m7peek.py` at the 32 "
-                    "MHz rung, where the edge rate is unchanged because the "
-                    "link clock is unchanged while the core has fifteen "
-                    "times fewer cycles to serve it. That rung answers "
-                    "nothing while its wire stays healthy, and a core "
-                    "spending every cycle on this interrupt would look "
-                    "exactly like that. Needs no verb and no flash",
+        "exercise": "the edges are now counted: 63.99 an exchange at 256 "
+                    "bytes against 64 words, 196500 a second there and about "
+                    "318000 at 65536, against a ceiling of 390625 that the "
+                    "link clock alone sets. Descending the core clock does "
+                    "not lower that rate, only the cycles serving it - about "
+                    "200 to 330 a edge at 64 MHz, which is swept, and 100 to "
+                    "160 at 32 MHz, which answers nothing. WHAT REMAINS is "
+                    "the cost of one `nss_rising`, which is assumed at a "
+                    "hundred-odd cycles and measured nowhere. Settle it by "
+                    "removing the interrupt rather than by timing it: it "
+                    "increments one counter and cannot see what it is named "
+                    "for, so a build without it either carries the 32 MHz "
+                    "rung or refutes this account",
     },
     {
         "key": "length-gate-one-direction",

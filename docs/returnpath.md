@@ -441,14 +441,60 @@ every word unconditionally, so a release carries no information about whether
 the exchange ended early - the handler sees the same event 16384 times in a
 healthy exchange. So the interrupt is expensive and its one purpose is void.
 
-**AND IT IS A CANDIDATE FOR THE 32 MHz RUNG, which is still unsorted.** The
-link clock does not change with the core clock, so the edge rate stays near
-300,000 a second while the core has fifteen times fewer cycles to serve it.
-At a plausible 150 to 200 cycles an interrupt that is 45 to 60 million cycles
-a second against 32 million available. The rung that "answers nothing while
-its wire stays healthy" is what a core spending all of itself on an interrupt
-would look like. **Not measured, and it is a prediction with a cheap test:
-count `nss_edges_n` at that rung over the debug port, which needs no verb.**
+**AND IT IS A CANDIDATE FOR THE 32 MHz RUNG, which is still unsorted.**
+
+The edges were counted. At 256 bytes with the generator armed, over 599
+snapshots in one attach: 5835 completions and 373,385 rising edges.
+
+```
+edges an exchange   373385 / 5835 = 63.99      against 64 words
+edges a second      373385 / 1.9 s = 196,500   (attach is 0.1 s of the 2.0)
+cross-check         5835 / 1.9 s = 3071 exchanges a second
+                    3071 * 64 = 196,544 words a second
+```
+
+At 65536 bytes the same ratio gives about 17,200 edges an exchange and one
+exchange every 54 milliseconds, so about **318,000 a second**.
+
+**The rate is set by the LINK clock and not by the core clock**, which is the
+whole point. One edge a word at a 12.5 MHz bus is a ceiling of
+12.5e6 / 32 = **390,625 edges a second**, and the two measured figures are
+50% and 82% of it. Descending the core clock does not reduce the edge rate by
+one edge; it only reduces the cycles available to serve each one:
+
+| core | cycles an edge at 196,500/s | at 318,000/s | at the 390,625 ceiling |
+|---:|---:|---:|---:|
+| 480 MHz | 2443 | 1509 | 1229 |
+| 240 | 1221 | 755 | 614 |
+| 120 | 611 | 377 | 307 |
+| **64** | **326** | **201** | **164** |
+| **32** | **163** | **101** | **82** |
+| 24 | 122 | 75 | 61 |
+| 16 | 81 | 50 | 41 |
+| 8 | 41 | 25 | 20 |
+| 4 | 20 | 13 | 10 |
+
+**The boundary of the recorded envelope is in this table.** 480, 240, 120 and
+64 MHz are swept, 54 points each; 32 MHz answers nothing while its wire stays
+healthy. The bold row is the last rung that works and the first that does not,
+and between them the budget falls from about 200-330 cycles an edge to about
+100-160.
+
+**What is measured and what is not.** The edge count, the edge rate and the
+one-edge-a-word law are measured. The cost of one `nss_rising` is NOT: a
+Cortex-M7 interrupt entry and exit is a couple of dozen cycles before any
+handler body, and this one arrives through the port's interrupt service
+routine, a callback list walk and a pin-status clear, so a hundred to a
+couple of hundred cycles is the plausible range rather than a figure from this
+bench. At 150 cycles the load is 6% of a 480 MHz core, 92% of a 32 MHz one,
+and more than all of a 32 MHz core once the traffic is long exchanges.
+
+So this is arithmetic from two measured numbers and an assumed third, and it
+predicts the boundary that was already observed. **The test that would settle
+it is not a clock change at all: the interrupt does nothing but increment a
+counter and cannot detect what it is named for, so removing it is a one-line
+change with a quantified prediction - the 32 MHz rung carries traffic
+afterwards, or this account is wrong.**
 
 **Two: `stall_reason` decides its timeout from a coin flip.** It reads
 `gpio_pin_get_dt(&nss)` to tell an abandoned exchange from a controller
