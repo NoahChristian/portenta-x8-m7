@@ -820,7 +820,24 @@ def ladder(board, args, pw):
                                                args.cap, args.settle)
         post = wire_now()
         post_d = dwt_now() if instrumented else {}
+        # ==============================================================
+        # A SECOND WIRE READ, TO MEASURE HOW FAR THE TWO BRACKETS DRIFTED
+        # APART.
+        # ==============================================================
+        #
+        # `wire` and `dwt` are separate verb round trips, so the second
+        # one closes its bracket later than the first - and during a
+        # collapse a verb read retries for seconds while the link runs
+        # flat out at the fallback. That skew produced a reported six and
+        # a half armings for every exchange, which was read as a
+        # mechanism and was two counters measured over different
+        # intervals.
+        #
+        # This read says how many exchanges happened between the two, so
+        # a ratio across them can be refused rather than printed.
+        post2 = wire_now()
         post_v = drv_now()
+        skew = delta(post, post2, "exchanges")
         rev = delta(armed, post, "size_reverts")
         bad = delta(armed, post, "check_errors")
         udr = delta(armed, post, "spi_udr")
@@ -836,6 +853,7 @@ def ladder(board, args, pw):
             "short": delta(armed, post, "short_exchanges"),
             "armfail": delta(armed, post, "arm_failures"),
             "forgiven": delta(armed, post, "settle_forgiven"),
+            "skew": skew,
             "arm_n": delta(armed_d, post_d, "arm_n"),
             "arm_cyc": delta(armed_d, post_d, "arm_cyc_tot"),
             "arm_cyc_max": post_d.get("arm_cyc_max"),
@@ -897,8 +915,24 @@ def ladder(board, args, pw):
             def cell(v):
                 return "-" if v is None else "%d" % v
 
+            # ======================================================
+            # THE ARMING COUNT IS REFUSED WHEN THE TWO VERB READS
+            # DRIFTED, because it is only meaningful against
+            # `cp_exch` and the two come from different round trips.
+            # ======================================================
+            #
+            # `skew` is the exchanges that happened between the `wire`
+            # read and the `dwt` read. When that is a large fraction of
+            # `cp_exch` the two brackets are not the same interval, and
+            # the ratio of their counters describes the gap between the
+            # reads rather than anything about the link.
+            armings = m["arm_n"]
+            if (armings is not None and m["skew"] is not None
+                    and m["cp_exch"] and m["skew"] > 0.02 * m["cp_exch"]):
+                armings = None
+
             print("%8d%8s%8s%8s%8s%8s%8s%9s%9s%8s%8s%8s%9s"
-                  % (m["size"], cell(m["cp_exch"]), cell(m["arm_n"]),
+                  % (m["size"], cell(m["cp_exch"]), cell(armings),
                      cell(m["drv_chk"]), cell(m["drv_bad"]), missed,
                      per(m["arm_cyc"], m["arm_n"]),
                      per(m["build_us"], m["cp_exch"]),
