@@ -60,6 +60,46 @@ import time
 
 PIPE = "/dev/x8h7_ui"
 
+# ======================================================================
+# THE DRIVER'S OWN COUNTERS, READ FROM IN HERE RATHER THAN BY THE HOST.
+# ======================================================================
+#
+# The host brackets its counter reads around this whole script: the drain,
+# then the window, then a tail read of up to five seconds. At a two-second
+# window that rounds away. At a tenth of a second the call is mostly drain
+# and tail, and a delta taken across it describes none of the three - which
+# made one window sweep report 26231 driver exchanges in what was nominally
+# half a second, a figure the link cannot carry at any length.
+#
+# These two are read either side of the body read alone, so they bracket the
+# WINDOW exactly. Reading sysfs costs no link traffic, so taking them here
+# changes nothing about what is being measured.
+#
+# THE COPROCESSOR'S OWN EXCHANGE COUNT CANNOT JOIN THEM, because it is
+# published by a verb and a verb is link traffic inside the window it would
+# be measuring. So the host keeps its call-spanning pair for the comparison
+# against that count, and reports these separately rather than mixing two
+# intervals in one subtraction.
+DRV = "/sys/module/x8h7_drv/parameters/"
+DRV_WANT = ("crc_errors", "crc_checked")
+
+
+def drv_snapshot():
+    """The driver's exchange counters now, as far as they can be read."""
+    got = {}
+    for name in DRV_WANT:
+        try:
+            fh = open(DRV + name, "r")
+        except OSError:
+            continue
+        try:
+            got[name] = int(fh.read().strip())
+        except ValueError:
+            pass
+        finally:
+            fh.close()
+    return got
+
 # Hexadecimal characters per printed line. A single line of several megabytes
 # is awkward to move and awkward to read in a transcript; the host joins these
 # back together in order, so the split carries no meaning.
@@ -149,7 +189,9 @@ def main():
         # QUIET IS NOT A STOP CONDITION HERE: a window with no traffic is a
         # result, not a finished reply, so the quiet budget is the whole
         # remaining window and only the deadline or the cap ends it.
+        drv_before = drv_snapshot()
         body = read_until_quiet(fd, seconds, 0.0, cap, chunks)
+        drv_after = drv_snapshot()
 
         os.write(fd, disarm)
         # Now a quiet period is the right end: the generator has been told to
@@ -161,6 +203,11 @@ def main():
         print("body %d" % body)
         print("tail %d" % tail)
         print("bytes %d" % len(blob))
+        for name in DRV_WANT:
+            if name in drv_before:
+                print("drv_before %s %d" % (name, drv_before[name]))
+            if name in drv_after:
+                print("drv_after %s %d" % (name, drv_after[name]))
         text = blob.hex()
         for i in range(0, len(text), LINE_HEX):
             print("hex %s" % text[i:i + LINE_HEX])

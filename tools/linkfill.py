@@ -543,6 +543,14 @@ def capture(board, fill, seconds, cap, settle):
                     meta[bits[0]] = int(bits[1])
                 except ValueError:
                     pass
+            elif len(bits) == 3 and bits[0] in ("drv_before", "drv_after"):
+                # The driver's counters as the board read them either side of
+                # the window alone. See the note beside `drv_snapshot` for
+                # why they cannot be read from this end.
+                try:
+                    meta.setdefault(bits[0], {})[bits[1]] = int(bits[2])
+                except ValueError:
+                    pass
     if not hexparts:
         tailtext = " / ".join(out.strip().splitlines()[-4:])
         return (None, None, meta,
@@ -803,8 +811,12 @@ def ladder(board, args, pw):
                    "synced": True}
             prod = 0
             failed = None
+            # NO WINDOW BRACKET IN THIS MODE, and none is needed: the host's
+            # own reads sit either side of the sleep with nothing between
+            # them, so they already bracket the window.
+            cmeta = {}
         else:
-            res, prod, _meta, failed = capture(board, fill, args.seconds,
+            res, prod, cmeta, failed = capture(board, fill, args.seconds,
                                                args.cap, args.settle)
         post = wire_now()
         post_d = dwt_now() if instrumented else {}
@@ -829,6 +841,20 @@ def ladder(board, args, pw):
             "arm_cyc_max": post_d.get("arm_cyc_max"),
             "nss": delta(armed_d, post_d, "nss_edges"),
             "lsu_sat": delta(armed_d, post_d, "lsu_sat"),
+            # ======================================================
+            # THE WINDOW-EXACT PAIR, KEPT APART FROM THE REST.
+            # ======================================================
+            #
+            # Read by the board either side of the body read alone, so
+            # these two span the window and nothing else. They are NOT
+            # subtracted from `cp_exch` above: that comes from a verb,
+            # which is link traffic and so cannot be read from inside
+            # the window, and subtracting across two different
+            # intervals would produce a number belonging to neither.
+            "win_chk": delta(cmeta.get("drv_before"),
+                             cmeta.get("drv_after"), "crc_checked"),
+            "win_bad": delta(cmeta.get("drv_before"),
+                             cmeta.get("drv_after"), "crc_errors"),
         })
         if failed:
             print("%8d %7d   SKIPPED: %s" % (size, fill, failed))
@@ -888,6 +914,25 @@ def ladder(board, args, pw):
             print("    cyc/arm is core cycles inside the arming path; "
                   "`arm_cyc_max` since boot is %s."
                   % (mech[-1].get("arm_cyc_max") or "?"))
+
+        win = [m for m in mech if m.get("win_chk")]
+        if win:
+            print("")
+            print("=== the driver's exchanges across the CAPTURE WINDOW "
+                  "alone, read on the board")
+            print("")
+            print("  length  win_chk  win_bad     bad %")
+            for m in win:
+                pct = 100.0 * (m["win_bad"] or 0) / m["win_chk"]
+                print("%8d%9d%9d%10.3f"
+                      % (m["size"], m["win_chk"], m["win_bad"] or 0, pct))
+            print("")
+            print("    Every other column in this run is bracketed around "
+                  "the whole capture call -")
+            print("    the drain, the window, then a tail read of up to five "
+                  "seconds - so at a short")
+            print("    window those describe the call. These two describe "
+                  "the window.")
 
     print("")
     ran = [r for r in rows if r[2] is not None]
