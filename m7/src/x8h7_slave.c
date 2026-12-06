@@ -356,6 +356,23 @@ static uint32_t rx_carved_for;
 static uint8_t rx_slots;
 
 /*
+ * HOW THE RE-DIVISION IS GOING, AND BOTH NUMBERS ARE NEEDED.
+ *
+ * `recarve_n` counts divisions actually applied. `recarve_deferred_n` counts
+ * the times one was wanted and a ring was not idle, so it was left for the
+ * next arming.
+ *
+ * A zero in the first alone cannot say whether the mechanism never had to run
+ * or never managed to: that is the false clean this tree keeps paying for, and
+ * the slave-select counter was the last one. With both published, `recarve_n`
+ * climbing is the depth being gained, and `recarve_deferred_n` climbing while
+ * `recarve_n` stays put is a ring that is never idle at an arming - which is
+ * the exact failure that had this mechanism removed on 2026-12-02.
+ */
+static uint32_t recarve_n;
+static uint32_t recarve_deferred_n;
+
+/*
  * How many slots a given length would leave room for, with no side effects.
  *
  * SEPARATE FROM APPLYING IT, because the ring refuses a depth change while
@@ -429,6 +446,125 @@ static void rx_carve_apply(uint32_t len_bytes, uint8_t depth, uint32_t stride)
 static struct x8h7x xchg;
 static struct x8h7_stats bus_stats;
 static uint32_t arm_failures;
+
+/*
+ * ==========================================================================
+ * RE-DIVIDE BOTH ARENAS FOR THE LENGTH IN FORCE, WHEN BOTH RINGS ARE IDLE.
+ * ==========================================================================
+ *
+ * THIS WAS REMOVED ONCE AND IS BACK DELIBERATELY. `6d7d1d7` on 2026-12-02
+ * took it out, and the reason it gave was sound at the time: "every way of
+ * making the division safe needed the rings idle, every way of waiting for
+ * that took exchanges, and the far end gave up first."
+ *
+ * TWO THINGS CHANGED AFTER THAT COMMIT AND BOTH ARE WHY THIS IS WORTH
+ * RETRYING. `c22050b` on 2026-12-04 added X8H7X_SETTLE_LIMIT - 256 forgiven
+ * exchanges after a length comes into force - which is precisely a budget for
+ * the wait that defeated this. And the far end's give-up was measured on
+ * 2026-12-06 to be EIGHT CONSECUTIVE invalid exchanges with a valid one
+ * clearing the run, not eight cumulative, so a wait interrupted by any
+ * working exchange does not accumulate toward it.
+ *
+ * WHY IT IS WORTH THE RISK AT ALL. The division is made once at boot for the
+ * ceiling, which yields 131072 / 65536 = TWO slots - and `x8h7x_rx_hold`
+ * holds the controller off while fewer than two slots are free, so with a
+ * depth of two the hold-off is asserted on every exchange for ever. Measured
+ * 2026-12-06: `flow_holdoff` and `exchanges` were both 173920, exactly equal.
+ * The controller pauses mid-transfer as a matter of course, and those paused
+ * transfers are what this tree had been reading as short exchanges. At the
+ * fallback the same arena divides into `X8H7X_RX_DEPTH_WANT` slots using one
+ * kilobyte of its 128, so the depth is there for nothing.
+ *
+ * NOTHING IS FORCED. Both rings are ASKED, and each refuses while anything is
+ * outstanding - that refusal is the whole safety argument, and it is theirs
+ * rather than a condition tested here. A refusal is counted and retried at
+ * the next arming; it is never waited for, which is what the removed version
+ * did wrong.
+ *
+ * THE DEPTHS MOVE TOGETHER OR NOT AT ALL. If the receive ring accepts and the
+ * transmit ring refuses, the receive depth is put back before returning -
+ * safe because the accept proved nothing was outstanding, so the restore
+ * cannot be refused. Leaving the two at different depths would leave slot
+ * addresses that no arming computes.
+ *
+ * A FALL IS THE UNARRANGED CASE and the one this exists for: the fallback and
+ * the idle-run revert both go down, and a slot LARGER than the length in
+ * force is safe, so a fall can be taken whenever a quiet arming turns up. A
+ * RISE is arranged by `x8h7_command_exchange`, which refuses a length the
+ * arena cannot serve at all, and the park below is the backstop that stops
+ * the link rather than arming a slot too small for the length.
+ *
+ * ==========================================================================
+ * MEASURED 2026-12-06: A FALL IS NEVER TAKEN FROM HERE, AND HERE IS WHY.
+ * ==========================================================================
+ *
+ * `recarve_applied` 4 against `recarve_deferred` 33834 after one ladder.
+ * Every rise was applied and no fall was, so after one visit to the ceiling
+ * the arena stays divided for 65536 - depth two, back pressure asserted again
+ * - and never comes back down.
+ *
+ * "A QUIET ARMING" DOES NOT EXIST ON A RUNNING LINK, which is the mistake in
+ * the paragraph above. `x8h7x_rx_depth` refuses while anything is
+ * outstanding, and at every arming the ring holds the slot just filled, which
+ * the thread has not taken yet, plus the slot allocated for the arming about
+ * to happen. So `rx_in_use` is at least one whenever this is reached from a
+ * completion. Boot works because nothing is armed yet; a rise works because
+ * the state machine holds it until the ring is empty.
+ *
+ * SO THE FALL BELONGS TO THE THREAD, NOT HERE. The thread is the only place
+ * that can observe an empty ring, because it is what empties it: after its
+ * last take, before anything is re-armed. Attempting it from a completion
+ * handler cannot work however the condition is written, and that - rather
+ * than the deadline the 2026-12-02 commit named - is what defeats it here.
+ *
+ * The link is no worse for the attempt: it starts at the right division and
+ * gains depth on every rise, and a deferred fall leaves the previous division
+ * in place, which is where this mechanism's absence left it permanently.
+ */
+static void recarve_for_length(void)
+{
+	uint32_t want = (uint32_t)x8h7x_exchange_words(&xchg)
+			* X8H7_WORD_BYTES;
+	uint32_t stride = 0;
+	uint8_t depth;
+	uint8_t was;
+
+	if (want == 0u || want == rx_carved_for) {
+		return;
+	}
+
+	depth = rx_carve_plan(want, &stride);
+	if (depth == 0u) {
+		/* The arena cannot serve this length. The park below is what
+		 * keeps that from being armed; nothing to do here. */
+		return;
+	}
+
+	/* The same division under a different length: no address moves, so
+	 * record the length and stop retrying every arming. */
+	if (depth == rx_slots && stride == rx_stride) {
+		rx_carved_for = want;
+		return;
+	}
+
+	was = xchg.rx_depth;
+	if (x8h7x_rx_depth(&xchg, depth) == 0) {
+		recarve_deferred_n++;
+		return;
+	}
+	if (x8h7x_tx_depth(&xchg, depth) == 0) {
+		(void)x8h7x_rx_depth(&xchg, was);
+		recarve_deferred_n++;
+		return;
+	}
+
+	/* Addresses last, so no ring is ever pointing at a slot that has not
+	 * been placed. This also zeroes slot 0's outgoing header, because the
+	 * superframe that was armed may have been built into a slot that has
+	 * moved - see the note at the end of rx_carve_apply. */
+	rx_carve_apply(want, depth, stride);
+	recarve_n++;
+}
 
 /*
  * The completion-driven cycle's own counters.
@@ -1308,24 +1444,31 @@ static void arm_or_park(struct x8h7x_arm *a)
 {
 	/*
 	 * ==================================================================
-	 * THE ARENA IS NOT RE-DIVIDED HERE, AND THAT IS THE WHOLE POINT.
+	 * THE ARENA IS RE-DIVIDED HERE, AGAIN, AND THE HISTORY IS THE POINT.
 	 * ==================================================================
 	 *
-	 * This used to re-divide both arenas whenever the length in force
-	 * changed, so that a short exchange got more slots out of the same
-	 * memory. It cost two rungs of a sweep and three wrong explanations,
-	 * and the reason it cannot work is one sentence: THE DIVISION OF THE
-	 * ARENA CANNOT DEPEND ON THE LENGTH IN FORCE, because that length is
-	 * being negotiated with another processor against a deadline neither
-	 * end controls - the other end's idle limit. Every way of making the
-	 * division safe needed the rings idle, every way of waiting for that
-	 * took exchanges, and the far end gave up first.
+	 * This comment used to read "THE ARENA IS NOT RE-DIVIDED HERE, AND
+	 * THAT IS THE WHOLE POINT", while the header above this function went
+	 * on listing the carve as one of the two things that happen at an
+	 * arming. The header was the remnant and the body was current: the
+	 * re-division was taken out by `6d7d1d7` on 2026-12-02 after it cost
+	 * two rungs of a sweep and three wrong explanations, because every
+	 * way of making the division safe needed the rings idle, every way of
+	 * waiting for that took exchanges, and the far end gave up first.
 	 *
-	 * So the division is fixed at startup for the largest length this
-	 * build allows, and the depth it yields is the depth at every length.
-	 * The cost is the depth that a shorter exchange could have had; what
-	 * is kept is that a length change touches nothing but a number.
+	 * IT IS BACK, AND NOT BECAUSE THAT REASONING WAS WRONG. It was right
+	 * about the version it describes, which WAITED. This one never waits:
+	 * it asks both rings, takes a refusal as an answer, counts it and
+	 * moves on. What makes the retry worth having is that the boot-time
+	 * division for the ceiling yields a depth of two, and `x8h7x_rx_hold`
+	 * holds the controller off below two free slots - so that depth
+	 * asserts back pressure on every exchange, for ever, at every length.
+	 * `flow_holdoff` and `exchanges` were measured EQUAL on 2026-12-06.
+	 *
+	 * See `recarve_for_length` for the two things that changed after
+	 * 2026-12-02 and make the retry defensible rather than hopeful.
 	 */
+	recarve_for_length();
 
 	/*
 	 * ==================================================================
@@ -4242,6 +4385,19 @@ uint32_t x8h7_stalls(void)
 uint32_t x8h7_flow_holdoff(void)
 {
 	return flow_holdoff_n;
+}
+
+/* Re-divisions applied, and the times one was wanted while a ring was busy.
+ * Both, for the reason their declarations give: the first alone cannot say
+ * whether the mechanism never needed to run or never managed to. */
+void x8h7_recarve(uint32_t *applied, uint32_t *deferred)
+{
+	if (applied != NULL) {
+		*applied = recarve_n;
+	}
+	if (deferred != NULL) {
+		*deferred = recarve_deferred_n;
+	}
 }
 
 int x8h7_flow_held(void)

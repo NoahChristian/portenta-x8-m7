@@ -708,6 +708,7 @@ uint16_t x8h7_first_short_armed_words(void);
 uint16_t x8h7_first_short_moved_words(void);
 uint16_t x8h7_first_short_in_force_words(void);
 int x8h7_short_seen(void);
+void x8h7_recarve(uint32_t *applied, uint32_t *deferred);
 uint32_t x8h7_stall_paused(void);
 uint32_t x8h7_build_unsized(void);
 void x8h7_stall_wedge(uint32_t *frozen, uint32_t *stranded,
@@ -2010,10 +2011,27 @@ static uint8_t verb_dwt(void *ctx, const uint8_t *args, uint16_t args_len,
 		(void)snprintk(b_fs_force, sizeof(b_fs_force), "none");
 	}
 
+	/*
+	 * THE ARENA RE-DIVISION, BOTH NUMBERS. `recarve_deferred` climbing
+	 * while `recarve_applied` stays put means a ring is never idle at an
+	 * arming, so no depth is ever gained - which is what had this
+	 * mechanism removed on 2026-12-02.
+	 *
+	 * Publishing only the applied count would let a reader conclude the
+	 * division was already right for the length in force, and go on
+	 * attributing the controller's paused transfers to the wire while
+	 * back pressure stayed asserted on every exchange.
+	 */
+	uint32_t recarve_applied = 0;
+	uint32_t recarve_deferred = 0;
+
+	x8h7_recarve(&recarve_applied, &recarve_deferred);
+
 	len = snprintk((char *)out, out_cap,
 	               "arm_n %u\narm_cyc_tot %u\narm_cyc_max %u\n"
 	               "lsu_tot %u\nlsu_max %u\nlsu_sat %u\n"
 	               "stall_wedges %u\nnss_edges %s\n"
+	               "recarve_applied %u\nrecarve_deferred %u\n"
 	               "last_armed %u\nlast_remaining %u\n"
 	               "short_armed_words %s\nshort_moved_words %s\n"
 	               "first_short_armed_words %s\n"
@@ -2024,7 +2042,9 @@ static uint8_t verb_dwt(void *ctx, const uint8_t *args, uint16_t args_len,
 	               (unsigned)lsu_tot, (unsigned)lsu_max,
 	               (unsigned)lsu_sat,
 	               (unsigned)x8h7_stall_wedges(),
-	               b_edges, (unsigned)armed, (unsigned)remaining,
+	               b_edges,
+	               (unsigned)recarve_applied, (unsigned)recarve_deferred,
+	               (unsigned)armed, (unsigned)remaining,
 	               b_s_armed, b_s_moved,
 	               b_fs_armed, b_fs_moved, b_fs_force,
 	               (unsigned)sys_clock_hw_cycles_per_sec());
