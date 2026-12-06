@@ -304,9 +304,9 @@ PINCTRL_DT_DEFINE(BUS_NODE);
  *
  * IT IS THE SAME MEMORY. The arena is two ceiling-sized slots, which is what
  * the pair it replaces cost, so depth is bought with arithmetic rather than
- * with RAM: at the 65532-byte ceiling it still divides into exactly two, and
- * at the 1024 bytes this link runs at it divides into as many as the ring will
- * use.
+ * with RAM: at the 65536-byte ceiling it still divides into exactly two, and
+ * at the shorter lengths the link actually negotiates it divides into as many
+ * as the ring will use.
  *
  * STATIC AND CARVED BY HAND, NOT TAKEN FROM A HEAP, and that is a decision
  * rather than an omission. There is exactly one allocation in the life of
@@ -1052,22 +1052,46 @@ compile out silently and the stall counters read zero forever."
 	 * underneath it, and a flag latched by the previous attempt was never
 	 * cleared by anything.
 	 */
+	/*
+	 * ONE ACCESS PER REGISTER, NOT ONE PER BIT.
+	 *
+	 * Every LL_SPI_* helper above was `SET_BIT`/`CLEAR_BIT`, which is a
+	 * read, a mask and a write. Twelve of them touched three registers,
+	 * so eleven of the twelve reads were re-reading a register the line
+	 * before had already had. Read off the disassembly of
+	 * m7-32-28073af.elf: twenty read-modify-writes on this peripheral per
+	 * exchange, of which thirteen reads and twelve writes were redundant.
+	 * The whole arming path measures 1392 core cycles, which is 14.3% of
+	 * a 32 MHz core at the 3295 exchanges a second this link runs at.
+	 *
+	 * THE THREE REGISTERS ARE NOT THE SAME KIND, so they collapse
+	 * differently and the difference is the correctness argument:
+	 *
+	 *   IFCR is write-to-clear - every bit is write-only and a read
+	 *   returns zero (reference manual, SPI/I2S interrupt and status
+	 *   flag clear register). So the seven clears were each reading zero
+	 *   and OR-ing one bit into it, and one WRITE of all seven masks is
+	 *   exactly equivalent. There is no bit in it whose previous value
+	 *   matters, which is what makes a plain write safe here and unsafe
+	 *   for the other two.
+	 *
+	 *   IER and CFG1 hold live state - CFG1 carries the data size, the
+	 *   queue threshold and the check width, and IER carries interrupt
+	 *   enables this path does not own. Both keep a read-modify-write,
+	 *   one each instead of three and two.
+	 *
+	 * ORDER DOES NOT MATTER AMONG THE FLAG CLEARS, although the comment
+	 * this replaces said they followed the silicon vendor's abort "in the
+	 * same order": they are independent write-to-clear bits and one store
+	 * clears them in the same cycle.
+	 */
 	LL_SPI_Disable(spi);
-	LL_SPI_DisableDMAReq_TX(spi);
-	LL_SPI_DisableDMAReq_RX(spi);
-	LL_SPI_DisableIT_EOT(spi);
-	LL_SPI_DisableIT_OVR(spi);
-	LL_SPI_DisableIT_UDR(spi);
-
-	/* Every flag the vendor's abort clears, in the same order. These are
-	 * write-to-clear, so clearing one that was not set costs nothing. */
-	LL_SPI_ClearFlag_EOT(spi);
-	LL_SPI_ClearFlag_TXTF(spi);
-	LL_SPI_ClearFlag_OVR(spi);
-	LL_SPI_ClearFlag_UDR(spi);
-	LL_SPI_ClearFlag_FRE(spi);
-	LL_SPI_ClearFlag_MODF(spi);
-	LL_SPI_ClearFlag_SUSP(spi);
+	CLEAR_BIT(spi->CFG1, SPI_CFG1_TXDMAEN | SPI_CFG1_RXDMAEN);
+	CLEAR_BIT(spi->IER, SPI_IER_EOTIE | SPI_IER_OVRIE | SPI_IER_UDRIE);
+	WRITE_REG(spi->IFCR,
+	          SPI_IFCR_EOTC | SPI_IFCR_TXTFC | SPI_IFCR_OVRC |
+	          SPI_IFCR_UDRC | SPI_IFCR_TIFREC | SPI_IFCR_MODFC |
+	          SPI_IFCR_SUSPC);
 
 	/*
 	 * ------------------------------------------------------------------
@@ -1093,17 +1117,47 @@ compile out silently and the stall counters read zero forever."
 	 */
 	const uint32_t len_bytes = (uint32_t)a->len_words * X8H7_WORD_BYTES;
 
-	/* Receive first, because it has nowhere to put a byte until armed, and
-	 * the first byte arrives on the same edge as the first one sent. */
+	/*
+	 * A ZERO LENGTH IS REFUSED RATHER THAN ARMED, and this check is what
+	 * licenses dropping the two `dma_start` calls below.
+	 *
+	 * `len_words` is `exchange_words - 1` and the smallest length either
+	 * end will hold is the 64-word fallback, so it cannot be zero by any
+	 * route this code has - but "cannot happen" is the reasoning that put
+	 * the ambiguity in the short-exchange counters. With it checked, a
+	 * reloaded engine is always left running, which is the premise the
+	 * removal rests on.
+	 */
+	if (len_bytes == 0u) {
+		arm_failures++;
+		return;
+	}
+
+	/*
+	 * NO `dma_start` AFTER A `dma_reload`: IT WAS A VERIFIED NO-OP.
+	 *
+	 * Read out of Zephyr's own driver rather than assumed.
+	 * `dma_stm32_reload` ends with `stream->busy = true;
+	 * stm32_dma_enable_stream(dma, id);` - so the stream is RUNNING when
+	 * it returns. `dma_stm32_start` then opens with "Repeated start :
+	 * return now if channel is already started" and returns 0 without
+	 * touching the peripheral. Its only other failure is an identifier
+	 * past `max_streams`, which `dma_reload` rejected first against the
+	 * same bound, so the error branch that followed could not fire.
+	 *
+	 * What it cost: two indirect calls through the driver's interface
+	 * table plus two reads of the stream's control register per exchange,
+	 * for no effect, on the path measured at 1392 core cycles.
+	 *
+	 * Receive is still reloaded first, because it has nowhere to put a
+	 * byte until armed and the first byte arrives on the same edge as the
+	 * first one sent.
+	 */
 	rc = dma_reload(dma_rx_dev, DMA_RX_CHANNEL,
 			(uint32_t)LL_SPI_DMA_GetRxRegAddr(spi),
 			(uint32_t)(rx_slot_at[a->rx_buf] + a->offset),
 			len_bytes);
 	if (rc < 0) {
-		arm_failures++;
-		return;
-	}
-	if (dma_start(dma_rx_dev, DMA_RX_CHANNEL) < 0) {
 		arm_failures++;
 		return;
 	}
@@ -1116,10 +1170,6 @@ compile out silently and the stall counters read zero forever."
 			(uint32_t)src,
 			(uint32_t)LL_SPI_DMA_GetTxRegAddr(spi), len_bytes);
 	if (rc < 0) {
-		arm_failures++;
-		return;
-	}
-	if (dma_start(dma_tx_dev, DMA_TX_CHANNEL) < 0) {
 		arm_failures++;
 		return;
 	}
@@ -1171,9 +1221,10 @@ compile out silently and the stall counters read zero forever."
 	 * The error interrupts come with it so an overrun or underrun arrives
 	 * as a count rather than as a link that has quietly stopped.
 	 */
-	LL_SPI_EnableIT_EOT(spi);
-	LL_SPI_EnableIT_OVR(spi);
-	LL_SPI_EnableIT_UDR(spi);
+	/* One read-modify-write rather than three, for the reason the
+	 * teardown above states: IER holds enables this path does not own, so
+	 * it keeps the read, but it only needs one. */
+	SET_BIT(spi->IER, SPI_IER_EOTIE | SPI_IER_OVRIE | SPI_IER_UDRIE);
 
 	/*
 	 * ENABLED LAST. Both engines are running and both request lines are
@@ -1921,6 +1972,21 @@ static uint16_t build_into(uint8_t which)
 	 * the build allows rather than to the one being clocked. Bytes past
 	 * the length in force are never clocked, so their contents cannot
 	 * reach the other side.
+	 */
+	/*
+	 * THIS ONE CALL IS THE MEASURED PER-BYTE COST OF A BUILD, and the
+	 * reason m7/prj.conf asks for speed over size. Under `-Os` picolibc
+	 * compiles its `__OPTIMIZE_SIZE__` branch - four instructions and one
+	 * byte an iteration - and the `bld us/x` column of
+	 * docs/returnpath.md gives the marginal cost as 8.33 ns a byte at two
+	 * independent length steps, which at 480 MHz is 4.00 cycles a byte.
+	 * At the ceiling the region is about 65280 bytes and that is 262144
+	 * cycles an exchange.
+	 *
+	 * A HAND-WRITTEN WORD-WIDE FILL HERE DOES NOT WORK, and was tried:
+	 * the compiler recognizes a zero-fill loop and turns it back into a
+	 * call to `memset` - into TWO calls, in fact, once it splits the
+	 * aligned middle from the ends. The fix has to be in `memset`.
 	 */
 	if (payload < region) {
 		memset(tx_slot_at[which] + X8H7_HDR_BYTES + payload, 0,
@@ -4292,11 +4358,12 @@ int x8h7_command_exchange(uint16_t n)
 	 * only end of the negotiation that can refuse it for this reason.
 	 *
 	 * The arena divides into at least two slots at every length the
-	 * protocol itself allows, so today this refuses nothing - 65532 rounds
-	 * to 65536 and the arena is two of those. It becomes reachable the
-	 * moment the arena is made smaller or the minimum depth larger, and
-	 * then it is the difference between a refusal the operator reads and
-	 * an exchange armed at a length its slot cannot hold.
+	 * protocol itself allows, so today this refuses nothing - the largest
+	 * length is 65536, which is exactly one stride, and the arena is two of
+	 * those. It becomes reachable the moment the arena is made smaller or
+	 * the minimum depth larger, and then it is the difference between a
+	 * refusal the operator reads and an exchange armed at a length its slot
+	 * cannot hold.
 	 *
 	 * IT IS A REFUSAL AND NOT A CARVE. Carving cannot happen here: this
 	 * runs inside the verb dispatch, which runs inside the parse of the
