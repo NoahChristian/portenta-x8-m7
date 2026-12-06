@@ -109,6 +109,7 @@ NOT_ACRONYMS = {
     # longer emphasis words, all observed in this repository's prose
     'AGAIN', 'ALREADY', 'BIT', 'EMPTIES', 'END', 'LINK', 'NEXT', 'START',
     'THEM', 'WHICH', 'WHOLE',
+    'ADVANCE', 'COUNTER', 'SPLIT',
     'ABSENT', 'ADDED', 'ADDS', 'ALWAYS', 'ARMED', 'BACKUP', 'BEFORE',
     'BELOW',
     'BETTER', 'BLOBS', 'BLOCK', 'BOOT', 'CLEAN', 'CLOSED', 'CODES', 'DEAD',

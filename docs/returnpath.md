@@ -318,6 +318,14 @@ same work costs fifteen times as much and the wire does not get slower.
 
 ## What is still open
 
+**SUPERSEDED 2026-12-06, AND SPLIT IN TWO.** This section asks one question
+where there are two, and the two have different answers. The lengths from
+512 to 4096 establish with zero short exchanges and zero underruns; the
+ceiling short-exchanges and underruns with no traffic at all. See "the open
+question was two questions" below, which also retires the tail-clear account
+and records that short exchanges advance no recovery counter. Kept because
+the eliminations under it still hold and are still worth not repeating.
+
 **Why any exchange length above 256 takes check errors at all**, which is
 the question the generator made visible rather than the one it created.
 
@@ -827,6 +835,175 @@ written while fill is still in flight. It is 240 bytes in 1.5 million and it
 is not the ladder's finding, but a tool that reports a loss nothing caused
 needs its boundary settled before the next figure is believed.
 
+## 2026-12-06: the open question was two questions, and four accounts are gone
+
+Everything below is at a **32 MHz core**, on firmware with the slave-select
+interrupt removed, the arming path collapsed and the C library built for
+speed. The link clock is 12.5 MHz unless a line says otherwise.
+
+### Separating the generator from the length, which had never been done
+
+Every run that collapsed changed the length AND armed the generator. The
+`--idle` control removed the generator but also removed almost all the
+exchanges, so it separated neither. The two remaining cells, measured:
+
+| | generator off | generator on |
+|---|---|---|
+| fallback, no length change | clean | **clean** |
+| length changed | **clean** | collapses |
+
+**The fallback under full return-path load is completely clean.** Thirty
+seconds, no `set_exchange` call of any kind:
+
+```
+exchanges       +17496      generator produced 4195360 bytes
+short_exchanges     +0      bytes lost 0  (0.0000%)
+check_errors        +0      no discontinuity in the pattern
+spi_udr             +0
+```
+
+Every error counter frozen. So the generator is not the fault, and neither
+is sustained return-path traffic. **It takes a length change.**
+
+### The tail clear is not the mechanism
+
+The one quantity that is large only in the failing cell is the tail of the
+transmit slot, which `build_into` clears to the length in force rather than
+to the payload - 8 bytes at the fallback, 264 at 512, 65288 at the ceiling.
+The fill size changes that tail without changing anything else, so one
+variable moves:
+
+```
+ length  fill  region  tail   bad_rx  udr  reverts  bld us/x
+    512   240     504   264       15   12        1      32.4
+    512   500     504     4       15   12        1      31.8
+```
+
+**Identical.** A 66-fold change in the tail moved nothing. That was the
+leading candidate and it is gone.
+
+### A revert needs eight CONSECUTIVE failures, so the failures are bursty
+
+`x8h7x_note_invalid` advances `idle_run` and retreats at
+`X8H7X_IDLE_LIMIT`, which is 8 - and `x8h7x_note_valid` clears the run, with
+a selftest asserting "a valid exchange clears the run, so an occasional bad
+one never accumulates into a revert across a long clean period".
+
+So a run that reverts with 15 counted failures among 11258 exchanges did not
+fail at 0.089%. **At least 8 of those 15 arrived consecutively.** The shape
+is one burst, not a rate, which is a far tighter target than "collapses".
+
+### SHORT EXCHANGES ADVANCE NO RECOVERY COUNTER, AND THEY ARE THE MAJORITY
+
+The largest finding here, and it is an accounting fault rather than a link
+fault.
+
+`x8h7x_exchange_done` on a short exchange increments `short_exchanges`,
+re-arms and returns. It touches neither `idle_run` nor `settle_left`. Then
+the transport's completion handler returns on that path **before** it stores
+the check result:
+
+```c
+	if (rc == X8H7X_SHORT) {
+		short_armed_words = armed;
+		short_moved_words = moved;
+		...
+		arm_or_park(&next);
+		return;                            /* returns here */
+	}
+	...
+	if (rc == X8H7X_TAKEN) {
+		rx_len_of[finished_rx] = armed;
+		rx_bad_of[finished_rx] = check_bad;    /* never reached */
+	}
+```
+
+So the slot is never handed to the thread, `check_dropped` never
+increments, and `xchg_note_invalid` is never called for it. Three counters
+agree, read off one image:
+
+```
+check_errors     1873     the handler, on the hardware CRCERR flag
+short_exchanges  1873     the library, comparing the transfer registers
+check_dropped       1     the thread's bad-check branch
+```
+
+Every check error was also a short exchange. **Exactly one was not**, and
+that one reached the thread correctly.
+
+The comment on that branch says "A failed check is the signal the fallback
+runs on". That signal is reaching the thread **once in 1873**. The detector
+that decides a length is not working cannot see the failure that dominates,
+and the reverts that do happen come from a different and much smaller
+population - header parses that failed on exchanges which were taken.
+
+**Dropping a short exchange's payload is right**; the bytes really are
+partial. The defect is that it advances nothing, so a link short-exchanging
+on every exchange would never retreat to the fallback at all.
+
+### The settling window spends one of its two hundred and fifty-six
+
+Measured per applied length change, generator off, at every length from 512
+to the ceiling:
+
+```
+    settles            +9
+    settle_forgiven    +9      -> 1.00 of the 256-exchange window per change
+```
+
+**1.00, not 256, and it does not vary with length.** The window opens with
+256 credits, one failure is forgiven, and then a valid exchange closes it
+early - which is what `X8H7X_SETTLE_LIMIT` says it is for. So 255 of 256 is
+never spent on an establish.
+
+That also settles what the `forgiven 256` in the armed tables is. It is not
+the establish failing. It is the aftermath, spent on a controller still
+clocking a length this end had already left, exactly as `ladder` in
+`tools/linkfill.py` records.
+
+### A fix withdrawn before it was made, which is why this was measured first
+
+The obvious repair for the accounting fault is to call `x8h7x_note_stopped`
+from the short path. **It would have retreated every working length change
+at the ceiling.**
+
+`note_stopped` deliberately has no idle run - "a stop is not weak evidence
+that something is wrong with the length; it is the peripheral reporting that
+the two counts differ" - so once the window is spent it goes straight to the
+fallback. And the window is spent after one forgiven failure. A clean
+establish at the ceiling produces about 105 short exchanges, all of them
+after that first valid exchange closed the window.
+
+`note_invalid`'s eight-consecutive filter is the better fit, and it is not
+obviously safe either: an establish at the ceiling is roughly 105 shorts
+against 16 valid exchanges, so a run of eight is likely. **Counting short
+exchanges needs the window changed as well** - it must not close on the
+FIRST valid exchange, because one valid exchange plainly does not mean the
+establish is finished.
+
+### So the open question is two questions
+
+A clean establish, generator off, by length:
+
+| length | short exchanges per change | transmit underruns |
+|---:|---:|---:|
+| 512 | 0 | 0 |
+| 1024 | 0 | 0 |
+| 2048 | 0 | 0 |
+| 4096 | 0 | 0 |
+| 65536 | **105.5** | **91** |
+
+**512 through 4096 establish perfectly cleanly** - zero shorts, zero
+underruns, one forgiven exchange. Whatever reverts them under generator load
+is still unexplained, and it is not the establish.
+
+**The ceiling short-exchanges and underruns on its own**, with no generator,
+no reader and no traffic. That is a different fault from the one this
+document was opened for, and `spi_udr` names where it is: the transmit side
+is not being fed for the whole transfer. The ceiling is also the only length
+whose transfer exactly equals `XCHG_STRIDE` and fills its arena slot, which
+is worth suspecting before anything subtler.
+
 ## Reproducing it
 
 Both modes need `X8_PASSWORD` and leave the link at the fallback.
@@ -841,7 +1018,11 @@ python tools/linkfill.py --host portenta-x8.local \
     --ladder 256,512,1024,4096,16384,65536 --seconds 2 --idle
 ```
 
-`--seconds` is bounded at 30, because `fill_total` is printed through an
-`unsigned` cast of a 64-bit counter and wraps at 4 GiB, which is about 30
-seconds at the ceiling. The host works in modulo-2^32 deltas to survive the
-wrap; the format itself is a firmware fix waiting for the next flash batch.
+`--seconds` is bounded at 30. The reason was that `fill_total` was printed
+through an `unsigned` cast of a 64-bit counter and wrapped at 4 GiB, about
+thirty seconds at the ceiling. **That was fixed and read back off the wire on
+2026-12-05** - see `docs/MEASURED.md` - so the format no longer wraps and the
+host's modulo-2^32 deltas are belt and braces rather than the thing holding
+the measurement together. The bound is kept because thirty seconds is long
+enough for every question asked here and a longer window spends erase-free
+but not time-free minutes.

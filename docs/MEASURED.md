@@ -18444,3 +18444,163 @@ signing material for that reason:
 bin/x8images/m7-480-28073af.elf     1157272 bytes
 bin/x8images/m7-480-28073af.bin       48180 bytes
 ```
+
+## 2026-12-06 - the word rate, measured, and a cycles-per-edge estimate retired
+
+### The edge cost was 300 to 900 cycles by inference and 104 by measurement
+
+**The inference was wrong and the board had already refuted it.** The figure
+came from counting the group handler's thirteen blocking peripheral reads and
+eight writes per edge and assuming a peripheral read is expensive. The core's
+own trace unit says otherwise: `lsu/arm` is about 108 stall cycles across
+roughly 58 peripheral accesses in the arming path, near two extra cycles each.
+
+And the conclusion drawn from it - that at 32 MHz "the core could not service
+the interrupt at the rate the wire produced it", a two to sixfold shortfall -
+is contradicted by `sweep_log.csv`. At a 32 MHz core, on fw 0.1.8 through
+0.1.10, **every one of which configured that interrupt**:
+
+```
+    256 bytes  checked   571680  bad    246
+    512 bytes  checked   182010  bad    657
+   1024 bytes  checked    82238  bad      0
+   2048 bytes  checked    99790  bad      0
+   4096 bytes  checked    50676  bad      0
+   8192 bytes  checked    25543  bad      0
+  16384 bytes  checked    12837  bad      0
+  32768 bytes  checked     6445  bad      0
+  65536 bytes  checked     3236  bad      0
+```
+
+Nine lengths carried, zero check errors from 1024 up. The handler was
+affordable at 32 MHz, and the arithmetic that said it could not be was built
+on an assumed cost rather than a measured one.
+
+### The word rate is a slope, and it fits a two-term model across five rungs
+
+Exchange time against length, so the fixed per-transfer cost differences out.
+One link clock, 12.5 MHz, host-to-coprocessor:
+
+```
+ core MHz   measured us/word   model: 3.126 us + 104 cycles
+      480              3.343                         3.343
+      240              3.563                         3.560
+      120              4.019                         3.994
+       64              4.743                         4.753
+       32              6.380                         6.380
+```
+
+Within 0.6% at every rung. Two numbers come out of it:
+
+**A wire floor of 3.126 us a word**, against 2.56 us of actual data - 32 bits
+at 12.5 MHz. So **0.57 us a word, 18% of the wire time, is per-burst
+overhead**, and the only per-word event on the wire is the chip-select pulse
+and the turnaround framing it. `kernel/spi-imx/` is the patch for that.
+
+**And 104 core cycles charged per word.** That is the figure the 300-to-900
+estimate has to live inside, and it does not fit.
+
+### Removing the interrupt moved the slope by 3 cycles, not by 104
+
+Same two lengths, same clock, `tools/linkcell.py`, which records nothing:
+
+```
+  with the interrupt   (sweep, fw 0.1.8, -Os)        6.380 us/word
+  without it           (linkcell, fw 0.1.11, -Os)    6.282 us/word
+  without it, plus the arming and library fixes      5.769 us/word
+```
+
+**The handler's share cannot be cleanly separated from that first step**: the
+before figure comes from the sweep's own timer and the after figure from an
+arming count over wall time, on firmware differing in more than the handler.
+What is solid is the 104 total and that about 85 cycles a word survive every
+fix made since - which at 32 MHz is 2.64 us of 5.769, **46% of the per-word
+time**, and is now the dominant unexplained term at the slow rungs.
+
+### What the three fixes bought, at a 32 MHz core
+
+One access per peripheral register instead of one per bit; the engine start
+that a reload had already done, removed; and `CONFIG_SPEED_OPTIMIZATIONS`, so
+picolibc stops compiling its one-byte-an-iteration string routines.
+
+```
+                        before     after
+  arming path         1350 cyc    695 cyc
+  lsu/arm                  103        25
+  build, fallback       55.6 us   32.1 us
+  per-word slope        6.282 us  5.769 us
+  fallback exchange    597.8 us  531.1 us
+  check errors                0   0 of ~113000
+```
+
+Image 48204 to 55644 bytes, in a 1024 KB bank.
+
+**The `memset` fix was in the wrong layer twice before it was right.** A
+hand-written word-wide fill was compiled back into two `memset` calls by the
+loop-distribute-patterns pass - which is the compiler saying the fix belongs
+in `memset`. The cause is one Kconfig default: `-Os` defines
+`__OPTIMIZE_SIZE__`, which is the macro picolibc tests. `memset` is now
+sixteen bytes an iteration through paired double-word stores.
+
+**And the per-byte build cost had been attributed to the frame check twice** -
+once as bit-serial, then as the table lookup after the first was withdrawn.
+Both were reached by asking what, among the code already in mind, costs four
+cycles a byte. A byte loop in the C library was in mind neither time.
+`docs/returnpath.md` carries the withdrawal.
+
+### The settling window, and a fix withdrawn before it was flashed
+
+Per applied length change, generator off, 512 bytes to the ceiling:
+
+```
+    settles            +9
+    settle_forgiven    +9      -> 1.00 of the 256-exchange window per change
+```
+
+**One credit of 256, and it does not vary with length.** The window closes on
+the first valid exchange, so 255 of 256 is never spent establishing anything.
+
+A clean establish, generator off, by length:
+
+```
+  length   short exchanges per change   transmit underruns
+     512                            0                    0
+    1024                            0                    0
+    2048                            0                    0
+    4096                            0                    0
+   65536                        105.5                   91
+```
+
+That table is why the obvious repair for the accounting fault below was not
+made: calling `x8h7x_note_stopped` from the short-exchange path would have
+retreated the ceiling on every establish, because `note_stopped` skips the
+eight-run and the window is already closed when those 105 arrive.
+
+### Short exchanges advance no recovery counter, in three agreeing counters
+
+```
+check_errors     1873     the handler, on the hardware CRCERR flag
+short_exchanges  1873     the library, comparing the transfer registers
+check_dropped       1     the thread's bad-check branch
+```
+
+The completion handler returns on the short path before it stores the check
+result, so the slot never reaches the thread and `x8h7x_note_invalid` is
+never called for it. Every check error was also short; exactly one was not,
+and that one was handled correctly. Full chain in `docs/returnpath.md`.
+
+### Return-path load at the fallback is clean, and the tail clear is not it
+
+Thirty seconds at 256 bytes with the generator armed and no length change of
+any kind: **17496 exchanges, 4195360 bytes, 0 lost, 0 short, 0 check errors,
+0 underruns.** Every error counter frozen.
+
+And at 512 bytes, varying only the tail that `build_into` clears:
+
+```
+ length  fill  region  tail   bad_rx  udr  reverts  bld us/x
+    512   240     504   264       15   12        1      32.4
+    512   500     504     4       15   12        1      31.8
+```
+
+A 66-fold change in the tail moved nothing.

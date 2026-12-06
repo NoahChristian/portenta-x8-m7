@@ -79,36 +79,17 @@ GAPS = [
                     "unasked - that is the content-change rule working for a "
                     "field other than the one it was written for",
     },
-    {
-        "key": "nss-interrupt-per-word",
-        "claim": "the slave-select interrupt exists to catch the controller "
-                 "releasing chip select before the agreed length, which "
-                 "raises no completion at all",
-        "why": "measured 2026-12-05 out of the controller's own registers: "
-               "`CONREG` holds a burst length of one 32-bit word and "
-               "`CONFIGREG` has `SS_CTL` set, so the controller negates chip "
-               "select after EVERY word. Counted either side: 63.5 rising "
-               "edges an exchange at 256 bytes against 64 words, and about "
-               "17200 at 65536 against 16384. So the handler runs about "
-               "300000 times a second and sees the same event in a healthy "
-               "exchange as in an abandoned one - it cannot do the job it is "
-               "named for, and the level `stall_reason` reads to choose "
-               "between a 400 ms bound and a 10 s one is a line toggling at "
-               "hundreds of kilohertz",
-        "exercise": "the edges are now counted: 63.99 an exchange at 256 "
-                    "bytes against 64 words, 196500 a second there and about "
-                    "318000 at 65536, against a ceiling of 390625 that the "
-                    "link clock alone sets. Descending the core clock does "
-                    "not lower that rate, only the cycles serving it - about "
-                    "200 to 330 a edge at 64 MHz, which is swept, and 100 to "
-                    "160 at 32 MHz, which answers nothing. WHAT REMAINS is "
-                    "the cost of one `nss_rising`, which is assumed at a "
-                    "hundred-odd cycles and measured nowhere. Settle it by "
-                    "removing the interrupt rather than by timing it: it "
-                    "increments one counter and cannot see what it is named "
-                    "for, so a build without it either carries the 32 MHz "
-                    "rung or refutes this account",
-    },
+    # CLOSED 2026-12-06. `nss-interrupt-per-word` lived here: the
+    # slave-select interrupt could not see what it was named for, because
+    # the controller negates chip select once per word by configuration.
+    # The entry's own exercise was "a build without it either carries the 32
+    # MHz rung or refutes this account", and running it REFUTED the account:
+    # 32 MHz already carried all nine lengths WITH the handler configured,
+    # and the per-word core cost measures 104 cycles in total against the
+    # 300 to 900 an edge this entry assumed. The handler is gone either way,
+    # since it kept a counter no decision read. Dated in docs/MEASURED.md,
+    # 2026-12-06. Left as a comment rather than deleted so the next reader
+    # finds the refutation instead of re-deriving the estimate.
     {
         "key": "length-gate-one-direction",
         "claim": "`tools/linklen.py` passing at a rung means the lengths on "
