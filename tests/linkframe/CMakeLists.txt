@@ -37,6 +37,14 @@ target_sources(app PRIVATE
 	# fallback, the buffer alternation and now the receive ring - was
 	# tested only by running it on hardware.
 	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/x8h7_xchg.c
+	# THE CORE-CLOCK PLANNER, from m7/ rather than shared/ because it is
+	# this part's clock tree and no other target in the repository has one.
+	# It is listed here for the reason the note above gives: arithmetic that
+	# only ever ran on hardware is arithmetic nothing has checked. The
+	# register sequence beside it - coreclock.c - cannot be listed, because
+	# it reads this part's registers and the emulated target has none.
+	${CMAKE_CURRENT_SOURCE_DIR}/../../m7/src/coreclock_plan.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../../m7/src/coreclock_plan_selftest.c
 )
 
 # The emulated target is neither Cortex-M core, so it has no token of its own.
@@ -45,4 +53,5 @@ target_sources(app PRIVATE
 target_compile_definitions(app PRIVATE WHOAMI_APP_TOKEN="portenta-x8-m4")
 target_include_directories(app PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/../../shared
+	${CMAKE_CURRENT_SOURCE_DIR}/../../m7/src
 )

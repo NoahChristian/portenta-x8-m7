@@ -112,15 +112,13 @@ struct whoami_app_cfg {
 	const char *(*restart_reason)(void);
 
 	/*
-	 * The core clock this image runs at, in hertz.
+	 * The core clock this image BOOTED at, in hertz.
 	 *
-	 * A PLAIN VALUE RATHER THAN A HOOK, unlike the uptime above, and the
-	 * difference is the point of the field. The core clock is fixed when
-	 * the image is built - this part's clock tree is configured from the
-	 * device tree before main runs, and nothing here can change it
-	 * afterwards without invalidating every microsecond figure the image
-	 * reports, because those conversions are compiled against this rate.
-	 * A hook would invite a reader to believe it could vary at run time.
+	 * A PLAIN VALUE RATHER THAN A HOOK, and `cpu_hz_now` below is what a
+	 * platform that can re-clock itself supplies instead. The distinction
+	 * is the point of both fields: this one is set before `main` runs from
+	 * the device tree, so it is a property of the image, and a target that
+	 * cannot change its clock has nothing else to say.
 	 *
 	 * Zero means the platform did not supply it, and the field reads
 	 * `unreported` rather than `0 MHz` - a clock of zero is not a rate a
@@ -128,6 +126,34 @@ struct whoami_app_cfg {
 	 * reader could average.
 	 */
 	uint32_t cpu_hz;
+
+	/*
+	 * ===================================================================
+	 * THE RATE THE PART IS RUNNING RIGHT NOW, AND WHY IT IS A SECOND FIELD
+	 * ===================================================================
+	 *
+	 * NULL on every target that cannot re-clock itself, and then nothing
+	 * changes: `core clock` carries `cpu_hz` and no `boot clock` line is
+	 * emitted, which is byte-for-byte what this layer produced before this
+	 * hook existed. A target with one rate has one rate to report.
+	 *
+	 * SUPPLIED WHERE THE RATE MOVES AT RUN TIME, and then `core clock`
+	 * carries this and `boot clock` carries `cpu_hz`. **The announcement
+	 * had to be the thing that changed, because the announcement is what
+	 * labels a capture.** Measured 2026-12-06: the coprocessor served a
+	 * runtime change to 240 MHz and went on announcing 480, because the
+	 * text was formatted once at init behind a comment asserting the rate
+	 * could not move. Every microsecond in that report was converted at
+	 * 240 and every reader of it would have divided by 480.
+	 *
+	 * BOTH, RATHER THAN ONE CORRECTED FIELD, because neither derives from
+	 * the other and a reader needs both: the live rate is what produced
+	 * the microseconds, and the booted rate is the ceiling a change is
+	 * refused above. This is the same shape as the specification's own
+	 * `built` against `core` and `reset` against `previous` - two fields
+	 * because they answer two questions.
+	 */
+	uint32_t (*cpu_hz_now)(void);
 };
 
 /* Assemble the report's fixed parts. Call once, before serving anything. */

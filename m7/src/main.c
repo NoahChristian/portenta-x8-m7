@@ -44,6 +44,7 @@
 
 #include "acq.h"
 #include "bootepoch.h"
+#include "coreclock.h"
 #include "linkframe.h"
 #include "linkstatus.h"
 #include "linkverb.h"
@@ -485,6 +486,28 @@ static const char fw_version_string[] = "portenta-x8-m7 " FW_VERSION;
  */
 #define V_DWT      0x18u
 
+/*
+ * Command the core clock, and report what the part is actually running at.
+ *
+ * ITS OWN VERB BECAUSE IT IS THE PROVENANCE OF EVERY OTHER FIGURE, not
+ * because `wire` had no room. Once one image can run at any rung, the rung a
+ * measurement was taken at stops being a property of the build and becomes
+ * something the firmware has to say - `tools/rungs.py` already compares the
+ * clock an image reports against the clock it was asked for, and that check
+ * changes from a safety net into the only record of which rung a row belongs
+ * to. A reader of `sweep_log.csv` needs that figure to come from one place.
+ *
+ * WITH NO ARGUMENT IT CHANGES NOTHING and reports. That is the form to use
+ * when recording conditions, so taking the reading cannot perturb the rate it
+ * is reading.
+ *
+ * THE ARGUMENT IS MEGAHERTZ AND `x8h7_coreclock_set` TAKES HERTZ, which is
+ * the mistake `verb_exch` made with bytes and words and paid for on hardware
+ * on 2026-12-04. The conversion is done once, at the call, with both
+ * quantities named for their unit.
+ */
+#define V_CLK      0x19u
+
 static struct acq_slot g_slot;
 static struct acq_stats g_acq_stats;
 /*
@@ -707,6 +730,11 @@ uint16_t x8h7_short_moved_words(void);
 uint16_t x8h7_first_short_armed_words(void);
 uint16_t x8h7_first_short_moved_words(void);
 uint16_t x8h7_first_short_in_force_words(void);
+uint32_t x8h7_bad_hdr_first(void);
+uint32_t x8h7_bad_hdr_last(void);
+uint16_t x8h7_bad_hdr_first_words(void);
+uint16_t x8h7_bad_hdr_last_words(void);
+uint32_t x8h7_bad_hdr_count(void);
 int x8h7_short_seen(void);
 void x8h7_recarve(uint32_t *applied, uint32_t *deferred);
 uint32_t x8h7_stall_paused(void);
@@ -1103,7 +1131,42 @@ static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
 	             "overwritten %u\nframes %u\nunknown_type %u\n"
 	             "crc_errors %u\nresyncs %u\n"
 	             "superframes %u\nbus_check_errors %u\nbus_malformed %u\n"
-	             "requests %u\nout_dropped %u\n",
+	             "requests %u\nout_dropped %u\n"
+	             /*
+	              * ===========================================================
+	              * THE RECOVERY DETECTOR'S WORST RUN, AND THE BYTES THAT FED
+	              * IT. HERE RATHER THAN IN `wire` FOR A MEASURED REASON.
+	              * ===========================================================
+	              *
+	              * `wire` was 977 bytes of a 1016-byte buffer on 2026-12-06
+	              * and returns `LINKV_S_TOO_BIG` rather than truncating, so
+	              * these six lines would have stopped it answering at all.
+	              * They sit beside `bus_check_errors` and `bus_malformed`
+	              * anyway, which are the counters that count the failures the
+	              * bytes below are samples of.
+	              *
+	              * `idle_run_max` IS WHAT `reverts` CANNOT SAY. A revert needs
+	              * eight consecutive invalid exchanges, so a length failing in
+	              * isolated bursts and a length failing constantly both report
+	              * zero reverts - and on 2026-12-05 the second was read for
+	              * the first. A maximum of one says the link is working
+	              * between failures; a maximum of seven says the detector is
+	              * being missed rather than not provoked.
+	              *
+	              * `bad_hdr_first` AND `bad_hdr_last` ARE FOUR BYTES EACH,
+	              * little-endian, of a header that would not parse: `size` in
+	              * the low half, its check in the high half, the check being
+	              * the size exclusive-ored with 0x5555. This is the branch
+	              * that reverts 512 through 4096 under load, which
+	              * `docs/returnpath.md` records as unexplained - and no
+	              * counter can separate a header shifted by a byte from one
+	              * that is all zeros from one whose check alone is wrong.
+	              * Those want different repairs. A zero here with a non-zero
+	              * `bad_hdr` means the bytes really were zero.
+	              */
+	             "idle_run_max %u\nbad_hdr %u\n"
+	             "bad_hdr_first 0x%08x\nbad_hdr_first_words %u\n"
+	             "bad_hdr_last 0x%08x\nbad_hdr_last_words %u\n",
 	             (unsigned)g_acq_stats.blocks,
 	             (unsigned)g_acq_stats.rejected,
 	             (unsigned long long)g_acq_stats.gap_us,
@@ -1117,7 +1180,13 @@ static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)g_bus_stats.check_errors,
 	             (unsigned)g_bus_stats.malformed,
 	             (unsigned)g_verb_counters.requests,
-	             (unsigned)g_out_dropped);
+	             (unsigned)g_out_dropped,
+	             (unsigned)x8h7_xchg_stats()->idle_run_max,
+	             (unsigned)x8h7_bad_hdr_count(),
+	             (unsigned)x8h7_bad_hdr_first(),
+	             (unsigned)x8h7_bad_hdr_first_words(),
+	             (unsigned)x8h7_bad_hdr_last(),
+	             (unsigned)x8h7_bad_hdr_last_words());
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}
@@ -1436,6 +1505,27 @@ static uint8_t verb_wire(void *ctx, const uint8_t *args, uint16_t args_len,
 	              * rather than assumed.
 	              */
 	             "stall_frozen %u\nstall_stranded %u\n"
+	             /*
+	              * ===============================================
+	              * THIS REPLY IS 39 BYTES FROM ITS LIMIT. MEASURED
+	              * 2026-12-06: 977 BYTES AGAINST A 1016-BYTE
+	              * BUFFER.
+	              * ===============================================
+	              *
+	              * `LINKF_MAX_PAYLOAD` is the cap and the code
+	              * below returns `LINKV_S_TOO_BIG` rather than
+	              * truncating - so one more counter does not
+	              * corrupt the reply, it removes it, and the
+	              * primary instrument for every link measurement
+	              * stops answering at all.
+	              *
+	              * SO NEW COUNTERS GO IN `stats`, which has most of
+	              * a kilobyte free. The six fields added for the
+	              * recovery investigation on 2026-12-06 were
+	              * written here first and moved for exactly this
+	              * reason; they would have overflowed it by 78
+	              * bytes.
+	              */
 	             "stall_giveup %u\n",
 	             (unsigned)exchanges, (unsigned)p->short_exchanges,
 	             (unsigned)p->tx_empty, (unsigned)x8h7_arm_failures(),
@@ -2133,6 +2223,223 @@ static uint8_t verb_proto(void *ctx, const uint8_t *args, uint16_t args_len,
 	return LINKV_S_OK;
 }
 
+/*
+ * WHY THE OUTCOME IS A WORD RATHER THAN A NUMBER. This reply is read by a
+ * person at a shell and by `tools/rungs.py`, and three of the five outcomes
+ * leave the part at a rate other than the one commanded. A numeric code would
+ * put the burden of knowing which is which on every reader; the word says it.
+ */
+static const char *clk_status_text(int rc)
+{
+	switch (rc) {
+	case X8H7_CLK_OK:          return "ok";
+	case X8H7_CLK_UNREACHABLE: return "unreachable";
+	case X8H7_CLK_ABOVE_BOOT:  return "above_boot";
+	case X8H7_CLK_WAITSTATES:  return "waitstates";
+	case X8H7_CLK_PARKED:      return "parked";
+	case X8H7_CLK_DIVP_REFUSED: return "divp_refused";
+	case X8H7_CLK_LOOP_STUCK:  return "loop_stuck";
+	default:                   return "unknown";
+	}
+}
+
+static uint8_t verb_clk(void *ctx, const uint8_t *args, uint16_t args_len,
+                        uint8_t *out, size_t out_cap, size_t *out_len)
+{
+	struct x8h7_clk_report r;
+	struct x8h7_clk_trace t;
+	uint32_t want_mhz = 0u;
+	uint32_t hold_s = 0u;
+	uint16_t i = 0u;
+	int digits = 0;
+	int hold_digits = 0;
+	int rc = X8H7_CLK_OK;
+	const char *status = "report";
+	int n;
+
+	(void)ctx;
+
+	/*
+	 * `clk keep` HOLDS THE RATE A TRIAL REACHED, and is recognized before
+	 * the number parse because it is the one argument that is not one.
+	 * Matched on the whole word rather than its first letter, so a
+	 * mistyped rate cannot silently cancel a deadline the caller is
+	 * relying on to get the part back.
+	 */
+	if (args_len >= 4u && args[0] == 'k' && args[1] == 'e' &&
+	    args[2] == 'e' && args[3] == 'p') {
+		status = x8h7_coreclock_keep() ? "kept" : "nothing_to_keep";
+		goto report;
+	}
+
+	for (; i < args_len; i++) {
+		uint8_t c = args[i];
+
+		if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+			if (digits > 0) {
+				break;
+			}
+			continue;
+		}
+		if (c < '0' || c > '9') {
+			return LINKV_S_BAD_ARGS;
+		}
+		want_mhz = want_mhz * 10u + (uint32_t)(c - '0');
+		digits++;
+		/*
+		 * Bounded while parsing. The highest rung is 480, so four
+		 * digits is already past anything this part can run; letting
+		 * the accumulator take an unbounded run of them would wrap it
+		 * and turn a refusal into an accepted number that is not the
+		 * one sent.
+		 */
+		if (digits > 4 || want_mhz > 1000u) {
+			return LINKV_S_BAD_ARGS;
+		}
+	}
+
+	/*
+	 * A SECOND NUMBER IS THE DEADLINE IN SECONDS, and its absence means no
+	 * deadline - so every caller written before this existed keeps the
+	 * behavior it was written against.
+	 *
+	 * BOUNDED AT 300 BECAUSE IT IS A RECOVERY MECHANISM, not a schedule.
+	 * The point of it is that a rung which kills the link releases the
+	 * part by itself, and a deadline longer than a person waits before
+	 * reaching for the debug port has stopped serving that purpose. The
+	 * bound also keeps `K_SECONDS` far from overflowing its tick
+	 * conversion, which an unbounded value read off the wire would not.
+	 */
+	for (; i < args_len; i++) {
+		uint8_t c = args[i];
+
+		if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+			if (hold_digits > 0) {
+				break;
+			}
+			continue;
+		}
+		if (c < '0' || c > '9') {
+			return LINKV_S_BAD_ARGS;
+		}
+		hold_s = hold_s * 10u + (uint32_t)(c - '0');
+		hold_digits++;
+		if (hold_digits > 3 || hold_s > 300u) {
+			return LINKV_S_BAD_ARGS;
+		}
+	}
+
+	if (digits > 0) {
+		/* MEGAHERTZ IN, HERTZ OUT. The one conversion, named. */
+		const uint32_t want_hz = want_mhz * 1000000u;
+
+		/*
+		 * ONE ENTRY POINT FOR BOTH, with a zero deadline meaning none,
+		 * so there is no second copy of the sequence to keep in step.
+		 */
+		rc = x8h7_coreclock_set_for(want_hz, hold_s);
+		status = clk_status_text(rc);
+	}
+
+report:
+
+	/*
+	 * READ AFTER THE CHANGE, so `clk_hz` is what the part is running at
+	 * rather than what was asked for. On the refusal paths that is the old
+	 * rate, and on the parked path it is the oscillator - in both cases
+	 * the number a measurement should be labeled with.
+	 */
+	x8h7_coreclock_report(&r);
+
+	/*
+	 * Read after the report for the same reason the report is read after
+	 * the change: if this attempt faulted, this reply is not what answers -
+	 * the next boot's is, and then `clk_fault_step` is the field that says
+	 * where it stopped.
+	 */
+	x8h7_coreclock_trace(&t);
+
+	n = snprintk((char *)out, out_cap,
+	             "clk_status %s\n"
+	             "clk_hz %u\nclk_hclk_hz %u\nclk_divp %u\n"
+	             "clk_boot_hz %u\nclk_loop_hz %u\n"
+	             "clk_changes %u\nclk_unreachable %u\nclk_above_boot %u\n"
+	             "clk_waitstates %u\nclk_parked %u\nclk_divp_refused %u\n"
+	             "clk_loop_stuck %u\n"
+	             /*
+	              * THE TRIAL STATE. `clk_trial_armed 1` means the part
+	              * returns to `clk_boot_hz` on its own unless `clk keep`
+	              * arrives, and `clk_auto_reverts` is how many times it
+	              * has. A rung that killed the link is counted here and
+	              * nowhere else: the reply that would have reported it
+	              * never reached anybody, so the count is the only record
+	              * that the descent was tried at all.
+	              */
+	             "clk_trial_armed %u\nclk_trials %u\n"
+	             "clk_auto_reverts %u\nclk_kept %u\n"
+	             /* Core cycles, and they span three different rates - the
+	              * old one, the oscillator and the new one - so this is an
+	              * order of magnitude for the change's cost rather than a
+	              * duration that converts to microseconds. */
+	             "clk_last_cyc %u\n"
+	             /*
+	              * THE BREADCRUMB, WHICH SURVIVES WHAT THE COUNTERS ABOVE
+	              * DO NOT. Those live in memory the startup code clears, so
+	              * after the restart that a bad change causes they read the
+	              * same as they do before the first attempt - which cost
+	              * most of an afternoon on 2026-12-06 to establish by
+	              * inference from register contents. These come from a
+	              * section that is not cleared.
+	              *
+	              * `clk_trace_valid 0` means the block has never been
+	              * written by this image and every field beside it is to be
+	              * ignored. `clk_fault_step` is the step a previous attempt
+	              * died at, and `m7/src/coreclock.h` names the numbers.
+	              */
+	             "clk_trace_valid %u\nclk_step %u\nclk_fault_step %u\n"
+	             "clk_attempts %u\nclk_faults %u\n"
+	             "clk_trace_target_hz %u\nclk_trace_from_hz %u\n"
+	             "clk_trace_divp %u\n"
+	             /*
+	              * THREE REGISTERS AS THE SEQUENCE SAW THEM, IN HEX BECAUSE
+	              * THEY ARE READ BIT BY BIT. Nothing outside the sequence can
+	              * take these readings: it masks interrupts, stops the loop,
+	              * writes, restarts it and waits for the lock, so by the time
+	              * this reply is composed the loop is running again and the
+	              * registers say what was left rather than what was passed
+	              * through. On 2026-12-06 that gap turned a measured finding
+	              * into a finding plus an inference.
+	              *
+	              * `clk_cr_off` should show `PLL1ON` and `PLL1RDY` clear,
+	              * `clk_divr_written` should show the divider accepted with
+	              * the loop stopped, and `clk_cr_on` should show the lock
+	              * returned. They are the whole chain of the mechanism.
+	              */
+	             "clk_cr_off 0x%08x\nclk_divr_written 0x%08x\n"
+	             "clk_cr_on 0x%08x\n",
+	             status,
+	             (unsigned)r.now_hz, (unsigned)r.hclk_hz, (unsigned)r.divp,
+	             (unsigned)r.boot_hz, (unsigned)r.loop_hz,
+	             (unsigned)r.changes, (unsigned)r.unreachable,
+	             (unsigned)r.above_boot, (unsigned)r.waitstates,
+	             (unsigned)r.parked, (unsigned)r.divp_refused,
+	             (unsigned)r.loop_stuck,
+	             (unsigned)r.trial_armed, (unsigned)r.trials,
+	             (unsigned)r.auto_reverts, (unsigned)r.kept,
+	             (unsigned)r.last_cyc,
+	             (unsigned)(t.magic != 0u), (unsigned)t.step,
+	             (unsigned)t.fault_step, (unsigned)t.attempts,
+	             (unsigned)t.faults, (unsigned)t.target_hz,
+	             (unsigned)t.from_hz, (unsigned)t.divp,
+	             (unsigned)t.cr_after_off, (unsigned)t.divr_after_write,
+	             (unsigned)t.cr_after_on);
+	if (n < 0 || (size_t)n >= out_cap) {
+		return LINKV_S_TOO_BIG;
+	}
+	*out_len = (size_t)n;
+	return LINKV_S_OK;
+}
+
 static const struct linkv_row verb_rows[] = {
 	{ LINKV_V_WHOAMI, LINKV_OPEN, "whoami", whoami_app_verb },
 	{ V_BLOCK,        LINKV_OPEN, "block",  verb_block },
@@ -2144,6 +2451,7 @@ static const struct linkv_row verb_rows[] = {
 	{ V_TXFILL,       LINKV_OPEN, "txfill", verb_txfill },
 	{ V_PROTO,        LINKV_OPEN, "proto",  verb_proto },
 	{ V_DWT,          LINKV_OPEN, "dwt",    verb_dwt },
+	{ V_CLK,          LINKV_OPEN, "clk",    verb_clk },
 };
 
 static const struct linkv_table verb_table = {
@@ -2643,6 +2951,23 @@ static void acq_loop(void *a, void *b, void *c)
 	}
 }
 
+/*
+ * THE RATE RIGHT NOW, READ EVERY TIME IT IS ASKED FOR.
+ *
+ * The kernel's own figure, which `z_sys_clock_hw_cycles_per_sec_update`
+ * moves as part of the clock change, so this cannot report a rate the part
+ * is not running. It is deliberately not cached anywhere: caching it is what
+ * made the announcement claim 480 MHz on a part running at 240 on
+ * 2026-12-06, and a cache of a value that moves is the whole defect.
+ *
+ * The same source the `wire` verb reports as `cpu_hz` and the `clk` verb as
+ * `clk_hz`, so the three cannot disagree about which clock is in force.
+ */
+static uint32_t cpu_hz_live(void)
+{
+	return (uint32_t)sys_clock_hw_cycles_per_sec();
+}
+
 /* ------------------------------------------------------------------ main */
 
 int main(void)
@@ -2667,9 +2992,31 @@ int main(void)
 		 * here would be a second claim about the same fact, and the
 		 * one that went stale after a device-tree change would be
 		 * this one.
+		 *
+		 * THIS IS THE BOOTED RATE, AND THE ORDERING IS WHAT MAKES IT
+		 * ONE: it is read here, before `x8h7_coreclock_init` below and
+		 * so before any runtime change can have been commanded. It is
+		 * also the ceiling the planner refuses above, which is the
+		 * second reason a reader wants it beside the live rate.
 		 */
 		.cpu_hz = (uint32_t)sys_clock_hw_cycles_per_sec(),
+		/*
+		 * And the rate in force, which on this board moves. Supplying
+		 * this is what makes the announcement carry `core clock` live
+		 * with `boot clock` beside it rather than one frozen figure.
+		 */
+		.cpu_hz_now = cpu_hz_live,
 	};
+
+	/*
+	 * FIRST, AND THE ORDER IS THE WHOLE REQUIREMENT. This captures the
+	 * rate the image booted at and the loop frequency behind it, and both
+	 * are derived from the rate in force times the divider in force. Any
+	 * clock change before this call would be captured as the boot rate,
+	 * which is the figure the ceiling check and every later target are
+	 * measured against.
+	 */
+	x8h7_coreclock_init();
 
 	acq_slot_init(&g_slot);
 	whoami_app_init(&id);

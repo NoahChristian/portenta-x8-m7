@@ -437,6 +437,23 @@ struct x8h7x_stats {
 	uint32_t sizes_refused;    /* commanded sizes outside what this build allows */
 	uint32_t reverts;          /* times the idle run drove us to the fallback */
 	/*
+	 * THE LONGEST RUN OF CONSECUTIVE INVALID EXCHANGES THIS LENGTH HAS
+	 * SEEN, which is the number `reverts` cannot give on its own.
+	 *
+	 * A revert needs X8H7X_IDLE_LIMIT consecutive failures, so a length
+	 * that fails constantly and a length that fails in bursts of one both
+	 * read as zero reverts - and on 2026-12-05 the second was mistaken
+	 * for the first. This says how close the detector came: a maximum of
+	 * one says the failures are isolated and the length is working
+	 * between them, and a maximum just under the limit says the detector
+	 * is being missed rather than not triggered.
+	 *
+	 * Reset with the run itself when the fallback is taken, so it
+	 * describes the length currently in force rather than the worst run
+	 * since boot.
+	 */
+	uint32_t idle_run_max;
+	/*
 	 * Length changes that came into force, and how many invalid exchanges
 	 * the settling window forgave across all of them. The second is the
 	 * figure that says whether the window is doing anything: zero means

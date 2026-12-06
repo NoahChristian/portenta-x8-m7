@@ -10,11 +10,30 @@ rather than from the reading that produced it.
 
 An earlier draft of this proposed reporting cycles from the firmware and
 converting to microseconds on the application processor. **That is the wrong
-architecture and it was rejected by the owner on 2026-12-06.** The
+architecture and it was rejected by the owner on 2026-12-06:** the
+coprocessor will always want a real-time capability of its own, and moving
+the notion of time onto Linux gives that away for future work. The
 coprocessor holds its own deadlines, its own sample grid and its own sample
-timestamps; that is what makes it the real-time core rather than a counter
-Linux reads. A part that can only count ticks and must ask the host what they
-mean cannot enforce a deadline.
+timestamps.
+
+**Corrected 2026-12-06, the same day it was written.** This section also
+carried the sentence "a part that can only count ticks and must ask the host
+what they mean cannot enforce a deadline." That does not follow, and it was
+an invented consequence of the kind `tools/aphorismcheck.py` exists to refuse
+- found by sweeping this repository with that checker's own tests. Deadlines
+on this core run through `K_MSEC`, `k_sleep` and the timers against
+`z_clock_hw_cycles_per_sec`, none of which care what units a status reply is
+formatted in; a firmware reporting raw cycles would enforce its deadlines
+exactly as well. The claim read as a mechanism, sat at the head of a design
+document, and would have been reasoned from.
+
+**The consequence that does follow** is narrower and is about this change
+specifically. The firmware changes its own rate at runtime, so a host
+converting cycles to microseconds would have to know which rate was in force
+for each figure it converted - and it cannot observe a change nothing told it
+about. Every microsecond it printed after an unannounced change would be
+wrong by the ratio of the two rates, silently, including in rows already
+written to `sweep_log.csv`.
 
 So the scaler belongs on the coprocessor, and the kernel's own notion of its
 rate has to move with the hardware.
@@ -85,14 +104,56 @@ peak = max(current_hclk, park_hclk, target_hclk)
 
 if peak > current_hclk:    LL_SetFlashLatency(peak)          /* BEFORE */
 park SYSCLK on HSI
-LL_RCC_PLL1_Disable(); wait !IsReady
-LL_RCC_PLL1_SetP(divp)
-LL_RCC_PLL1_Enable();  wait IsReady
+LL_RCC_PLL1_Disable();     wait PLL1_IsReady() == 0
+LL_RCC_PLL1_SetP(divp)     /* and SetQ, SetR */
+LL_RCC_PLL1_Enable();      wait PLL1_IsReady() == 1
+achieved_p = LL_RCC_PLL1_GetP()   /* and REFUSE if it is not divp */
 LL_RCC_SetSysClkSource(PLL1); wait GetSysClkSource() == STATUS_PLL1
-if target_hclk < peak:     LL_SetFlashLatency(target_hclk)   /* AFTER */
+if achieved_hclk < peak:   LL_SetFlashLatency(achieved_hclk) /* AFTER */
 
-z_sys_clock_hw_cycles_per_sec_update(target_hz)
+z_sys_clock_hw_cycles_per_sec_update(achieved_hz)
 ```
+
+**The loop has to be stopped, and that was settled by measurement and not by
+reading.** `DIVP` sits after the loop, so writing it looks like it should
+re-divide an output that is still being generated, with the multiplier and
+pre-divider holding the lock and neither of them moving. That reasoning is
+right about the loop and wrong about the register, and the two are different
+claims. Three attempts on hardware on 2026-12-06:
+
+| attempt | `PLL1DIVR` afterwards | cost |
+|---|---|---:|
+| loop enabled, outputs live | unchanged at P=Q=R=2 | hard fault |
+| loop enabled, `DIVP1EN`/`DIVQ1EN`/`DIVR1EN` cleared | unchanged at P=Q=R=2 | 442 cycles |
+| **loop stopped** | **accepted** | **~3800 cycles** |
+
+The first cost the part its link and needed the debug port, because the
+sequence trusted the write and lowered the wait states for a rate it had not
+reached. The second and third both reported cleanly, because by then the
+divider was read back. The field is gated by `PLL1ON`, not by the output
+enables, and the vendor's "shall be called only when PLL1 is disabled" is
+exactly right about it.
+
+**Stopping the loop opens a door instead of closing one.** Every rung above
+shares one operating point, so only the output divider differs between them
+and the re-lock buys those rungs nothing in itself. The two rungs that need
+multiplier 32 - 64 MHz and 4 MHz - need the multiplier written, which needs
+precisely this stop-write-restart. So the mechanism the part forced on us is
+the one those rungs were always going to require: adding them is a change to
+`x8h7_clk_plan` and the write above, not to the shape of the sequence. The
+planner's refusal of those two rates stays a statement about the operating
+point in force.
+
+**The park is still there for its own reason.** The core is taken off this
+output before the loop stops, so it is never clocked by a loop being stopped
+or a divider being rewritten underneath it, and the park is confirmed by
+status rather than assumed.
+
+**Measured cost: about 3700 to 3900 core cycles** across 480 to 240, 240 to
+480, 480 to 120 and 120 to 480, against 442 for the refused attempt that did
+no re-lock. The re-lock is therefore nearly the whole cost, and it is spent
+with interrupts masked - roughly 15 microseconds at 240 MHz, under one
+exchange at the fallback length.
 
 **`peak` INCLUDES THE HSI PARK**, which is the case easiest to miss. HSI is
 64 MHz here, so the park's HCLK is 32 MHz. Going from 8 MHz up to 480 the

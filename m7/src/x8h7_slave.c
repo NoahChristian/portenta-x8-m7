@@ -736,6 +736,40 @@ static uint16_t first_short_in_force_words;
 static uint8_t first_short_seen;
 
 /*
+ * ===========================================================================
+ * THE FIRST FOUR BYTES OF A HEADER THAT WOULD NOT PARSE
+ * ===========================================================================
+ *
+ * The one thing no counter in this file can say, and the evidence the open
+ * question in `docs/returnpath.md` needs. Lengths 512 through 4096 establish
+ * with zero short exchanges and zero transmit underruns, then revert under
+ * load - so what fails them arrives on exchanges that completed at the armed
+ * length and carried four bytes that are not a header.
+ *
+ * WHAT THE FOUR BYTES DECIDE, and they want different repairs:
+ *
+ *   - a recognizable header shifted along by a byte or two is a framing
+ *     offset, and the repair is in the resynchronization
+ *   - all zeros is a transmit side that was never fed for this exchange
+ *   - a plausible size whose check field disagrees is corruption on the wire
+ *   - uniformly changing garbage is a clock or a setup-time problem
+ *
+ * The header is `size` as a 16-bit value then its check, which is the size
+ * exclusive-ored with 0x5555 - so the first two bytes against the second two
+ * is enough to tell a corrupt size from a corrupt check.
+ *
+ * THE FIRST IS KEPT AS WELL AS THE LAST because they answer different
+ * questions: the first failure after a length change is the one that explains
+ * the change, and the last is whatever the link settled into. By the time a
+ * reader asks, those are rarely the same exchange.
+ */
+static uint8_t bad_hdr_first[4];
+static uint8_t bad_hdr_last[4];
+static uint16_t bad_hdr_first_words;
+static uint16_t bad_hdr_last_words;
+static uint32_t bad_hdr_n;
+
+/*
  * Exchanges the stall path found paused rather than stopped and LEFT ALONE.
  *
  * Published because the repair is invisible otherwise: this climbing while
@@ -3418,6 +3452,63 @@ static void slave_loop(void *a, void *b, void *c)
 				cyc_add(&consume_cycles, t0);
 			}
 		} else {
+			/*
+			 * ==========================================
+			 * KEEP THE BYTES OF A HEADER THAT WOULD NOT
+			 * PARSE, BECAUSE NO COUNTER CAN SUBSTITUTE
+			 * FOR THEM
+			 * ==========================================
+			 *
+			 * This is the branch that reverts 512 through
+			 * 4096 under load, and `docs/returnpath.md`
+			 * records the mechanism as unexplained: those
+			 * lengths establish with zero shorts and zero
+			 * underruns, so whatever fails them is here,
+			 * on exchanges that COMPLETED at the armed
+			 * length and then carried four bytes that are
+			 * not a header.
+			 *
+			 * A count cannot say which of those it is,
+			 * and the candidates need different fixes: a
+			 * header shifted by a byte or two is a
+			 * framing offset, all zeros is a transmit
+			 * side that was never fed, a plausible size
+			 * with a wrong check is corruption on the
+			 * wire, and uniform garbage is a clock
+			 * problem. Four bytes of evidence separates
+			 * them; four more counters would not.
+			 *
+			 * THE FIRST IS KEPT AS WELL AS THE LAST. The
+			 * first failure after a length change is the
+			 * one that explains the change; the last is
+			 * whatever the link settled into, and by the
+			 * time anybody reads a counter the two are
+			 * usually not the same exchange.
+			 */
+			const uint8_t *h = rx_slot_at[done];
+
+			bad_hdr_last[0] = h[0];
+			bad_hdr_last[1] = h[1];
+			bad_hdr_last[2] = h[2];
+			bad_hdr_last[3] = h[3];
+			/*
+			 * `done_len` IS THE LENGTH THIS EXCHANGE WAS
+			 * ARMED AT, IN WORDS, handed over with the
+			 * buffer - not the length now in force, which
+			 * is a different number on every size change
+			 * and is the one that would make this
+			 * misleading.
+			 */
+			bad_hdr_last_words = done_len;
+			if (bad_hdr_n == 0u) {
+				bad_hdr_first[0] = h[0];
+				bad_hdr_first[1] = h[1];
+				bad_hdr_first[2] = h[2];
+				bad_hdr_first[3] = h[3];
+				bad_hdr_first_words = done_len;
+			}
+			bad_hdr_n++;
+
 			xchg_note_invalid();
 		}
 
@@ -4052,6 +4143,43 @@ uint16_t x8h7_first_short_moved_words(void)
 uint16_t x8h7_first_short_in_force_words(void)
 {
 	return first_short_in_force_words;
+}
+
+/*
+ * The failing headers, handed over as the 32-bit words they were read as so
+ * one accessor carries all four bytes. Little-endian, so the `size` field is
+ * the low half and its check the high half - which is the comparison the
+ * reader of this number is making.
+ */
+uint32_t x8h7_bad_hdr_first(void)
+{
+	return (uint32_t)bad_hdr_first[0] |
+	       ((uint32_t)bad_hdr_first[1] << 8) |
+	       ((uint32_t)bad_hdr_first[2] << 16) |
+	       ((uint32_t)bad_hdr_first[3] << 24);
+}
+
+uint32_t x8h7_bad_hdr_last(void)
+{
+	return (uint32_t)bad_hdr_last[0] |
+	       ((uint32_t)bad_hdr_last[1] << 8) |
+	       ((uint32_t)bad_hdr_last[2] << 16) |
+	       ((uint32_t)bad_hdr_last[3] << 24);
+}
+
+uint16_t x8h7_bad_hdr_first_words(void)
+{
+	return bad_hdr_first_words;
+}
+
+uint16_t x8h7_bad_hdr_last_words(void)
+{
+	return bad_hdr_last_words;
+}
+
+uint32_t x8h7_bad_hdr_count(void)
+{
+	return bad_hdr_n;
 }
 
 /*

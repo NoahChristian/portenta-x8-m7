@@ -37,6 +37,17 @@ target_sources(app PRIVATE
 	# rather than shared/ because it is the only file here that reads this
 	# part's registers for something other than the bus.
 	src/bootepoch.c
+	# The runtime core-clock change, by the first loop's output divider.
+	# In m7/ rather than shared/ for the same reason as bootepoch.c: it
+	# reads this part's own reset and clock control registers, which no
+	# other target in this tree has.
+	src/coreclock.c
+	# The planning arithmetic, split out so tests/linkframe can reach it.
+	# coreclock.c does the registers; this decides which divider and which
+	# wait states, and that is the part that is wrong silently.
+	# coreclock_plan_selftest.c is NOT listed here - it is linked only by
+	# the test application, so the cases cost the image nothing.
+	src/coreclock_plan.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/x8h7.c
 	# x8h7_xchg.c replaced x8h7_phase.c on 2026-11-29: one transfer per
 	# exchange rather than two. The reason given at the time - that the

@@ -342,6 +342,16 @@ int x8h7x_fallback(struct x8h7x *x)
 		return 0;
 	}
 
+	/*
+	 * CLEARED WITH THE LENGTH, NOT WITH THE RUN. It is reset here rather
+	 * than beside `idle_run` above so that the early return just taken -
+	 * already at the fallback, nothing to change - leaves the maximum
+	 * alone. A length that is failing at the fallback is the one case
+	 * where the worst run matters most, and zeroing it on every failed
+	 * revert attempt would erase it on exactly that link.
+	 */
+	x->stats.idle_run_max = 0u;
+
 	x->pending_words = (uint16_t)X8H7X_EXCHANGE_FALLBACK;
 	/*
 	 * NO DELAY, unlike a commanded length. The delay exists to get a reply
@@ -381,6 +391,14 @@ int x8h7x_note_invalid(struct x8h7x *x)
 	}
 
 	x->idle_run++;
+	/*
+	 * TRACKED HERE RATHER THAN AT THE REVERT, because the runs that never
+	 * reach the limit are the ones worth knowing about: a revert records
+	 * itself, and a run of seven does not.
+	 */
+	if ((uint32_t)x->idle_run > x->stats.idle_run_max) {
+		x->stats.idle_run_max = (uint32_t)x->idle_run;
+	}
 	if (x->idle_run < (uint16_t)X8H7X_IDLE_LIMIT) {
 		return 0;
 	}

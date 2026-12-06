@@ -126,6 +126,22 @@ V_TXFILL = 0x17
 # compared at all: the instrument perturbs the layout it measures, and layout
 # is the variable under suspicion.
 V_DWT = 0x18
+# Command the core clock, and report what the part is actually running at.
+#
+# THE ARGUMENT IS MEGAHERTZ, and the firmware converts to hertz at the one
+# call that needs it. Written here as the unit a person types, because that is
+# what `verb_exch` got wrong in the other direction - this verb's neighbor
+# took a byte count into a call counting words and was found on hardware.
+#
+# WITH NO LENGTH ARGUMENT IT CHANGES NOTHING and reports. Use that form when
+# recording the conditions of a measurement, so reading the rate cannot
+# perturb it.
+#
+# `clk_hz` IS THE PROVENANCE OF EVERY OTHER FIGURE once one image serves every
+# rung. The rung a row belongs to stops being a property of the build, so this
+# is where it comes from instead - and `tools/rungs.py` already checks the
+# clock an image reports against the clock it asked for.
+V_CLK = 0x19
 
 S_OK = 0x00
 S_UNKNOWN = 0x01
@@ -498,7 +514,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Talk to the coprocessor.")
     ap.add_argument("verb", nargs="?", default="whoami",
                     choices=["whoami", "stats", "wire", "exch", "crcpol",
-                             "flowhold", "proto", "txfill", "dwt"])
+                             "flowhold", "proto", "txfill", "dwt", "clk"])
     ap.add_argument("length", nargs="?", type=int,
                     help="for exch: bytes per exchange, a multiple of 128 "
                          "from 256 to 65536. The host's own module parameter "
@@ -506,7 +522,23 @@ def main(argv=None):
                          "For crcpol: 0 mandatory, 1 optional, 2 ignored - "
                          "the policy the COPROCESSOR applies to frames it "
                          "receives. This end's own policy is --crc-policy "
-                         "and the two are independent")
+                         "and the two are independent. "
+                         "For clk: the core clock in MEGAHERTZ, and OMIT IT "
+                         "to report without changing anything - use the bare "
+                         "form when recording the conditions of a "
+                         "measurement, so reading the rate cannot move it")
+    ap.add_argument("--hold", type=int, metavar="SECONDS",
+                    help="for clk: apply the rate as a TRIAL and return to "
+                         "the booted rate after this many seconds unless "
+                         "--keep arrives first, 1 to 300. Use it for any "
+                         "rung whose link behavior is unknown: the command "
+                         "that would bring the part back is carried by the "
+                         "link the change might kill, so without a deadline "
+                         "a dead rung costs a debug-port reset to leave")
+    ap.add_argument("--keep", action="store_true",
+                    help="for clk: hold the rate the running trial reached "
+                         "and cancel its return. Reports nothing_to_keep if "
+                         "no trial was pending, which is not an error")
     ap.add_argument("--crc-policy", choices=["mandatory", "optional",
                                              "ignored"],
                     default="mandatory",
@@ -589,15 +621,36 @@ def main(argv=None):
     # than parsed. Parsing them here would put a second definition of their
     # field names on this side, and the firmware already owns that list.
     if args.verb in ("stats", "wire", "exch", "crcpol", "flowhold", "proto",
-                     "txfill", "dwt"):
+                     "txfill", "dwt", "clk"):
         verb = {"stats": V_STATS, "wire": V_WIRE, "exch": V_EXCH,
                 "crcpol": V_CRCPOL, "flowhold": V_FLOWHOLD,
                 "proto": V_PROTO, "txfill": V_TXFILL,
-                "dwt": V_DWT}[args.verb]
+                "dwt": V_DWT, "clk": V_CLK}[args.verb]
         payload = b""
 
         if args.verb in ("exch", "crcpol", "flowhold", "txfill"):
             payload = str(args.length).encode("ascii")
+
+        # `clk` IS THE ONE VERB WHOSE ARGUMENT IS OPTIONAL, and the empty
+        # payload is what makes the bare form read-only rather than a
+        # commanded change to whatever `args.length` happened to be. Sending
+        # "None" would reach the firmware as an unparsable rate; sending 0
+        # would reach it as a rate, and the planner would refuse it, which
+        # looks the same from here as a part that cannot do it.
+        if args.verb == "clk" and args.length is not None:
+            payload = str(args.length).encode("ascii")
+            # A SECOND NUMBER ARMS THE RETURN, and it is sent only when asked
+            # for, so the bare two-argument form keeps meaning "change it and
+            # leave it changed".
+            if args.hold is not None:
+                payload += b" " + str(args.hold).encode("ascii")
+
+        # `clk keep` IS WHY THIS IS A SEPARATE FLAG RATHER THAN A VALUE OF
+        # `length`. The argument is parsed as an int, so the word cannot be
+        # passed through it, and overloading a sentinel number would make a
+        # typo in a rate into a canceled deadline.
+        if args.verb == "clk" and args.keep:
+            payload = b"keep"
 
         try:
             status, data = client.request(verb, payload)

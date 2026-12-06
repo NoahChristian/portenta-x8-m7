@@ -85,32 +85,34 @@ static void format_uptime(void)
 }
 
 /*
- * The core clock, as text, formatted once at init because it cannot change.
+ * A clock rate as text.
  *
  * WRITTEN IN MEGAHERTZ ONLY WHEN THAT IS EXACT. A rate that is not a whole
  * number of kilohertz is written in hertz instead, so the field never rounds
  * silently: the reason it exists is to tell two captures apart, and a rate
  * that printed as the same megahertz figure as a different one would defeat
  * that for the one case where it matters.
+ *
+ * TAKES ITS DESTINATION, because there are now two of these to write and only
+ * one of them can be formatted once. The booted rate is cached at init; the
+ * live rate is formatted per report, since caching a value that moves is the
+ * defect this whole pair exists to repair.
  */
-static void format_cpu_hz(void)
+static void format_hz(char *dst, size_t cap, uint32_t hz)
 {
-	uint32_t hz = s_cfg.cpu_hz;
-
 	if (hz == 0u) {
-		(void)snprintf(s_cpu, sizeof(s_cpu), "unreported");
+		(void)snprintf(dst, cap, "unreported");
 		return;
 	}
 	if ((hz % 1000u) != 0u) {
-		(void)snprintf(s_cpu, sizeof(s_cpu), "%u Hz", (unsigned)hz);
+		(void)snprintf(dst, cap, "%u Hz", (unsigned)hz);
 		return;
 	}
 	if ((hz % 1000000u) == 0u) {
-		(void)snprintf(s_cpu, sizeof(s_cpu), "%u MHz",
-		               (unsigned)(hz / 1000000u));
+		(void)snprintf(dst, cap, "%u MHz", (unsigned)(hz / 1000000u));
 		return;
 	}
-	(void)snprintf(s_cpu, sizeof(s_cpu), "%u.%03u MHz",
+	(void)snprintf(dst, cap, "%u.%03u MHz",
 	               (unsigned)(hz / 1000000u),
 	               (unsigned)((hz % 1000000u) / 1000u));
 }
@@ -162,7 +164,7 @@ void whoami_app_init(const struct whoami_app_cfg *cfg)
 	s_info.uptime = s_uptime;
 
 	/* Once, here, rather than per request: it cannot change. */
-	format_cpu_hz();
+	format_hz(s_cpu, sizeof(s_cpu), s_cfg.cpu_hz);
 
 	/*
 	 * No capabilities are attested yet. "none" is a valid and common
@@ -234,14 +236,37 @@ size_t whoami_app_render(char *buf, size_t cap, int requested_major)
 
 	/*
 	 * THE CORE CLOCK, in the identity report rather than only in the
-	 * statistics verb, because it is a property of the image and not of
-	 * the run. Every microsecond this image reports was converted with
-	 * this rate, so two captures taken at different core clocks are
+	 * statistics verb. Every microsecond this image reports was converted
+	 * with this rate, so two captures taken at different core clocks are
 	 * measurements of different machines; a reader holding one capture
 	 * had no way to tell which, and the number was reachable only by
 	 * asking a second verb that a reader of a saved report cannot ask.
+	 *
+	 * `core clock` IS ALWAYS THE RATE IN FORCE, which is what a reader of
+	 * a saved capture needs, and `boot clock` appears beside it only on a
+	 * platform that can re-clock itself. On one that cannot, the hook is
+	 * NULL and this emits exactly the one line it always did - a part with
+	 * one rate has one rate to report, and a second line saying the same
+	 * number twice would be noise in every report it appeared in.
+	 *
+	 * BOTH LABELS ARE TEN CHARACTERS, which is the limit, and the value
+	 * column is fixed at 12 regardless. The grammar is columns, not
+	 * whitespace - which is what permits a label with a space in it - so
+	 * `core clock` is one label and does not collide with the
+	 * specification's own `core`. A reader that splits on whitespace
+	 * instead would read this as `core`; that reader is the non-conformant
+	 * party, settled by schema 1.0001 over a two-word label a shipping
+	 * board emitted.
 	 */
-	whoami_field(sink_line, &s, "core clock", s_cpu);
+	if (s_cfg.cpu_hz_now != NULL) {
+		char live[24];
+
+		format_hz(live, sizeof(live), s_cfg.cpu_hz_now());
+		whoami_field(sink_line, &s, "core clock", live);
+		whoami_field(sink_line, &s, "boot clock", s_cpu);
+	} else {
+		whoami_field(sink_line, &s, "core clock", s_cpu);
+	}
 
 	/*
 	 * WHY THIS IMAGE RESTARTED, when it restarted itself on purpose.

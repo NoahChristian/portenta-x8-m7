@@ -20,6 +20,7 @@
 #include "x8h7.h"
 #include "x8h7_phase.h"
 #include "x8h7_xchg.h"
+#include "coreclock_plan.h"
 
 /*
  * Emit encoded frames as hexadecimal so another implementation of this format
@@ -148,8 +149,9 @@ int main(void)
 	int phase_fails = x8h7p_selftest();
 	int xchg_fails = x8h7x_selftest();
 	int status_fails = links_selftest();
+	int clk_fails = x8h7_clk_plan_selftest();
 	int fails = frame_fails + verb_fails + whoami_fails + acq_fails + x8h7_fails +
-		    phase_fails + xchg_fails + status_fails;
+		    phase_fails + xchg_fails + status_fails + clk_fails;
 
 	dump_vectors();
 	dump_block_vectors();
@@ -261,6 +263,14 @@ int main(void)
 		printk("  first failing case: %s\n",
 		       x8h7x_selftest_failed_case ? x8h7x_selftest_failed_case
 						  : "(not recorded)");
+	}
+
+	printk("coreclock plan selftest\n");
+	printk("  failures     %d\n", clk_fails);
+	if (clk_fails != 0) {
+		printk("  first failing case: %s\n",
+		       x8h7_clk_plan_failed_case ? x8h7_clk_plan_failed_case
+						 : "(not recorded)");
 	}
 
 	printk("linkstatus selftest\n");

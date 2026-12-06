@@ -18604,3 +18604,247 @@ And at 512 bytes, varying only the tail that `build_into` clears:
 ```
 
 A 66-fold change in the tail moved nothing.
+
+## 2026-12-06 - the runtime core clock works, and `PLL1DIVR` is gated by `PLL1ON`
+
+The runtime core-clock change is flashed, confirmed and working in both
+directions. What it cost to get there was three attempts at one register, and
+the first of them took the link down and needed the debug port.
+
+### The three attempts, and what the register did each time
+
+The booted divider is P=Q=R=2, which reads as `PLL1DIVR = 0x01010277` - the
+field holds the divider minus one, and `DIVN1` in the low nine bits is 119 for
+a multiplier of 120. Each attempt wrote `LL_RCC_PLL1_SetP`, `SetQ` and `SetR`
+with 4, for 240 MHz:
+
+| attempt | the loop while writing | `PLL1DIVR` afterwards | cost |
+|---|---|---|---:|
+| 1 | enabled and locked, outputs live | unchanged, `0x01010277` | **hard fault** |
+| 2 | enabled, `DIVP1EN`/`DIVQ1EN`/`DIVR1EN` cleared | unchanged, `0x01010277` | 442 cycles |
+| 3 | **stopped** | **accepted, `0x03030677`** | ~3800 cycles |
+
+**The field is gated by `PLL1ON`, not by the output enables.** Gating the three
+outputs off while the loop ran was worth measuring and did not work; the
+register still held the booted value with `RCC_PLLCFGR` reading `0x01FF0008`
+afterwards, the enables back on. The vendor header's one line beside the
+setter - "this API shall be called only when PLL1 is disabled" - is correct
+about this field. It had been discounted because the identical sentence sits
+beside `SetM` and `SetN`, which feed the loop and plainly do require it, so it
+read as one sentence copied across five setters.
+
+**What the first attempt cost, and the rule it bought.** The sequence took the
+write on trust and lowered the flash wait states for the rate it believed it
+had reached. `FLASH_ACR` held one wait state against a bus still running at
+240 MHz, the next instruction fetched from flash was not an instruction, and
+the core ended in a hard fault - `CFSR` `IACCVIOL` and `IBUSERR`, `HFSR`
+`FORCED` and `VECTTBL`, `ICSR` VECTACTIVE 3 - with the link dead. **Never
+derive a clock-dependent setting from the rate that was requested; derive it
+from the divider read back.** The sequence now reads `PLL1DIVR` after writing
+it and refuses, reporting `divp_refused`, if it did not take.
+
+### Two defects in the diagnostics, found because the first fault was unreadable
+
+- **The counters were in `.bss`, so they were erased by the event they
+  diagnosed.** After the restart they read exactly as before the first
+  attempt, and three different accounts fit the readings. The counters and a
+  step breadcrumb now live in a section the startup code does not clear,
+  behind a magic word that **moves whenever the step numbers do** - otherwise a
+  stale trace is read against a new table. Placement was verified by section
+  address, not by `nm`, which marks both `b`.
+- **The fault left the `RCC` hardware semaphore taken.** `HSEM_R3` read
+  `0x80000300` - locked, owner field 3, which is this core - and that domain is
+  not reset by a processor reset, so every later boot inherited it.
+  `x8h7_coreclock_init` now releases it unconditionally; the hardware ignores
+  a release from a core that does not hold it.
+
+### Three registers captured from inside the masked window
+
+The second attempt's conclusion was sound and its proof was an inference: the
+registers read afterwards showed the output enables back on, which proves the
+re-enable took effect and says nothing about whether the disable ever did. The
+sequence masks interrupts and holds the only vantage point there is, so it now
+takes the readings itself. For 480 to 240:
+
+```
+clk_cr_off       0x0000c025    PLL1ON and PLL1RDY both clear - the loop stopped
+clk_divr_written 0x03030677    the divider accepted while it was stopped
+clk_cr_on        0x0300c025    the lock returned
+```
+
+Those were predicted before the run and matched exactly, which is what makes
+the mechanism measured rather than inferred.
+
+### Both directions, four changes, no faults
+
+| from | to | status | cycles |
+|---:|---:|---|---:|
+| 480 | 240 | ok | 3798 |
+| 240 | 480 | ok | 3926 |
+| 480 | 120 | ok | 3664 |
+| 120 | 480 | ok | ~3700 |
+
+`clk_step 18` (done) and `clk_faults 0` on every one, with the link reporting
+0 short exchanges, 0 arm failures, 0 dropped and 0 check errors at each rung.
+The re-lock is nearly the whole cost - the refused attempt that stopped no
+loop spent 442 cycles - and it is spent with interrupts masked, about 15
+microseconds at 240 MHz, which is under one exchange at the fallback length.
+
+**Stopping the loop opens a door instead of closing one.** Every rung this
+image reaches shares one operating point, so only the output divider differs
+between them and the re-lock buys those rungs nothing in itself. The two rungs
+that need a multiplier of 32 - 64 MHz and 4 MHz - need the multiplier written,
+which needs precisely this stop-write-restart. Adding them is a change to
+`x8h7_clk_plan` and the write, not to the shape of the sequence.
+
+### 32 MHz reached at runtime, which is not the same operating point as the rung
+
+**A correction first, because this entry was nearly written against a stale
+claim.** The session's working notes still described 32 MHz as the second kind
+of failure - a healthy wire declaring nothing, unswept and open. That text was
+superseded on 2026-12-04 and `docs/PLAN.md` has said so since: 32 MHz carries
+the whole ladder, 54 of 54 points, 9 of 32281 checks bad, and is the slowest
+core clock that carries every length at every bus clock. **The build-time rung
+was already sorted; nothing below contradicts it.**
+
+What is new is that the rung is now reachable without reflashing, and that it
+arrives clean:
+
+```
+clk_hz 32000000      clk_hclk_hz 16000000      clk_divp 30
+exchanges 70         short_exchanges 0         arm_failures 0
+rx_dropped 0         stalls 0                  check_errors 0
+spi_ovr 0            spi_udr 0                 cpu_hz 32000000
+```
+
+**A runtime rung and a build-time rung of the same name are different
+operating points, and that is the thing to carry forward.** They differ in
+more than the rate:
+
+- **The voltage scale.** A runtime descent keeps the scale the image booted
+  into for 480 MHz, so the part is over-volted for 32 MHz. A build-time
+  32 MHz image has the clock driver select a lower scale.
+- **The flash wait states**, for the same reason: the runtime path lowers them
+  from the peak it passed through, a cold start sets them from the target.
+- **The bus prescalers**, which stay at the `/2` the 480 MHz tree uses, so
+  `HCLK` is 16 MHz here. A 32 MHz overlay is free to choose otherwise.
+
+So a figure taken at a runtime rung and a figure taken at the build-time rung
+of the same name are not interchangeable, and a sweep that mixes them is
+sweeping voltage scale and prescalers as well without recording either. The
+useful consequence runs the other way: **the runtime path holds those three
+constant across every rung**, which makes it the better instrument for the
+envelope rather than merely a convenience, and it is the reason one image
+serving every rung was worth building.
+
+Not entered in `sweep_log.csv` or any `measured_<N>MHz.md`. These are
+diagnostic runs at a new operating point, and the envelope tables describe the
+build-time rungs.
+
+### The announcement was reporting a frozen clock
+
+`shared/whoami_app.c` formatted the core clock once at initialization, behind
+a comment in `whoami_app.h` asserting the rate was fixed when the image was
+built. So the part served a change to 240 MHz and went on announcing 480.
+**The announcement is what labels a capture**, so every row taken from it would
+have carried the wrong clock - every microsecond in that report was converted
+at 240 and a reader would have divided by 480. It now carries both, because
+neither derives from the other:
+
+```
+core clock 32 MHz       live, from sys_clock_hw_cycles_per_sec()
+boot clock 480 MHz      what it booted at, and the ceiling
+```
+
+Done with an optional hook, so a target that cannot re-clock itself leaves it
+unset and emits exactly the one line it always did. Both labels are ten
+characters, which is the limit; the grammar is fixed columns rather than
+whitespace, which is what permits a label containing a space and keeps
+`core clock` from colliding with the identity specification's own `core`.
+
+### A rung that kills the link can now be left
+
+The command that would bring the part back is carried by the link the change
+might kill, so a rung that stops answering could not be left without a
+debug-port reset. `clk <mhz> --hold <seconds>` applies the rung with a
+deadline and the part returns to the booted rate by itself unless
+`clk --keep` arrives - the same shape as the firmware update path's stage,
+try and confirm, with the untouched state as the automatic outcome.
+
+Measured: a 240 MHz trial with a 20-second deadline expired and returned on
+its own, `clk_auto_reverts 1` and `clk_trial_armed 0`, back at 480 with
+`clk_faults 0`. Renewing is free - asking for the rate already in force takes
+the early return and only re-arms the deadline, confirmed by `clk_changes`
+staying at 3 across a renew.
+
+### The silicon revision, read over the debug port rather than guessed
+
+`stm32h7xx_ll_utils.c` defines the loop's output ceiling as 836 MHz for a part
+with three power domains, which this one has, and this board runs the loop at
+960 MHz. Read without resetting the part:
+
+```
+0x5c001000   0x20036450    DEV_ID 0x450, REV_ID 0x2003
+0x1ff1e880   0x00000800    2048 KiB of flash
+```
+
+`REV_ID 0x2003` is revision V, which is the revision rated for a 480 MHz core
+and a 960 MHz loop - so the 836 MHz constant is the figure for the revisions
+before it and this operating point is in specification. `DEV_ID 0x450` also
+confirms that the wait-state bands used by `LL_SetFlashLatency` on this part
+are the 70, 140 and 240 MHz set for voltage scale 1, whose top entry is
+exactly the `HCLK` this board runs at 480 MHz.
+
+There is no low-layer accessor for either field - the low-layer header carries
+only trace and freeze helpers - and no precedent in the tree for the core
+reading that address, which is why the debug port took the reading instead of
+new firmware. The part also carries a 96-bit unique identifier; it is a
+per-die serial number and is deliberately not recorded here.
+
+### Two measurements taken while the instrumentation was being added
+
+**The `wire` reply is 39 bytes from its limit: 977 bytes against a 1016-byte
+buffer.** It returns `LINKV_S_TOO_BIG` rather than truncating, so one more
+counter does not corrupt the reply, it removes it, and the primary instrument
+for every link measurement stops answering. Six fields added for the recovery
+investigation were written there first and moved to `stats`, which has most of
+a kilobyte free.
+
+**The controller clocks an all-zero header when it has nothing to send, and
+every one of them feeds the revert detector.** First reading of the
+failing-header capture, on an otherwise idle link at the fallback:
+
+```
+bad_hdr 37 -> 44 -> 47        climbing, about three per verb round trip
+bad_hdr_first 0x00000000      all zeros
+bad_hdr_last  0x00000000      all zeros
+bad_hdr_first_words 63        the fallback, so this is the length in force
+idle_run_max 5                against X8H7X_IDLE_LIMIT of 8
+```
+
+The header is `size` followed by `size` exclusive-ored with `0x5555`, so an
+all-zero header fails its own check by construction: a size of zero needs a
+check of `0x5555`. Each one lands in the header-parse failure branch and
+advances `x8h7x_note_invalid`. The run stops at 5 only because verb traffic
+calls `x8h7x_note_valid` and resets it.
+
+**This is a candidate mechanism for the unexplained reverts and it is not
+confirmed.** `docs/returnpath.md` records 512 through 4096 establishing with
+zero short exchanges and zero underruns and then reverting under generator
+load, with no mechanism found. The generator drives coprocessor-to-host, so
+the controller has nothing to send, so it clocks zeros continuously, so eight
+consecutive invalid exchanges arrive with nothing to reset the run - and a
+working length is abandoned. That would also explain why the fault is specific
+to the return path.
+
+Its falsifier, to run before believing it: at 1024 with the generator on and
+the controller quiet, `bad_hdr` should climb at the exchange rate and
+`idle_run_max` should reach 8 immediately before each revert, one revert per
+eight idle exchanges. If reverts track something else, this is not it. At the
+fallback a revert is a no-op - the library returns early when already there -
+which is why this has been invisible.
+
+The decision it raises is open: either the driver writes `0x5555` as the check
+for a zero size, or this end reads an all-zero header as nothing to say rather
+than as invalid. The first is a patch in `kernel/x8h7/`, the second is
+firmware.
