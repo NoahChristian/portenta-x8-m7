@@ -511,15 +511,16 @@ static uint32_t arm_failures;
  * completion. Boot works because nothing is armed yet; a rise works because
  * the state machine holds it until the ring is empty.
  *
- * SO THE FALL BELONGS TO THE THREAD, NOT HERE. The thread is the only place
- * that can observe an empty ring, because it is what empties it: after its
- * last take, before anything is re-armed. Attempting it from a completion
- * handler cannot work however the condition is written, and that - rather
- * than the deadline the 2026-12-02 commit named - is what defeats it here.
+ * SO THE FALL BELONGS TO THE THREAD, NOT HERE, and it now lives there:
+ * `recarve_fall` runs on the thread's pass immediately after its own release,
+ * which is the one moment the ring is empty, because the thread is what
+ * empties it. Attempting it from a completion handler cannot work however the
+ * condition is written, and that - rather than the deadline the 2026-12-02
+ * commit named - is what defeats it here.
  *
- * The link is no worse for the attempt: it starts at the right division and
- * gains depth on every rise, and a deferred fall leaves the previous division
- * in place, which is where this mechanism's absence left it permanently.
+ * This path keeps the rises, which it takes without trouble, and keeps
+ * counting a refusal so the pair of numbers still says which half is
+ * working.
  */
 static void recarve_for_length(void)
 {
@@ -564,6 +565,65 @@ static void recarve_for_length(void)
 	 * moved - see the note at the end of rx_carve_apply. */
 	rx_carve_apply(want, depth, stride);
 	recarve_n++;
+}
+
+/*
+ * ==========================================================================
+ * THE FALL, FROM THE THREAD, WHICH IS THE ONLY PLACE IT CAN BE TAKEN.
+ * ==========================================================================
+ *
+ * `recarve_for_length` above runs from the completion handler and takes every
+ * RISE, because the state machine holds a rise until the ring is empty. It
+ * can never take a FALL: measured 2026-12-06 at 4 applied against 33834
+ * deferred, because at every arming the ring holds the slot just filled,
+ * which the thread has not taken yet. `rx_in_use` is `rx_filled +
+ * rx_parsing`, so it is at least one there, always.
+ *
+ * THE THREAD IS WHAT EMPTIES THE RING, so it is the one caller that can
+ * observe it empty - immediately after its own release, before it claims a
+ * slot to build into.
+ *
+ * WHY BOTH INDICES MUST ALREADY BE ZERO, which is the whole safety argument
+ * and is stricter than what the rings themselves check. `x8h7x_rx_depth` and
+ * `x8h7x_tx_depth` reset their indices to zero, and the engines are armed
+ * into whatever slot those indices named a moment ago. Slot 0 is the base of
+ * the arena at every division, so it is the ONE slot whose address a carve
+ * does not move - and an exchange in flight into slot 0 is therefore
+ * untouched by one. In flight into slot 1 it would keep writing to the old
+ * slot 1 address while the ring expected the next fill at the new slot 0, and
+ * the bytes would be read from a slot nothing had written.
+ *
+ * Both indices come round to zero every `depth` exchanges and advance
+ * together - one receive and one transmit per exchange - so a pass that
+ * finds them elsewhere simply tries again. At the fallback that is about
+ * every 600 microseconds, against a fall that happens once per revert.
+ *
+ * UNDER ONE LOCK WITH THE CARVE, because a completion landing between the
+ * test and the division would fill slot 0 and advance the index out from
+ * under it.
+ *
+ * A PASS THAT FINDS THE INDICES ELSEWHERE IS NOT COUNTED AS DEFERRED. This
+ * is called on every thread pass, so counting those would bury the number
+ * that matters - a ring REFUSING, which is what `recarve_deferred` is for.
+ */
+static void recarve_fall(void)
+{
+	unsigned int key;
+	uint32_t want;
+
+	/* Cheap, outside the lock: nothing to do on all but a few passes. */
+	want = (uint32_t)x8h7x_exchange_words(&xchg) * X8H7_WORD_BYTES;
+	if (want == 0u || want == rx_carved_for) {
+		return;
+	}
+
+	key = irq_lock();
+	if (xchg.rx_filled == 0u && xchg.rx_parsing == 0u &&
+	    xchg.rx_slot == 0u &&
+	    xchg.tx_full == 0u && xchg.tx_slot == 0u) {
+		recarve_for_length();
+	}
+	irq_unlock(key);
 }
 
 /*
@@ -3356,6 +3416,14 @@ parsed:
 		 * one lock.
 		 */
 		xchg_rx_release();
+
+		/*
+		 * THE RING IS AT ITS EMPTIEST HERE, which is the one thing a
+		 * falling length needs and the completion handler never has.
+		 * Before the claim below, because claiming a slot to build
+		 * into is what makes the transmit ring busy again.
+		 */
+		recarve_fall();
 
 		/*
 		 * BUILD INTO A SLOT THE RING GIVES, and build nothing when it
