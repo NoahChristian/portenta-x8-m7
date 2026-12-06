@@ -53,14 +53,18 @@ GAPS = [
         "key": "ui-queue-depth",
         "claim": "driver patch 0017 keeps what a reader did not ask for and "
                  "counts what is dropped; `ui_rx_dropped` reads zero",
-        "why": "zero proves only that nothing overflowed. The coprocessor "
-               "builds replies into an 8 KB queue and emits subframes of at "
-               "most 1020 bytes, so nothing has pushed the Linux receive "
-               "side hard enough to exercise either the queue or the "
-               "partial-read fix",
-        "exercise": "drive the byte pipe with the return-path generator "
-                    "(`x8link.py txfill`) faster than a reader drains it, "
-                    "and watch `ui_rx_dropped` leave zero",
+        "why": "zero proves only that nothing overflowed. Driven on "
+               "2026-12-05 at about 760 kB/s of payload for two seconds a "
+               "rung by `tools/linkfill.py`, `ui_rx_dropped` stayed at 0 "
+               "with a reader draining continuously - so the pipe has now "
+               "been pushed and the queue still has not been reached. The "
+               "partial-read fix is untouched either way, because that path "
+               "needs a reader asking for less than one subframe",
+        "exercise": "a reader that asks for FEWER bytes than the subframe "
+                    "carries, which is what patch 0017 retains for, and "
+                    "separately a reader that stops draining while "
+                    "`tools/linkfill.py --ladder` runs, so the 8 KB queue "
+                    "fills rather than being kept empty by the reader",
     },
     {
         "key": "rate-bps",
@@ -73,6 +77,25 @@ GAPS = [
                     "that the FIRST package carrying a rate goes out "
                     "unasked - that is the content-change rule working for a "
                     "field other than the one it was written for",
+    },
+    {
+        "key": "length-gate-one-direction",
+        "claim": "`tools/linklen.py` passing at a rung means the lengths on "
+                 "it carry traffic, and it reports 0 bad at every length",
+        "why": "that zero is read from the DRIVER's `crc_errors` and "
+               "`crc_checked`, which count the host-to-coprocessor "
+               "direction only. The coprocessor's own `check_errors` counts "
+               "the other one and the gate never reads it. Measured "
+               "2026-12-05: the gate passed 9 of 9 lengths at a 480 MHz "
+               "core while that unread counter took about 43 errors a "
+               "length, and `docs/returnpath.md` records the same lengths "
+               "reverting to the fallback within two seconds once the "
+               "coprocessor-to-host direction was driven. A gate that reads "
+               "one direction attests to one direction",
+        "exercise": "read the coprocessor's `check_errors` through the "
+                    "`wire` verb either side of each length's traffic and "
+                    "fail the gate on it, which is the same bracket "
+                    "`tools/linkfill.py --ladder` already takes",
     },
     {
         "key": "length-mismatch-warning",
