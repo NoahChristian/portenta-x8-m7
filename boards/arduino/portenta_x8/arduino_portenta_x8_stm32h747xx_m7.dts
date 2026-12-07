@@ -24,7 +24,7 @@
 	model = "Arduino Portenta X8 (Cortex-M7)";
 
 	chosen {
-		zephyr,sram = &sram0;		/* AXI SRAM, D1 domain, 512K */
+		zephyr,sram = &sram0;		/* AXI SRAM, D1 domain, 508K of 512K */
 		zephyr,flash = &flash0;		/* flash bank 1 at 0x08000000 */
 
 		/*
@@ -122,6 +122,33 @@
 		zephyr,memory-region = "SRAM_RX";
 		zephyr,memory-attr = <DT_MEM_ARM(ATTR_MPU_RAM_NOCACHE)>;
 	};
+
+	/*
+	 * THE CORE-CLOCK RECORDS, the last 4K of the AXI SRAM, cut out of
+	 * sram0 below. Uncached so every store is in memory the moment it
+	 * completes, and in a NOLOAD section the startup code never zeroes,
+	 * so the record survives a warm reset; m7/src/coreclock.c has the
+	 * measurements behind both halves of that.
+	 *
+	 * ITS OWN REGION RATHER THAN Zephyr's `__nocache` SECTION, because
+	 * that section already holds the 128K transmit arena, and 156 more
+	 * bytes made the memory protection unit (MPU) round it up to 256K -
+	 * 128K of padding, measured 2026-12-07. This region is a power of
+	 * two on its own and costs exactly 4K. The base SRAM region still
+	 * spans the full 512K as cacheable; this one is configured after it,
+	 * and where two regions overlap the higher-numbered one applies.
+	 */
+	sram_clk: memory@2407f000 {
+		compatible = "zephyr,memory-region", "mmio-sram";
+		reg = <0x2407f000 0x1000>;
+		zephyr,memory-region = "SRAM_CLK";
+		zephyr,memory-attr = <DT_MEM_ARM(ATTR_MPU_RAM_NOCACHE)>;
+	};
+};
+
+/* 508K, so the clock records above have the last 4K to themselves. */
+&sram0 {
+	reg = <0x24000000 0x7f000>;
 };
 
 /*

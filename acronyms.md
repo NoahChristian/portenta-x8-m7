@@ -123,7 +123,8 @@ customization point; the checker is not.
 | `ISR` | interrupt service routine |
 | `I2C` | inter-integrated circuit bus |
 | `MCU` | microcontroller unit |
-| `MPU` | microprocessor unit |
+| `MPU` | memory protection unit (also refers to microprocessor unit) — the Cortex-M7's unit that sets access and cache attributes per address region; Zephyr's non-cacheable section is one such region |
+| `MPU` | microprocessor unit (also refers to memory protection unit) — a processor that runs an operating system from external memory, as the i.MX 8M Mini does here |
 | `OCRAM` | on-chip random-access memory |
 | `PWM` | pulse-width modulation |
 | `RAM` | random-access memory |
@@ -142,6 +143,7 @@ customization point; the checker is not.
 | `SRAM` | static random-access memory |
 | `ST` | STMicroelectronics, who make the coprocessor on this module. The authority for anything about that part's registers: they publish the reference manual and a permissively licensed driver, so a register-level question goes to them first. See docs/PROVENANCE.md |
 | `TCM` | tightly coupled memory |
+| `DTCM` | data tightly coupled memory — the core's own data memory, reached without the cache. Zephyr writes zero over all of it at every reset to initialize its error-correcting code, so nothing kept there survives a restart |
 | `TSIZE` | the number of frames a transfer is armed for, in the serial peripheral's second control register. Both ends of this board's link must set the same value at every instant: the coprocessor arms exactly this many and the application processor clocks exactly this many, so a disagreement moves bytes that mean nothing in both directions. **The value is negotiated at runtime, not paired at build time** — either end can command a new length, and both fall back to 256 when they stop seeing valid exchanges. Because this peripheral uses software slave-select management it is a clock counter rather than a framer, so a mismatched length does not necessarily break framing: it can concatenate several of the controller's transfers into one exchange and still present a plausible header, which is why the check field rather than the header is what detects a disagreement |
 | `TLS` | transport layer security — it provides confidentiality, which is a different property from the signature that decides whether an image may run |
 | `ULPI` | UTMI+ low pin interface — the universal serial bus transceiver interface |

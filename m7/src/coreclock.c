@@ -66,6 +66,7 @@
 #include <zephyr/devicetree.h>
 #include <zephyr/irq.h>
 #include <zephyr/drivers/timer/system_timer.h>
+#include <zephyr/linker/devicetree_regions.h>
 
 #include <soc.h>
 #include <stm32_ll_bus.h>
@@ -228,9 +229,38 @@ K_WORK_DELAYABLE_DEFINE(x8h7_clk_trial_work, x8h7_clk_trial_expired);
  * does before the first attempt, so the counters alone cannot say which
  * happened. **The accumulating counters live here too, for the same reason** -
  * `changes` is worth having across the restart that a bad change causes.
+ *
+ * IN THE NON-CACHEABLE REGION, because the bus-side memory is otherwise
+ * cached and written back only on eviction. A warm reset discards whatever
+ * lines are still dirty, so a record kept in cached memory survives a
+ * restart only in the lines that happened to be evicted first. Read over the
+ * debug port on 2026-12-07, at 0x24044f84 on image 6c5df77d: the startup
+ * zeroing had reached RAM in three of the four cache lines `counters` spans
+ * and not in the fourth - seven of its eight counters held values no write
+ * in this image explains, the eighth correct only because it was written
+ * again later. The magic word's line had reached RAM, so every later boot
+ * believed the block and never zeroed it again; the identical values were
+ * read on the previous image a day earlier. One line of the trace showed the
+ * same pattern: the fields the last clock change wrote were right and the
+ * rest were not. A dirty line discarded at a warm reset fits all of it; an
+ * invalidate over these lines would too, and was not ruled out. `sram_clk` in
+ * the board device tree is the last 4K of the same bus-side memory, behind a
+ * memory protection unit (MPU) region marked non-cacheable, in a section the
+ * startup code never zeroes - so either way every store here lands in memory
+ * that survives a warm reset. The board file says why it is a region of its
+ * own and not Zephyr's `__nocache` section.
+ *
+ * NOT IN DATA TIGHTLY COUPLED MEMORY (DTCM), which is uncached too and was
+ * tried first: Zephyr's `soc_reset_hook` for this part writes zero over all
+ * of DTCM on every reset, to initialize its error-correcting code. Measured
+ * on image ea556aa7 on 2026-12-07: `changes` read 1 after a clock change and
+ * 0 after the warm reset that followed.
  */
-static __noinit struct x8h7_clk_trace trace;
-static __noinit struct x8h7_clk_report counters;
+#define CLK_RECORD_SECTION \
+	Z_GENERIC_SECTION(LINKER_DT_NODE_REGION_NAME(DT_NODELABEL(sram_clk)))
+
+static struct x8h7_clk_trace trace CLK_RECORD_SECTION;
+static struct x8h7_clk_report counters CLK_RECORD_SECTION;
 
 /*
  * Write the step before the action it names. A plain assignment is enough:
