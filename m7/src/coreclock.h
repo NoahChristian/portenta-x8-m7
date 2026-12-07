@@ -6,8 +6,8 @@
  * The design this implements is docs/coreclock-runtime.md, which carries the
  * reasoning: why the output divider rather than the core prescaler, why the
  * wait states move before a rise and after a fall, why the oscillator park
- * counts as a rise of its own, and why no voltage-scale table belongs in this
- * tree. Read that file before changing anything here.
+ * counts as a rise of its own, and why the voltage scale moves before a rise
+ * and after a fall. Read that file before changing anything here.
  */
 #ifndef X8H7_CORECLOCK_H_
 #define X8H7_CORECLOCK_H_
@@ -62,6 +62,18 @@
  * this leaves the old rate in force rather than a stopped loop.
  */
 #define X8H7_CLK_LOOP_STUCK   6
+/*
+ * THE REGULATOR DID NOT REPORT READY AFTER A VOLTAGE RISE, so the clock was
+ * not raised. The rise comes before anything else moves, so the part is
+ * still at the old rate with the old wait states. Both stay valid while the
+ * voltage climbs, because a higher scale permits more and needs fewer wait
+ * states for the same bus clock. The scale register is left as written.
+ *
+ * A FALL THAT DOES NOT REPORT READY IS NOT THIS CODE. It happens after the
+ * clock has already reached the target, so the caller got the rate it asked
+ * for and the outcome is X8H7_CLK_OK; `vos_stuck` counts it.
+ */
+#define X8H7_CLK_VOLTAGE      7
 
 /*
  * The count of changes applied and every way one was turned away, reported
@@ -96,6 +108,20 @@ struct x8h7_clk_report {
 	uint32_t auto_reverts;
 	uint32_t kept;
 	uint32_t trial_armed;   /* 1 while a return is pending */
+	/*
+	 * THE VOLTAGE SCALE. `vos` and `vos_boot` are scale numbers, 0 to 3,
+	 * where 0 is overdrive and 3 is the lowest voltage, and 4 is a register
+	 * reading that names no scale. They are decoded from the two registers
+	 * beside them. The raw words are carried as well because the decoding
+	 * is exactly the part that has been wrong on this line before: scale 0
+	 * and scale 1 share one field value, and only `ODEN` tells them apart.
+	 */
+	uint32_t vos;           /* the scale in force, read when reported */
+	uint32_t vos_boot;      /* the scale the image booted at */
+	uint32_t vos_changes;   /* scale moves that reported ready */
+	uint32_t vos_stuck;     /* scale moves whose ready flag never came */
+	uint32_t d3cr;          /* PWR_D3CR as read when reported */
+	uint32_t pwrcr;         /* SYSCFG_PWRCR as read when reported */
 };
 
 /*
@@ -214,8 +240,13 @@ void x8h7_coreclock_init(void);
  * to move the core back" under CLK2 and means "about to restart the loop"
  * under CLK3, so a stale block read against this table would name a statement
  * four places away from where the part actually stopped.
+ *
+ * "CLK3" -> "CLK4" when the voltage scale moved into the sequence, with one
+ * step before the wait states rise and one after they fall. The report
+ * counters live in the same uncleared memory and grew six fields, so the
+ * new magic word is also what clears a block laid out for the old struct.
  */
-#define X8H7_CLK_TRACE_MAGIC  0x434C4B33u  /* "CLK3" */
+#define X8H7_CLK_TRACE_MAGIC  0x434C4B34u  /* "CLK4" */
 
 /*
  * The steps, in the order the sequence performs them. Written before the
@@ -227,19 +258,21 @@ void x8h7_coreclock_init(void);
 #define X8H7_CLK_STEP_SEM           3u  /* about to take the RCC semaphore */
 #define X8H7_CLK_STEP_IRQ           4u  /* about to mask interrupts */
 #define X8H7_CLK_STEP_CYCCNT        5u  /* about to read the cycle counter */
-#define X8H7_CLK_STEP_LATENCY_UP    6u  /* about to raise the wait states */
-#define X8H7_CLK_STEP_HSI           7u  /* about to ready the oscillator */
-#define X8H7_CLK_STEP_PARK          8u  /* about to move the core off PLL1 */
-#define X8H7_CLK_STEP_PLL_OFF       9u  /* about to stop the loop */
-#define X8H7_CLK_STEP_DIVP         10u  /* about to write the divider */
-#define X8H7_CLK_STEP_PLL_ON       11u  /* about to restart the loop */
-#define X8H7_CLK_STEP_RELOCK       12u  /* about to wait for the lock */
-#define X8H7_CLK_STEP_VERIFY       13u  /* about to read the divider back */
-#define X8H7_CLK_STEP_RESTORE      14u  /* about to move the core back */
-#define X8H7_CLK_STEP_LATENCY_DOWN 15u  /* about to lower the wait states */
-#define X8H7_CLK_STEP_SCALER       16u  /* about to tell the kernel the rate */
-#define X8H7_CLK_STEP_UNWIND       17u  /* about to release what it took */
-#define X8H7_CLK_STEP_DONE         18u  /* returned normally */
+#define X8H7_CLK_STEP_VOS_UP        6u  /* about to raise the voltage scale */
+#define X8H7_CLK_STEP_LATENCY_UP    7u  /* about to raise the wait states */
+#define X8H7_CLK_STEP_HSI           8u  /* about to ready the oscillator */
+#define X8H7_CLK_STEP_PARK          9u  /* about to move the core off PLL1 */
+#define X8H7_CLK_STEP_PLL_OFF      10u  /* about to stop the loop */
+#define X8H7_CLK_STEP_DIVP         11u  /* about to write the divider */
+#define X8H7_CLK_STEP_PLL_ON       12u  /* about to restart the loop */
+#define X8H7_CLK_STEP_RELOCK       13u  /* about to wait for the lock */
+#define X8H7_CLK_STEP_VERIFY       14u  /* about to read the divider back */
+#define X8H7_CLK_STEP_RESTORE      15u  /* about to move the core back */
+#define X8H7_CLK_STEP_LATENCY_DOWN 16u  /* about to lower the wait states */
+#define X8H7_CLK_STEP_VOS_DOWN     17u  /* about to lower the voltage scale */
+#define X8H7_CLK_STEP_SCALER       18u  /* about to tell the kernel the rate */
+#define X8H7_CLK_STEP_UNWIND       19u  /* about to release what it took */
+#define X8H7_CLK_STEP_DONE         20u  /* returned normally */
 
 struct x8h7_clk_trace {
 	uint32_t magic;
@@ -283,6 +316,13 @@ struct x8h7_clk_trace {
 	uint32_t cr_after_off;      /* RCC_CR once the loop was seen stopped */
 	uint32_t divr_after_write;  /* PLL1DIVR after the writes, before restart */
 	uint32_t cr_after_on;       /* RCC_CR once the lock was seen returned */
+	/*
+	 * The scale the last attempt left and the one it aimed for. A fault at
+	 * step VOS_UP or VOS_DOWN leaves these two different, and the pair says
+	 * which way the voltage was moving when it stopped.
+	 */
+	uint32_t vos_from;
+	uint32_t vos_to;
 };
 
 /*

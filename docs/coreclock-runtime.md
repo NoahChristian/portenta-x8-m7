@@ -188,27 +188,168 @@ move at runtime. Take the ratio once at init from the boot values and apply
 it to the target; do not pass SYSCLK in place of HCLK, which would overstate
 the frequency and silently add wait states to every measurement.
 
-## Voltage scaling needs no table either, and that is not a dodge
+## The voltage scale moves with the clock
 
-The frequency-to-scale mapping is `UTILS_MAX_FREQUENCY_SCALE0..3` in the
-vendor's `stm32h7xx_ll_utils.c`. It is revision-dependent - three different
-sets behind `#if` - and it is **private to that translation unit**, so it
-cannot be called and must not be retyped.
+**Until 2026-12-06 it did not, and the reason given here was wrong.** This
+section used to say Zephyr's clock init chose the scale for the rate the
+image was built at, so the boot scale covered every rung below it. The
+conclusion held and the premise did not. Zephyr v4.5.0's
+`optimize_regulator_voltage_scale(uint32_t sysclk_freq)` never reads its
+argument and sets the top scale at every rate. The part was read at scale
+0, overdrive, at both 480 MHz and a commanded 32 (`docs/MEASURED.md`,
+2026-12-06). So every power and temperature figure at a slow rung was taken
+at the 480 MHz operating point. That is why the scale moves now: the rung
+ladder exists to find how little core this link needs.
 
-It is also not needed. Zephyr's clock init calls
-`optimize_regulator_voltage_scale()` for the rate the image was built at, so
-**the boot voltage scale already covers the image's maximum frequency, and
-DIVP can only produce rates at or below it.** Every reachable target is
-therefore covered by the voltage already set.
+**Upstream has since fixed the build-time half.** Zephyr commit 848d6bb115
+(2026-11-20) replaces that function with a `voltage-scale` devicetree
+property on the power node. It does not help here. It is fixed when the
+image is built, and an image built at 480 must boot at scale 0, so a
+commanded rung still needs the scale moved at runtime. That is this file's
+job.
 
-So: **build at 480 MHz and the whole range 480 down to 8 is live in both
-directions, repeatedly.** The ceiling is the part's own maximum rather than
-an artifact of the implementation. Lowering the scale at a slow rung would
-save power and needs the reference manual's table; it is an optimization, not
-a capability, and nothing here depends on it.
+### The limits are typed, and that is deliberate
 
-The one guard the function owes: **refuse a target above the rate the image
-booted at**, because that is the rate the voltage was set for.
+The vendor's own table, `UTILS_MAX_FREQUENCY_SCALE*` in
+`stm32h7xx_ll_utils.c`, is private to that file and has no scale 0 entry for
+this line, so it cannot be used. `m7/src/coreclock_plan.h` carries the
+datasheet figures for the STM32H742/3/5/7 and H750/3/5/7, the same ones
+Zephyr's upstream driver carries:
+
+| scale | most `SYSCLK` | most `HCLK` | rungs here, prescaler 2 |
+|---|---|---|---|
+| 0, overdrive | 480 MHz | 240 MHz | 480 |
+| 1 | 400 MHz | 200 MHz | none |
+| 2 | 300 MHz | 150 MHz | 240 |
+| 3 | 200 MHz | 100 MHz | 160 and below |
+
+`x8h7_clk_scale_for` picks the lowest voltage that covers both clocks, and
+`coreclock_plan_selftest.c` restates every limit at the boundary and one
+hertz past it, so an edit to the table fails a test.
+
+### Up first, down last
+
+Every clock the sequence passes through has to be legal at the scale in
+force at that moment: the rate it leaves, the oscillator park and the
+target. So:
+
+- **A rise in voltage comes before anything else moves**, at the old rate,
+  which both scales cover. The wait states in force stay valid, because at a
+  higher voltage the flash needs fewer of them for the same bus clock. Then
+  the wait states rise as before, and the vendor's routine chooses them for
+  the scale just set, because it reads the scale register.
+- **A fall in voltage comes after the clock is at the target and the wait
+  states have come down.** At a lower voltage the flash needs more wait
+  states, and the vendor's routine cannot say how many until the lower
+  scale is in force. So the latency goes to seven, which covers every
+  scale, and is read back. The scale moves. Then the vendor's routine sets
+  the real latency against the new scale. If the latency read-back fails,
+  the voltage stays where it is.
+
+The park at 64 MHz, a 32 MHz bus, fits scale 3, and a build assertion in
+`coreclock.c` holds the tree to that.
+
+**Overdrive is two steps each way on this line**, because scale 0 is the
+scale 1 field value plus `SYSCFG_PWRCR.ODEN`. In: set scale 1 and wait for
+the ready flag, then set `ODEN` and wait. Out: clear `ODEN` and wait, then
+write the target's field and wait. Every wait has the file's usual
+iteration budget.
+
+### The booted scale is the ceiling on voltage
+
+The sequence never sets a scale above the one the image booted at. Overdrive
+is only legal under some supply configurations, and boot is what decided
+that. A rate that would need more is refused as `above_boot`, before any
+register is written.
+
+The rate ceiling stays as well: **refuse a target above the rate the image
+booted at**, the highest rate that image has been seen to run.
+
+### When the regulator does not report ready
+
+- **On a rise**: nothing but the scale register has moved. The clock is not
+  raised, and `clk` answers `voltage`. A higher voltage than the clock needs
+  is safe, so the scale is left as written.
+- **On a fall**: the clock already reached the target, so the answer is `ok`
+  and `clk_vos_stuck` counts it. The latency is then chosen against the
+  scale field as the failed step left it. In this vendor revision's tables a
+  lower scale's band edges sit at or below a higher one's, so that latency
+  covers either outcome.
+
+### What the reply carries
+
+`clk_vos` and `clk_vos_boot` are scale numbers, with 4 for a register
+reading that names no scale. `clk_d3cr` and `clk_pwrcr` are the two raw
+registers they were decoded from, because scale 0 and scale 1 share a field
+value and only `ODEN` separates them. `clk_vos_changes` and `clk_vos_stuck`
+count moves that did and did not report ready, and `clk_trace_vos_from` and
+`clk_trace_vos_to` are the move the last attempt planned.
+
+### Checked on the part, 2026-12-06
+
+Image `f2651ee84a69bd03`, firmware 0.1.11, flashed through `tools/m7load.py`
+and confirmed. Steps 1 to 5 matched their predictions; step 6 could not
+decide. Results first, then the list as it was written before the flash.
+
+| step | read off the part |
+|---|---|
+| 1, boot | `clk_vos 0`, `clk_vos_boot 0`, `clk_d3cr 0x0000e000` (`VOS` `0b11`, `VOSRDY`), `clk_pwrcr 0x00000081` (`ODEN`) |
+| 2, `clk 32` on a 60 s trial | `clk_status ok`, `clk_vos 3`, `clk_d3cr 0x00006000` (`VOS` `0b01`, `VOSRDY`), `clk_pwrcr 0x00000000`, `clk_vos_changes 1`, `clk_vos_stuck 0` |
+| 3, trial expiry | back at 480 MHz, `clk_auto_reverts 1`, `clk_vos 0`, `clk_d3cr 0x0000e000`, `clk_pwrcr 0x00000081`, `clk_vos_changes 2`, trace 3 to 0 |
+| 4, 240 / 120 / 480 | scale 2 (`clk_d3cr 0x0000a000`), scale 3, scale 0; `clk_vos_changes 5`, `clk_vos_stuck 0`, `clk_faults 0`, `clk_waitstates 0` throughout |
+| 5, link at scale 3 | `tools/linklen.py --min-mhz 32` inside a 300 s trial at 32 MHz: 9 of 9 lengths, 256 to 65536 bytes, 0 bad checks, recorded in `length_gate.csv` at 32 MHz. Same gate at 480 MHz first: 9 of 9 |
+| 6, die temperature | 40.6, 41.2, 41.6 degrees Celsius at 32 MHz on scale 3, against 40.0 to 42.5 across the 48 points of the scale 0 sweep at the same rung |
+
+**Step 6 is inconclusive, and the falsifier as written was too weak to
+decide it.** On this sensor the whole span from 32 MHz to 480 MHz is about
+3 degrees (41 against 43.8, read the same afternoon). A voltage change at a
+rung where the core draws little is expected to be smaller than that, and
+the sensor reads in steps of about 0.3 degrees with more spread than that
+between points. So no difference here does not show that the regulator
+stayed put. The evidence that it moved is the register state: the field read
+back as written, and `VOSRDY` was set after every move. An observation
+independent of the registers needs a meter on the core supply rail, measured
+at one rung on both scales. This image always runs 32 MHz at scale 3, so the
+scale 0 side of that measurement needs the previous image, which ran every
+rung at scale 0.
+
+The serial port question in step 5 is answered for this board by
+measurement: the link carries every length at scale 3. Whether the
+datasheet's kernel-clock limit at scale 3 covers it has still not been read.
+
+As written before the flash:
+
+1. **`clk` with no argument right after boot.** Predict `clk_vos 0`,
+   `clk_vos_boot 0`, `clk_d3cr` with `VOS` `0b11` and `VOSRDY` set, and
+   `clk_pwrcr` with `ODEN` set - the registers `MEASURED.md` read on
+   2026-12-06. Falsifier: `clk_vos_boot 1` with `ODEN` set in `clk_pwrcr`
+   means the decoding is wrong.
+2. **`clk 32 60`, then `clk`.** Predict `clk_status ok`, `clk_vos 3`,
+   `clk_vos_changes 1`, `clk_vos_stuck 0`, and `clk_d3cr` with `VOS` `0b01`.
+   The trial deadline brings the part back by itself if the link dies at
+   scale 3.
+3. **Let that deadline expire.** Predict a return to 480 MHz at `clk_vos 0`
+   with `clk_vos_changes 2`. This is the overdrive entry, the one move this
+   project has never made outside Zephyr's boot code.
+4. **`clk 240`, then `clk 120`, then `clk 480`.** Scale 2, scale 3, then
+   scale 0: both middle moves and both overdrive steps.
+5. **The link at scale 3.** `tools/linkcheck.py` and a short `linklen`
+   pass at a commanded 32 MHz, before any sweep is believed. The serial
+   port's kernel clock and the converter's both run from the 64 MHz
+   oscillator, which is what the part runs on out of reset, at scale 3.
+   Whether the datasheet's kernel-clock limits at scale 3 cover 64 MHz for
+   that serial port has not been checked. This run is what answers it.
+6. **The die temperature at scale 3 against scale 0** at the same commanded
+   rung. Predict lower. Falsifier: no difference beyond a sweep's spread,
+   which would mean the regulator did not move whatever the registers say.
+
+**A separate problem, found while doing this and not fixed here.** This
+build's `stm32h7xx_ll_utils.c` predates hal_stm32 pull request 418 (merged
+2026-10-29). For this part it reads scale 0 as scale 1 and picks two wait
+states for a 240 MHz bus. That pull request's own description puts the
+reference manual's figure for scale 0 at four. Zephyr's boot uses the same
+routine, so that is the setting the part has always run at 480. It is a
+property of the module version, not of this file.
 
 ## The link is held across it with back pressure
 

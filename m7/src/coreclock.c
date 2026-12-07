@@ -11,8 +11,9 @@
  * Abbreviations, expanded once here and then used short, per acronyms.md:
  * the reset and clock control block (RCC), the phase-locked loop (PLL) whose
  * output divider (DIVP) sets the system clock (SYSCLK), the bus clock (HCLK)
- * that SYSCLK is divided down to, and the high-speed internal oscillator
- * (HSI) the system clock parks on while the loop is reconfigured.
+ * that SYSCLK is divided down to, the high-speed internal oscillator (HSI)
+ * the system clock parks on while the loop is reconfigured, and the voltage
+ * scale (VOS) the core regulator is set to.
  *
  * ===========================================================================
  * WHAT MAKES THIS SAFE TO FLASH ONTO A PART THAT NEEDS THE DEBUG PORT TO
@@ -67,7 +68,10 @@
 #include <zephyr/drivers/timer/system_timer.h>
 
 #include <soc.h>
+#include <stm32_ll_bus.h>
+#include <stm32_ll_pwr.h>
 #include <stm32_ll_rcc.h>
+#include <stm32_ll_system.h>
 #include <stm32_ll_utils.h>
 #include <stm32_hsem.h>
 
@@ -126,6 +130,28 @@ BUILD_ASSERT(PARK_SYSCLK_HZ / HPRE_DIV <= 45000000,
 	     "zero-wait-state band, or the park itself needs a scale change");
 
 /*
+ * AND THE PARK FITS THE LOWEST SCALE'S CLOCK LIMITS, which now matters.
+ * The sequence can start from scale 3 and pass through the park before any
+ * voltage moves, so the park has to be legal there.
+ */
+BUILD_ASSERT(PARK_SYSCLK_HZ <= X8H7_VOS3_SYSCLK_MAX_HZ &&
+	     PARK_SYSCLK_HZ / HPRE_DIV <= X8H7_VOS3_HCLK_MAX_HZ,
+	     "the oscillator park must fit voltage scale 3, the lowest this sets");
+
+/*
+ * THE SCALE SEQUENCE IS WRITTEN FOR ONE FAMILY OF PARTS, and these two stop
+ * it building for any other. The limits in `coreclock_plan.h` are this
+ * family's. The register sequence assumes overdrive is a separate bit,
+ * `SYSCFG_PWRCR.ODEN`, on top of the scale 1 field value, which is how
+ * these lines are built and not how the later H7 lines are.
+ */
+BUILD_ASSERT(IS_ENABLED(CONFIG_SOC_STM32H747XX_M7),
+	     "coreclock.c's voltage limits are the STM32H742/3/5/7 and H750/3/5/7 table");
+#if !defined(SYSCFG_PWRCR_ODEN)
+#error "coreclock.c's scale sequence needs overdrive as SYSCFG_PWRCR.ODEN"
+#endif
+
+/*
  * HOW LONG A READY FLAG MAY BE POLLED.
  *
  * The three waits are the loop stopping, the loop re-locking and the system
@@ -164,6 +190,7 @@ int x8h7_flow_hold(uint32_t ms);
 
 static uint32_t boot_hz;
 static uint32_t loop_hz;
+static uint32_t boot_vos;
 static uint8_t captured;
 
 /*
@@ -212,6 +239,135 @@ static __noinit struct x8h7_clk_report counters;
 static void step(uint32_t s)
 {
 	trace.step = s;
+}
+
+/*
+ * ===========================================================================
+ * THE VOLTAGE SCALE: READ IT, AND MOVE IT ONE DOCUMENTED STEP AT A TIME
+ * ===========================================================================
+ *
+ * Scale numbers here are the reference manual's: 0 is overdrive and the
+ * highest voltage, 3 the lowest. On this line scale 0 is not a value of the
+ * scale field. It is the scale 1 field value with `SYSCFG_PWRCR.ODEN` set,
+ * and the vendor's header defines SCALE0 and SCALE1 as the same number. So a
+ * reading of the field alone cannot tell them apart. That is why the
+ * reading takes both registers, and why no `switch` below names SCALE0: it
+ * would be a duplicate case label.
+ */
+static uint32_t vos_read(void)
+{
+	uint32_t field = LL_PWR_GetRegulVoltageScaling();
+
+	if (field == LL_PWR_REGU_VOLTAGE_SCALE1) {
+		return ((SYSCFG->PWRCR & SYSCFG_PWRCR_ODEN) != 0u) ? 0u : 1u;
+	}
+	if (field == LL_PWR_REGU_VOLTAGE_SCALE2) {
+		return 2u;
+	}
+	if (field == LL_PWR_REGU_VOLTAGE_SCALE3) {
+		return 3u;
+	}
+	/*
+	 * The fourth field value is reserved on this line. Reported as such
+	 * rather than mapped to a neighbor, so the planner refuses to plan from
+	 * it instead of moving the voltage from a scale nobody is in.
+	 */
+	return X8H7_VOS_UNKNOWN;
+}
+
+/* The scale field value for a scale number; scale 0's is scale 1's. */
+static uint32_t vos_field(uint32_t scale)
+{
+	if (scale == 3u) {
+		return LL_PWR_REGU_VOLTAGE_SCALE3;
+	}
+	if (scale == 2u) {
+		return LL_PWR_REGU_VOLTAGE_SCALE2;
+	}
+	return LL_PWR_REGU_VOLTAGE_SCALE1;
+}
+
+/*
+ * `VOSRDY`, bounded like every other ready flag in this file.
+ *
+ * Each write is read back before this is polled, as the vendor's own scale
+ * macro does. The read-back is what makes the write complete before the
+ * flag is sampled, so the poll cannot see the ready flag left over from the
+ * scale being left.
+ */
+static int poll_vos_ready(void)
+{
+	uint32_t budget = READY_POLL_BUDGET;
+
+	while (budget-- != 0u) {
+		if (LL_PWR_IsActiveFlag_VOS() != 0u) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Move the voltage from `from` to `to`. Returns 1 when every step reported
+ * ready and 0 at the first that did not, leaving the registers as that step
+ * wrote them.
+ *
+ * THE ORDER IS THE REFERENCE MANUAL'S, and both directions pass through
+ * scale 1 when overdrive is involved:
+ *
+ *   up into scale 0    set the field to scale 1 and wait, then set `ODEN`
+ *                      and wait. Overdrive is entered from scale 1 only.
+ *   down out of 0      clear `ODEN` and wait, then write the field for the
+ *                      target and wait.
+ *
+ * Between scales 1, 2 and 3 it is one field write and one wait.
+ *
+ * Interrupts are masked and the clock semaphore held by the caller. The
+ * semaphore covers the clock enable for the system configuration block,
+ * which is a clock register; the scale registers are not.
+ */
+static int vos_move(uint32_t from, uint32_t to)
+{
+	volatile uint32_t readback;
+
+	/* Zephyr's driver enables this block's clock "so the ODEN write takes
+	 * effect". Repeated here so the write does not depend on boot. */
+	LL_APB4_GRP1_EnableClock(LL_APB4_GRP1_PERIPH_SYSCFG);
+
+	if (to < from) {
+		if (LL_PWR_GetRegulVoltageScaling() != vos_field(to)) {
+			LL_PWR_SetRegulVoltageScaling(vos_field(to));
+			readback = PWR->D3CR;
+			if (!poll_vos_ready()) {
+				return 0;
+			}
+		}
+		if (to == 0u) {
+			SYSCFG->PWRCR |= SYSCFG_PWRCR_ODEN;
+			readback = SYSCFG->PWRCR;
+			if (!poll_vos_ready()) {
+				return 0;
+			}
+		}
+	} else if (to > from) {
+		if ((SYSCFG->PWRCR & SYSCFG_PWRCR_ODEN) != 0u) {
+			SYSCFG->PWRCR &= ~SYSCFG_PWRCR_ODEN;
+			readback = SYSCFG->PWRCR;
+			if (!poll_vos_ready()) {
+				return 0;
+			}
+		}
+		if (LL_PWR_GetRegulVoltageScaling() != vos_field(to)) {
+			LL_PWR_SetRegulVoltageScaling(vos_field(to));
+			readback = PWR->D3CR;
+			if (!poll_vos_ready()) {
+				return 0;
+			}
+		}
+	}
+
+	(void)readback;
+	return 1;
 }
 
 /*
@@ -268,6 +424,22 @@ void x8h7_coreclock_init(void)
 	 * a `trace.step` naming where it died.
 	 */
 	z_stm32_hsem_unlock(CFG_HW_RCC_SEMID);
+
+	/*
+	 * THE BOOTED SCALE, READ WITH THE SYSTEM CONFIGURATION CLOCK ON.
+	 * `ODEN` lives in that block, and Zephyr's driver turns its clock on
+	 * at boot "so the ODEN write takes effect". This reading decides
+	 * between scale 0 and scale 1, so it is not left depending on boot
+	 * having done that. Taken under the semaphore because the enable is a
+	 * clock register the other core shares.
+	 *
+	 * This scale is the highest voltage the sequence will ever set; see
+	 * `x8h7_clk_plan_scale`.
+	 */
+	z_stm32_hsem_lock(CFG_HW_RCC_SEMID, HSEM_LOCK_DEFAULT_RETRY);
+	LL_APB4_GRP1_EnableClock(LL_APB4_GRP1_PERIPH_SYSCFG);
+	z_stm32_hsem_unlock(CFG_HW_RCC_SEMID);
+	boot_vos = vos_read();
 
 	/*
 	 * The no-init block holds whatever was in that memory at power-on, so
@@ -382,6 +554,7 @@ static int coreclock_apply(uint32_t target_hz)
 {
 	struct x8h7_clk_plan plan;
 	uint32_t now_hz;
+	uint32_t now_vos;
 	uint32_t hclk_park;
 	uint32_t achieved_p;
 	uint32_t achieved_hz;
@@ -422,10 +595,30 @@ static int coreclock_apply(uint32_t target_hz)
 		return rc;
 	}
 
-	/* Already there, and still running off the loop. Nothing to do, and
-	 * saying so costs the link nothing. */
+	/*
+	 * THE SCALE IS PLANNED FROM THE REGISTERS, not from the last scale this
+	 * file set. A move that never reported ready leaves the part somewhere
+	 * other than where the plan aimed, and the next plan starts from that.
+	 */
+	now_vos = vos_read();
+	rc = x8h7_clk_plan_scale(target_hz, HPRE_DIV, now_vos, boot_vos, &plan);
+	if (rc == X8H7_CLK_ABOVE_BOOT) {
+		counters.above_boot++;
+		return rc;
+	}
+	if (rc != X8H7_CLK_OK) {
+		counters.unreachable++;
+		return rc;
+	}
+
+	/* Already there, still running off the loop, and at the scale this
+	 * rate gets. Nothing to do, and saying so costs the link nothing. A
+	 * part at the right rate and the wrong scale takes the whole sequence:
+	 * the re-lock is a few thousand cycles, and one path is easier to
+	 * trust than two. */
 	if (target_hz == now_hz &&
-	    LL_RCC_GetSysClkSource() == LL_RCC_SYS_CLKSOURCE_STATUS_PLL1) {
+	    LL_RCC_GetSysClkSource() == LL_RCC_SYS_CLKSOURCE_STATUS_PLL1 &&
+	    plan.vos_raise_first == 0u && plan.vos_lower_last == 0u) {
 		return X8H7_CLK_OK;
 	}
 
@@ -441,6 +634,8 @@ static int coreclock_apply(uint32_t target_hz)
 	trace.target_hz = target_hz;
 	trace.from_hz = now_hz;
 	trace.divp = plan.divp;
+	trace.vos_from = now_vos;
+	trace.vos_to = plan.vos_target;
 	step(X8H7_CLK_STEP_PLANNED);
 
 	step(X8H7_CLK_STEP_FLOW_HELD);
@@ -468,6 +663,41 @@ static int coreclock_apply(uint32_t target_hz)
 
 	step(X8H7_CLK_STEP_CYCCNT);
 	t0 = DWT->CYCCNT;
+
+	/*
+	 * ======================================================================
+	 * VOLTAGE UP FIRST, BEFORE ANY CLOCK OR WAIT STATE MOVES.
+	 * ======================================================================
+	 *
+	 * Every clock the sequence passes through - the rate in force, the park
+	 * and the target - must be legal at the scale in force at that moment.
+	 * Raising first makes all three legal for the whole sequence.
+	 *
+	 * The wait states in force stay valid across the rise. The flash needs
+	 * fewer of them, not more, at a higher voltage for the same bus clock:
+	 * in the tables of `stm32h7xx_ll_utils.c` for this part, every scale's
+	 * band edges sit at or above the next lower scale's.
+	 *
+	 * The vendor's latency routine reads the scale register, so the latency
+	 * raised below is chosen for the scale this has just set. That is the
+	 * other reason the voltage goes first.
+	 */
+	step(X8H7_CLK_STEP_VOS_UP);
+	if (plan.vos_raise_first) {
+		if (!vos_move(now_vos, plan.vos_target)) {
+			/* Nothing but the scale has been touched, and a higher
+			 * voltage than the clock needs is safe, so this unwinds
+			 * the same way the refusals below do. */
+			counters.last_cyc = DWT->CYCCNT - t0;
+			counters.vos_stuck++;
+			irq_unlock(key);
+			z_stm32_hsem_unlock(CFG_HW_RCC_SEMID);
+			(void)x8h7_flow_hold(0u);
+			step(X8H7_CLK_STEP_DONE);   /* unwound cleanly */
+			return X8H7_CLK_VOLTAGE;
+		}
+		counters.vos_changes++;
+	}
 
 	/* Wait states BEFORE a rise, and the park counts as one. */
 	step(X8H7_CLK_STEP_LATENCY_UP);
@@ -744,6 +974,52 @@ static int coreclock_apply(uint32_t target_hz)
 	}
 
 	/*
+	 * ======================================================================
+	 * VOLTAGE DOWN LAST, ONCE THE CLOCK IS ALREADY AT THE TARGET.
+	 * ======================================================================
+	 *
+	 * At a lower voltage the flash needs MORE wait states for the same bus
+	 * clock, so the latency has to cover the new scale before the scale
+	 * moves. The vendor's routine cannot say what the new scale needs until
+	 * the new scale is in force, because it reads the register.
+	 *
+	 * So the latency goes to its maximum, seven, which is enough at every
+	 * scale and every bus clock this part runs. Extra wait states only cost
+	 * speed. It is read back before the voltage moves, because a latency
+	 * that did not take is the one condition under which lowering the
+	 * voltage is unsafe. Then the scale moves, and the vendor's routine sets
+	 * the real latency against the scale register.
+	 *
+	 * IF THE SCALE DOES NOT REPORT READY, the routine reads the scale field
+	 * as the failed step left it. Every value it can hold then is the scale
+	 * being left or one below it, and in this vendor revision's tables a
+	 * lower scale's latency band edges sit at or below the higher scale's,
+	 * so the latency chosen covers whichever way the regulator settles.
+	 * Scale 0 reads as scale 1 there, and that routine uses one table for
+	 * both. The rate was reached, so this is counted, not returned.
+	 */
+	step(X8H7_CLK_STEP_VOS_DOWN);
+	if (plan.vos_lower_last) {
+		LL_FLASH_SetLatency(LL_FLASH_LATENCY_7);
+		if (LL_FLASH_GetLatency() != LL_FLASH_LATENCY_7) {
+			/* The latency in force is still the one chosen for the
+			 * scale in force, so staying at the higher voltage is
+			 * correct. Counted where every latency refusal is. */
+			counters.waitstates++;
+		} else {
+			if (vos_move(now_vos, plan.vos_target)) {
+				counters.vos_changes++;
+			} else {
+				counters.vos_stuck++;
+			}
+			if (LL_SetFlashLatency(achieved_hclk) != SUCCESS) {
+				/* Left at seven: slow and correct. */
+				counters.waitstates++;
+			}
+		}
+	}
+
+	/*
 	 * NOW THE KERNEL'S OWN RATE. Everything derived from it follows:
 	 * `k_cyc_to_us_floor64` and so every microsecond field in the `wire`
 	 * and `dwt` replies, every `K_MSEC` timeout, `k_sleep`, the timers and
@@ -901,4 +1177,8 @@ void x8h7_coreclock_report(struct x8h7_clk_report *r)
 	r->loop_hz = loop_hz;
 	r->hclk_hz = now / HPRE_DIV;
 	r->divp = LL_RCC_PLL1_GetP();
+	r->vos = vos_read();
+	r->vos_boot = boot_vos;
+	r->d3cr = PWR->D3CR;
+	r->pwrcr = SYSCFG->PWRCR;
 }

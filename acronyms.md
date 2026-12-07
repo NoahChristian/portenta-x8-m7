@@ -103,6 +103,7 @@ customization point; the checker is not.
 | `HCLK` | the bus clock, `SYSCLK` divided by the bus prescaler. It is the frequency the flash wait states are chosen against, which is why it and `SYSCLK` must not be confused |
 | `DIVP` | the first loop's output divider, the field that sets `SYSCLK` from the loop frequency. It is what `m7/boards/coreclock.overlay` varies to make the nine core-clock rungs |
 | `HSI` | high-speed internal oscillator — the coprocessor's own 64 MHz source. It feeds the loop on this board, and is what the system clock parks on while the loop is reconfigured |
+| `VOS` | voltage scale — the core regulator's setting, 0 to 3, where 0 is the overdrive scale and the highest voltage and 3 the lowest. Each scale caps `SYSCLK` and `HCLK`. On this part scale 0 is the scale 1 field value plus the `ODEN` bit in `SYSCFG_PWRCR` |
 | `UDC` | USB device controller — the side that answers a host rather than enumerating one |
 | `OTG` | on-the-go — a USB port able to take either role, selected at run time |
 | `FPU` | floating-point unit |

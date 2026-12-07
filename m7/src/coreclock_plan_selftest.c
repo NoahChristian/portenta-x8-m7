@@ -52,6 +52,122 @@ static const struct {
 	{ 32, 30 }, { 24, 40 }, { 16, 60 }, { 8, 120 },
 };
 
+/*
+ * THE SCALE EACH RUNG GETS, written out per rung with a bus prescaler of
+ * two. 240 sits in scale 2 on its 120 MHz bus. Everything from 160 down sits
+ * in scale 3.
+ */
+static const struct {
+	uint32_t mhz;
+	uint32_t vos;
+} scale_960[] = {
+	{ 480, 0 }, { 240, 2 }, { 160, 3 }, { 120, 3 },
+	{ 32, 3 }, { 24, 3 }, { 16, 3 }, { 8, 3 },
+};
+
+static int scale_cases(void)
+{
+	struct x8h7_clk_plan p;
+	unsigned int i;
+	int rc;
+
+	for (i = 0u; i < (sizeof(scale_960) / sizeof(scale_960[0])); i++) {
+		rc = x8h7_clk_plan_scale(MHZ(scale_960[i].mhz), HPRE, 0u, 0u, &p);
+		CHECK(rc == X8H7_CLK_OK, "a rung was refused a scale");
+		CHECK(p.vos_target == scale_960[i].vos, "wrong scale for a rung");
+	}
+
+	/*
+	 * ---- each limit, at it and one hertz past it ----
+	 *
+	 * The table restated, so editing a limit in the header fails here.
+	 * The bus limits are checked apart from the clock limits, because a
+	 * prescaler of two keeps every bus clock inside its limit whenever the
+	 * system clock is, and that would hide a wrong bus limit.
+	 */
+	CHECK(x8h7_clk_scale_for(MHZ(200), MHZ(100)) == 3, "200/100 not scale 3");
+	CHECK(x8h7_clk_scale_for(MHZ(200) + 1u, MHZ(100)) == 2, "past 200 stayed in scale 3");
+	CHECK(x8h7_clk_scale_for(MHZ(200), MHZ(100) + 1u) == 2, "a bus past 100 stayed in scale 3");
+	CHECK(x8h7_clk_scale_for(MHZ(300), MHZ(150)) == 2, "300/150 not scale 2");
+	CHECK(x8h7_clk_scale_for(MHZ(300) + 1u, MHZ(150)) == 1, "past 300 stayed in scale 2");
+	CHECK(x8h7_clk_scale_for(MHZ(300), MHZ(150) + 1u) == 1, "a bus past 150 stayed in scale 2");
+	CHECK(x8h7_clk_scale_for(MHZ(400), MHZ(200)) == 1, "400/200 not scale 1");
+	CHECK(x8h7_clk_scale_for(MHZ(400) + 1u, MHZ(200)) == 0, "past 400 stayed in scale 1");
+	CHECK(x8h7_clk_scale_for(MHZ(400), MHZ(200) + 1u) == 0, "a bus past 200 stayed in scale 1");
+	CHECK(x8h7_clk_scale_for(MHZ(480), MHZ(240)) == 0, "480/240 not scale 0");
+	CHECK(x8h7_clk_scale_for(MHZ(480) + 1u, MHZ(240)) == -1, "past 480 was given a scale");
+	CHECK(x8h7_clk_scale_for(MHZ(480), MHZ(240) + 1u) == -1, "a bus past 240 was given a scale");
+
+	/*
+	 * THE OSCILLATOR PARK FITS THE LOWEST SCALE. The sequence moves through
+	 * the park with the scale in force, which may be scale 3. `coreclock.c`
+	 * asserts this against the tree as well; this case covers the number.
+	 */
+	CHECK(x8h7_clk_scale_for(PARK, PARK / HPRE) == 3, "the park needs more than scale 3");
+
+	/* ---- which side of the clock change the scale moves on ---- */
+
+	/* A fall from the top: the voltage comes down last. */
+	rc = x8h7_clk_plan_scale(MHZ(32), HPRE, 0u, 0u, &p);
+	CHECK(rc == X8H7_CLK_OK && p.vos_target == 3u, "480 to 32 not given scale 3");
+	CHECK(p.vos_lower_last == 1u && p.vos_raise_first == 0u,
+	      "480 to 32 moved the voltage on the wrong side");
+
+	/* A rise to the top: the voltage goes up before anything else. */
+	rc = x8h7_clk_plan_scale(MHZ(480), HPRE, 3u, 0u, &p);
+	CHECK(rc == X8H7_CLK_OK && p.vos_target == 0u, "32 to 480 not given scale 0");
+	CHECK(p.vos_raise_first == 1u && p.vos_lower_last == 0u,
+	      "32 to 480 moved the voltage on the wrong side");
+
+	/* A move inside one scale moves no voltage at all. */
+	rc = x8h7_clk_plan_scale(MHZ(120), HPRE, 3u, 0u, &p);
+	CHECK(rc == X8H7_CLK_OK && p.vos_raise_first == 0u && p.vos_lower_last == 0u,
+	      "32 to 120 moved a voltage with nowhere to move it");
+
+	/* Between the two middle scales, in both directions. */
+	rc = x8h7_clk_plan_scale(MHZ(240), HPRE, 3u, 0u, &p);
+	CHECK(rc == X8H7_CLK_OK && p.vos_target == 2u && p.vos_raise_first == 1u,
+	      "120 to 240 did not raise to scale 2 first");
+	rc = x8h7_clk_plan_scale(MHZ(120), HPRE, 2u, 0u, &p);
+	CHECK(rc == X8H7_CLK_OK && p.vos_target == 3u && p.vos_lower_last == 1u,
+	      "240 to 120 did not lower to scale 3 last");
+
+	/* ---- the booted scale is the ceiling on voltage ---- */
+
+	/*
+	 * An image that booted at scale 1 must not enter overdrive, even for a
+	 * rate that needs it: whether overdrive is legal depends on the supply
+	 * configuration, and boot is what knew that.
+	 */
+	rc = x8h7_clk_plan_scale(MHZ(480), HPRE, 1u, 1u, &p);
+	CHECK(rc == X8H7_CLK_ABOVE_BOOT, "a scale 1 boot was allowed into overdrive");
+	rc = x8h7_clk_plan_scale(MHZ(240), HPRE, 1u, 1u, &p);
+	CHECK(rc == X8H7_CLK_OK && p.vos_target == 2u, "a scale 1 boot refused scale 2");
+
+	/* ---- readings and arguments it cannot use ---- */
+
+	rc = x8h7_clk_plan_scale(MHZ(240), HPRE, X8H7_VOS_UNKNOWN, 0u, &p);
+	CHECK(rc == X8H7_CLK_UNREACHABLE, "an unknown scale reading was planned from");
+	rc = x8h7_clk_plan_scale(MHZ(240), HPRE, 0u, X8H7_VOS_UNKNOWN, &p);
+	CHECK(rc == X8H7_CLK_UNREACHABLE, "an unknown boot scale was planned from");
+	rc = x8h7_clk_plan_scale(MHZ(481), HPRE, 0u, 0u, &p);
+	CHECK(rc == X8H7_CLK_UNREACHABLE, "a rate past every scale was planned");
+	rc = x8h7_clk_plan_scale(0u, HPRE, 0u, 0u, &p);
+	CHECK(rc == X8H7_CLK_UNREACHABLE, "a zero target was given a scale");
+	rc = x8h7_clk_plan_scale(MHZ(240), 0u, 0u, 0u, &p);
+	CHECK(rc == X8H7_CLK_UNREACHABLE, "a zero bus prescaler was given a scale");
+	rc = x8h7_clk_plan_scale(MHZ(240), HPRE, 0u, 0u, NULL);
+	CHECK(rc == X8H7_CLK_UNREACHABLE, "a null plan was given a scale");
+
+	/* A refusal leaves the plan alone, as the divider's refusals do. */
+	p.vos_target = 0xA5u;
+	rc = x8h7_clk_plan_scale(MHZ(480), HPRE, 1u, 1u, &p);
+	CHECK(rc == X8H7_CLK_ABOVE_BOOT && p.vos_target == 0xA5u,
+	      "a refused scale plan was written to anyway");
+
+	return 0;
+}
+
 int x8h7_clk_plan_selftest(void)
 {
 	struct x8h7_clk_plan p;
@@ -104,8 +220,8 @@ int x8h7_clk_plan_selftest(void)
 
 	/*
 	 * An image built at 240 may go down and come back, and may NOT go to
-	 * 480 - because 480 is above the rate its voltage scale was set for.
-	 * This is the whole reason the design says to build at 480.
+	 * 480 - because 480 is above the highest rate that image has been
+	 * seen to run. This is why the design says to build at 480.
 	 */
 	rc = x8h7_clk_plan(MHZ(240), MHZ(480), MHZ(240), LOOP_960, PARK, HPRE, &p);
 	CHECK(rc == X8H7_CLK_ABOVE_BOOT, "a 240 MHz image was allowed up to 480");
@@ -202,5 +318,5 @@ int x8h7_clk_plan_selftest(void)
 	CHECK(rc == X8H7_CLK_UNREACHABLE && p.divp == 0xA5A5u,
 	      "a refused plan was written to anyway");
 
-	return 0;
+	return scale_cases();
 }

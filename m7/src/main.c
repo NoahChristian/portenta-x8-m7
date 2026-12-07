@@ -2239,6 +2239,7 @@ static const char *clk_status_text(int rc)
 	case X8H7_CLK_PARKED:      return "parked";
 	case X8H7_CLK_DIVP_REFUSED: return "divp_refused";
 	case X8H7_CLK_LOOP_STUCK:  return "loop_stuck";
+	case X8H7_CLK_VOLTAGE:     return "voltage";
 	default:                   return "unknown";
 	}
 }
@@ -2416,7 +2417,19 @@ report:
 	              * returned. They are the whole chain of the mechanism.
 	              */
 	             "clk_cr_off 0x%08x\nclk_divr_written 0x%08x\n"
-	             "clk_cr_on 0x%08x\n",
+	             "clk_cr_on 0x%08x\n"
+	             /*
+	              * THE VOLTAGE SCALE, decoded and raw. `clk_vos` is 0 to 3
+	              * with 0 the overdrive scale, and 4 for a reading that names
+	              * no scale. The two registers are what it was decoded from:
+	              * scale 0 and scale 1 share a field value, so a reader
+	              * checking the decoding needs `ODEN` beside it. The trace
+	              * pair is the move the last attempt planned.
+	              */
+	             "clk_vos %u\nclk_vos_boot %u\n"
+	             "clk_vos_changes %u\nclk_vos_stuck %u\n"
+	             "clk_d3cr 0x%08x\nclk_pwrcr 0x%08x\n"
+	             "clk_trace_vos_from %u\nclk_trace_vos_to %u\n",
 	             status,
 	             (unsigned)r.now_hz, (unsigned)r.hclk_hz, (unsigned)r.divp,
 	             (unsigned)r.boot_hz, (unsigned)r.loop_hz,
@@ -2432,7 +2445,11 @@ report:
 	             (unsigned)t.faults, (unsigned)t.target_hz,
 	             (unsigned)t.from_hz, (unsigned)t.divp,
 	             (unsigned)t.cr_after_off, (unsigned)t.divr_after_write,
-	             (unsigned)t.cr_after_on);
+	             (unsigned)t.cr_after_on,
+	             (unsigned)r.vos, (unsigned)r.vos_boot,
+	             (unsigned)r.vos_changes, (unsigned)r.vos_stuck,
+	             (unsigned)r.d3cr, (unsigned)r.pwrcr,
+	             (unsigned)t.vos_from, (unsigned)t.vos_to);
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}

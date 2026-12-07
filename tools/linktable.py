@@ -746,6 +746,42 @@ def selftest():
             checks.append(("and says the die temperature IS comparable",
                            "die temperature included, is comparable"
                            in commanded))
+
+            # ================================================================
+            # AN IMAGE THAT REPORTS ITS SCALE GETS THE SCALE IT REPORTED, and
+            # the measured row for older images must not appear beside it. The
+            # values are a commanded 32 MHz at scale 3 as the firmware words
+            # them, so the row is tested against the reply it will be fed.
+            # ================================================================
+            global RUN_VOS                                # noqa: PLW0603
+            saved_vos = RUN_VOS
+            try:
+                RUN_VOS = parse_vos("clk_status report\nclk_vos 3\n"
+                                    "clk_vos_boot 0\nclk_d3cr 0x00006000\n"
+                                    "clk_pwrcr 0x00000080\n")
+                checks.append(("a clk reply with all four scale fields parses",
+                               RUN_VOS is not None))
+                v = os.path.join(td, "vos.md")
+                write_results(v, [dict(row)], [1024], [25000000], force=True)
+                with open(v, encoding="utf-8") as fh:
+                    scaled = fh.read()
+                checks.append(("and its table reports the scale it was given",
+                               "| voltage scale | scale 3, read off the "
+                               "running part" in scaled
+                               and "booted at scale 0" in scaled
+                               and "`PWR_D3CR` 0x00006000" in scaled
+                               and "`SYSCFG_PWRCR` 0x00000080" in scaled))
+                checks.append(("and drops the row measured for older images",
+                               "scale 0, overdrive, at this rung" not in scaled))
+                checks.append(("and says the voltage moved with the clock",
+                               "and the voltage scale with them" in scaled))
+                # A reply missing either register is refused whole, so a
+                # decoded scale is never printed without its evidence.
+                checks.append(("a reply missing a register yields no scale",
+                               parse_vos("clk_vos 3\nclk_vos_boot 0\n"
+                                         "clk_d3cr 0x00006000\n") is None))
+            finally:
+                RUN_VOS = saved_vos
         finally:
             RUN_BOOT_MHZ = saved_boot
 
@@ -1366,6 +1402,23 @@ def main(argv=None):
             print("  the part reports %d MHz before any traffic, which names "
                   "the rows a slow rung cannot" % RUN_CORE_MHZ)
 
+        # AND THE VOLTAGE SCALE, from `clk` with no argument, which changes
+        # nothing. See RUN_VOS.
+        global RUN_VOS                                    # noqa: PLW0603
+        try:
+            _, rep = client.request(x8link.V_CLK, b"")
+            RUN_VOS = parse_vos(rep.decode("utf-8", "replace"))
+        except Exception as exc:                          # noqa: BLE001
+            print("  the voltage scale could not be read before the sweep "
+                  "(%s)" % exc)
+        if RUN_VOS is not None:
+            print("  voltage scale %s, booted at %s (PWR_D3CR %s, "
+                  "SYSCFG_PWRCR %s)"
+                  % tuple(RUN_VOS[k] for k in VOS_KEYS))
+        else:
+            print("  this image does not report its voltage scale; the "
+                  "table records the scale measured for such images")
+
         # AND IT SETS THE TIMED WINDOW, unless one was asked for. See
         # dwell_seconds: the window is scaled so each point collects about
         # the same number of exchanges whatever the rung, because every
@@ -1582,13 +1635,44 @@ RUN_CORE_MHZ = None
 # answer: a value here means this sweep was taken at a commanded rate that was
 # held, not at the rate the part came up at.
 #
-# WHY A TABLE NEEDS IT. A commanded rung keeps the voltage scale the BOOTED
-# rate required, because the runtime path does not lower it - so the die
-# temperature and the power at a commanded 32 MHz are those of a part
-# provisioned for 480, while the timing is that of 32. Without this line the
-# temperature section of one rung file would disagree with another's for a
-# reason the file does not contain.
+# WHY A TABLE NEEDS IT. On images before the runtime path moved the voltage,
+# a commanded rung kept the scale boot set, so its die temperature and power
+# were those of a part provisioned for 480 while its timing was that of 32.
+# Images since then report the scale itself; see RUN_VOS. Either way, without
+# this line the temperature section of one rung file could disagree with
+# another's for a reason the file does not contain.
 RUN_BOOT_MHZ = None
+
+# THE VOLTAGE SCALE THE PART REPORTED AT THE START OF THE RUN, from `clk`.
+#
+# Since the scale moves with the clock, it is a fact about the run rather
+# than about the tool, and the voltage-scale row says what the part said.
+# A dict of `clk_vos`, `clk_vos_boot`, `clk_d3cr` and `clk_pwrcr` as text,
+# or None for an image that does not report them. Every such image predates
+# the firmware's first regulator write, so for those the row keeps the
+# 2026-12-06 measurement: scale 0 at every rate.
+RUN_VOS = None
+
+# The keys of RUN_VOS, in the order the row prints them.
+VOS_KEYS = ("clk_vos", "clk_vos_boot", "clk_d3cr", "clk_pwrcr")
+
+
+def parse_vos(reply_text):
+    """The scale fields out of a `clk` reply, or None if any is missing.
+
+    ALL FOUR OR NONE. A row that printed the decoded scale without the two
+    registers it came from would ask the reader to trust the decoding, and
+    the decoding is the part that is easy to get wrong on this line: scale 0
+    and scale 1 share a field value.
+    """
+    got = {}
+    for line in reply_text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] in VOS_KEYS:
+            got[parts[0]] = parts[1]
+    if all(k in got for k in VOS_KEYS):
+        return got
+    return None
 
 
 def core_mhz(rows, fallback=None):
@@ -2138,8 +2222,25 @@ def write_results(path, rows, sizes, clocks, force=False):
             fh.write("| how that clock was reached | commanded over the link "
                      "and held; this image booted at %.4g MHz. The runtime "
                      "path moves the loop's output divider and the flash wait "
-                     "states, and nothing moves the voltage scale |\n"
-                     % RUN_BOOT_MHZ)
+                     "states, %s |\n"
+                     % (RUN_BOOT_MHZ,
+                        "and the voltage scale with them"
+                        if RUN_VOS is not None else
+                        "and nothing moves the voltage scale"))
+        # THE SCALE AS THE PART REPORTED IT, on an image that reports it.
+        # Written whether or not the rung was commanded, because a built rung
+        # and a commanded one can now sit at different scales.
+        if RUN_VOS is not None:
+            fh.write("| voltage scale | scale %s, read off the running part "
+                     "before the sweep; booted at scale %s. `PWR_D3CR` %s, "
+                     "`SYSCFG_PWRCR` %s. Scale 0 is overdrive and 3 the "
+                     "lowest voltage. Die temperature and power compare "
+                     "only with runs at the same scale |\n"
+                     % tuple(RUN_VOS[k] for k in VOS_KEYS))
+        elif RUN_BOOT_MHZ is not None:
+            # ONLY FOR AN IMAGE THAT DOES NOT REPORT ITS SCALE. Every such
+            # image predates the firmware's first regulator write, which is
+            # what keeps this measured row true for them.
             # AND THE SCALE IS THE SAME EITHER WAY, which is the line that
             # keeps a reader from discounting this table against a natively
             # built rung's. Measured 2026-12-06 rather than reasoned: the two

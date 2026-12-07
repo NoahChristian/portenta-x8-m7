@@ -42,7 +42,74 @@ struct x8h7_clk_plan {
 	uint32_t target_hclk;  /* the bus clock once the target is reached */
 	uint8_t raise_before;  /* set the latency before parking */
 	uint8_t lower_after;   /* set the latency after arriving */
+	/* Filled by x8h7_clk_plan_scale, not by x8h7_clk_plan. */
+	uint8_t vos_target;    /* scale 0 to 3 for the target; 3 is the lowest voltage */
+	uint8_t vos_raise_first; /* raise the voltage before anything else moves */
+	uint8_t vos_lower_last;  /* lower it after the clock and wait states settle */
 };
+
+/*
+ * ===========================================================================
+ * THE VOLTAGE SCALE LIMITS, AND WHY THEY ARE TYPED HERE
+ * ===========================================================================
+ *
+ * The highest system clock and bus clock each voltage scale permits on the
+ * STM32H742/743/745/747/750/753/755/757, scale 0 to 3. Scale 0 is the
+ * overdrive scale and the highest voltage; scale 3 is the lowest.
+ *
+ * The vendor's own copy, `UTILS_MAX_FREQUENCY_SCALE*` in
+ * `stm32h7xx_ll_utils.c`, is private to that file, and for this line it has
+ * no scale 0 entry at all: the scale 0 and scale 1 field values are the same,
+ * with overdrive in a separate bit. So it cannot be called, and could not
+ * answer for 480 MHz if it could.
+ *
+ * These are the same figures Zephyr's driver carries upstream for this
+ * family as `VOS_CPU_FREQ_LIMITS_MHZ` and `VOS_AHB_FREQ_LIMITS_MHZ` (commit
+ * 848d6bb115, 2026-11-20). Scale 2 and 3 also match the vendor's 300 and
+ * 200 MHz. `coreclock_plan_selftest.c` restates them as cases, so an edit
+ * here fails a test instead of retuning one.
+ */
+#define X8H7_VOS0_SYSCLK_MAX_HZ  480000000u
+#define X8H7_VOS1_SYSCLK_MAX_HZ  400000000u
+#define X8H7_VOS2_SYSCLK_MAX_HZ  300000000u
+#define X8H7_VOS3_SYSCLK_MAX_HZ  200000000u
+#define X8H7_VOS0_HCLK_MAX_HZ    240000000u
+#define X8H7_VOS1_HCLK_MAX_HZ    200000000u
+#define X8H7_VOS2_HCLK_MAX_HZ    150000000u
+#define X8H7_VOS3_HCLK_MAX_HZ    100000000u
+
+/* A scale register reading that names no scale; see `vos_read`. */
+#define X8H7_VOS_UNKNOWN         4u
+
+/*
+ * The lowest-voltage scale whose limits cover both clocks: 3, 2, 1 or 0.
+ * Returns -1 when even scale 0 does not cover them.
+ */
+int x8h7_clk_scale_for(uint32_t sysclk_hz, uint32_t hclk_hz);
+
+/*
+ * Choose the voltage scale for `target_hz` and say which side of the clock
+ * change it moves on. Fills the three `vos_*` fields of `out`.
+ *
+ * `now_scale`  the scale in force, read from the registers
+ * `boot_scale` the scale the image booted at. It is the HIGHEST voltage this
+ *              code will set: scale 0 is only legal under the supply
+ *              configuration Zephyr chose at boot, so a scale above the
+ *              booted one is refused rather than entered.
+ *
+ * Returns X8H7_CLK_OK, X8H7_CLK_ABOVE_BOOT when the target needs more
+ * voltage than the booted scale, or X8H7_CLK_UNREACHABLE for an argument it
+ * cannot use, including an unknown scale reading. `out` is untouched unless
+ * it returns X8H7_CLK_OK.
+ *
+ * A RISE IN VOLTAGE GOES FIRST AND A FALL GOES LAST. Every clock the
+ * sequence passes through - the rate in force, the oscillator park and the
+ * target - has to be inside the scale in force at that moment. Raising the
+ * voltage first covers all three, because a higher scale permits more.
+ * Lowering it last means it only ever has to cover the target.
+ */
+int x8h7_clk_plan_scale(uint32_t target_hz, uint32_t hpre, uint32_t now_scale,
+			uint32_t boot_scale, struct x8h7_clk_plan *out);
 
 /*
  * Work out how to reach `target_hz`, or say why it cannot be reached.
@@ -52,8 +119,9 @@ struct x8h7_clk_plan {
  *
  * `now_hz`   the system clock in force
  * `target_hz`the system clock wanted
- * `boot_hz`  the rate the image booted at, which is the ceiling: that is the
- *            rate Zephyr's clock init chose the voltage scale for
+ * `boot_hz`  the rate the image booted at, which is the ceiling: it is the
+ *            highest rate this image has been seen to run. Whether the
+ *            voltage covers a rate is answered by x8h7_clk_plan_scale
  * `loop_hz`  the loop output, which this never changes
  * `park_hz`  the system clock while parked on the oscillator
  * `hpre`     the bus prescaler, fixed by the device tree
