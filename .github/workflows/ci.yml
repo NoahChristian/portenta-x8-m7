@@ -36,6 +36,9 @@ jobs:
         with:
           python-version: "3.14"
 
+      - name: the signing library, without which two selftests run partly
+        run: pip install -r tools/requirements-ci.txt
+
       - name: every selftest in tools/
         run: python tools/selftests.py
 

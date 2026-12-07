@@ -1,0 +1,7 @@
+# The one package the host selftests need beyond the standard library.
+#
+# imgsign.py and m7load.py sign test images with it. Without it, m7load.py
+# rehearse refuses to run, and imgsign.py selftest skips its signing checks
+# and still reports a pass - so continuous integration installs it rather
+# than letting that partial pass stand. The version is the one the bench has.
+cryptography==50.0.2

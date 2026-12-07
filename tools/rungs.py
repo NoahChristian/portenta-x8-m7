@@ -297,9 +297,18 @@ def selftest():
                    wsl_path("C:/X") == "/mnt/c/X"))
     checks.append(("a path already in the subsystem is unchanged",
                    wsl_path("/home/builder/x") == "/home/builder/x"))
-    checks.append(("and this repository resolves to a mount, with no "
-                   "account name written in this file",
-                   wsl_path(REPO).startswith("/mnt/")))
+    # Which answer is right depends on where the checkout lives. A Windows
+    # checkout has to reach the subsystem through /mnt; a Linux one, such as
+    # continuous integration's, is already in the subsystem's namespace and
+    # is handed back unchanged.
+    if os.name == "nt":
+        checks.append(("and this repository resolves to a mount, with no "
+                       "account name written in this file",
+                       wsl_path(REPO).startswith("/mnt/")))
+    else:
+        checks.append(("and this repository, already a Linux path, is "
+                       "handed back unchanged",
+                       wsl_path(REPO) == str(REPO)))
 
     # THE ORDER, because descending is a safety property rather than a taste:
     # a failure needs a working rung behind it to compare against.
