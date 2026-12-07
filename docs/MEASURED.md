@@ -19119,3 +19119,67 @@ a decision between them, not both.
 All three - the table, the script and its unit - are now items in
 `tools/x8state.py`, so a bank written from a fresh image gets them back with
 the rest of the bundle.
+
+---
+
+## 2026-12-07 - one DMA burst per transmit refill: 11.6% more throughput, short of the prediction
+
+`kernel/spi-imx/0002-burst-one-dma-refill-at-a-time-when-asked.patch`,
+replacing the chip-select hold of `0001`, which `install_kernel_extras.py`
+now takes out of the kernel build. The kernel was rebuilt with `0002`, and
+the compiled image carries the property string `fsl,spi-dma-long-burst` and
+not `fsl,spi-ss-hold`.
+
+**Deployed through the spare bank.** p3 was cloned onto p2 with
+`x8bank.py clone-bank`. Only p2's kernel was replaced, with its previous
+kernel kept beside it as `.pre-0002-20261207`, and p2 was activated on
+trial. It booted the new kernel, hash `ba51eafa...`, with the link
+answering. The property was then added to p2's own device tree with
+`fdtput`; the original stays beside it as `.pre-longburst-20261207`, and
+`dtc` showed one added line. After a second boot p2 was confirmed. p3 still
+holds the previous kernel and device tree.
+
+**A gate failure first, with the property absent.** The first
+`tools/linklen.py` on the new kernel failed at 65536: the coprocessor
+stopped answering, with no bad check and no resync. That coprocessor had
+been up for hours. Reset over the debug port (`openocd ... -c "reset run"`,
+flash untouched), the same gate passed all nine lengths. Both rows are in
+`length_gate.csv`. This is the intermittent 65536 loss already open, not
+the kernel: with the property absent, `0002`'s code does not run.
+
+**The burst field, read from the controller while the link ran**
+(`ECSPIx_CONREG` at `0x30840008`, mapped through `/dev/mem`, about 2.5
+million reads over 30 s during a 16384-byte run):
+
+```
+property absent   BURST_LENGTH   31  (   32 bits)  2558566 reads   99.9%
+                  BURST_LENGTH    0  (    1 bits)     1885 reads    0.1%
+property set      BURST_LENGTH 1023  ( 1024 bits)  2519075 reads   99.9%
+                  BURST_LENGTH    0  (    1 bits)     2022 reads    0.1%
+                  BURST_LENGTH   31  (   32 bits)      204 reads    0.0%
+```
+
+**Timing**, `tools/linkcell.py`, 480 MHz core, 12.5 MHz link, five runs of
+30 s per length, the coprocessor reset before each length. Exchanges per
+run:
+
+```
+property absent   4096:  8974 8973 8973 8974 8973    16384: 2318 2318 2317 2317 2317
+property set      4096: 10008 10002 10006 10004 10009 16384: 2588 2588 2588 2588 2587
+```
+
+That is 3.343 against 2.998 ms at 4096 bytes and 12.946 against 11.593 ms
+at 16384, so **3.126 against 2.798 us a word** from the slope. No bad check
+in 56,134 with the property absent or in 62,648 with it set. `linklen`
+passed all nine lengths with the property set.
+
+**The prediction was about 2.58 us a word and the result is 2.798.** The
+reading, its falsifiers and why it is untested are in
+`kernel/spi-imx/README.md` under "The test for 0002, and its falsifier".
+In short: about 7.6 us of idle remains per 32-word burst, plausibly the
+SDMA script's refill under the ERR009165 workaround, which a longer burst
+does not shorten.
+
+Kept out of `sweep_log.csv` and the `measured_<N>MHz.md` files, which are
+the envelope's record. This compares one cell two ways, and the envelope
+needs re-sweeping on this kernel with the property set.

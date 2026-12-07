@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Noah Christian <3055521+NoahChristian@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 00:00:00 +0000
+Subject: [PATCH] spi: imx: let a board make each DMA burst one refill long
+
+On the memory-access path spi_imx_can_dma() clears dynamic_burst, so the
+burst length is programmed as one word and the controller idles the bus
+between words. On a 12.5 MHz link carrying 32-bit words that idle costs
+about 0.54 us a word, roughly 18% of the wire time.
+
+Holding chip select across bursts does not remove it: in master mode a
+cleared SS_CTL means "only one SPI burst will be transmitted" (i.MX 8M Mini
+reference manual, ECSPIx_CONREG), so the transfer stops after one word.
+
+This programs the burst as the whole DMA watermark instead, so the bus
+idles once per refill: 32 words a burst at the usual watermark. It is
+limited to one refill because, on device types without tx_glitch_fixed,
+the SDMA script writes wml words and then sets XCH (the ERR009165
+workaround), and a longer burst would empty the FIFO part way through.
+
+Opt-in with "fsl,spi-dma-long-burst" on the controller node, master mode,
+ECSPI device types and 32-bit words only, so no existing board changes
+behavior and the property can be removed to undo it without a rebuild.
+
+Signed-off-by: Noah Christian <3055521+NoahChristian@users.noreply.github.com>
+---
+diff --git a/drivers/spi/spi-imx.c b/drivers/spi/spi-imx.c
+--- a/drivers/spi/spi-imx.c
++++ b/drivers/spi/spi-imx.c
+@@ -123,6 +123,13 @@
+ 
+ 	/* DMA */
+ 	bool usedma;
++
++	/*
++	 * Make each memory-access burst one transmit refill long instead of
++	 * one word. From "fsl,spi-dma-long-burst" on the controller node;
++	 * off by default, so no existing board changes behavior.
++	 */
++	bool dma_long_burst;
+ 	u32 wml;
+ 	struct completion dma_rx_completion;
+ 	struct completion dma_tx_completion;
+@@ -1501,6 +1508,30 @@
+ 	spi_imx->devtype_data->setup_wml(spi_imx);
+ 
+ 	/*
++	 * On this path the burst is one word, because spi_imx_can_dma()
++	 * clears dynamic_burst, and the controller idles the bus between
++	 * bursts. Where the board asks, program the burst as the whole
++	 * watermark instead, so the bus idles once per refill.
++	 *
++	 * One refill, not more: on parts without tx_glitch_fixed the SDMA
++	 * script writes wml words and then sets XCH (the ERR009165
++	 * workaround), so a burst longer than one refill would empty the
++	 * FIFO part way through. 32-bit words only: a burst longer than 32
++	 * bits takes every FIFO entry as 32 valid bits, which matches the
++	 * buffer only when each entry is a whole word. wml * 32 bits is never
++	 * 32n + 1, which ERR009606 rules out.
++	 */
++	if (spi_imx->dma_long_burst && !spi_imx->slave_mode &&
++	    (is_imx51_ecspi(spi_imx) || is_imx53_ecspi(spi_imx)) &&
++	    spi_imx->bits_per_word == 32 && spi_imx->wml > 1) {
++		u32 ctrl = readl(spi_imx->base + MX51_ECSPI_CTRL);
++
++		ctrl &= ~MX51_ECSPI_CTRL_BL_MASK;
++		ctrl |= (spi_imx->wml * 32 - 1) << MX51_ECSPI_CTRL_BL_OFFSET;
++		writel(ctrl, spi_imx->base + MX51_ECSPI_CTRL);
++	}
++
++	/*
+ 	 * The TX DMA setup starts the transfer, so make sure RX is configured
+ 	 * before TX.
+ 	 */
+@@ -1860,6 +1891,8 @@
+ 	spi_imx->controller = controller;
+ 	spi_imx->dev = &pdev->dev;
+ 	spi_imx->slave_mode = slave_mode;
++	spi_imx->dma_long_burst =
++		of_property_read_bool(np, "fsl,spi-dma-long-burst");
+ 	spi_imx->spi_bus_clk = MXC_SPI_DEFAULT_SPEED;
+ 
+ 	spi_imx->devtype_data = devtype_data;

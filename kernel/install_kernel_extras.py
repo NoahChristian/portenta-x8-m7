@@ -9,13 +9,19 @@ SPDX-License-Identifier: MIT
 WHAT IT INSTALLS, each from the tracked copy so what is built is what is
 committed:
 
-    kernel/spi-imx/0001-hold-chip-select-asserted-across-bursts-when-asked.patch
+    kernel/spi-imx/0002-burst-one-dma-refill-at-a-time-when-asked.patch
     kernel/tracing/portenta-x8-tracing.cfg
     kernel/pstore/portenta-x8-pstore.cfg
 
 into the directory the append's FILESEXTRAPATHS names, and adds each one to
 the `SRC_URI:append:portenta-x8` block of
 `linux-lmp-fslc-imx-xeno4_%.bbappend` if it is not already there.
+
+AND IT TAKES RETIRED FILES OUT of that block. `0001`, the chip-select hold,
+cannot work on this controller and both patches edit the same function, so
+leaving it listed would build a kernel carrying a dead option beside the
+live one. Only the `file://` line is removed; the file stays in the layer
+directory, where nothing reads it unless it is listed.
 
 WHY A SCRIPT. The tracing fragment was wired in by hand on 2026-11-29, which
 left the append's only record of it on the build host. A second hand edit
@@ -40,9 +46,14 @@ import sys
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 FILES = [
-    "kernel/spi-imx/0001-hold-chip-select-asserted-across-bursts-when-asked.patch",
+    "kernel/spi-imx/0002-burst-one-dma-refill-at-a-time-when-asked.patch",
     "kernel/tracing/portenta-x8-tracing.cfg",
     "kernel/pstore/portenta-x8-pstore.cfg",
+]
+
+# Listed in the block once and to be removed from it.
+RETIRED = [
+    "0001-hold-chip-select-asserted-across-bursts-when-asked.patch",
 ]
 
 APPEND = "recipes-kernel/linux/linux-lmp-fslc-imx-xeno4_%.bbappend"
@@ -111,11 +122,25 @@ def main(argv):
             missing += 1
             to_add.append(f"  {uri} \\\n")
 
-    if to_add and not args.check:
+    retired_at = [i for i in range(start + 1, end)
+                  if lines[i].strip().rstrip("\\").strip()
+                  in {f"file://{n}" for n in RETIRED}]
+    for i in retired_at:
+        print(f"{'RETIRED':8} {'STILL WIRED':10} "
+              f"{lines[i].strip().rstrip(chr(92)).strip()[7:]}")
+        missing += 1
+
+    if (to_add or retired_at) and not args.check:
+        # Remove first, from the bottom, so earlier indices stay valid;
+        # the block's closing line moves up by one for each removal.
+        for i in sorted(retired_at, reverse=True):
+            del lines[i]
+        end -= len(retired_at)
         lines[end:end] = to_add
         with open(append, "w", encoding="utf-8", newline="\n") as fh:
             fh.writelines(lines)
-        print(f"         added {len(to_add)} line(s) to {append}")
+        print(f"         added {len(to_add)}, removed {len(retired_at)} "
+              f"line(s) in {append}")
 
     if args.check:
         return 1 if missing else 0
@@ -133,6 +158,10 @@ def main(argv):
               if f"file://{n}" not in listed]
     if absent:
         print(f"FAILED: still not wired after writing: {absent}")
+        return 1
+    lingering = [n for n in RETIRED if f"file://{n}" in listed]
+    if lingering:
+        print(f"FAILED: retired but still wired after writing: {lingering}")
         return 1
     print("all wired")
     return 0

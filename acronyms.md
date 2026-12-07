@@ -95,6 +95,10 @@ customization point; the checker is not.
 | `SDMA` | smart direct memory access — the i.MX DMA engine, a coprocessor running a per-peripheral script |
 | `wml` | water mark level — the controller's DMA burst threshold, `MX51_ECSPI_DMA_RX_WML` in the register and `spi_imx->wml` in its driver. Lowercase because it is that driver's own identifier, which is also why `acrocheck.py` cannot see it: the checker looks for capitalized terms |
 | `ECSPI` | enhanced configurable serial peripheral interface — the i.MX controller driving the inter-chip link |
+| `FIFO` | first in, first out — the controller's transmit and receive queues, 64 words deep on the ECSPI |
+| `SMC` | start mode control — the ECSPI bit choosing whether a burst starts when the FIFO is written or only on `XCH` |
+| `SS` | slave select — the i.MX reference manual's name for chip select |
+| `XCH` | exchange — the ECSPI bit that starts a burst when `SMC` is clear |
 | `EXTI` | extended interrupts and events controller — the coprocessor's edge detector, which is what turns a chip-select edge into an interrupt. Its registers are shared between this part's two cores, so the driver serializes every access to them with a hardware semaphore |
 | `HSEM` | hardware semaphore — the block at 0x58026400 that arbitrates between the coprocessor's two cores; the EXTI driver takes and releases one per interrupt line it examines |
 | `RCC` | reset and clock control — the coprocessor block holding the oscillator enables, the loop multipliers and dividers, and the bus prescalers. Shared between this part's two cores, so every write to it is guarded by a hardware semaphore |
