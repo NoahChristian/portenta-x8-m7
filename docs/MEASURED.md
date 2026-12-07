@@ -19663,12 +19663,30 @@ answered three seconds later at 480 MHz with 0 check errors.
   not counted: no traffic ran.
 - **The trial's return did not restore the link.** Established: the core was
   back at 480 MHz and four minutes of verbs went unanswered.
-- **Whether the return was the trial's own step back or a restart** is not
-  established. The epoch message points to a restart, and so does `eot_n`
-  sitting in the twenties where the part had been running since the reset,
-  but `clk_auto_reverts` and the boot epoch's stored reason were not read
-  before the reset cleared the evidence. Read both first if this recurs.
-- **Why the controller sent only empty frames** is not established. One
-  reading is that it treats a restarted peer as unannounced and holds its
-  verbs until an announcement arrives that never did; that was not checked
-  against the driver.
+- **The return was the trial's own step back, not a restart.** Settled
+  afterwards from the controller's kernel log, with no reset and no flash.
+  The epoch is a boot count kept across restarts, and the controller logs
+  each new one it hears:
+
+  | time, UTC | epoch logged | what it was |
+  |---|---:|---|
+  | 15:54:30 | 261 | the debug-port reset before `clk 4`, heard while the link still carried |
+  | 16:00:24 | 262 | the debug-port reset that restored the link, about six minutes later: 120 s of trial and 240 s of polling |
+
+  The coprocessor then read 262 with `epoch_valid 1`. A restart during the
+  trial would have taken the count to 262 and the recovery reset to 263.
+  The `epoch 261` message cited above is the pre-trial reset's, so it says
+  nothing about the trial. `eot_n` in the twenties does not point to a
+  restart either: 7 completions at the rung plus one per verb polled
+  reaches the twenties on a part that never restarted.
+- **Why the coprocessor received only all-zero headers** is not
+  established. The reading above, a controller holding its verbs for a
+  restarted peer, is ruled out twice: there was no restart, and the
+  driver's restart handling (`kernel/x8h7/0018`) only logs, warns of a
+  length mismatch and re-announces; it holds nothing. Its back-pressure
+  wait (`0019`) does not clock an empty frame either; it does not
+  transfer at all. Two readings remain, untested: the controller clocked
+  empty frames, or it clocked the verbs and the coprocessor's receive side,
+  after the return from 4 MHz, delivered zeros. What the controller
+  transmitted, read beside the coprocessor's receive buffer and its direct
+  memory access (DMA) stream state, separates them.
