@@ -1,0 +1,121 @@
+# Continuous integration: the host selftests, and a west build of both
+# coprocessor images plus the C selftest on an emulated Cortex-M3.
+#
+# SPDX-License-Identifier: MIT
+#
+# Versions come from QUICKSTART.md. tools/buildpins.py fails the run when
+# west.yml, the sdk-version below, or what west resolved disagrees with it.
+#
+# Actions are pinned to a commit, with the tag beside it, so a moved tag
+# cannot change what runs here.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  selftests:
+    name: host selftests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: every selftest in tools/
+        run: python tools/selftests.py
+
+      - name: QUICKSTART.md pins agree with west.yml and this workflow
+        run: python tools/buildpins.py
+
+  firmware:
+    name: west build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # west init -l wants the manifest repository one level below the
+      # workspace, at the path west.yml gives itself.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: portenta-x8-m7
+
+      # Zephyr 4.5 needs Python 3.12 or newer; QUICKSTART.md builds with 3.13.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - uses: zephyrproject-rtos/action-zephyr-setup@cc223fe61661d8573c1cd3f95f72f90cce729ae9 # v1.0.16
+        with:
+          app-path: portenta-x8-m7
+          toolchains: arm-zephyr-eabi
+          sdk-version: 1.0.1
+
+      - name: west resolved the revisions QUICKSTART.md names
+        run: python portenta-x8-m7/tools/buildpins.py --west
+
+      - name: build the Cortex-M7 image
+        run: >
+          west build -p always -b arduino_portenta_x8/stm32h747xx/m7
+          -d build/m7 portenta-x8-m7/m7
+          -- -DBOARD_ROOT=$GITHUB_WORKSPACE/portenta-x8-m7
+
+      - name: build the Cortex-M4 image
+        run: >
+          west build -p always -b arduino_portenta_x8/stm32h747xx/m4
+          -d build/m4 portenta-x8-m7/m4
+          -- -DBOARD_ROOT=$GITHUB_WORKSPACE/portenta-x8-m7
+
+      - name: build the C selftest for the emulated Cortex-M3
+        run: >
+          west build -p always -b qemu_cortex_m3
+          -d build/t portenta-x8-m7/tests/linkframe
+
+      # The local run used the emulator from the SDK's host tools. One from
+      # the runner's PATH would be a different emulator version, so the run
+      # stops here unless CMake found the SDK's.
+      - name: the emulator is the SDK's own
+        run: |
+          qemu=$(sed -n 's/^QEMU:FILEPATH=//p' build/t/CMakeCache.txt)
+          echo "CMake found: ${qemu:-nothing}"
+          case "$qemu" in
+            */zephyr-sdk/hosttools/*) "$qemu" --version | head -1 ;;
+            *) echo "not the SDK's emulator"; exit 1 ;;
+          esac
+
+      # The emulator does not exit by itself, so the timeout ends it and its
+      # exit status says nothing. The verdict is the line the test prints at
+      # the end: a crash, hang or cut-off run never reaches it.
+      - name: run the C selftest
+        run: |
+          timeout 120 west build -d build/t -t run > run.log 2>&1 || true
+          cat run.log
+          pass=$(grep -c 'RESULT pass' run.log || true)
+          fail=$(grep -c 'RESULT fail' run.log || true)
+          echo "RESULT pass: $pass line(s), RESULT fail: $fail line(s)"
+          [ "$pass" -ge 1 ] && [ "$fail" -eq 0 ]
+
+      - name: keep the images
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zephyr-images
+          path: |
+            build/m7/zephyr/zephyr.bin
+            build/m7/zephyr/zephyr.elf
+            build/m4/zephyr/zephyr.bin
+            build/m4/zephyr/zephyr.elf
+          retention-days: 14
+          if-no-files-found: error

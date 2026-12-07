@@ -1,0 +1,34 @@
+# The Zephyr workspace this tree builds against.
+#
+# SPDX-License-Identifier: MIT
+#
+# Used by continuous integration, which runs `west init -l` on this file. A
+# local build does not need it: QUICKSTART.md builds against an existing
+# ~/zephyrproject checkout with CMake and Ninja directly.
+#
+# The Zephyr revision is the one QUICKSTART.md names, and the modules take the
+# revisions Zephyr's own manifest pins at that commit. tools/buildpins.py
+# fails the build when either disagrees with QUICKSTART.md, so the version a
+# reader is told to install is the version continuous integration compiled.
+#
+# Only the modules an STM32H747 build and the emulated Cortex-M3 selftest use
+# are fetched. Zephyr lists about seventy; the other sixty-odd would be cloned
+# and never compiled.
+
+manifest:
+  remotes:
+    - name: zephyrproject-rtos
+      url-base: https://github.com/zephyrproject-rtos
+
+  projects:
+    - name: zephyr
+      remote: zephyrproject-rtos
+      revision: 41d10b59730406bbab4ca9f1fbbe9e96aafb4966   # v4.5.0
+      import:
+        name-allowlist:
+          - cmsis
+          - cmsis_6
+          - hal_stm32
+
+  self:
+    path: portenta-x8-m7
