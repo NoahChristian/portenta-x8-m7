@@ -19183,3 +19183,54 @@ does not shorten.
 Kept out of `sweep_log.csv` and the `measured_<N>MHz.md` files, which are
 the envelope's record. This compares one cell two ways, and the envelope
 needs re-sweeping on this kernel with the property set.
+
+### The coprocessor loader's record was lost, and rebuilt from a read-back
+
+The last five rows of `length_gate.csv` have no image digest, starting at
+17:07 Pacific on 2026-12-06. The sweep tools read the digest from
+`tools/m7load.py`'s state in `/var/lib/x8m7`: `current.json`, the
+confirmed image's record; `previous.bin`, a copy of that image, which a
+later flash reverts to; and `journal`, the append-only history of every
+flash. That directory lives in the root filesystem, so it belongs to one
+bank.
+
+**The new image in p3 never had it.** The bundle restored the revert
+script and its unit, which created the directory empty at 01:06 UTC, but
+the bundle carries no state. The only copy was in the previous system's
+root filesystem in p2, and **`x8bank.py clone-bank` overwrote p2 the same
+morning** without anyone checking it for state the new image lacked. The
+journal's history before 2026-12-07 is gone.
+
+What was rebuilt, from evidence:
+
+```
+openocd ... -c "dump_image /tmp/x8m7-readback.bin 0x08000000 62524"
+f2651ee84a69bd0345dc9cc549307d88f81cf61dff115b330186450573e87fb2
+```
+
+That is the digest of the last recorded gate pass (2026-12-06 16:09) and
+of `build/vos-scale.bin`, 62,524 bytes. That file is now `previous.bin`,
+and `current.json` records it, with a `gate` field saying it was
+reconstructed from a read-back rather than confirmed by the gate. The
+journal begins with a line saying its earlier history was lost and where.
+This was done in p2, the running bank; p3's copy is still empty.
+
+The five empty rows are left empty. The same image very likely took them,
+since nothing records a flash after 16:09, but the record that would say so
+is the one that was lost.
+
+**Open: the state belongs on `/data`, not in a bank.** A bank switch, a
+fresh image or a clone each lose it or roll it back, and the coprocessor's
+flash does not change when the i.MX changes banks. The boot-time revert
+service would need to start after `/data` mounts.
+
+### The gate's digest column is a sixteen-hex tail now
+
+`length_gate.csv` had kept the full sixty-four-character digest under
+`image_sha256` after `sweep_log.csv` moved to a sixteen-hex
+`image_sha_tail` on 2026-12-06; that change was made in
+`tools/linktable.py` alone. `tools/linklen.py` now writes the tail under
+the same name, from the same `linktable.SHA_TAIL`, and compares tails when
+it looks an image up. The 27 recorded digests were cut to their tails in
+place, so the running image still finds its 2026-12-06 pass. A gate run
+afterwards recorded `0186450573e87fb2` for the image above.

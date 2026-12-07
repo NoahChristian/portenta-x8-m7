@@ -1475,7 +1475,7 @@ def main(argv=None):
                   "(%s, %d MHz, image %s)"
                   % (ident.get("fw", ""), attested["stamp"],
                      int(attested["core_mhz"]),
-                     attested["image_sha256"][:16]))
+                     attested.get("image_sha_tail") or "(unreported)"))
         else:
             print("")
             print("linktable: REFUSED. The length axis has no recorded "
@@ -1776,7 +1776,7 @@ CSV_COLUMNS = [
     #
     # `fw` is the version the running image reports of itself over the link.
     #
-    # `image_sha_tail` IS THE LAST TWELVE HEX OF THE DIGEST, NOT THE WHOLE
+    # `image_sha_tail` IS THE LAST SIXTEEN HEX OF THE DIGEST, NOT THE WHOLE
     # ONE, changed 2026-12-06. It still separates two builds carrying the
     # SAME version - the case the version field cannot cover, and the one this
     # bench creates deliberately by not bumping the number per diagnostic
@@ -1884,7 +1884,7 @@ def run_identity(board, client, m7load):
     """
     # Both keys: `image_sha256` is the whole digest, kept because the on-trial
     # message and the identity line quote its head the way every other tool
-    # on this bench does. `image_sha_tail` is the twelve hex that go in the
+    # on this bench does. `image_sha_tail` is the sixteen hex that go in the
     # row - see the column list for why it is the tail.
     ident = {"fw": "", "image_sha256": "", "image_sha_tail": "",
              "boot_mhz": None}

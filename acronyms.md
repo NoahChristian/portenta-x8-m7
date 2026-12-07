@@ -249,6 +249,7 @@ Terms that appear in the bootloader and image work.
 | `NAND` | not-and — the gate type the flash cell array is named for, and so a kind of flash memory |
 | `pmsg` | persistent message — what user space writes to `/dev/pmsg0` for the persistent store to keep across a reset |
 | `pstore` | persistent store — the Linux facility that keeps kernel log and oops records across a reset; here `pstore_blk`, backed by a file on the data partition |
+| `UTC` | coordinated universal time — the board's clock and its file timestamps; the build host and the gate records keep US Pacific time |
 | `SATA` | serial advanced technology attachment — the disk interface |
 | `SD` | secure digital — the removable card this board can also boot from |
 | `SPL` | secondary program loader — u-boot's first stage, which loads the rest |

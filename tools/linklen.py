@@ -52,6 +52,13 @@ which is what the length axis belongs to, so the attestation is keyed there.
 The digest of the build that actually passed is recorded beside it, and a
 sweep whose image has the attested version but a different digest is told so
 rather than being silently covered by it.
+
+THE DIGEST IS RECORDED AS ITS LAST SIXTEEN HEX, in `image_sha_tail`, the
+same width and the same end as `sweep_log.csv` - one definition,
+`linktable.SHA_TAIL`. Until 2026-12-07 this file carried all sixty-four in
+a column named `image_sha256`, because the sweep log's change on 2026-12-06
+was made in linktable alone. The rows written before then were cut to their
+tails in place, so an old row still matches the image it recorded.
 """
 import argparse
 import datetime
@@ -67,8 +74,19 @@ sys.path.insert(0, str(HERE))
 # evidence about one image at one time, and the history of which versions have
 # carried the length axis is worth more than the latest line.
 ATTEST = REPO / "length_gate.csv"
-ATTEST_COLUMNS = ("stamp", "fw", "image_sha256", "core_mhz", "clock_req_hz",
-                  "lengths", "result")
+ATTEST_COLUMNS = ("stamp", "fw", "image_sha_tail", "core_mhz",
+                  "clock_req_hz", "lengths", "result")
+
+
+def sha_tail(digest):
+    """The part of a digest this file records; empty stays empty.
+
+    Imported inside the function for the reason `required_sizes()` gives.
+    A digest already cut to its tail comes back unchanged, so a caller may
+    pass either the whole digest or a recorded tail.
+    """
+    import linktable
+    return digest[-linktable.SHA_TAIL:] if digest else ""
 
 # Below this the gate refuses rather than runs. 64 MHz is the slowest rung
 # measured to carry the fallback at every bus clock with no check error.
@@ -183,7 +201,7 @@ def attest_lookup(fw, digest, path=ATTEST, require=None):
     covering = [r for r in passes if want <= row_lengths(r)]
 
     exact = [r for r in covering
-             if digest and r.get("image_sha256") == digest]
+             if digest and r.get("image_sha_tail") == sha_tail(digest)]
     if exact:
         return ("passed", exact[-1])
     if covering:
@@ -211,7 +229,7 @@ def record(fw, digest, core_mhz, hz, sizes, ok, path=ATTEST):
     new = not os.path.exists(path)
     stamp = datetime.datetime.now().astimezone().strftime(
         "%Y-%m-%dT%H:%M:%S%z")
-    row = (stamp, fw or "", digest or "", str(core_mhz), str(hz),
+    row = (stamp, fw or "", sha_tail(digest), str(core_mhz), str(hz),
            " ".join(str(s) for s in sizes), "pass" if ok else "fail")
     with open(path, "a", encoding="utf-8", newline="\n") as fh:
         if new:
@@ -329,6 +347,26 @@ def selftest():
               "a version with no record of its own is absent")
         check(len(attest_rows(path)) == 2,
               "both lines were appended, so a result is never overwritten")
+
+    # THE RECORDED WIDTH. A whole digest goes in as its tail, a lookup with
+    # the whole digest still finds it, and a digest sharing only the HEAD is
+    # another build - the case a head-truncated column would have merged.
+    full = "0123456789abcdef" * 3 + "fedcba9876543210"
+    head_twin = "0123456789abcdef" * 3 + "0000000000000000"
+    with tempfile.TemporaryDirectory() as tmp:
+        path = pathlib.Path(tmp) / "length_gate.csv"
+        row = record("0.3.0", full, 480, GATE_HZ, [256, 1024], True, path)
+        check(row[2] == "fedcba9876543210",
+              "the row carries the last sixteen hex, not the whole digest")
+        check(attest_rows(path)[0].get("image_sha_tail") == row[2],
+              "under the column name the sweep log uses")
+        check(attest_lookup("0.3.0", full, path, want)[0] == "passed",
+              "the whole digest finds its own recorded tail")
+        check(attest_lookup("0.3.0", head_twin, path, want)[0] == "version",
+              "a digest sharing only the head is another build")
+        record("0.3.1", "", 480, GATE_HZ, [256, 1024], True, path)
+        check(attest_rows(path)[1].get("image_sha_tail") == "",
+              "an unreported digest stays empty rather than padded")
 
     # ==================================================================
     # COVERAGE, which is the false clean this gate had until 2026-12-05.
