@@ -2,7 +2,7 @@
 
 ## The problem this exists to solve
 
-The Portenta X8 carries two processors and four programmable cores, and ships
+The Portenta X8 carries two processors and seven programmable cores, and ships
 in a configuration that uses one of them for application code.
 
 An NXP i.MX 8M Mini runs Linux on four Cortex-A53 cores and has a Cortex-M4 of
@@ -12,8 +12,8 @@ Arduino's bridge firmware, whose job is to present the STM32's peripherals to
 Linux as kernel devices; user sketches go on the slower M4; and the i.MX's own
 M4 is not wired up at all.
 
-So the fastest microcontroller unit (MCU) core on the board forwards messages,
-and the application runs on the slowest.
+So the fastest microcontroller unit (MCU) core on the ST32 (the M7) forwards messages,
+and the application runs on the slowest (the M4).
 
 This repository builds the inverse split:
 
