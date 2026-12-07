@@ -19606,3 +19606,69 @@ a fixed length is untouched by either.
   note at `recarve_for_length` records that a 65536-byte division leaves
   two slots and that two slots assert back pressure on every exchange;
   that fits these numbers and was not measured in this run.
+
+## 2026-12-07 - 4 MHz commanded: the link does not carry, and the trial's return needed a reset
+
+The first time this rung has been reached at all; the entry that tabulated
+the fallback across core clocks lists 8 and 4 MHz as unflashed, and 8 MHz has
+since failed 97% of its checks at the fallback. A diagnostic, kept out of
+`docs/measured/sweep_log.csv` and the `measured_<N>MHz.md` files.
+
+Image `72413911`, 0.1.12. Coprocessor reset over the debug port, then:
+
+    python tools/x8link.py clk 4 --hold 120 --host <board>
+
+### At the rung
+
+The command itself got no reply - "no reply to verb 0x19 within 2.0s", with
+the controller counting 718 resyncs. Read over the debug port without a
+halt:
+
+| read | value | reading |
+|---|---|---|
+| `RCC_CFGR` | 0x1B | system clock from PLL1 |
+| `RCC_PLL1DIVR` | N 32, P 64 | 8 MHz reference times 32 over 64: **4 MHz** |
+| `RCC_D1CFGR` | 0x48 | core undivided, bus clock halved |
+| `CFSR` | 0 | no fault |
+| `eot_n` | 7, unchanged over 3 s | 7 completions since the reset, then none |
+
+So the part reached the rung and kept running, and the link stopped at
+once. No traffic was driven, so there is no check count for this rung.
+
+### After the trial's deadline
+
+The trial was given 120 seconds. Polled every 10 seconds for 240 seconds
+after the command, nothing answered. Read then:
+
+| read | value | reading |
+|---|---|---|
+| `RCC_PLL1DIVR` | N 120, P 2 | **480 MHz**, the boot rate |
+| `CFSR`, `ICSR` | 0, 0 | no fault, nothing pending |
+| `CR2.TSIZE` | 63 | armed at the 256-byte fallback |
+| `eot_n`, `bad_hdr_n` | 25 then 26, 23 then 24 | across one verb from the controller |
+| `bad_hdr_first`, `bad_hdr_last` | 0, 0 | the rejected headers were all zero |
+
+Each verb the controller sent cost it one 256-byte transfer (0.46 ms at
+6.3 MHz) that the coprocessor completed and rejected as an all-zero header -
+the controller clocking an empty frame rather than the verb. The controller
+also logged `coprocessor epoch 261, so it has restarted since this end last
+heard from it`.
+
+A debug-port reset of the coprocessor alone restored the link: `wire`
+answered three seconds later at 480 MHz with 0 check errors.
+
+### What is and is not established
+
+- **4 MHz does not carry the link at the fallback.** Established, though
+  not counted: no traffic ran.
+- **The trial's return did not restore the link.** Established: the core was
+  back at 480 MHz and four minutes of verbs went unanswered.
+- **Whether the return was the trial's own step back or a restart** is not
+  established. The epoch message points to a restart, and so does `eot_n`
+  sitting in the twenties where the part had been running since the reset,
+  but `clk_auto_reverts` and the boot epoch's stored reason were not read
+  before the reset cleared the evidence. Read both first if this recurs.
+- **Why the controller sent only empty frames** is not established. One
+  reading is that it treats a restarted peer as unannounced and holds its
+  verbs until an announcement arrives that never did; that was not checked
+  against the driver.
