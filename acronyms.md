@@ -231,7 +231,9 @@ customization point; the checker is not.
 | `HTTP` | hypertext transfer protocol |
 | `LED` | light-emitting diode |
 | `LLMNR` | link-local multicast name resolution — a second name protocol `systemd-resolved` answers by default, independently of `mDNS` |
+| `LTS` | long-term support — a distribution release kept supported for years, as in Ubuntu 22.04 LTS, the image build host |
 | `mDNS` | multicast domain name system |
+| `SDK` | software development kit — here the Zephyr toolchain bundle the coprocessor firmware is compiled with |
 | `TCP` | transmission control protocol |
 | `UDP` | user datagram protocol |
 | `URL` | uniform resource locator |

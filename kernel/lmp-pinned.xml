@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The Linux microPlatform source tree this repository's image was built from,
+  every project at an exact commit. Written by `repo manifest -r` on
+  2026-12-07 from the build tree that produced DISTRO_VERSION 4.0.22.
+
+  A `repo init -b kirkstone` alone tracks a moving branch, so two people
+  following the same steps would build from different sources. See
+  QUICKSTART.md, path 3. meta-partner-arduino is not in this manifest
+  (kernel/lmp_layers.sh clones it separately), so QUICKSTART.md pins it too.
+-->
+<manifest>
+  <remote name="fio" fetch="https://github.com/foundriesio"/>
+  <remote name="lmp-mirrors" fetch="https://github.com/lmp-mirrors"/>
+
+  <default remote="lmp-mirrors" revision="master" sync-j="4"/>
+
+  <project name="bitbake" revision="eb5c1ce6b1b8f33535ff7b9263ec7648044163ea"/>
+  <project name="lmp-tools" path="tools/lmp-tools" remote="fio" revision="068c4566306efbca6cc8749c07decc4a8e9a2625" upstream="master" dest-branch="master">
+    <linkfile src="setup-environment" dest="setup-environment"/>
+  </project>
+  <project name="meta-arm" path="layers/meta-arm" revision="260e3adc2bf322f52d81c0642c825088a88bb051"/>
+  <project name="meta-clang" path="layers/meta-clang" revision="2ed384c64e206016c628451672c688e59944381b"/>
+  <project name="meta-freescale" path="layers/meta-freescale" revision="84be484645cdcc12bc12591874bfebd24cc0c9a6"/>
+  <project name="meta-freescale-3rdparty" path="layers/meta-freescale-3rdparty" revision="8b61684f0b1ba8bacdf3a69d993445e9791d4932"/>
+  <project name="meta-intel" path="layers/meta-intel" revision="5cfefd9a8ff1f5a3534c1ba9d7d7f6971ed5d56f"/>
+  <project name="meta-lmp" path="layers/meta-lmp" remote="fio" revision="1160906fc88b6647567a1314c7e23349674913b6"/>
+  <project name="meta-lts-mixins" path="layers/meta-lts-mixins-go" revision="06990829c0bc8e9fc1fbf8e0800928594cf131a0"/>
+  <project name="meta-lts-mixins" path="layers/meta-lts-mixins-rust" revision="1a6746a81da4d5bf2e5640fd2fa8f3ea453d40bf"/>
+  <project name="meta-openembedded" path="layers/meta-openembedded" revision="4ad41baed6236d499804cbfc4f174042d84fce97"/>
+  <project name="meta-raspberrypi" path="layers/meta-raspberrypi" revision="e6d2ff0b0cbb925157c95b07327c2a7dc145fabe"/>
+  <project name="meta-security" path="layers/meta-security" revision="353078bc06c8b471736daab6ed193e30d533d1f1"/>
+  <project name="meta-st-stm32mp" path="layers/meta-st-stm32mp" revision="b0af85c466d96d5f794b125b2542b7a0ea4c91de"/>
+  <project name="meta-tegra" path="layers/meta-tegra" revision="d47fa3649b6155b9c01e06087917ddca341e7cf1"/>
+  <project name="meta-ti" path="layers/meta-ti" revision="1de40ea7ee8ff136dce163b4ad1c1eddf35852a7"/>
+  <project name="meta-updater" path="layers/meta-updater" revision="3d57c37509fef259c5a5c150b88466ff367e305f"/>
+  <project name="meta-virtualization" path="layers/meta-virtualization" revision="02a6c00d9370992a54296633de26a13a9a08ca2a"/>
+  <project name="meta-xilinx" path="layers/meta-xilinx" remote="fio" revision="f8d8efab12040712df32436643621b2756de1f76"/>
+  <project name="meta-xilinx-tools" path="layers/meta-xilinx-tools" remote="fio" revision="9acf9d1d02f465b3c435283f92557b632becc72a"/>
+  <project name="meta-yocto" path="layers/meta-yocto" revision="c4c74d1e575217ddc4b74759cd83186a70940ef9"/>
+  <project name="openembedded-core" path="layers/openembedded-core" revision="f09fca692f96c9c428e89c5ef53fbcb92ac0c9bf"/>
+</manifest>
