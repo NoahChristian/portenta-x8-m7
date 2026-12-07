@@ -2929,9 +2929,31 @@ static enum stall_reason stall_reason(void)
 	 * refill pauses of a 512-byte exchange live, and the wedge needed human
 	 * intervention, so anything under a minute is an improvement on it.
 	 *
-	 * The line is active low, so 1 is asserted.
+	 * ==================================================================
+	 * READ RAW, AND LOW IS ASSERTED. Fixed 2026-12-07.
+	 * ==================================================================
+	 *
+	 * This read `gpio_pin_get_dt(&nss) == 1`, on the belief that the
+	 * device tree's active-low flag would invert it. It does not: Zephyr
+	 * applies that flag only to a pin that went through
+	 * `gpio_pin_configure`, which is what records it in the port's
+	 * `invert` mask, and this pin never does - see the note in
+	 * `x8h7_bus_start`. So the call returned the PHYSICAL level, and a
+	 * released line read as asserted.
+	 *
+	 * Measured on 0.1.12 at a 64 MHz core, returning from 65536 bytes to
+	 * the fallback: the peripheral was armed for 63 words with 50 still
+	 * outstanding, PA15 read high in GPIOA_IDR, and `stall_paused` rose on
+	 * every frozen poll. The strand took the 200-poll bound, ten seconds,
+	 * where a released line's eight polls apply, and the verb sent after
+	 * the return gave up after its two seconds.
+	 *
+	 * EVERY RESULT THAT CREDITS THIS LEVEL WAS TAKEN THROUGH THE INVERTED
+	 * READ, from the ninth pass onward, so each of those bounds was in fact
+	 * applied to the opposite level. docs/MEASURED.md, 2026-12-07, says
+	 * which results that touches.
 	 */
-	paused = (gpio_pin_get_dt(&nss) == 1);
+	paused = (gpio_pin_get_raw(nss.port, nss.pin) == 0);
 	if (paused) {
 		stall_paused_n++;
 	}
@@ -4061,6 +4083,10 @@ int x8h7_bus_start(void)
 	 * its level, and nothing here re-muxes it - the note above is about
 	 * why there is no `gpio_pin_configure_dt` on this pin anywhere in this
 	 * file. Only the interrupt is gone.
+	 *
+	 * AND BECAUSE IT IS NEVER CONFIGURED, ITS ACTIVE-LOW FLAG IS NEVER
+	 * APPLIED: `gpio_pin_get_dt` on it returns the physical level. Read it
+	 * raw and treat low as asserted, as `stall_reason` now does.
 	 */
 #endif
 

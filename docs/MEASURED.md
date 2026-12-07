@@ -19247,3 +19247,88 @@ the same name, from the same `linktable.SHA_TAIL`, and compares tails when
 it looks an image up. The 27 recorded digests were cut to their tails in
 place, so the running image still finds its 2026-12-06 pass. A gate run
 afterwards recorded `0186450573e87fb2` for the image above.
+
+## 2026-12-07 - the chip-select level has been read inverted since the ninth pass
+
+### The failure
+
+The recorded 64 MHz sweep on 0.1.12 (`8b2ccafc`) finished all 54 points
+clean, then reported the return from 65536 bytes to the fallback as a dead
+link: "no reply to verb 0x12 within 2.0s". It was not dead. The controller's
+log shows every exchange from 33805 s to 33819 s failing its check - six
+consecutive counts, one per verb retry about three seconds apart - and none
+failing afterward. A verb sent several minutes later answered first time.
+`stalls_n`, `stall_frozen_n` and `stall_stranded_n` all read 1: one stop
+declared in the whole boot, and declared through the 200-poll bound, which
+is the one `stall_reason` applies while chip select reads asserted.
+
+### Reproduced, and read while stuck
+
+A scratch script established 65536 bytes, drove three seconds of traffic,
+returned to 256 the way the sweep does, and on failure sent nothing further
+and read the coprocessor over the debug port instead. Same image, 64 MHz
+core, 6.3 MHz link. The second return failed:
+
+| read while stuck | value |
+|---|---|
+| `SPI3_CR2.TSIZE` | 63 - armed at the NEW length |
+| `SPI3_SR.CTSIZE` | 50 - thirteen words in, then frozen |
+| `GPIOA_IDR` bit 15 (PA15, chip select) | **1: high, released** |
+| `stall_frozen_passes` | 94, 133, 171 two seconds apart, then the stop |
+| `stall_paused_n` | rising one for one with the frozen passes |
+
+The prediction written before the run said the arming would read 16383 and
+PA15 low. Both were wrong. The line was released, and every frozen poll
+counted it as asserted.
+
+### Why
+
+`stall_reason` read `gpio_pin_get_dt(&nss) == 1` as asserted, relying on the
+device tree's `GPIO_ACTIVE_LOW` to invert the level. Zephyr applies that
+flag only to a pin that has been through `gpio_pin_configure`, which is what
+sets the pin's bit in the port's `invert` mask (`include/zephyr/drivers/gpio.h`,
+`z_impl_gpio_pin_configure` and `z_impl_gpio_port_get`). This pin is never
+configured, deliberately - the call would re-mux it away from the
+peripheral - so the read returned the physical level, and released read as
+asserted.
+
+**Every decision taken on this level since the ninth pass was taken on its
+inverse.** That pass's "asserted, the stall is left alone" in fact left alone
+released lines, which would also have suppressed the idle-link false stops of
+that time; that is consistent with what it was credited with, and was not
+measured as such. The sixteenth pass's wedge is consistent with a strand on a
+released line read as a pause, which then had no bound; the level was not
+read during it. The present two-bound
+design has applied ten seconds to released lines and four hundred
+milliseconds to asserted ones. Those results stand as measurements; their
+explanations in terms of the level do not.
+
+### The fix, and what it measured
+
+`paused = (gpio_pin_get_raw(nss.port, nss.pin) == 0)` - read raw, low is
+asserted. Image `4d14022e`, still 0.1.12, flashed through the loader and
+confirmed.
+
+| test | result |
+|---|---|
+| `tools/linklen.py`, 480 MHz, 12.5 MHz link | **9 of 9** lengths, 0 bad checks, the return to 256 included; recorded in `length_gate.csv` |
+| the reproduction above, ten returns from 65536 to 256, 64 MHz | **10 of 10** returned; `stall_frozen` +1 per return, `stall_stranded` 0, `stall_paused` 0, `reverts` 0 |
+| 512 bytes, 32 MHz core, 30 s each at 12.5 and 25 MHz | **0 of 65053** and **0 of 66227** checks bad, no stall, no underrun counted during traffic |
+
+The previous image failed the same return once in two attempts. The
+32 MHz cell is the one the bounds' history said was sensitive to them; it
+matches 0.1.11's zero at every link clock from the 2026-12-06 sweep.
+
+### What is still open
+
+**Every return still strands once.** Ten returns, ten frozen stretches, each
+with the peripheral part way into a 63-word arming after the controller's
+last 65536-byte exchange. The repair now lands inside the four-hundred
+millisecond bound, before the two-second verb timeout, so the return works -
+but why the arming is thirteen words in rather than at zero is not
+explained, and the repair is covering for it rather than it being gone.
+
+**`spi_udr` and `check_errors` each rose by about 240 per return cycle on
+both images**, so this fix neither caused nor cured them. They accumulate
+during the 65536-byte traffic and the switches, not at 512 bytes, where
+neither moved.
