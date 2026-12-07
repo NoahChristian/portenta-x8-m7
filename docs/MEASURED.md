@@ -19332,3 +19332,109 @@ explained, and the repair is covering for it rather than it being gone.
 both images**, so this fix neither caused nor cured them. They accumulate
 during the 65536-byte traffic and the switches, not at 512 bytes, where
 neither moved.
+
+## 2026-12-07 - why every return strands once: a request raised mid-exchange
+
+Both open items of the entry above have one cause, and it is not in the
+length switch. Image `4d14022e`, 0.1.12, measured with scratch scripts that
+record nothing in the sweep log or the gate file.
+
+### The return costs it, the rise does not
+
+Coprocessor counters read over the debug port and the controller's
+`t_trx_n`, `crc_checked` and `crc_errors` read between every step, three
+cycles at a 64 MHz core and a 6.3 MHz link:
+
+| step | controller transfers | coprocessor completions | coprocessor check errors, underruns |
+|---|---:|---:|---:|
+| rise, 256 to 65536 | +27 | +27 | 0, 0 |
+| 3 s of traffic at 65536 | +60 | +60 | 0, 0 |
+| **return, 65536 to 256** | **+35** | **+275** | **+241, +241** |
+
+Identical across all three cycles. 240 completions the controller never
+clocked as exchanges are one 65536-byte exchange arriving at a coprocessor
+already armed for 64 words: it completes, re-arms, completes again, about
+240 times inside one controller transfer, each failing its check, and the
+remainder is the partial arming the stall path then has to recover. This
+also corrects the entry above: the 240 errors and underruns per cycle come
+from the return alone, not from the traffic.
+
+### The extra exchange, timestamped on the board
+
+The board-side half of the switch, repeated with a timestamp, the
+controller's transfer count and the request line's interrupt count at every
+step:
+
+```
+    0.211 ms trx=6943547 req=5743 before write
+   85.752 ms trx=6943548 req=5744 command written
+  257.225 ms trx=6943550 req=5746 chunk 1, 58 bytes
+  508.777 ms trx=6943551 req=5746 quiet for 0.25 s
+  514.158 ms trx=6943551 req=5746 param written 256
+```
+
+The command goes out in one 65536-byte exchange (83 ms at 6.3 MHz), the
+already-armed empty exchange and the reply follow, and then **one more
+transfer runs inside the quarter second the board script waits for the pipe
+to go quiet**, before it writes the controller's new length. Its request
+edge was counted before the reply reached the reader, so it was raised while
+the exchange carrying the reply was still on the wire.
+
+### What raises it
+
+The slave thread waits for a completion for at most `X8H7_STALL_MS`, 50 ms.
+When the wait times out with the stall classifier reporting nothing wrong,
+it asserts the request line if `tx_waiting()` - the guard against this side
+going mute with a reply queued and the line down. `tx_waiting()` counts a
+slot as waiting until the exchange carrying it COMPLETES, so a reply already
+armed into the exchange being clocked still counts. A 65536-byte exchange at
+6.3 MHz lasts 83 ms; the wait times out inside it; the line gets a fresh
+edge for a payload that is already going out; and the controller, whose
+interrupt is edge triggered, clocks once more as soon as the current
+exchange ends.
+
+### The prediction, and the test that separates it from the core clock
+
+If that is the cause, the extra exchange depends on how long one exchange
+lasts and on nothing else. A plain `wire` verb, no length change:
+
+| exchange | link | duration | transfers after the reply |
+|---:|---:|---:|---:|
+| 65536 | 6.3 MHz | 83 ms | **1** |
+| 32768 | 6.3 MHz | 42 ms | 0 |
+| 65536 | 25 MHz | 21 ms | 0 |
+| 256 | 6.3 and 25 MHz | under 1 ms | 0 |
+
+And the return itself, at a 480 MHz core this time:
+
+| link | returns | frozen stretches | coprocessor check errors |
+|---:|---:|---:|---:|
+| 25 MHz | 3 | **0** | **0** |
+| 6.3 MHz | 3 | **3** | about 255 each |
+
+So it follows the link clock and not the core clock. It is also not specific
+to a length change: at any length where one exchange outlasts 50 ms, every
+reply drags one unneeded exchange behind it - 83 ms of wire at 65536 bytes
+and 6.3 MHz. A switch only makes it visible, because that one exchange then
+runs at the old length.
+
+### The fix this points to, not yet made
+
+In the timeout branch, assert the request line only when no exchange is in
+progress - outstanding count not strictly between one and the armed count.
+The branch exists for a link with no exchange running and the line down; a
+payload armed into an exchange the controller is already clocking goes out
+without a new edge.
+
+### The board restarted during this work, cause not recorded
+
+Raising the length from 32768 straight to 65536 at 6.3 MHz, the application
+processor restarted, taking the coprocessor with it (it came back at its boot
+clock, 480 MHz, with its counters at zero). The archived console of the
+previous boot ends at `x8h7: exchange_bytes now 65536` with nothing after
+it, and the store cannot record a panic - see the entry that installed it.
+`hung_task_timeout_secs` is 120 with `hung_task_panic` 1, longer than the
+window the restart fell in; the runtime watchdog is off. The same rise from
+256 had worked about fifteen times earlier in the session. Not reproduced,
+not explained, recorded so a second occurrence has a first to be read
+against.
