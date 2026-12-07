@@ -19903,3 +19903,74 @@ behind it. What raises that request is not established.
   the multiplexer's channel 1 register (`DMAMUX1_C1CR`, 0x40020804), and
   whether a stream armed by hand in this state empties with nothing
   clocked, which would show the request held without an exchange.
+
+## 2026-12-07 - the receive stream armed by hand: the peripheral's request is held with nothing to read
+
+Both tests the entry above named, made in one debug-port attach on a
+wedged link. Image `72413911`, 0.1.12, link at 6.3 MHz and 256 bytes.
+Coprocessor reset, `clk 4 --hold 30`, no reply, the deadline passed and a
+verb after it got no reply: the same failure as the three entries above.
+Then, with the core running and nothing halted, writes to the stream's
+registers through the debug port, and a coprocessor reset afterwards. A
+diagnostic, kept out of the sweep log.
+
+Predicted before the run: armed as the driver arms it, the stream empties
+with the controller clocking nothing; armed with the multiplexer channel's
+request routing cleared, it keeps its count.
+
+### State before any write
+
+| read | value | reading |
+|---|---|---|
+| `DMAMUX1_C1CR` | 0x3D | request 61, the SPI3 receive request; the same value the build's devicetree gives |
+| `DMAMUX1_C0CR` | 0x3E | request 62, the SPI3 transmit request |
+| `DMAMUX1_CSR` | 0 | no synchronization overrun |
+| `SPI3_SR` | 0x00010000 | `RXP` clear, nothing in the receive buffer; `OVR` clear |
+| `S1CR`, `S1NDTR` | 0x5414, 0 | off, count zero |
+
+### What the writes did
+
+| step | `S1CR` after | `S1NDTR` after, 8 reads |
+|---|---|---|
+| A: count 64, then `EN` | 0x5414, off | **0 at every read** |
+| C: stream off, `DMAMUX1_C1CR` 0, count 64, `EN` | 0x5415, on | **64 at every read** |
+| restore `DMAMUX1_C1CR` to 0x3D | 0x5414, off | **0 at every read** |
+
+The controller's `t_trx_n` read 1306955 before the attach and after it.
+No exchange was clocked.
+
+Both predictions held:
+
+- **Armed with its request routed, the stream ran 64 words to completion
+  before the first read**, with nothing clocked and `RXP` clear.
+- **With the routing cleared, the same arming held its count**, so
+  nothing but the routed request was draining it.
+- **Putting the routing back emptied it at once**, still with nothing
+  clocked.
+
+So the SPI3 receive request is asserted and held while the peripheral
+reports nothing to read. After the 4 MHz rung every arming of the receive
+stream is consumed by that request in the time it takes to arm it, and
+the real exchange that follows finds the stream finished.
+
+### A correction to the entry above
+
+That entry read the driver's `busy` byte as 0 and inferred from it that
+the stream had completed. In this run the byte read 1 in the same wedged
+state and stayed 1 through every write. The completion is shown here
+directly, by the count; the `busy` reading is not used.
+
+### What is and is not established
+
+- **Established:** the failure is a receive request held asserted by SPI3
+  with `RXP` clear. It starts at 4 MHz, after the first overruns, and
+  survives the return to 480 MHz.
+- **Not established:** why the request stays asserted, and whether
+  turning the peripheral's receive request off and on again, or disabling
+  and re-enabling the peripheral, clears it. Both can be tried over the
+  debug port on a wedged link before any firmware changes.
+- **Not established either:** why 4 MHz overruns at all. At that rung the
+  bus clocks are 2 MHz for the DMA controller and 1 MHz for SPI3's
+  registers (`RCC_D1CFGR` and `RCC_D2CFGR` each halve), against a 6.3 MHz
+  link; that is a reading of the dividers, not a measurement of what the
+  engine could carry.
