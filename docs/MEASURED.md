@@ -20271,3 +20271,59 @@ each rung's previous sweep, which for 480, 240 and 120 MHz was on 0.1.11:
   all four: the cost that grows as the core slows is at the two-slot
   length, as the entry on back pressure at 32768 against 65536 bytes
   found at 32 MHz.
+
+## 2026-12-07 - the application-processor restart on a rise to 65536 bytes: not reproduced in 142 rises
+
+The restart recorded in "why every return strands once" happened once, on
+a rise from 32768 straight to 65536 bytes at a 6.3 MHz link, and left
+nothing: the archived console ended at `x8h7: exchange_bytes now 65536`,
+and the persistent store cannot record a panic.
+
+### A log that survives a reset
+
+`tools/x8-precrash` copies `/dev/kmsg`, and a line of link counters, load
+and available memory every half second, to `/data/precrash/` on partition
+4, each write synchronous (`dd oflag=dsync`). What reaches it before a
+reset is on the partition afterwards; what a panic prints after the
+scheduler stops is not. `panic_on_oops` was 0 during the runs, so an oops
+would have been logged instead of rebooting, and set back to 1 after.
+
+**Started from an SSH session it dies with the session**: the first log
+stopped at the moment the run that started it exited. It now runs as a
+transient unit, `x8-precrash.service`, which outlived the session that
+started it and lasts until the next boot.
+
+### The runs
+
+Image `0958b788`, core 480 MHz, link 6.3 MHz. Each cycle: 32768, then
+65536, then 256 bytes, each set through `establish` in
+`tools/linktable.py` (both ends written in one process on the board),
+then three `whoami` verbs, then the board's `boot_id` read.
+
+| run | cycles | rises 32768 to 65536 | length changes with 3 of 3 verbs | restart |
+|---:|---:|---:|---:|---|
+| 1 | 21 | 21 | 63 of 63 | no |
+| 2 | 21 | 21 | 63 of 63 | no |
+| 3 | 100 | 100 | 300 of 300 | no |
+
+`boot_id` was the same throughout and the uptime ran past 7 hours.
+`/dev/kmsg` carried 0 messages at warning level or worse during run 3.
+
+**Runs 1 and 2 stopped at cycle 21 on a fault in the test, not the
+board.** Each `boot_id` check opened a new SSH connection and never closed
+it; the board's `sshd.socket` takes 64, and its journal read `sshd.socket:
+Too many incoming connections (64), dropping connection`. Run 3 reused one
+connection.
+
+Available memory fell about 7 MB a cycle during a run and was back to
+1.66 GB within a minute of it ending, so it follows the sessions and
+processes a run opens, not the length changes.
+
+### What is left
+
+Not reproduced, not explained. What differed the first time is not known:
+that rise came at the end of a session of other work, and not every
+condition of it was recorded. The logger stays on until the next boot, so
+a recurrence before then leaves a record. It is not started at boot; that
+would be a unit installed into both banks and an item in
+`tools/x8state.py`, not yet done.

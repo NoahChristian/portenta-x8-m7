@@ -1,0 +1,52 @@
+#!/bin/sh
+# Log kernel messages and a twice-a-second line of link counters to the data
+# partition, every write synchronous, so whatever reached them survives a
+# reset.
+#
+# WHY THIS AND NOT THE PERSISTENT STORE. pstore_blk on /data/pstore.img
+# cannot write at panic time (no dedicated panic_write), and a memory-backed
+# store loses its contents because a reset here does not keep DRAM. This
+# records nothing a panic prints after the scheduler stops; it records
+# everything up to that point, which is what the store loses.
+#
+# RUN IT AS A UNIT, NOT FROM A SHELL. Started from an SSH session, its
+# processes are killed when that session closes - measured: the log stopped
+# at the moment the script that started it exited. As a transient unit it
+# lasts until the next boot:
+#
+#     systemd-run --unit=x8-precrash --collect sh -c ". /path/x8-precrash; wait"
+#     systemctl stop x8-precrash
+#
+# Sourced rather than run, so the `wait` above waits for the two writers.
+#
+# The two reset-controller words are logged unread; their meaning on this
+# part is not established (see docs/MEASURED.md, "The light state's reset
+# cause is NOT established").
+d=/data/precrash
+mkdir -p $d
+t=$(date -u +%Y%m%dT%H%M%SZ)
+k=$d/$t.kmsg
+c=$d/$t.counters
+p=/sys/module/x8h7_drv/parameters
+{
+  echo "start $t boot_id $(cat /proc/sys/kernel/random/boot_id) uptime $(cut -d' ' -f1 /proc/uptime)"
+  echo "panic $(cat /proc/sys/kernel/panic) panic_on_oops $(cat /proc/sys/kernel/panic_on_oops)"
+  devmem2 0x30390058 w 2>&1 | tail -1
+  devmem2 0x3039005C w 2>&1 | tail -1
+} | dd of=$c bs=65536 oflag=dsync,append conv=notrunc status=none
+
+setsid sh -c "cat /dev/kmsg | dd of=$k bs=65536 oflag=dsync,append conv=notrunc status=none" </dev/null >/dev/null 2>&1 &
+echo $! > $d/pids
+
+setsid sh -c "while :; do
+  printf '%s exch=%s link=%s pause=%s trx_n=%s crc=%s/%s load=%s mem=%s\n' \
+    \"\$(cut -d' ' -f1 /proc/uptime)\" \
+    \"\$(cat $p/exchange_bytes 2>/dev/null)\" \"\$(cat $p/link_hz 2>/dev/null)\" \
+    \"\$(cat $p/flow_pause 2>/dev/null)\" \"\$(cat $p/t_trx_n 2>/dev/null)\" \
+    \"\$(cat $p/crc_errors 2>/dev/null)\" \"\$(cat $p/crc_checked 2>/dev/null)\" \
+    \"\$(cut -d' ' -f1-3 /proc/loadavg)\" \
+    \"\$(awk '/MemAvailable/{print \$2}' /proc/meminfo)\"
+  sleep 0.5
+done | dd of=$c bs=65536 oflag=dsync,append conv=notrunc status=none" </dev/null >/dev/null 2>&1 &
+echo $! >> $d/pids
+echo "logging to $k and $c"

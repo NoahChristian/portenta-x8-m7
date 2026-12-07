@@ -141,6 +141,7 @@ customization point; the checker is not.
 | `SPI` | serial peripheral interface |
 | `SR` | status register |
 | `SRAM` | static random-access memory |
+| `SSH` | Secure Shell — the network login every board-side tool here runs over. The board's `sshd.socket` accepts 64 connections at once and drops the rest |
 | `ST` | STMicroelectronics, who make the coprocessor on this module. The authority for anything about that part's registers: they publish the reference manual and a permissively licensed driver, so a register-level question goes to them first. See docs/PROVENANCE.md |
 | `TCM` | tightly coupled memory |
 | `DTCM` | data tightly coupled memory — the core's own data memory, reached without the cache. Zephyr writes zero over all of it at every reset to initialize its error-correcting code, so nothing kept there survives a restart |
