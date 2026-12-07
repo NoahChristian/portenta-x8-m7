@@ -28,8 +28,10 @@ WHAT IS IN PLACE ON THIS UNIT, as of 2026-11-28: the layout is carved, the
 chain runs from the loader's stored environment, both banks hold bootable
 filesystems, a bank switch has been performed with the kernel read out of the
 bank, and the automatic revert has been observed firing. The captures are in
-docs/MEASURED.md. What is not in place: a filesystem on the data partition,
-because no tool on this board can create one.
+docs/MEASURED.md. The data partition carries a filesystem since 2026-12-07,
+mounted at /data by both banks. The board still has no `mkfs`, so it was
+written as a small image made off the board and grown in place with
+`resize2fs`, which images built from this tree do carry.
 
 WHAT WAS MEASURED TO MAKE THIS POSSIBLE, all 2026-11-28 and all in
 docs/MEASURED.md:

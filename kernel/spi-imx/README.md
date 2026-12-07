@@ -137,7 +137,24 @@ negations cannot change its framing.
 
 ## The test, and its falsifier
 
-Not yet measured. The prediction:
+**Run on 2026-12-07, and the link did not survive it.** With the property
+set, the controller logged `I/O Error in DMA TX` every few seconds from boot
+and the coprocessor answered nothing; removing the property restored the link.
+No figure was taken with the hold on. The likely reading, from the controller
+documentation as remembered and not yet checked against the reference manual:
+in master mode a cleared `SBBCTRL` bit does not mean "keep the line asserted",
+it means "send one burst and stop". With the burst at one word, one word goes
+out, the transmit side of the memory-access engine starves, and the transfer
+times out. If that holds, the hold needs the burst length to cover the
+transfer as well, which caps it at the 512-byte burst described above, and the
+patch needs redesigning rather than retrying. Details in `docs/MEASURED.md`
+under 2026-12-07.
+
+The baseline taken for it on the same image, hold off, 480 MHz core and a
+12.5 MHz link: 3.316 ms per exchange at 4096 bytes and 12.831 ms at 16384,
+so **3.098 us a word** from the slope.
+
+The prediction as it was written:
 
 - per-word wire time falls from **3.126 us toward 2.56 us**, so about **18%
   more throughput at every core clock**;

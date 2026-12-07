@@ -241,7 +241,10 @@ Terms that appear in the bootloader and image work.
 | `GPT` | globally unique identifier partition table — the partition table the SD card carries, where the eMMC carries an `MBR`; both are read by this loader |
 | `MBR` | master boot record — the partition table SPL scans for a bootable entry |
 | `MMC` | multimedia card — the interface the onboard eMMC and an SD card share |
+| `kmsg` | kernel messages — the kernel log; also the name of the persistent store's record of a kernel oops |
 | `NAND` | not-and — the gate type the flash cell array is named for, and so a kind of flash memory |
+| `pmsg` | persistent message — what user space writes to `/dev/pmsg0` for the persistent store to keep across a reset |
+| `pstore` | persistent store — the Linux facility that keeps kernel log and oops records across a reset; here `pstore_blk`, backed by a file on the data partition |
 | `SATA` | serial advanced technology attachment — the disk interface |
 | `SD` | secure digital — the removable card this board can also boot from |
 | `SPL` | secondary program loader — u-boot's first stage, which loads the rest |

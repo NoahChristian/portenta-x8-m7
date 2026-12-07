@@ -282,6 +282,47 @@ ITEMS = [
         "repo": "shared/whoami.py",
         "from_repo": True,
     },
+    {
+        "key": "fstab",
+        "path": "/etc/fstab",
+        "mode": 0o644,
+        "why": "mounts the data partition shared by both banks at /data. A "
+               "bank written from an image carries the image's own table "
+               "without that line, so the partition, and the persistent "
+               "store kept on it, would silently stop being mounted. The "
+               "line is by label, so the repository copy names no one "
+               "unit's filesystem, and nofail keeps a missing partition "
+               "from stopping the boot",
+        "repo": "tools/fstab",
+        "from_repo": True,
+        "after": ["mkdir -p /data",
+                  "systemctl daemon-reload",
+                  "findmnt /data || mount /data"],
+    },
+    {
+        "key": "pstore",
+        "path": "/usr/local/sbin/x8-pstore",
+        "mode": 0o755,
+        "why": "attaches the persistent store file on /data and loads "
+               "pstore_blk against it. Without it a reset leaves no record "
+               "of its own lead-up, and the reset seen during a driver swap "
+               "on 2026-12-07 could not be diagnosed for exactly that reason",
+        "repo": "tools/x8-pstore",
+        "from_repo": True,
+    },
+    {
+        "key": "pstoreunit",
+        "path": "/etc/systemd/system/x8-pstore.service",
+        "mode": 0o644,
+        "why": "runs the store setup after /data mounts and archives the "
+               "previous boot's records there; the system's own archiver "
+               "runs before that mount and always finds the store empty",
+        "repo": "tools/x8-pstore.service",
+        "from_repo": True,
+        "after": ["systemctl daemon-reload",
+                  "systemctl enable x8-pstore.service",
+                  "systemctl start x8-pstore.service"],
+    },
 ]
 
 # State that is an ABSENCE, which a file-copying tool would otherwise lose.

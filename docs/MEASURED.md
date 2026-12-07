@@ -18996,3 +18996,126 @@ is 5 - a panic reboots in five seconds and leaves precisely this. `dmesg`
 shows no oops this boot. `tools/x8pstore.py` exists for this case and its
 backend is not enabled in the running image, so the next one will be as
 unreadable as this one.
+
+---
+
+## 2026-12-07 - the new image in p3, driver 0023, a data partition, and a persistent store that survives a reboot
+
+### The image came out as ostree, and why
+
+The first build of the day produced an ostree sysroot: `boot` and `ostree` at
+the top level of the root filesystem and no `/boot/Image`. The two-bank chain
+boots a plain root, so that image was not written. The cause was the build
+directory's `conf/auto.conf`, which carries `DISTRO ?= "lmp"` and had been
+rewritten on 2026-12-02 by an environment setup that named no distribution.
+Every image up to 2026-11-29 had been `lmp-base`. The build host's
+`local.conf` now assigns `DISTRO = "lmp-base"` outright, which outranks that
+weak default; this is on the build host only, not in this repository.
+
+The rebuild was checked from inside before writing: a plain root with its own
+`/boot/Image-6.1.24-lmp-xeno4`, the chip-select hold patch present in that
+kernel, the persistent store (pstore) modules, the 0022 driver and the
+coprocessor reflash hold.
+
+**A first check of the kernel reported the hold patch absent, wrongly.** It
+dumped `/boot/Image`, which is a symbolic link, so it searched the link and
+not the kernel. The real file carries `fsl,spi-ss-hold`.
+
+### Written into p3 and confirmed
+
+`x8bank.py write` could not stage its file: `/home/fio` is owned by root in
+images built from this tree. A staging file created beforehand and owned by
+the login user got past it; the tool or the image needs fixing so that is not
+needed. `e2fsck` clean, grown to 3.9 GB, activated, booted on trial.
+
+The first boot from p3 left the coprocessor silent - every version read timed
+out - because the driver's load arguments come from the configuration bundle,
+not from the image. After the bundle was restored and the board rebooted it
+answered `portenta-x8-m7 0.1.11`, unreprogrammed, and `linklen` passed all
+nine lengths from 256 to 65536 with no bad checks. p3 confirmed.
+
+### Driver 0023, and a reset in the middle of installing it
+
+The interrupt-driven flow wait was rebuilt against the running kernel and
+installed with `kernel/deploy_x8h7_modules.py`. **The board reset partway
+through the module swap.** The deploy tool never reboots, so the reset was
+not asked for; the files were already in place, so the board came up on the
+new driver. No record of the lead-up survives - which is what the persistent
+store below now changes.
+
+Afterwards all nine installed modules matched the build by hash, and after a
+`linklen` pass:
+
+```
+flow_irq      52
+flow_pause    30
+flow_wakes    340      /proc/interrupts: 340 edges on x8h7-flow
+flow_recheck  0
+crc_checked   3573
+crc_errors    1
+```
+
+Every wake came from an edge and the 100 ms recheck never fired. The single
+check error happened outside the gate's own traffic and is not explained.
+
+**Open, and not a link fault:** at the 256-byte fallback with the check field
+on, the controller's statistics read 256 bytes a transfer, where the deploy
+tool's description expects 258. The check field is demonstrably active, so
+either those statistics exclude the two check bytes or the description is
+wrong.
+
+### The chip-select hold, tried and reverted
+
+See `kernel/spi-imx/README.md`. Baseline with the hold off: **3.098 us a
+word** at a 480 MHz core and a 12.5 MHz link. With `fsl,spi-ss-hold` set in
+p3's own device tree, every transfer failed with `I/O Error in DMA TX` and the
+coprocessor went silent. The original blob is back and the link answers. The
+prediction was not tested; the patch as written does not run.
+
+### The data partition, and /data in both banks
+
+Partition 4 had no filesystem signature; a few kilobytes of leftovers sat in
+it from before the repartition. The board has no `mkfs`, so a 256 MiB ext4
+image labeled `data`, with a 64 MiB journal, was made off the board, written
+to the start of the partition, verified by hash and grown with `resize2fs` to
+6.1 GB. The journal is sized at creation because the board has no `tune2fs`
+to add one afterwards.
+
+Both banks mount it at `/data` by label with `nofail`, from `tools/fstab`, so
+a missing partition cannot stop a boot. Proved on p3 by a reboot; p2 has the
+same file and has not booted with it.
+
+### A persistent store that survives a reboot
+
+`pstore_blk` owns whatever block device it is given, and partition 4 now
+carries a shared filesystem, so the store is a 2 MB file, `/data/pstore.img`,
+attached as a loop device by `tools/x8-pstore` from `x8-pstore.service`.
+`best_effort=y` is required, since no flash driver here can write at panic
+time; the kernel says so on attach:
+
+```
+pstore_blk: attached /dev/loop0 (2097152) (no dedicated panic_write!)
+```
+
+Proved with a marker in each of the two record types, a reboot, and a look:
+
+```
+x8-pstore: archived 2 record(s) to /data/pstore/20261207T020941Z
+console-pstore_blk-0   37551 bytes   ends at  [ 531.812471] x8-pstore-probe kmsg ...
+pmsg-pstore_blk-0         36 bytes   x8-pstore-probe pmsg ...
+```
+
+The script archives records itself because `systemd-pstore.service` runs
+before `/data` is mounted and before this backend registers, so it always
+finds the store empty.
+
+**What this cannot record is a panic.** `tools/x8pstore.py` takes the other
+route - a memory-backed store placed by a device tree overlay - which does
+survive a panic's warm reset, and is written but not installed. **Only one
+backend registers at a time**, so installing that overlay would make
+`pstore_blk` fail to load and `x8-pstore.service` report failed. The two need
+a decision between them, not both.
+
+All three - the table, the script and its unit - are now items in
+`tools/x8state.py`, so a bank written from a fresh image gets them back with
+the rest of the bundle.

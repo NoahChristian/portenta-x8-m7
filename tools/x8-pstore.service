@@ -1,0 +1,13 @@
+[Unit]
+Description=Persistent store on the data partition (pstore_blk on a loop file)
+# The store is a file on /data, so nothing here can start before that mount.
+RequiresMountsFor=/data
+After=data.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/x8-pstore
+
+[Install]
+WantedBy=multi-user.target

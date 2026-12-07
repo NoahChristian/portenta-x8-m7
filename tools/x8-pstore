@@ -1,0 +1,57 @@
+#!/bin/sh
+# Attach the persistent-store file on the data partition to a loop device,
+# load pstore_blk against it, and archive whatever the previous boot left.
+#
+# WHY A FILE ON /data AND NOT A PARTITION. pstore_blk owns the whole block
+# device it is given and overwrites it without regard for what is there. The
+# data partition carries a filesystem shared by both banks, so the store is a
+# fixed-size file on it, presented to the module as a loop device.
+#
+# WHAT THIS RECORDS AND WHAT IT CANNOT. best_effort=y is required because no
+# flash driver on this board supplies a panic-time write. With it, the store
+# keeps the kernel console, user writes to /dev/pmsg0 and non-panic oops
+# records; a panic record is never written, because the zone layer has no
+# write routine it may call with interrupts off and skips the record.
+#
+# WHY THIS SCRIPT ARCHIVES AND NOT systemd-pstore. That service runs early in
+# boot, before /data is mounted and before this backend registers, so it
+# always finds the store empty and records would be overwritten unread. Records
+# are copied to /data/pstore/<boot time>/ and then removed from the store,
+# which is what frees their zones for the next boot.
+set -eu
+
+IMG=/data/pstore.img
+SIZE_KB=2048
+ARCHIVE=/data/pstore
+
+if ! modinfo pstore_blk >/dev/null 2>&1; then
+    echo "x8-pstore: this kernel has no pstore_blk module; nothing to do"
+    exit 0
+fi
+
+if [ ! -f "$IMG" ]; then
+    fallocate -l "${SIZE_KB}K" "$IMG"
+    echo "x8-pstore: created $IMG, $SIZE_KB KB"
+fi
+
+dev=$(losetup -j "$IMG" | cut -d: -f1 | head -n 1)
+if [ -z "$dev" ]; then
+    dev=$(losetup -f --show "$IMG")
+fi
+
+if ! grep -q '^pstore_blk ' /proc/modules; then
+    modprobe pstore_blk best_effort=y blkdev="$dev" \
+        kmsg_size=64 pmsg_size=64 console_size=64 max_reason=2
+fi
+echo "x8-pstore: pstore_blk on $dev ($IMG)"
+
+# Archive the previous boot's records, then free their zones.
+if [ -n "$(ls -A /sys/fs/pstore 2>/dev/null)" ]; then
+    dest="$ARCHIVE/$(date -u +%Y%m%dT%H%M%SZ)"
+    mkdir -p "$dest"
+    cp -p /sys/fs/pstore/* "$dest"/
+    rm -f /sys/fs/pstore/*
+    echo "x8-pstore: archived $(ls "$dest" | wc -l) record(s) to $dest"
+else
+    echo "x8-pstore: no records from the previous boot"
+fi
