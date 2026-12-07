@@ -16,7 +16,7 @@ the root of that tree, and is published at
 
     https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
 
-The boundary this creates is the same one the root README draws for the
+The boundary this creates is the same one docs/LICENSING.md draws for the
 coprocessor firmware: a change to a copyleft work travels under that work's
 license, and no other part of this repository is affected. Nothing here is
 linked into, compiled with, or distributed alongside the MIT-licensed host

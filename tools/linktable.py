@@ -48,6 +48,10 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 BOARD_SCRIPT = HERE / "linktable_board.py"
+# Where the per-rung tables and the appended log live. Anchored on the repo,
+# not the working directory, so a run started from anywhere adds to the same
+# record instead of starting a second one wherever the shell happened to be.
+MEASURED_DIR = HERE.parent / "docs" / "measured"
 REMOTE = "/tmp/x8h7-linktable.py"
 PARAM = "/sys/module/x8h7_drv/parameters"
 
@@ -1239,7 +1243,7 @@ def main(argv=None):
                          "measured_480MHz.md and so on - so a sweep across "
                          "clocks leaves one file per rung instead of eight "
                          "lost ones")
-    ap.add_argument("--csv", default="sweep_log.csv",
+    ap.add_argument("--csv", default=str(MEASURED_DIR / "sweep_log.csv"),
                     help="comma-separated file that is ALWAYS APPENDED, one "
                          "row per point, with a timestamp and both die "
                          "temperatures. This is the record across runs; the "
@@ -1450,9 +1454,9 @@ def main(argv=None):
         # correctly - SKIPPED, eight times a rung - and wrote four tables
         # of six points at one length, each of which reads as a rung
         # measurement because nothing but the row count distinguishes it.
-        # sweeps/coreclock-60mhz.md is the same board carrying five
-        # lengths on 2026-12-01, so the capability is real and its loss is
-        # a regression rather than a limit of the part.
+        # docs/measured/sweeps/coreclock-60mhz.md is the same board carrying
+        # five lengths on 2026-12-01, so the capability is real and its loss
+        # is a regression rather than a limit of the part.
         #
         # The gate is tools/linklen.py and it runs at a fast core clock,
         # because the length axis belongs to the code while the rungs
@@ -1604,8 +1608,10 @@ def main(argv=None):
         write_csv(args.csv, rows, ident)
 
     if not args.no_results:
-        write_results(results_path(args.results, rows), rows, sizes, clocks,
-                      args.force_results)
+        out = results_path(args.results, rows)
+        if not args.results:
+            out = str(MEASURED_DIR / out)
+        write_results(out, rows, sizes, clocks, args.force_results)
     return 0
 
 

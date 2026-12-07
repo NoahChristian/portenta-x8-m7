@@ -27,5 +27,5 @@ THIS LICENSE DOES NOT COVER THE WHOLE TREE, AND THE BOUNDARY IS DELIBERATE.
 `m7-fw/` will hold a fork of Arduino's STM32H747 bridge firmware, which is
 GPL-3.0-or-later. That subdirectory carries its own LICENSE and everything
 compiled into that one binary is governed by it. The split is recorded in
-README.md under "Licensing, and where the boundary falls" so that it is a
+docs/LICENSING.md under "Where the boundary falls" so that it is a
 decision rather than something discovered later.

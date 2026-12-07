@@ -14472,8 +14472,9 @@ only `div-p` moves - so each rung differs from production in one number.
 Built with `m7/boards/coreclock.overlay`, which is named rather than
 auto-included so a throttled image cannot ship by being forgotten.
 
-Full 30-point sweeps at 240, 120 and 60 MHz, in `sweeps/`. **Zero check
-errors and zero drops in all 30 cells of all three.** Delivered rate is
+Full 30-point sweeps at 240, 120 and 60 MHz, in `docs/measured/sweeps/`.
+**Zero check errors and zero drops in all 30 cells of all three.** Delivered
+rate is
 untouched at every rung: 3.23 / 3.91 / 4.38 / 5.16 / 6.32 / 8.70 Mbit/s
 against the 480 MHz baseline's 3.23 / 3.91 / 4.38 / 5.15 / 6.32 / 8.69.
 
@@ -16873,9 +16874,10 @@ length, because no length above 256 bytes would establish. The sweep tool
 reported that correctly - `SKIPPED`, eight times a rung - and the tables it
 wrote still read as rung measurements. **Nothing but the row count
 distinguishes one of them from the real thing.** It was caught by comparison
-against `sweeps/coreclock-60mhz.md`: the same board, 2026-12-01, five lengths
-from 256 to 65532 bytes, zero check errors in all thirty cells. The capability
-is not hypothetical and its absence is a regression.
+against `docs/measured/sweeps/coreclock-60mhz.md`: the same board,
+2026-12-01, five lengths from 256 to 65532 bytes, zero check errors in all
+thirty cells. The capability is not hypothetical and its absence is a
+regression.
 
 ### What the fallback-only rungs do establish
 

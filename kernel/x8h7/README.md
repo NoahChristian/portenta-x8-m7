@@ -7,7 +7,7 @@ builds them.
 **License: GPL-2.0-or-later, not this tree's MIT.** Every file here is a diff
 against source carrying `SPDX-License-Identifier: GPL-2.0-or-later`, so the
 patches are governed by it, and `LICENSE` in this directory says so. The
-boundary is the same one the root README draws for `m7-fw/`: a patch to a
+boundary is the same one `docs/LICENSING.md` draws: a patch to a
 copyleft work travels under that work's license, and nothing else in this
 repository is affected by it.
 

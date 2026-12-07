@@ -112,7 +112,7 @@ __pycache__/
 # GPL-3.0-or-later, and the boot partition carries the bootloader. Shipping
 # either as a binary obliges the corresponding source to travel with it, and
 # this tree is MIT - so a reader asking "may I use this?" would get two
-# answers from one directory, which the license boundary in README.md exists
+# answers from one directory, which the boundary in docs/LICENSING.md exists
 # to prevent.
 #
 # They are recovery artifacts, not source, on the same grounds the full image

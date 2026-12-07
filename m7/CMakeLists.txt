@@ -23,7 +23,7 @@
 #
 # MIT, not GPL. This is a clean-room implementation of the superframe protocol
 # from its published document rather than a fork of the vendor's firmware, so
-# nothing here inherits that firmware's license. See README.md.
+# nothing here inherits that firmware's license. See docs/LICENSING.md.
 
 cmake_minimum_required(VERSION 3.20.0)
 

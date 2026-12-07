@@ -68,7 +68,7 @@ V_WIRE = 0x12
 # parameter is written too, so the two are mismatched in between and a few
 # exchanges fail. If the parameter write does not follow, both ends fall back
 # to 256 on their own - which recovers the link, at a length neither asked
-# for. See "Changing the exchange length" in README.md.
+# for. See "Changing the exchange length" in docs/README.md.
 V_EXCH = 0x13
 # The coprocessor's own policy for the frame check field: 0 mandatory, 1
 # optional, 2 ignored. Unlike `exch` this cannot take the link down - the

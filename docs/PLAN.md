@@ -397,9 +397,10 @@ one cost and taught is in `docs/MEASURED.md`.
    anything about that rung.
 
    **The open item is the negotiation, not the next rung.** Each end retreats
-   to the fallback before the other can follow. `sweeps/coreclock-60mhz.md` is
-   the same board carrying 256 to 65532 bytes with zero check errors on
-   2026-12-01, so this is a regression and the capability is not hypothetical.
+   to the fallback before the other can follow.
+   `docs/measured/sweeps/coreclock-60mhz.md` is the same board carrying 256 to
+   65532 bytes with zero check errors on 2026-12-01, so this is a regression
+   and the capability is not hypothetical.
 
    **SUPERSEDED, later on 2026-12-04.** The three paragraphs above
    describe the fallback-only state on fw 0.1.7, and the envelope was swept

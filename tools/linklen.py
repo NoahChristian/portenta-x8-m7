@@ -19,9 +19,9 @@ one length, and every one of them reads like a rung measurement, because the
 only thing distinguishing it from one is the number of rows.
 
 That is what this refuses. A performance figure taken on an image whose length
-axis does not work is a figure about the fallback, and sweeps/coreclock-60mhz.md
-is the record of what the same board did across five lengths on 2026-12-01, so
-the capability is not hypothetical.
+axis does not work is a figure about the fallback, and
+docs/measured/sweeps/coreclock-60mhz.md is the record of what the same board
+did across five lengths on 2026-12-01, so the capability is not hypothetical.
 
 WHAT IT CHECKS, PER LENGTH:
 
@@ -73,7 +73,7 @@ sys.path.insert(0, str(HERE))
 # The file the sweep reads. Appended, never rewritten: a gate result is
 # evidence about one image at one time, and the history of which versions have
 # carried the length axis is worth more than the latest line.
-ATTEST = REPO / "length_gate.csv"
+ATTEST = REPO / "docs" / "measured" / "length_gate.csv"
 ATTEST_COLUMNS = ("stamp", "fw", "image_sha_tail", "core_mhz",
                   "clock_req_hz", "lengths", "result")
 

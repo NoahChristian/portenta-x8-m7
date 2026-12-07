@@ -86,7 +86,7 @@ $ErrorActionPreference = 'Stop'
 
 $Tools = $PSScriptRoot
 $Repo = Split-Path -Parent $Tools
-$Csv = Join-Path $Repo 'sweep_log.csv'
+$Csv = Join-Path $Repo 'docs\measured\sweep_log.csv'
 $RungsPy = Join-Path $Tools 'rungs.py'
 
 # The ladder, and the driven traffic each rung costs at the scaled window.
