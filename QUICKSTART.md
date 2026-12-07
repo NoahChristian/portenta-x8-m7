@@ -6,7 +6,19 @@ version is untested, not forbidden.
 
 ## 1. Host tests only — no board, no toolchain
 
-Python **3.14.6**, standard library only.
+Python **3.14.6** and **cryptography 50.0.2**, which `tools/imgsign.py` and
+`tools/m7load.py` sign their test images with. Everything else is standard
+library. Without it, `m7load.py rehearse` refuses to run, and
+`imgsign.py selftest` skips its signing checks and still prints a pass.
+
+```sh
+pip install -r tools/requirements-ci.txt   # cryptography, at that version
+python tools/selftests.py                  # all of them: 29, one line each
+```
+
+`tools/selftests.py` is what continuous integration runs. It finds every tool
+with a `--selftest` and every `tools/test_*.py` by itself; these are the ones
+worth knowing by name:
 
 ```sh
 python tools/test_linkframe.py        # frame library, host mirror against the C
@@ -78,10 +90,16 @@ distribution's 3.10.12 is inside that range.
 | CMake / Ninja | **4.4.5** / **1.13.2** |
 | Build Python, a virtual environment | **3.13.18**: west 1.5.0, jsonschema 4.26.0, pyelftools 0.33, pykwalify 1.8.0, PyYAML 6.0.4, packaging 26.4 |
 
+`tools/buildpins.py` reads the first three rows of this table and fails
+continuous integration when `west.yml`, the workflow's SDK version, or the
+revisions west fetched disagree with them. Reword those rows and it fails
+until its patterns follow.
+
 Zephyr 4.5 needs Python 3.12 or newer, which is why the build gets an
-interpreter of its own beside the distribution's 3.10. `west build` is not
-used: the commands below drive CMake and Ninja directly, and that pair is
-what produced the tested image.
+interpreter of its own beside the distribution's 3.10. The commands below
+drive CMake and Ninja directly, and that pair is what produced the tested
+image. Continuous integration builds the same sources with `west build`
+instead, from a workspace `west.yml` describes.
 
 ```sh
 export ZEPHYR_BASE=~/zephyrproject/zephyr ZEPHYR_SDK_INSTALL_DIR=~/zephyr-sdk-1.0.1
@@ -93,8 +111,9 @@ python tools/imgsign.py sign --key <private key> --core m7 \
 ```
 
 The C selftest on an emulated Cortex-M3 uses the same toolchain. The emulator
-does not exit on its own, so the timeout ends it, and a pass is two
-`RESULT pass` lines:
+does not exit on its own, so the timeout ends it and its exit status means
+nothing. A pass is one `RESULT pass` line at the end of the output, and no
+`RESULT fail`:
 
 ```sh
 cmake -GNinja -S tests/linkframe -B build/t -DBOARD=qemu_cortex_m3 -DPython3_EXECUTABLE=<venv>/bin/python
