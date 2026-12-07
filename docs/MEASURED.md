@@ -20186,3 +20186,57 @@ Not tried: more slots at 65536 bytes - a larger receive arena, or a hold
 rule that lets the armed slot fill while one is processed. The comment on
 `x8h7x_rx_hold` says why the threshold is two: a hold must be in force
 before the exchange it is meant to stop has begun.
+
+## 2026-12-07 - 4 MHz carries the link at a 3.125 MHz link clock: the overruns follow the link clock
+
+Why 4 MHz overruns at all. At that rung the clock code leaves the bus
+dividers where the devicetree sets them (`HPRE_DIV` in `coreclock.c`), so
+`RCC_D1CFGR` and `RCC_D2CFGR` each halve: 2 MHz for the bus the DMA
+controller runs on, 1 MHz for SPI3's registers. A 6.3 MHz link delivers a
+32-bit word every 5.1 microseconds in each direction.
+
+Image `0958b788`, 0.1.12, 256-byte fallback. For each link clock: a
+debug-port reset, the controller's `link_hz` written, `wire` answered at
+480 MHz, then `clk 4 --hold 60`, four `wire` verbs at the rung, and the
+counters read over the debug port. Link clocks are as requested of the
+controller. `link_hz` was put back to 6300000 at the end. A diagnostic,
+kept out of the sweep log.
+
+Predicted: if the bus clocks are the limit, some lower link clock carries
+verbs at 4 MHz with no overruns. Falsified if none does.
+
+| link clock | `clk 4` reply | verbs answered at 4 MHz | `spi_ovr`, `spi_udr`, `spi_resets` after them |
+|---:|---|---:|---|
+| 6.3 MHz | none | **0 of 4** | 8, 40, 8 |
+| 3.125 MHz | `clk_status ok`, `clk_hz` 4000000 | **4 of 4** | 0, 0, 0 |
+| 1.5625 MHz | ok | 4 of 4 | 0, 0, 0 |
+| 781.25 kHz | ok | 4 of 4 | 0, 0, 0 |
+| 390.625 kHz | ok | 4 of 4 | 0, 0, 0 |
+
+`check_errors` read 0 throughout, and `RCC_PLL1DIVR` read 0x3F3F7E1F,
+4 MHz, at every rung read.
+
+### What it shows
+
+- **The prediction held.** At a 3.125 MHz link and below, 4 MHz answers
+  every verb, including the `clk 4` command itself, with no overrun and
+  no underrun. At 6.3 MHz it answers none.
+- **Underruns come first, and outnumber the overruns.** Straight after
+  the switch at 6.3 MHz, before any verb, `spi_udr` read 4 and `spi_ovr`
+  0; after four verbs, 40 and 8. The transmit side misses its words as
+  well as the receive side.
+- **The limit lies between 5.1 and 10.2 microseconds a word.** That is
+  between 10 and 20 cycles of a 2 MHz bus to move a word each way. This
+  reading takes the bus clocks as the cause because the core clock is the
+  same in every row and only the link clock changed; the bus cycles per
+  transfer were not measured.
+- **Only verbs ran.** The rung carries single verbs at 3.125 MHz; how
+  much traffic it carries there, and with how many bad checks, is not
+  measured.
+
+### What would change it
+
+Not tried: undivided buses below the rate that needs the halving. The
+divider is a devicetree constant today, so this means the clock code
+choosing it per rung, with the flash wait states derived from the bus
+clock that results.
