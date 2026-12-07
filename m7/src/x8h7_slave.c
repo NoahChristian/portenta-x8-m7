@@ -100,6 +100,7 @@
 #include <zephyr/sys/barrier.h>
 #include <zephyr/sys/reboot.h>
 
+#include <stm32_ll_bus.h>
 #include <stm32_ll_spi.h>
 
 #include "x8h7.h"
@@ -195,6 +196,19 @@ static uint8_t flow_hold_active;
 PINCTRL_DT_DEFINE(BUS_NODE);
 
 #define SPI_REG ((SPI_TypeDef *)DT_REG_ADDR(BUS_NODE))
+
+/*
+ * THE RESET BIT `arm_exchange` USES AFTER AN OVERRUN NAMES SPI3 BY HAND,
+ * because this Zephyr's node for the peripheral carries no `resets`
+ * property to take it from. Moved to another instance, the bus would keep
+ * this address and the reset would hit a block nothing here uses, while
+ * the one in use stayed held - so a move fails the build instead.
+ */
+BUILD_ASSERT(DT_REG_ADDR(BUS_NODE) == SPI3_BASE,
+	     "the overrun recovery resets SPI3 by its clock-controller bit; "
+	     "change LL_APB1_GRP1_PERIPH_SPI3 with the bus");
+
+static void program_peripheral(SPI_TypeDef *spi);
 
 /* ------------------------------------------------------------- buffers */
 
@@ -699,6 +713,32 @@ static uint32_t spi_ovr_n;
 static uint32_t spi_udr_n;
 static uint32_t spi_fre_n;
 static uint32_t spi_modf_n;
+
+/*
+ * AN OVERRUN SINCE THE LAST ARMING, AND HOW MANY TIMES THE PERIPHERAL WAS
+ * RESET FOR ONE.
+ *
+ * MEASURED 2026-12-07 at a 4 MHz core and a 6.3 MHz link: after the first
+ * overruns the peripheral holds its receive engine request asserted with
+ * nothing to read, `RXP` clear. Every arming of the receive engine is then
+ * drained by that request before the controller clocks, so the next
+ * exchange finds the engine finished, overruns again and is read as all
+ * zeros - and the link stays dead after the core returns to 480 MHz. Five of
+ * six trials at that rung did this.
+ *
+ * Clearing `SPE`, with or without toggling `RXDMAEN`, does not clear the
+ * held request: it drops while the peripheral is off and is back the moment
+ * it is enabled. `arm_exchange` already did both on every exchange, which is
+ * why the link never recovered by itself. A reset of the block through the
+ * clock controller does clear it, and the link resumed on the same run of
+ * the firmware after one, done by hand over the debug port. See
+ * docs/MEASURED.md, 2026-12-07.
+ *
+ * Set by the error branch of the interrupt handler, read and cleared by
+ * `arm_exchange`, which runs with interrupts off.
+ */
+static bool spi_ovr_since_arm;
+static uint32_t spi_resets_n;
 
 /*
  * THE LAST SHORT EXCHANGE, BY HOW MUCH, so a short exchange is a diagnosis
@@ -1330,6 +1370,14 @@ compile out silently and the stall counters read zero forever."
 	 * same order": they are independent write-to-clear bits and one store
 	 * clears them in the same cycle.
 	 */
+	/*
+	 * READ BEFORE THE ABORT, which clears the flag. An overrun that
+	 * arrived with the completion is still only in `SR`; one the error
+	 * branch of the handler already cleared is in `spi_ovr_since_arm`.
+	 */
+	const bool overran = spi_ovr_since_arm ||
+			     (READ_BIT(spi->SR, SPI_SR_OVR) != 0u);
+
 	LL_SPI_Disable(spi);
 	CLEAR_BIT(spi->CFG1, SPI_CFG1_TXDMAEN | SPI_CFG1_RXDMAEN);
 	CLEAR_BIT(spi->IER, SPI_IER_EOTIE | SPI_IER_OVRIE | SPI_IER_UDRIE);
@@ -1337,6 +1385,38 @@ compile out silently and the stall counters read zero forever."
 	          SPI_IFCR_EOTC | SPI_IFCR_TXTFC | SPI_IFCR_OVRC |
 	          SPI_IFCR_UDRC | SPI_IFCR_TIFREC | SPI_IFCR_MODFC |
 	          SPI_IFCR_SUSPC);
+
+	/*
+	 * ------------------------------------------------------------------
+	 * AFTER AN OVERRUN, RESET THE PERIPHERAL BEFORE ARMING IT.
+	 * ------------------------------------------------------------------
+	 *
+	 * The abort above clears `SPE` and both request enables, and that is
+	 * not enough after an overrun: the receive request can stay held with
+	 * nothing to read, and every arming below is then drained before the
+	 * controller clocks. Only a reset of the block clears it. See
+	 * `spi_ovr_since_arm`.
+	 *
+	 * The reset returns every register of the block to its reset value,
+	 * so `program_peripheral` writes back what `configure_peripheral` set
+	 * at start; the request enables, interrupt enables and transfer size
+	 * are written below, by this function, on every arming anyway. The
+	 * block's bus and kernel clocks, and its pins, live outside it and
+	 * are not touched by its reset.
+	 *
+	 * IT WIDENS THIS ARMING, which the comments below say must not be
+	 * widened, and it is done anyway because the exchange that overran is
+	 * already lost. Whether the wider arming costs the exchange after it
+	 * as well is not measured; `spi_resets` and the check-error count
+	 * beside each other will say.
+	 */
+	if (overran) {
+		LL_APB1_GRP1_ForceReset(LL_APB1_GRP1_PERIPH_SPI3);
+		LL_APB1_GRP1_ReleaseReset(LL_APB1_GRP1_PERIPH_SPI3);
+		program_peripheral(spi);
+		spi_resets_n++;
+	}
+	spi_ovr_since_arm = false;
 
 	/*
 	 * ------------------------------------------------------------------
@@ -1907,6 +1987,7 @@ static void x8h7_spi_isr_body(const void *arg)
 		 * before anything recorded which it had been. */
 		if (LL_SPI_IsActiveFlag_OVR(spi)) {
 			spi_ovr_n++;
+			spi_ovr_since_arm = true;
 		}
 		if (LL_SPI_IsActiveFlag_UDR(spi)) {
 			spi_udr_n++;
@@ -3775,6 +3856,18 @@ static int configure_peripheral(void)
 		return rc;
 	}
 
+	program_peripheral(spi);
+	return 0;
+}
+
+/*
+ * THE PERIPHERAL'S OWN REGISTERS, apart from its clocks and pins, so the
+ * same writes serve the start and the reset `arm_exchange` makes after an
+ * overrun. Everything the block's reset returns to its reset value and the
+ * arming path does not write itself is here.
+ */
+static void program_peripheral(SPI_TypeDef *spi)
+{
 	LL_SPI_Disable(spi);
 
 	LL_SPI_SetMode(spi, LL_SPI_MODE_SLAVE);
@@ -3932,8 +4025,6 @@ static int configure_peripheral(void)
 	 * Leaving them open across a reload means the peripheral can raise a
 	 * request against an engine that is being reprogrammed underneath it.
 	 */
-
-	return 0;
 }
 
 static int configure_dma(void)
@@ -4222,6 +4313,12 @@ uint32_t x8h7_spi_ovr(void)
 uint32_t x8h7_spi_udr(void)
 {
 	return spi_udr_n;
+}
+
+/* Resets of the peripheral after an overrun. See `spi_ovr_since_arm`. */
+uint32_t x8h7_spi_resets(void)
+{
+	return spi_resets_n;
 }
 
 uint32_t x8h7_spi_fre(void)

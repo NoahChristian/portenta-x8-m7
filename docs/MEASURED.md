@@ -20037,3 +20037,56 @@ The firmware carried on from where it was: the replies counted 15, 21 and
   controller, reconfigure it and re-arm. Not built.
 - **Still open:** why the first overruns happen at 4 MHz at all, and
   whether any overrun at any rung leaves the request held, or only these.
+
+## 2026-12-07 - SPI3 is reset after an overrun, and a 4 MHz trial no longer leaves the link dead
+
+The recovery the entry above pointed to, built. Image `0958b788`, still
+0.1.12. Before each arming, `arm_exchange` already cleared `SPE`, both
+request enables and every flag. Now, if an overrun was seen since the last
+arming - by the error branch of the interrupt handler, or still in `SR`
+when the arming starts - it also resets SPI3 through `SPI3RST` and writes
+back the configuration `configure_peripheral` set at start, now in
+`program_peripheral`. `spi_resets` in the `dwt` verb counts it.
+
+Flashed through the loader. `linkcheck` 87 checks passed. `tools/linklen.py`
+at 480 MHz and a 12.5 MHz link: 9 of 9 lengths, 0 bad checks, recorded in
+`length_gate.csv`. Gated, then confirmed after the trials below.
+
+### The prediction, and what it measured
+
+Written before the flash: at 4 MHz the link still stops; after the trial
+steps back to 480 MHz, a verb is answered with no debug-port reset, and
+`spi_resets` reads at least 1. Falsified by a verb going unanswered after
+the step back with `spi_resets` above 0.
+
+Three trials of `clk 4 --hold 30`, each from a fresh debug-port reset,
+read over the debug port at each step:
+
+| trial | `clk 4` | `spi_ovr`, `spi_udr` at the rung | `spi_resets` | receive stream after the step back | `wire` after the step back |
+|---:|---|---|---:|---|---|
+| 1 | no reply | 6, 6 | 4 | enabled, count 63 | **3 of 3 answered** |
+| 2 | no reply | 5, 5 | 4 | enabled, count 63 | **3 of 3 answered** |
+| 3 | no reply | 0, 0 | 4 | enabled, count 63 | **3 of 3 answered** |
+
+The prediction held in all three. The earlier image, given the same trial,
+left the link dead in five of six. `check_errors` stayed 0 and `CFSR` 0
+throughout, and `spi_resets` did not move after the step back: the resets
+all happened at the rung, and traffic at 480 MHz caused none.
+
+### `spi_ovr` undercounts
+
+Trial 3 took 4 resets with `spi_ovr` at 0. A reset is taken only on an
+overrun, so these four were overruns `spi_ovr` did not count: it counts
+only those the interrupt handler's error branch sees, and an overrun whose
+flag is set when the completion arrives goes through the completion branch
+and is found by the arming instead. So `spi_resets` is the better count of
+overrun exchanges, and the one earlier 4 MHz trial that did not wedge
+with `spi_ovr` at 0 may have overrun as well.
+
+### Still open
+
+- **4 MHz still does not carry the link.** The recovery restores it after
+  the rung; it does not make the rung work.
+- **The cost of the wider arming** after an overrun: no check error was
+  counted in these trials, but at 4 MHz nothing carried traffic to show
+  one.

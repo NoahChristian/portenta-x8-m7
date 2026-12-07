@@ -734,6 +734,7 @@ uint32_t x8h7_arm_failures(void);
  * with nothing on the link able to say which fault stopped the transfer. */
 uint32_t x8h7_spi_spurious(void);
 uint32_t x8h7_spi_ovr(void);
+uint32_t x8h7_spi_resets(void);
 uint32_t x8h7_spi_udr(void);
 uint32_t x8h7_spi_fre(void);
 uint32_t x8h7_spi_modf(void);
@@ -2139,6 +2140,10 @@ static uint8_t verb_dwt(void *ctx, const uint8_t *args, uint16_t args_len,
 	               "first_short_armed_words %s\n"
 	               "first_short_moved_words %s\n"
 	               "first_short_force_words %s\n"
+	               /* Resets of the peripheral after an overrun, here
+	                * because `wire` has no room. Climbing with `spi_ovr`
+	                * is the recovery running; see `spi_ovr_since_arm`. */
+	               "spi_resets %u\n"
 	               "cpu_hz %u\n",
 	               (unsigned)n, (unsigned)cyc_tot, (unsigned)cyc_max,
 	               (unsigned)lsu_tot, (unsigned)lsu_max,
@@ -2149,6 +2154,7 @@ static uint8_t verb_dwt(void *ctx, const uint8_t *args, uint16_t args_len,
 	               (unsigned)armed, (unsigned)remaining,
 	               b_s_armed, b_s_moved,
 	               b_fs_armed, b_fs_moved, b_fs_force,
+	               (unsigned)x8h7_spi_resets(),
 	               (unsigned)sys_clock_hw_cycles_per_sec());
 	if (len < 0 || (size_t)len >= out_cap) {
 		return LINKV_S_TOO_BIG;
