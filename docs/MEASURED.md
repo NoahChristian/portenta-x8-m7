@@ -20090,3 +20090,99 @@ with `spi_ovr` at 0 may have overrun as well.
 - **The cost of the wider arming** after an overrun: no check error was
   counted in these trials, but at 4 MHz nothing carried traffic to show
   one.
+
+## 2026-12-07 - back pressure at 32768 against 65536 bytes: it explains nothing at 32 MHz
+
+The 32 MHz sweep entry above found 65536 bytes costing about three times
+the time of 32768 per exchange, and pointed at the note by
+`recarve_for_length`: a 65536-byte division has two slots, and two slots
+assert back pressure on every exchange. Unmeasured until now. A
+diagnostic, kept out of the sweep log.
+
+Image `0958b788`, 0.1.12. Coprocessor reset before each core clock. One
+`tools/linkcell.py` run of 10 seconds per cell at a 25 MHz link, two runs
+per length, alternating. `wire` read either side of each run for
+`exchanges` and `flow_holdoff`; the arming count is the cell tool's,
+from the arming instrument.
+
+`flow_holdoff` counts assertions of the hold line, once per hold, not
+how long a hold lasts. The `exchanges` delta includes the few exchanges
+that set the length up and park it again, so the ratio below is a
+little low against the traffic alone.
+
+Predicted: at 65536 bytes about one hold per exchange, at 32768 well under
+one. Falsified if the two lengths show the same ratio.
+
+| core | length, bytes | armings in 10 s | milliseconds per arming | holds | `exchanges` | holds per exchange |
+|---:|---:|---:|---:|---:|---:|---:|
+| 32 MHz | 32768 | 453, 452 | 22.1 | 439, 440 | 526, 525 | **0.84** |
+| 32 MHz | 65536 | 172, 172 | 58.1 | 199, 199 | 246, 246 | **0.81** |
+| 480 MHz | 32768 | 778, 778 | 12.9 | 1, 1 | 851, 852 | **0.001** |
+| 480 MHz | 65536 | 384, 384 | 26.0 | 411, 411 | 457, 459 | **0.90** |
+
+Milliseconds per arming is 10 seconds over the armings. The wire alone,
+at 25 MHz, takes 10.5 ms for 32768 bytes and 21.0 ms for 65536. Every cell
+read 0 bad checks, 0 stalls, 0 drops and 0 `spi_resets`.
+
+### What it shows
+
+- **At 480 MHz the prediction holds, and the cost does not.** Two slots
+  hold the controller off on 90% of exchanges and four slots almost never,
+  yet 65536 bytes take 26.0 ms, 2.0 times the 12.9 ms of 32768: the
+  ratio of the bytes. Above the wire time, 32768 bytes cost 2.4 ms and
+  65536 cost 5.0 ms: the same per byte, with holds on nearly every
+  exchange at one length and almost none at the other.
+- **At 32 MHz the prediction is falsified.** Both lengths hold the
+  controller off on more than 80% of exchanges, and 65536 bytes still take
+  2.6 times as long as 32768 (58.1 against 22.1 ms). So how often the hold
+  line is asserted does not account for the extra time. Above the wire
+  time, 32768 bytes cost 11.6 ms and 65536 cost 37.1 ms: 3.2 times for
+  twice the bytes.
+
+### Where the time goes: the coprocessor's own processing
+
+The controller's timers do not separate the holds: its wait on the hold
+line runs in `x8h7_pkt_send` before the timed `spi_sync`, so it is in none
+of the four intervals. The coprocessor's `feed_us` and `feed_bytes` in
+`wire` are its time handing received bytes to the frame parser and the
+bytes handed, which is the processing a hold waits on. The same runs
+repeated with those read either side, two runs per cell, identical to
+within 0.1%:
+
+| core | length, bytes | `feed_bytes` | `feed_us` | microseconds per byte | processing per arming | milliseconds per arming | wire, ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32 MHz | 32768 | 14446414 | 10174592 | 0.704 | 22.5 ms | 22.1 | 10.5 |
+| 32 MHz | 65536 | 10635934 | 7462864 | 0.702 | 43.4 ms | 58.1 | 21.0 |
+| 480 MHz | 32768 | 25077274 | 1169456 | 0.047 | 1.5 ms | 12.9 | 10.5 |
+| 480 MHz | 65536 | 24468934 | 1139263 | 0.047 | 3.0 ms | 26.0 | 21.0 |
+
+Processing per arming is `feed_us` over the run's armings (453, 172, 779
+and 384); the counters also take in the exchanges that set each run up,
+so it is a little high.
+
+- **The processing costs the same per byte at both lengths**: 0.70
+  microseconds a byte at 32 MHz, 0.047 at 480 MHz. Nothing per byte grows
+  with the length.
+- **At 32 MHz and 32768 bytes the period is the processing**: 22.1 ms an
+  arming against 22.5 ms of processing, with the 10.5 ms of wire hidden
+  inside it.
+- **At 32 MHz and 65536 bytes it is the processing plus most of the
+  wire**: 58.1 ms against 43.4 + 21.0 = 64.4 ms if the two added in full.
+
+That fits the hold rule. `x8h7x_rx_hold` holds the controller off below
+two free slots. With four slots at 32768 bytes, one slot being processed
+leaves three free, so the next transfers run during the processing; the
+holds counted there come later, once received slots queue up behind it.
+With two slots at 65536 bytes, one being processed leaves one free, below
+two, so the controller waits out the processing before every transfer, and
+the wire time adds to it. That reading uses the slot counts
+and this hold rule; the overlap itself was not timed. At 480 MHz the
+processing is 1.5 and 3.0 ms, so whether it overlaps hardly shows, and the
+cost stays at the ratio of the bytes.
+
+### What would change it
+
+Not tried: more slots at 65536 bytes - a larger receive arena, or a hold
+rule that lets the armed slot fill while one is processed. The comment on
+`x8h7x_rx_hold` says why the threshold is two: a hold must be in force
+before the exchange it is meant to stop has begun.
