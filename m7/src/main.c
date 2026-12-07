@@ -398,8 +398,20 @@
  * `DWT_LSUCNT` is what it reads: a layout-sensitive load-store stall is
  * precisely what that counter measures, which revives it for a different
  * reason than the timing peak it was first asked for and then retired.
+ *
+ * ==========================================================================
+ * 0.1.12: THE PARK ENDS, ON A BASELINE RATHER THAN ON THAT OUTCOME.
+ * ==========================================================================
+ *
+ * Decided 2026-12-07. Image `f2651ee8`, a 0.1.11 build, swept clean at every
+ * point at 480, 240, 120 and 32 MHz, and carried 24 and 16 MHz only partway.
+ * Tag `v0.1.11` marks the commit holding that sweep, and the source there
+ * is what that image was built from. 0.1.12 starts with the loop multiplier
+ * joining the runtime clock sequence, so 64 and 4 MHz can be commanded.
+ * Because the length gate is keyed on the version, a pass recorded against
+ * any 0.1.11 image does not admit a sweep of this one.
  */
-#define FW_VERSION "0.1.11"
+#define FW_VERSION "0.1.12"
 
 /*
  * The string the vendor's flashing script compares against what is in the
