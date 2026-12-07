@@ -106,6 +106,8 @@ customization point; the checker is not.
 | `SYSCLK` | system clock — the loop output after its own divider, before the bus prescalers. On this board it equals the core clock, because the core prescaler is one |
 | `HCLK` | the bus clock, `SYSCLK` divided by the bus prescaler. It is the frequency the flash wait states are chosen against, which is why it and `SYSCLK` must not be confused |
 | `DIVP` | the first loop's output divider, the field that sets `SYSCLK` from the loop frequency. It is what `m7/boards/coreclock.overlay` varies to make the nine core-clock rungs |
+| `DIVM` | the first loop's input divider, which divides the 64 MHz `HSI` down to the loop's reference. It is 8 on this board, so the reference is 8 MHz, and nothing at runtime changes it |
+| `DIVN` | the first loop's multiplier, which sets the loop frequency as the reference times `DIVN`. With an 8 MHz reference the loop's 192 to 960 MHz band allows 24 to 120. It shares `RCC_PLL1DIVR` with `DIVP`, so it can only be written while the loop is stopped |
 | `HSI` | high-speed internal oscillator — the coprocessor's own 64 MHz source. It feeds the loop on this board, and is what the system clock parks on while the loop is reconfigured |
 | `VOS` | voltage scale — the core regulator's setting, 0 to 3, where 0 is the overdrive scale and the highest voltage and 3 the lowest. Each scale caps `SYSCLK` and `HCLK`. On this part scale 0 is the scale 1 field value plus the `ODEN` bit in `SYSCFG_PWRCR` |
 | `UDC` | USB device controller — the side that answers a host rather than enumerating one |

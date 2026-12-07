@@ -2429,7 +2429,14 @@ report:
 	             "clk_vos %u\nclk_vos_boot %u\n"
 	             "clk_vos_changes %u\nclk_vos_stuck %u\n"
 	             "clk_d3cr 0x%08x\nclk_pwrcr 0x%08x\n"
-	             "clk_trace_vos_from %u\nclk_trace_vos_to %u\n",
+	             "clk_trace_vos_from %u\nclk_trace_vos_to %u\n"
+	             /*
+	              * THE MULTIPLIER, beside the divider above: `clk_loop_hz`
+	              * is `clk_ref_hz` times `clk_muln`, and `clk_hz` is that
+	              * over `clk_divp`. `clk_ref_hz 0` means the loop booted
+	              * fractional and the multiplier is never changed.
+	              */
+	             "clk_muln %u\nclk_ref_hz %u\nclk_trace_muln %u\n",
 	             status,
 	             (unsigned)r.now_hz, (unsigned)r.hclk_hz, (unsigned)r.divp,
 	             (unsigned)r.boot_hz, (unsigned)r.loop_hz,
@@ -2449,7 +2456,8 @@ report:
 	             (unsigned)r.vos, (unsigned)r.vos_boot,
 	             (unsigned)r.vos_changes, (unsigned)r.vos_stuck,
 	             (unsigned)r.d3cr, (unsigned)r.pwrcr,
-	             (unsigned)t.vos_from, (unsigned)t.vos_to);
+	             (unsigned)t.vos_from, (unsigned)t.vos_to,
+	             (unsigned)r.muln, (unsigned)r.ref_hz, (unsigned)t.muln);
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}

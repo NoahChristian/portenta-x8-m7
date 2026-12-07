@@ -84,11 +84,11 @@
 struct x8h7_clk_report {
 	uint32_t now_hz;        /* the kernel's own rate, which follows a change */
 	uint32_t boot_hz;       /* the rate the image booted at, and the ceiling */
-	uint32_t loop_hz;       /* the loop output, captured once at init */
+	uint32_t loop_hz;       /* the loop output, from the multiplier in force */
 	uint32_t hclk_hz;       /* the bus clock the wait states were chosen for */
 	uint32_t divp;          /* the output divider in force */
 	uint32_t changes;       /* changes applied */
-	uint32_t unreachable;   /* refused: no even divider reaches that rate */
+	uint32_t unreachable;   /* refused: no loop and even divider reach it */
 	uint32_t above_boot;    /* refused: above the booted rate */
 	uint32_t waitstates;    /* refused: the vendor would not set the latency */
 	uint32_t parked;        /* the loop failed to re-lock and we stayed parked */
@@ -122,6 +122,13 @@ struct x8h7_clk_report {
 	uint32_t vos_stuck;     /* scale moves whose ready flag never came */
 	uint32_t d3cr;          /* PWR_D3CR as read when reported */
 	uint32_t pwrcr;         /* SYSCFG_PWRCR as read when reported */
+	/*
+	 * THE MULTIPLIER IN FORCE, read when reported, and the reference it
+	 * multiplies. `ref_hz` is zero when the loop booted fractional; then
+	 * the multiplier is never changed and only the booted loop is used.
+	 */
+	uint32_t muln;
+	uint32_t ref_hz;
 };
 
 /*
@@ -245,8 +252,13 @@ void x8h7_coreclock_init(void);
  * step before the wait states rise and one after they fall. The report
  * counters live in the same uncleared memory and grew six fields, so the
  * new magic word is also what clears a block laid out for the old struct.
+ *
+ * "CLK4" -> "CLK5" when the multiplier joined the sequence: the trace and
+ * the report each grew a field, so a block written by the CLK4 layout is
+ * cleared rather than read at the wrong offsets. The step numbers did not
+ * change; step DIVP now writes the multiplier as well as the dividers.
  */
-#define X8H7_CLK_TRACE_MAGIC  0x434C4B34u  /* "CLK4" */
+#define X8H7_CLK_TRACE_MAGIC  0x434C4B35u  /* "CLK5" */
 
 /*
  * The steps, in the order the sequence performs them. Written before the
@@ -323,6 +335,8 @@ struct x8h7_clk_trace {
 	 */
 	uint32_t vos_from;
 	uint32_t vos_to;
+	/* The multiplier the last attempt intended to write, beside `divp`. */
+	uint32_t muln;
 };
 
 /*

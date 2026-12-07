@@ -122,7 +122,7 @@ int x8h7_clk_plan_scale(uint32_t target_hz, uint32_t hpre, uint32_t now_scale,
  * `boot_hz`  the rate the image booted at, which is the ceiling: it is the
  *            highest rate this image has been seen to run. Whether the
  *            voltage covers a rate is answered by x8h7_clk_plan_scale
- * `loop_hz`  the loop output, which this never changes
+ * `loop_hz`  the loop output to divide; x8h7_clk_plan_loop chooses it
  * `park_hz`  the system clock while parked on the oscillator
  * `hpre`     the bus prescaler, fixed by the device tree
  *
@@ -134,6 +134,61 @@ int x8h7_clk_plan_scale(uint32_t target_hz, uint32_t hpre, uint32_t now_scale,
 int x8h7_clk_plan(uint32_t now_hz, uint32_t target_hz, uint32_t boot_hz,
 		  uint32_t loop_hz, uint32_t park_hz, uint32_t hpre,
 		  struct x8h7_clk_plan *out);
+
+/*
+ * ===========================================================================
+ * CHOOSING THE LOOP, WHICH IS THE MULTIPLIER (DIVN)
+ * ===========================================================================
+ *
+ * The loop output is the reference times the multiplier, and it must stay
+ * inside the wide-range band this part declares for it, 192 to 960 MHz
+ * (`st,vcoh-frequency-range` in stm32h7_dualcore.dtsi). Zephyr chose the wide
+ * range and the input range from the 8 MHz reference at boot; neither depends
+ * on the multiplier, so every loop in that band runs with both left as they
+ * are, and this file never writes them.
+ */
+#define X8H7_LOOP_MIN_HZ  192000000u
+#define X8H7_LOOP_MAX_HZ  960000000u
+
+/*
+ * The multiplier the build-time slow rungs use, from
+ * `m7/boards/coreclock.overlay`: 64 MHz and 4 MHz were built from a 256 MHz
+ * loop. Preferring it at runtime makes a commanded 64 or 4 MHz the same
+ * operating point as the image built for that rung, so the two sets of
+ * tables differ in how the clock was reached and in nothing else.
+ */
+#define X8H7_SLOW_MULN    32u
+
+/*
+ * The output divider that takes `loop_hz` to `target_hz`, or 0 when none
+ * does: the loop must divide evenly, and the divider must be even and 2 to
+ * 128.
+ */
+uint32_t x8h7_clk_divp_for(uint32_t loop_hz, uint32_t target_hz);
+
+/*
+ * Choose the multiplier for `target_hz`. Returns X8H7_CLK_OK and writes
+ * `*muln_out`, or X8H7_CLK_UNREACHABLE and leaves it alone.
+ *
+ * `ref_hz`    the loop's reference, oscillator over DIVM. Zero means the
+ *             reference is not known - the loop booted fractional - and then
+ *             nothing is reachable through this function
+ * `boot_muln` the multiplier the image booted with
+ *
+ * THE ORDER IS FIXED AND DEPENDS ONLY ON THE TARGET, never on the rate in
+ * force, so a rung lands on one operating point whichever rung it was
+ * commanded from:
+ *
+ *   1. the booted multiplier - every rung the production loop reaches keeps
+ *      the loop it has always had, so the existing tables stay comparable
+ *   2. X8H7_SLOW_MULN - the build-time slow loop, see above
+ *   3. any other multiplier in the band, highest loop first
+ *
+ * `freq_table.md` lists the choice for every whole-megahertz rate, and
+ * `tools/freqtable.py` generates it from the same rule.
+ */
+int x8h7_clk_plan_loop(uint32_t target_hz, uint32_t ref_hz, uint32_t boot_muln,
+		       uint32_t *muln_out);
 
 int x8h7_clk_plan_selftest(void);
 extern const char *x8h7_clk_plan_failed_case;

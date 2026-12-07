@@ -36,20 +36,8 @@ int x8h7_clk_plan(uint32_t now_hz, uint32_t target_hz, uint32_t boot_hz,
 		return X8H7_CLK_ABOVE_BOOT;
 	}
 
-	if ((loop_hz % target_hz) != 0u) {
-		return X8H7_CLK_UNREACHABLE;
-	}
-
-	p = loop_hz / target_hz;
-
-	/*
-	 * ODD DIVIDERS ARE NOT SUPPORTED BY THIS OUTPUT, and the vendor's own
-	 * header says so beside the setter: "ODD division factor not
-	 * supported". The field would take the value, so refusing here is
-	 * what stops the part running at a rate nobody computed. This is why
-	 * 64 MHz is not reachable from the 960 MHz loop - it would need 15.
-	 */
-	if (p < 2u || p > 128u || (p & 1u) != 0u) {
+	p = x8h7_clk_divp_for(loop_hz, target_hz);
+	if (p == 0u) {
 		return X8H7_CLK_UNREACHABLE;
 	}
 
@@ -80,6 +68,73 @@ int x8h7_clk_plan(uint32_t now_hz, uint32_t target_hz, uint32_t boot_hz,
 	out->lower_after = (hclk_target < peak) ? 1u : 0u;
 
 	return X8H7_CLK_OK;
+}
+
+uint32_t x8h7_clk_divp_for(uint32_t loop_hz, uint32_t target_hz)
+{
+	uint32_t p;
+
+	if (target_hz == 0u || (loop_hz % target_hz) != 0u) {
+		return 0u;
+	}
+
+	p = loop_hz / target_hz;
+
+	/*
+	 * ODD DIVIDERS ARE NOT SUPPORTED BY THIS OUTPUT, and the vendor's own
+	 * header says so beside the setter: "ODD division factor not
+	 * supported". The field would take the value, so refusing here is
+	 * what stops the part running at a rate nobody computed. This is why
+	 * 64 MHz is not reachable from the 960 MHz loop - it would need 15.
+	 */
+	if (p < 2u || p > 128u || (p & 1u) != 0u) {
+		return 0u;
+	}
+	return p;
+}
+
+int x8h7_clk_plan_loop(uint32_t target_hz, uint32_t ref_hz, uint32_t boot_muln,
+		       uint32_t *muln_out)
+{
+	uint32_t n, n_min, n_max;
+
+	if (muln_out == NULL || ref_hz == 0u || target_hz == 0u) {
+		return X8H7_CLK_UNREACHABLE;
+	}
+
+	/* The band, as multipliers of this reference. The field itself takes
+	 * 4 to 512, which the band is inside for any reference from 1.9 to
+	 * 48 MHz; clamped anyway, so a reference outside that cannot produce a
+	 * multiplier the register would truncate. */
+	n_min = (X8H7_LOOP_MIN_HZ + ref_hz - 1u) / ref_hz;
+	n_max = X8H7_LOOP_MAX_HZ / ref_hz;
+	if (n_min < 4u) {
+		n_min = 4u;
+	}
+	if (n_max > 512u) {
+		n_max = 512u;
+	}
+	if (n_min > n_max) {
+		return X8H7_CLK_UNREACHABLE;
+	}
+
+	if (boot_muln >= n_min && boot_muln <= n_max &&
+	    x8h7_clk_divp_for(ref_hz * boot_muln, target_hz) != 0u) {
+		*muln_out = boot_muln;
+		return X8H7_CLK_OK;
+	}
+	if (X8H7_SLOW_MULN >= n_min && X8H7_SLOW_MULN <= n_max &&
+	    x8h7_clk_divp_for(ref_hz * X8H7_SLOW_MULN, target_hz) != 0u) {
+		*muln_out = X8H7_SLOW_MULN;
+		return X8H7_CLK_OK;
+	}
+	for (n = n_max; n >= n_min; n--) {
+		if (x8h7_clk_divp_for(ref_hz * n, target_hz) != 0u) {
+			*muln_out = n;
+			return X8H7_CLK_OK;
+		}
+	}
+	return X8H7_CLK_UNREACHABLE;
 }
 
 int x8h7_clk_scale_for(uint32_t sysclk_hz, uint32_t hclk_hz)

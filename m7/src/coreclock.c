@@ -189,7 +189,9 @@ BUILD_ASSERT(IS_ENABLED(CONFIG_SOC_STM32H747XX_M7),
 int x8h7_flow_hold(uint32_t ms);
 
 static uint32_t boot_hz;
-static uint32_t loop_hz;
+static uint32_t loop_hz;       /* the loop in force; moves with the multiplier */
+static uint32_t ref_hz;        /* the loop's reference; 0 if it booted fractional */
+static uint32_t boot_muln;
 static uint32_t boot_vos;
 static uint8_t captured;
 
@@ -397,6 +399,21 @@ void x8h7_coreclock_init(void)
 	loop_hz = boot_hz * p;
 
 	/*
+	 * THE REFERENCE, DERIVED THE SAME WAY: the loop over the multiplier in
+	 * force. It is what lets a multiplier change say what loop it produces.
+	 * A fractional loop is not reference times multiplier, so if one booted
+	 * the reference is left unknown and the multiplier is never touched -
+	 * every change then divides the booted loop, as before the multiplier
+	 * joined the sequence.
+	 */
+	boot_muln = LL_RCC_PLL1_GetN();
+	ref_hz = 0u;
+	if (boot_muln != 0u && (loop_hz % boot_muln) == 0u &&
+	    !(LL_RCC_PLL1FRACN_IsEnabled() != 0u && LL_RCC_PLL1_GetFRACN() != 0u)) {
+		ref_hz = loop_hz / boot_muln;
+	}
+
+	/*
 	 * =================================================================
 	 * RELEASE THE RCC SEMAPHORE, BECAUSE A FAULT CAN LEAVE IT TAKEN AND
 	 * THE HARDWARE DOES NOT CLEAR IT ON A RESTART.
@@ -557,6 +574,10 @@ static int coreclock_apply(uint32_t target_hz)
 	uint32_t now_vos;
 	uint32_t hclk_park;
 	uint32_t achieved_p;
+	uint32_t achieved_n;
+	uint32_t achieved_loop;
+	uint32_t muln;
+	uint32_t plan_loop;
 	uint32_t achieved_hz;
 	uint32_t achieved_hclk;
 	uint32_t t0;
@@ -584,7 +605,19 @@ static int coreclock_apply(uint32_t target_hz)
 	 * the sequence passes through - cannot be provoked from a verb without
 	 * first descending to a slow rung on hardware.
 	 */
-	rc = x8h7_clk_plan(now_hz, target_hz, boot_hz, loop_hz,
+	/*
+	 * THE LOOP FIRST, THEN THE DIVIDER FROM IT. When no multiplier reaches
+	 * the target, the loop in force is planned against anyway so that the
+	 * refusal is the one `x8h7_clk_plan` gives - above the booted rate
+	 * before unreachable, as it always has been.
+	 */
+	muln = LL_RCC_PLL1_GetN();
+	plan_loop = loop_hz;
+	if (x8h7_clk_plan_loop(target_hz, ref_hz, boot_muln, &muln) == X8H7_CLK_OK) {
+		plan_loop = ref_hz * muln;
+	}
+
+	rc = x8h7_clk_plan(now_hz, target_hz, boot_hz, plan_loop,
 			   PARK_SYSCLK_HZ, HPRE_DIV, &plan);
 	if (rc == X8H7_CLK_ABOVE_BOOT) {
 		counters.above_boot++;
@@ -634,6 +667,7 @@ static int coreclock_apply(uint32_t target_hz)
 	trace.target_hz = target_hz;
 	trace.from_hz = now_hz;
 	trace.divp = plan.divp;
+	trace.muln = muln;
 	trace.vos_from = now_vos;
 	trace.vos_to = plan.vos_target;
 	step(X8H7_CLK_STEP_PLANNED);
@@ -786,13 +820,11 @@ static int coreclock_apply(uint32_t target_hz)
 	 * POINT.** 64 MHz and 4 MHz come from multiplier 32, because 64 would
 	 * need an odd output divider of 15 from this loop and 4 would need 240,
 	 * past the 128 the output allows. Reaching either means writing the
-	 * multiplier - which needs precisely the stop-write-restart this
-	 * sequence now performs. So the mechanism the part forced on us is the
-	 * one those rungs were always going to require, and adding them is a
-	 * change to `x8h7_clk_plan` and the write below rather than a change to
-	 * the shape of this sequence. The planner reports them as unreachable
-	 * today, and that remains a statement about the operating point in force
-	 * rather than about what this can be extended to do.
+	 * multiplier, which sits in the same register as the dividers and is
+	 * gated the same way, so it is written here in the same stopped window.
+	 * `x8h7_clk_plan_loop` chooses it; the reference and the band are
+	 * unchanged by it, so the input range and wide-range selection that
+	 * Zephyr set at boot stay correct and are not written.
 	 *
 	 * WHAT THE SOURCE PARK ABOVE IS FOR: the core is taken off this output
 	 * before the loop stops, so it is never clocked by a loop being stopped
@@ -838,6 +870,9 @@ static int coreclock_apply(uint32_t target_hz)
 	}
 
 	step(X8H7_CLK_STEP_DIVP);
+	/* Written every time, including when it is the multiplier in force:
+	 * one path, and the read-back below checks it either way. */
+	LL_RCC_PLL1_SetN(muln);
 	LL_RCC_PLL1_SetP(plan.divp);
 	/*
 	 * Q AND R MOVE WITH P, AND THEY FEED NOTHING. The board's own tree
@@ -914,9 +949,36 @@ static int coreclock_apply(uint32_t target_hz)
 	 */
 	step(X8H7_CLK_STEP_VERIFY);
 	achieved_p = LL_RCC_PLL1_GetP();
-	if (achieved_p != plan.divp) {
-		LL_RCC_SetSysClkSource(LL_RCC_SYS_CLKSOURCE_PLL1);
-		(void)poll_source(LL_RCC_SYS_CLKSOURCE_STATUS_PLL1);
+	achieved_n = LL_RCC_PLL1_GetN();
+	achieved_loop = (ref_hz != 0u) ? (ref_hz * achieved_n) : loop_hz;
+	if (achieved_p != plan.divp || achieved_n != muln) {
+		/*
+		 * ======================================================================
+		 * HALF A WRITE CAN BE FASTER THAN EITHER END, SO IT STAYS PARKED.
+		 * ======================================================================
+		 *
+		 * With only the divider in play, a refused write left the old
+		 * ratio, which the wait states in force were chosen for, and the
+		 * core went back to the loop. With the multiplier in play too, one
+		 * field taking and the other not gives a rate nobody planned:
+		 * 64 MHz from (32, 4) towards 8 MHz at (120, 120) leaves (120, 4)
+		 * if only the multiplier lands, which is 240 MHz against wait
+		 * states raised for a 32 MHz bus.
+		 *
+		 * So the core goes back to the loop only when the loop is at
+		 * exactly the rate it left, which is the case the wait states
+		 * cover. Anything else stays on the oscillator, where the part
+		 * is known to run, and tells the kernel so.
+		 */
+		loop_hz = achieved_loop;
+		if (achieved_loop / achieved_p == now_hz) {
+			LL_RCC_SetSysClkSource(LL_RCC_SYS_CLKSOURCE_PLL1);
+			(void)poll_source(LL_RCC_SYS_CLKSOURCE_STATUS_PLL1);
+		} else {
+			z_sys_clock_hw_cycles_per_sec_update(PARK_SYSCLK_HZ);
+			SystemCoreClock = PARK_SYSCLK_HZ;
+			(void)LL_SetFlashLatency(hclk_park);
+		}
 
 		counters.last_cyc = DWT->CYCCNT - t0;
 		counters.divp_refused++;
@@ -935,7 +997,8 @@ static int coreclock_apply(uint32_t target_hz)
 	 * figure handed to the flash controller or to the kernel comes from what
 	 * the hardware holds.
 	 */
-	achieved_hz = loop_hz / achieved_p;
+	loop_hz = achieved_loop;
+	achieved_hz = achieved_loop / achieved_p;
 	achieved_hclk = achieved_hz / HPRE_DIV;
 
 	step(X8H7_CLK_STEP_RESTORE);
@@ -1174,7 +1237,9 @@ void x8h7_coreclock_report(struct x8h7_clk_report *r)
 	*r = counters;
 	r->now_hz = now;
 	r->boot_hz = boot_hz;
-	r->loop_hz = loop_hz;
+	r->muln = LL_RCC_PLL1_GetN();
+	r->ref_hz = ref_hz;
+	r->loop_hz = (ref_hz != 0u) ? (ref_hz * r->muln) : loop_hz;
 	r->hclk_hz = now / HPRE_DIV;
 	r->divp = LL_RCC_PLL1_GetP();
 	r->vos = vos_read();

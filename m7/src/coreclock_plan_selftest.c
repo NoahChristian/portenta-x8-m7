@@ -168,6 +168,81 @@ static int scale_cases(void)
 	return 0;
 }
 
+#define REF_8      8000000u
+#define BOOT_MULN  120u
+
+/*
+ * THE LOOP CHOICE. The production rungs keep the booted loop, the two slow
+ * rungs land where the images built for them did, and the order depends on
+ * the target alone. Rows here are also rows of `freq_table.md`, which
+ * `tools/freqtable.py` generates from the same rule, so a change to either
+ * that the other does not share fails one of the two.
+ */
+static int loop_cases(void)
+{
+	struct x8h7_clk_plan p;
+	uint32_t n;
+	unsigned int i;
+	int rc;
+
+	/* Every production rung stays on multiplier 120. */
+	for (i = 0u; i < (sizeof(rungs_960) / sizeof(rungs_960[0])); i++) {
+		n = 0u;
+		rc = x8h7_clk_plan_loop(MHZ(rungs_960[i].mhz), REF_8, BOOT_MULN, &n);
+		CHECK(rc == X8H7_CLK_OK && n == BOOT_MULN,
+		      "a production rung left the booted loop");
+	}
+
+	/* The two slow rungs take the build-time slow loop, and the divider
+	 * from it is the one the overlay builds them with. */
+	rc = x8h7_clk_plan_loop(MHZ(64), REF_8, BOOT_MULN, &n);
+	CHECK(rc == X8H7_CLK_OK && n == 32u, "64 MHz did not take multiplier 32");
+	rc = x8h7_clk_plan(MHZ(480), MHZ(64), MHZ(480), REF_8 * n, PARK, HPRE, &p);
+	CHECK(rc == X8H7_CLK_OK && p.divp == 4u, "64 MHz did not get divider 4");
+
+	rc = x8h7_clk_plan_loop(MHZ(4), REF_8, BOOT_MULN, &n);
+	CHECK(rc == X8H7_CLK_OK && n == 32u, "4 MHz did not take multiplier 32");
+	rc = x8h7_clk_plan(MHZ(480), MHZ(4), MHZ(480), REF_8 * n, PARK, HPRE, &p);
+	CHECK(rc == X8H7_CLK_OK && p.divp == 64u, "4 MHz did not get divider 64");
+
+	/* Neither loop reaches 7 MHz; the search takes the highest that does,
+	 * 896 MHz over 128. */
+	rc = x8h7_clk_plan_loop(MHZ(7), REF_8, BOOT_MULN, &n);
+	CHECK(rc == X8H7_CLK_OK && n == 112u, "7 MHz did not take multiplier 112");
+	CHECK(x8h7_clk_divp_for(REF_8 * n, MHZ(7)) == 128u, "7 MHz divider not 128");
+
+	/* 1 MHz needs a divider of at least 192 from the lowest loop. */
+	n = 0xA5u;
+	rc = x8h7_clk_plan_loop(MHZ(1), REF_8, BOOT_MULN, &n);
+	CHECK(rc == X8H7_CLK_UNREACHABLE && n == 0xA5u,
+	      "1 MHz was given a loop, or a refusal wrote one");
+
+	/* A rate no loop divides to evenly. */
+	rc = x8h7_clk_plan_loop(MHZ(100) + 1u, REF_8, BOOT_MULN, &n);
+	CHECK(rc == X8H7_CLK_UNREACHABLE, "an odd-hertz rate was given a loop");
+
+	/* Every loop chosen is inside the band. */
+	for (i = 2u; i <= 480u; i++) {
+		if (x8h7_clk_plan_loop(MHZ(i), REF_8, BOOT_MULN, &n) == X8H7_CLK_OK) {
+			CHECK(REF_8 * n >= X8H7_LOOP_MIN_HZ &&
+			      REF_8 * n <= X8H7_LOOP_MAX_HZ,
+			      "a loop outside the band was chosen");
+			CHECK(x8h7_clk_divp_for(REF_8 * n, MHZ(i)) != 0u,
+			      "a loop was chosen that does not divide to the rate");
+		}
+	}
+
+	/* An unknown reference reaches nothing, and arguments it cannot use. */
+	rc = x8h7_clk_plan_loop(MHZ(240), 0u, BOOT_MULN, &n);
+	CHECK(rc == X8H7_CLK_UNREACHABLE, "a zero reference was planned from");
+	rc = x8h7_clk_plan_loop(0u, REF_8, BOOT_MULN, &n);
+	CHECK(rc == X8H7_CLK_UNREACHABLE, "a zero target was given a loop");
+	rc = x8h7_clk_plan_loop(MHZ(240), REF_8, BOOT_MULN, NULL);
+	CHECK(rc == X8H7_CLK_UNREACHABLE, "a null output was written");
+
+	return 0;
+}
+
 int x8h7_clk_plan_selftest(void)
 {
 	struct x8h7_clk_plan p;
@@ -318,5 +393,8 @@ int x8h7_clk_plan_selftest(void)
 	CHECK(rc == X8H7_CLK_UNREACHABLE && p.divp == 0xA5A5u,
 	      "a refused plan was written to anyway");
 
-	return scale_cases();
+	if (scale_cases() != 0) {
+		return -1;
+	}
+	return loop_cases();
 }
