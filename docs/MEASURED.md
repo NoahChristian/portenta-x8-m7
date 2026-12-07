@@ -19836,3 +19836,70 @@ stayed 0.
 - **Not read:** `arm_failures`, the stream's first-in first-out control
   register `S1FCR`, and a working link's `DMA1_LISR` and slot contents to
   compare with. Read all four next time, before the reset.
+
+## 2026-12-07 - 4 MHz a third time: the receive stream finishes with nothing clocked
+
+The entry above, repeated with the four reads it lacked, a working-link
+baseline taken first, and the DMA driver's own record of the receive
+stream (`dma_stm32_streams_0`, stream 1). Image `72413911`, 0.1.12, link
+at 6.3 MHz and 256 bytes, reset before the trial and only after every read.
+A diagnostic, kept out of the sweep log.
+
+Predicted: `FEIF1` clear and `arm_failures` 0 on the working link; after
+the rung `FEIF1` set, the stream off, and `arm_failures` still 0. All four
+held. The failure repeated exactly: no reply to `clk 4`, the trial stepped
+back on its own (`auto_reverts` 3 to 4), and the verb after it got no
+reply.
+
+### Working link against the failure
+
+| read | working, after a verb | at 4 MHz and after the step back |
+|---|---|---|
+| `S1CR` | 0x5415, `EN` set | 0x5414, `EN` clear |
+| `S1NDTR` | 63 | 0 |
+| `DMA1_LISR` | 0x411: `FEIF0`, `HTIF0`, `HTIF1` | 0x440: `FEIF1`, `HTIF1` |
+| `S1FCR`, `S0FCR` | 0x21, 0x09 | 0x21, 0x09 |
+| `arm_failures` | 0 | 0 |
+| driver record, `busy` byte | 1 | **0** |
+| first two words of each receive slot | 0 | 0 |
+
+The driver record decodes against `struct dma_stm32_stream`: direction 2,
+peripheral to memory; multiplexer channel 1; `source_periph` 1,
+`hal_override` 0; `busy` at offset 10; word sizes 4 and 4; no callback.
+
+What this changes in the entry above:
+
+- **The leftover-flag suspect is weakened.** On the working link the
+  transmit stream runs every exchange with its own first-in first-out
+  error flag, `FEIF0`, set. So a set `FEIF` does not by itself stop a
+  stream from starting on this part. `S1FCR` is direct mode with the flag's
+  interrupt off, the same in both states.
+- **The receive slots read zero on a working link too**, so the zeros
+  read during the failure say nothing.
+
+### The stream completes with no exchange clocked
+
+Across the one verb sent after the step back, the controller's
+`t_trx_n` rose by exactly 1 and the coprocessor's `eot_n` by 1. In that
+one exchange the stream was already off, and `spi_ovr_n` rose by 59. Its
+completion then re-armed the stream: `S1M0AR` moved from 0x24020300 to
+0x24020400, and `dma_stm32_reload` sets `busy`, writes the count and sets
+`EN`. Nothing was clocked after that, yet the next read, two seconds
+later, found `EN` clear, the count at zero and `busy` clear.
+
+Zephyr's driver clears `busy` in its interrupt handler on a transfer
+complete, or on the branch it logs as a transfer error, and the firmware
+calls no `dma_stop`. `TEIF1` was clear at every read. So after the last
+reload the stream ran its 64 words to completion while no clock came
+from the controller: it was fed by a request with no received data
+behind it. What raises that request is not established.
+
+### Where this leaves item 1
+
+- **Established:** at 4 MHz the coprocessor's receive stream starts
+  completing without data, and every re-arming after that does the same,
+  at 480 MHz too. Each real exchange then finds it finished and overruns.
+- **Not established:** what asserts the receive request. Unread so far:
+  the multiplexer's channel 1 register (`DMAMUX1_C1CR`, 0x40020804), and
+  whether a stream armed by hand in this state empties with nothing
+  clocked, which would show the request held without an exchange.
