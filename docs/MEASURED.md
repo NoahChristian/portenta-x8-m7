@@ -19562,3 +19562,47 @@ fault.
 The application processor restart recorded two entries above was also a
 rise from 32768 to 65536, but nothing on the coprocessor writes the
 controller's memory, so this does not explain it.
+
+## 2026-12-07 - 32 MHz re-swept on the image with both transition fixes
+
+`docs/measured/measured_32MHz.md` is rewritten from this run and its 54 rows
+are appended to `docs/measured/sweep_log.csv` as run `20261207-073950-32MHz`.
+
+Image `72413911`, 0.1.12, with the two fixes above. Gates on this image
+first: `linkcheck` 87 checks passed and `tools/linklen.py` 9 of 9 lengths
+at 480 MHz. The coprocessor was reset over the debug port immediately
+before, then commanded to 32 MHz over the link; it read back `cpu_hz`
+32000000 at voltage scale 3, as on 2026-12-06.
+
+    python tools/x8link.py clk 32 --host <board>
+    python tools/linktable.py --host <board> --sizes fine --safe-hz 6300000 \
+        --force-results --raw <scratch>/raw32.txt
+
+### Against the 0.1.11 run at this rung
+
+| | 0.1.11, 2026-12-06 21:41 | 0.1.12, both fixes |
+|---|---:|---:|
+| points of 54 | 54 | **54** |
+| lengths carried | 256-65536 | **256-65536** |
+| bad checks | 0 of 1297194 | **0 of 1289862** |
+| dropped exchanges, reverts | 0 | 0 |
+| wire megabytes a second, 32768 bytes at 25 MHz | 1.36 | 1.363 |
+| microseconds per exchange, 65536 bytes at 25 MHz | 71268 | 72025 |
+
+Every cell is within about one percent of the earlier run. That is what the
+fixes predict: both act on a length change, and a sweep changes length once
+per group, upward, and returned to the fallback without a revert. Traffic at
+a fixed length is untouched by either.
+
+### What the table says about the rung
+
+- **The coprocessor is the limit above a 12.5 MHz link.** From 4096 bytes
+  up it reads 0.0% idle at 12.5, 16.67 and 25 MHz, and wire throughput
+  stops rising past 12.5 MHz: 1.371 megabytes a second at 32768 bytes
+  whether the link is requested at 12.5 or 16.67 MHz.
+- **65536 bytes costs more per exchange than its length accounts for**:
+  72025 microseconds at 25 MHz against 24033 at 32768, about three times
+  for twice the bytes, while the coprocessor is 33.8% to 64.0% idle. The
+  note at `recarve_for_length` records that a 65536-byte division leaves
+  two slots and that two slots assert back pressure on every exchange;
+  that fits these numbers and was not measured in this run.
