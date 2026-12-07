@@ -19438,3 +19438,50 @@ window the restart fell in; the runtime watchdog is off. The same rise from
 256 had worked about fifteen times earlier in the session. Not reproduced,
 not explained, recorded so a second occurrence has a first to be read
 against.
+
+## 2026-12-07 - no request edge while an exchange is being clocked
+
+The fix the entry above proposed, made. In the slave thread's timeout
+branch, `exchange_in_progress()` - the outstanding count strictly between
+its floor of one and the armed count, the same test `stall_reason` applies -
+now skips the request edge and leaves the mute count where it is. A reply
+armed into the running exchange goes out in it; one queued behind it is
+announced at the bottom of the pass that exchange's completion starts.
+
+Image `26c743e0`, still 0.1.12, flashed through the loader, `linkcheck` 87
+checks passed, gated and confirmed.
+
+### The prediction, and what it measured
+
+Written before the run: if the edge is the cause, a return from 65536 bytes
+at a 6.3 MHz link takes about as many coprocessor completions as controller
+transfers, with no frozen stretch and no check errors; the old image gave
+about 275 completions and 241 errors per return. Five cycles of rise from
+256, three seconds of traffic at 65536, and return, 480 MHz core, scratch
+script, nothing recorded in the sweep log:
+
+| step, each of 5 cycles | coprocessor completions | check errors | underruns | frozen stretches |
+|---|---:|---:|---:|---:|
+| rise, 256 to 65536 | +26 to +31 | 0 | 0 | 0 |
+| 3 s of traffic at 65536 | +67 to +69 | 0 | 0 | 0 |
+| **return, 65536 to 256** | **+33 to +34** | **0** | **0** | **0** |
+
+The return now matches the +35 controller transfers the entry above counted
+for it, and the strand is gone rather than repaired.
+
+### What is still open: the rise from 32768 to 65536
+
+`tools/linklen.py` at 480 MHz and a 12.5 MHz link failed on both images
+today, at the same step: 256 through 32768 clean, then 65536 "did not
+establish: no reply to verb 0x12 within 2.0s". On `4d14022e` the return to
+256 then failed too, and the coprocessor read over the debug port while
+stuck showed `CR2.TSIZE` 16383 (armed for 65536), `SR.CTSIZE` 13569 and
+PA15 high - the strand above. On `26c743e0` the return succeeded and only
+the rise failed. Both failures are in `length_gate.csv`. The same image
+passed this gate at 06:00, so the rise fails some of the time and not
+always.
+
+The gate rises from 32768; every rise in the table above was from 256 and
+none failed. The application processor restart in the entry above was also
+a rise from 32768 to 65536. Two observations, one step, cause not read: no
+sweep is recorded on this image until the gate passes.

@@ -3021,6 +3021,31 @@ static enum stall_reason stall_reason(void)
 	return STALL_STOPPED;
 }
 
+/*
+ * Whether the controller is part way through clocking an exchange.
+ *
+ * The same test `stall_reason` uses to tell a finished or unstarted exchange
+ * from one with frames still to come: the outstanding count sits at its floor
+ * of one when an exchange has finished, and at the armed count before the
+ * first frame arrives, so anything strictly between is an exchange under way.
+ * A stale count left over from a finished exchange reads one, which is the
+ * floor, so a re-arming does not make this report an exchange that is not
+ * there.
+ *
+ * It also reads true for an exchange that has STOPPED part way, which is
+ * correct for the one caller: that state belongs to the stall path, and a
+ * request edge does nothing for it.
+ */
+static bool exchange_in_progress(void)
+{
+	SPI_TypeDef *spi = SPI_REG;
+	uint16_t armed_frames = (uint16_t)LL_SPI_GetTransferSize(spi);
+	uint16_t left_frames = (uint16_t)LL_SPI_GetRemainingDataFrames(spi);
+
+	return armed_frames != 0u && left_frames > 1u &&
+	       left_frames < armed_frames;
+}
+
 static void slave_loop(void *a, void *b, void *c)
 {
 	ARG_UNUSED(a);
@@ -3097,7 +3122,33 @@ static void slave_loop(void *a, void *b, void *c)
 				 * One line of defense is not enough here, so
 				 * the watchdog below bounds how long this may
 				 * last even if some other path reaches it.
+				 *
+				 * NOT WHILE AN EXCHANGE IS BEING CLOCKED. This
+				 * wait is 50 ms, and one exchange can outlast
+				 * it: 65536 bytes at 6.3 MHz is 83 ms. Then
+				 * the timeout lands inside the exchange that
+				 * carries the reply, `tx_waiting()` still
+				 * counts that reply because a slot is waiting
+				 * until its exchange completes, and the edge
+				 * raised here makes the controller clock one
+				 * exchange more as soon as this one ends.
+				 * During a return from a long length that
+				 * extra exchange runs at the old length into a
+				 * part already armed for the new one: about
+				 * 240 short exchanges, each failing its check,
+				 * and a stranded remainder for the stall path.
+				 * Measured 2026-12-07, docs/MEASURED.md.
+				 *
+				 * Nothing is lost by waiting. A reply armed
+				 * into the running exchange goes out in it,
+				 * and one queued behind it is announced at the
+				 * bottom of the pass that exchange's completion
+				 * starts. The mute count is left where it is,
+				 * because a link being clocked is not mute.
 				 */
+				if (exchange_in_progress()) {
+					continue;
+				}
 				if (tx_waiting() || x8h7_bus_pending() != 0) {
 					request_assert();
 
