@@ -1,4 +1,4 @@
-# Portenta X8 — a compute-on-every-core acquisition platform
+# Portenta X8 - M7 Interface — a compute-on-every-core acquisition platform
 
 ## The problem this exists to solve
 
