@@ -271,13 +271,13 @@ readable, and it is **linear in the length at about 8.3 ns a byte**:
 | 65536 | **546.5** |
 
 Four times the length, four times the cost, across the top three rungs.
-That is the frame layer's check in `shared/linkframe.c`, which `d46af57`
+That is the frame layer's check in `shared/linkframe.c`, which `01a684e`
 named as the dominant per-byte cost on this core.
 
 **How that check was described here was wrong and is corrected.** This
 paragraph called it **bit-serial** and called a table-driven one *planned*.
-The table landed on 2026-12-01 in `c824563`, thirty-seven minutes after
-`d46af57` named the bit-serial version: `linkframe.c` carries a 256-entry
+The table landed on 2026-12-01 in `ff4b906`, thirty-seven minutes after
+`01a684e` named the bit-serial version: `linkframe.c` carries a 256-entry
 table that `linkf_selftest` rebuilds from the bit-serial definition entry by
 entry, and `tools/crctable.py --check` asserts it from outside the build.
 `docs/retransmission.md` corrected the same claim on 2026-12-05 and this file

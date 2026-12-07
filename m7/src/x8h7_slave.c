@@ -452,13 +452,13 @@ static uint32_t arm_failures;
  * RE-DIVIDE BOTH ARENAS FOR THE LENGTH IN FORCE, WHEN BOTH RINGS ARE IDLE.
  * ==========================================================================
  *
- * THIS WAS REMOVED ONCE AND IS BACK DELIBERATELY. `6d7d1d7` on 2026-12-02
+ * THIS WAS REMOVED ONCE AND IS BACK DELIBERATELY. `5effd78` on 2026-12-02
  * took it out, and the reason it gave was sound at the time: "every way of
  * making the division safe needed the rings idle, every way of waiting for
  * that took exchanges, and the far end gave up first."
  *
  * TWO THINGS CHANGED AFTER THAT COMMIT AND BOTH ARE WHY THIS IS WORTH
- * RETRYING. `c22050b` on 2026-12-04 added X8H7X_SETTLE_LIMIT - 256 forgiven
+ * RETRYING. `8f17e2e` on 2026-12-04 added X8H7X_SETTLE_LIMIT - 256 forgiven
  * exchanges after a length comes into force - which is precisely a budget for
  * the wait that defeated this. And the far end's give-up was measured on
  * 2026-12-06 to be EIGHT CONSECUTIVE invalid exchanges with a valid one
@@ -1560,7 +1560,7 @@ static void arm_or_park(struct x8h7x_arm *a)
 	 * THAT IS THE WHOLE POINT", while the header above this function went
 	 * on listing the carve as one of the two things that happen at an
 	 * arming. The header was the remnant and the body was current: the
-	 * re-division was taken out by `6d7d1d7` on 2026-12-02 after it cost
+	 * re-division was taken out by `5effd78` on 2026-12-02 after it cost
 	 * two rungs of a sweep and three wrong explanations, because every
 	 * way of making the division safe needed the rings idle, every way of
 	 * waiting for that took exchanges, and the far end gave up first.

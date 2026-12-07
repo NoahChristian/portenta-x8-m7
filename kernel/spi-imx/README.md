@@ -147,7 +147,7 @@ the wire is the chip-select pulse and the turnaround framing it.
 
 The same edge was an interrupt source at the far end: the coprocessor took
 196500 interrupts a second counting them before that handler was removed in
-`28073af`.
+`c42ea87`.
 
 ## Applying it
 

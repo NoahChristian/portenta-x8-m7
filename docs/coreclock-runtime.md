@@ -2,9 +2,9 @@
 
 **Status, 2026-12-06: implemented, flashed, confirmed and working.** The
 kernel half is `CONFIG_SYSTEM_CLOCK_HW_CYCLES_PER_SEC_RUNTIME_UPDATE`,
-committed in `44edc26`. The register sequence described below is
+committed in `5cc1bde`. The register sequence described below is
 `m7/src/coreclock.c`, with its planner beside it and the `clk` verb reaching
-it, committed in `bf9acd3`. Four changes were verified on hardware - 480 to
+it, committed in `cb8012c`. Four changes were verified on hardware - 480 to
 240, 240 to 480, 480 to 120 and 120 to 480 - with no fault at any rung, and
 32 MHz has since been reached the same way. This file exists so the next
 session starts from a design rather than from the reading that produced it.
@@ -110,7 +110,7 @@ asymmetric ordering is the work rather than a reason to avoid it.**
 It is the same rule `arm_or_park` already states for the slot division -
 enlarge before a rise, shrink after a fall - and the same mistake was made
 there an hour earlier: the rise half shipped, the fall half did not, and the
-depth stuck at two until `4b0bff4` finished it.
+depth stuck at two until `e9afa21` finished it.
 
 ```
 peak = max(current_hclk, park_hclk, target_hclk)
@@ -385,7 +385,7 @@ time out against a held pause. Assert it, change the clock, update the
 scaler, release.
 
 That is also why the depth work of 2026-12-06 matters here: until
-`bb4ab9d` the hold-off was asserted on every exchange anyway, so it could
+`cdd1bf4` the hold-off was asserted on every exchange anyway, so it could
 not have been used to signal anything.
 
 ## The RCC is shared, so the semaphore is not optional

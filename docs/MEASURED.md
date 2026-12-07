@@ -12511,7 +12511,7 @@ chip select bounds each exchange. It does not, and three things follow:
   which is a narrower fact than it looks.** `moved` is computed as
   `TSIZE − CTSIZE` at end of transfer, and `CTSIZE` is zero there by
   definition, so `moved` always equals the length this transfer was **armed**
-  at. Commit `b34c614` answered the overstep question with "no short
+  at. Commit `d22b672` answered the overstep question with "no short
   exchanges in 1825", and what that establishes is only that the armed length
   was clocked in full — not that the content was framed, which under soft
   slave-select is a separate question and the one the preceding item is
@@ -18267,7 +18267,7 @@ image that is actually running.
 
 ## 2026-12-05, evening: a flash carrying two unit and width fixes, and the ELF kept so the debug port can be used
 
-Flashed from commit `bd53fb8`, built Dec 5 2026 17:24:47, still `fw 0.1.11` -
+Flashed from commit `3c99f60`, built Dec 5 2026 17:24:47, still `fw 0.1.11` -
 the version moves on a met criterion and this is not one. Built, flashed,
 verified, gated and confirmed by `tools/rungs.py 480 --no-sweep`; `--no-sweep`
 so no row entered `sweep_log.csv`, which is checked and did not move.
@@ -18425,7 +18425,7 @@ three runs. Nothing about the collapse moved.
 counters that sat above the removed one each slid down sixteen bytes:
 
 ```
-                   bd53fb8      28073af
+                   3c99f60      c42ea87
 check_errors_n    24040cf8     24040cf8
 dwt_arm_n         24040d04     24040d04
 eot_n             24040d14     24040d14
