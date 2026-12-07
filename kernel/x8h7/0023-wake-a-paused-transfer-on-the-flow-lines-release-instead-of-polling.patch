@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x8 <x8@localhost>
+Date: Sun, 6 Dec 2026 14:30:00 -0800
+Subject: [PATCH] patch 0023
+
+---
+  x8h7_drv.c | 151 ++++++++++++++++++++++++++++++++++++++++++++++++++++++-------
+  1 file changed, 134 insertions(+), 17 deletions(-)
+
+diff --git a/x8h7_drv.c b/x8h7_drv.c
+index d4e43ba..e53a001 100644
+--- a/x8h7_drv.c
++++ b/x8h7_drv.c
+@@ -36,7 +36,9 @@
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/interrupt.h>
+-#include <linux/delay.h>   /* usleep_range, for the flow-control wait */
++#include <linux/delay.h>   /* usleep_range, the flow-control wait's fallback */
++#include <linux/gpio/consumer.h>  /* gpiod_to_irq, for the flow line's edge */
++#include <linux/wait.h>    /* the flow-control wait, woken by that edge */
+ #include <linux/workqueue.h>  /* the announcement, sent outside the transfer */
+ #include <linux/random.h>     /* this end's own restart identity */
+ 
+@@ -75,6 +77,12 @@ struct spidev_data {
+   x8h7_pkt_t         *parse_pkt;
+   u16                 fixed_length;
+   struct gpio_desc   *flow_ctrl_gpio;
++  /* The flow line's release edge, and the queue a paused transfer sleeps on
++   * until it arrives. `flow_irq` is negative when the line could not be given
++   * an interrupt, and then x8h7_flow_wait polls as it did before.
++   */
++  int                 flow_irq;
++  wait_queue_head_t   flow_wq;
+   /* Rejected headers, by reason. A silent peer shows up here rather than
+    * as a corrupt parse, which is the point of the checks in x8h7_pkt_send.
+    */
+@@ -161,6 +169,26 @@ static unsigned long x8h7_hard_n;
+ static unsigned long x8h7_flow_pause;
+ module_param_named(flow_pause, x8h7_flow_pause, ulong, 0444);
+ 
++/*
++ * WHICH PATH ENDED EACH PAUSE, so the interrupt can be seen doing the work
++ * rather than assumed to.
++ *
++ * flow_irq      the interrupt number on the flow line, or -1 when it could not
++ *               be had and the wait polls instead
++ * flow_wakes    release edges taken. Under load this tracks `flow_pause`; a
++ *               `flow_pause` climbing while this stays at zero means the edge
++ *               never arrives and every pause is being ended by the re-check
++ * flow_recheck  pauses that ended with no release edge taken, so the re-check
++ *               ended them. Each one cost up to X8H7_FLOW_RECHECK_MS of link
++ *               time the interrupt should have saved
++ */
++static int x8h7_flow_irq_nr = -1;
++static unsigned long x8h7_flow_wakes;
++static unsigned long x8h7_flow_recheck;
++module_param_named(flow_irq, x8h7_flow_irq_nr, int, 0444);
++module_param_named(flow_wakes, x8h7_flow_wakes, ulong, 0444);
++module_param_named(flow_recheck, x8h7_flow_recheck, ulong, 0444);
++
+ module_param_named(t_trx_n,    x8h7_trx_n,    ulong, 0444);
+ module_param_named(t_trx_sum,  x8h7_trx_sum,  ulong, 0444);
+ module_param_named(t_trx_min,  x8h7_trx_min,  ulong, 0444);
+@@ -1472,40 +1500,85 @@ int x8h7_spi_trx(struct spi_device *spi,
+  * Liveness therefore does not depend on this function giving up; it depends
+  * on the reset this side can always assert.
+  *
+- * Returns how many times it polled, and the one caller ignores it. It is not
+- * a time and must not be summed into one: see the note on `flow_us` where
+- * the counters are declared.
++ * WOKEN BY THE RELEASE EDGE, NOT BY POLLING. Until patch 0023 this loop read
++ * the line every 5 to 10 microseconds. Measured 2026-12-06 at a 32 MHz
++ * coprocessor, 32768-byte exchanges at 25 MHz paused about 9.8 milliseconds
++ * each, which is on the order of a hundred timer wakeups of this core per
++ * exchange to learn one fact. The coprocessor releases the line exactly once
++ * per pause, so one interrupt carries the same information.
++ *
++ * The wait re-reads the LEVEL, never trusts the edge alone. `wait_event`
++ * tests the condition after joining the queue, so a release landing between
++ * the test above and the sleep is seen by that test rather than lost. And the
++ * sleep is bounded by X8H7_FLOW_RECHECK_MS, which is a re-check and not a
++ * limit on the pause: if the edge never comes - an interrupt that could not
++ * be routed, or a polarity the device tree has wrong - each pause ends at
++ * the next re-check instead of hanging, and `flow_recheck` counts it, so the
++ * failure costs throughput and announces itself.
++ *
++ * Returns nothing the caller uses; the counters are the record.
+  */
+ #define X8H7_FLOW_POLL_US       5u
++#define X8H7_FLOW_RECHECK_MS    100u
+ 
+-static unsigned x8h7_flow_wait(struct spidev_data *spidev)
++static irqreturn_t x8h7_flow_isr(int irq, void *dev_id)
+ {
+-  unsigned polls = 0;
++  struct spidev_data *spidev = dev_id;
++
++  x8h7_flow_wakes++;
++  wake_up(&spidev->flow_wq);
++  return IRQ_HANDLED;
++}
++
++static void x8h7_flow_wait(struct spidev_data *spidev)
++{
++  unsigned long wakes_before;
+ 
+   if (!spidev->flow_ctrl_gpio) {
+-    return 0;
++    return;
+   }
+ 
++  /* Taken BEFORE the line is first read, so a release edge landing anywhere
++   * after that read is counted against this pause rather than missed.
++   */
++  wakes_before = READ_ONCE(x8h7_flow_wakes);
++
+   /* The device tree declares the pin active low, so the framework's logical
+    * read is 1 when the coprocessor is asking this side to hold off.
+    */
+   if (!gpiod_get_value(spidev->flow_ctrl_gpio)) {
+-    return 0;
++    return;
+   }
+ 
+   x8h7_flow_pause++;
++
++  /*
++   * The caller holds the bus mutex across this, which is deliberate:
++   * anything else that wanted the bus would be asking the same unready
++   * coprocessor.
++   */
++  if (spidev->flow_irq < 0) {
++    while (gpiod_get_value(spidev->flow_ctrl_gpio)) {
++      usleep_range(X8H7_FLOW_POLL_US, X8H7_FLOW_POLL_US * 2u);
++    }
++    return;
++  }
++
+   while (gpiod_get_value(spidev->flow_ctrl_gpio)) {
+-    /*
+-     * Sleeping rather than spinning, so a long hold-off costs this core
+-     * nothing while it waits. The caller holds the bus mutex across this,
+-     * which is deliberate: anything else that wanted the bus would be
+-     * asking the same unready coprocessor.
+-     */
+-    usleep_range(X8H7_FLOW_POLL_US, X8H7_FLOW_POLL_US * 2u);
+-    polls++;
++    wait_event_timeout(spidev->flow_wq,
++                       !gpiod_get_value(spidev->flow_ctrl_gpio),
++                       msecs_to_jiffies(X8H7_FLOW_RECHECK_MS));
+   }
+ 
+-  return polls;
++  /* NOT from the return value: wait_event_timeout returns nonzero whenever
++   * the condition holds at expiry, so a pause the re-check ended looks the
++   * same there as one the edge ended. Whether an edge was taken during the
++   * pause is what tells them apart. A hold-off that simply outlasts the
++   * re-check is the coprocessor working as designed and is not counted.
++   */
++  if (READ_ONCE(x8h7_flow_wakes) == wakes_before) {
++    x8h7_flow_recheck++;
++  }
+ }
+ 
+ static int x8h7_pkt_send(void)
+@@ -1971,6 +2044,41 @@ static int x8h7_probe(struct spi_device *spi)
+     dev_info(&spi->dev, "x8h7: no flow-ctrl-gpios, so transfers never wait\n");
+   }
+   x8h7_flow_pause = 0;
++  x8h7_flow_wakes = 0;
++  x8h7_flow_recheck = 0;
++
++  /*
++   * AN INTERRUPT ON THE FLOW LINE'S RELEASE, so a paused transfer sleeps
++   * until the coprocessor is ready instead of polling for it.
++   *
++   * Rising, because the line is active low and the coprocessor releases it
++   * by letting it go high; the edge the waiter needs is that one and only
++   * that one. Not requested as a wake source, unlike the request line: a
++   * release means the coprocessor is ready for a transfer this side asked
++   * for, which only matters while this side is awake to ask.
++   *
++   * A FAILURE HERE IS NOT A FAILURE TO ATTACH. The wait keeps its polling
++   * path for exactly this case, so a pin that cannot be given an interrupt
++   * costs host time and nothing else, and the log and `flow_irq` say which
++   * path is in use.
++   */
++  spidev->flow_irq = -1;
++  init_waitqueue_head(&spidev->flow_wq);
++  if (spidev->flow_ctrl_gpio) {
++    int firq = gpiod_to_irq(spidev->flow_ctrl_gpio);
++    int ret = firq < 0 ? firq :
++              devm_request_irq(&spi->dev, firq, x8h7_flow_isr,
++                               IRQF_TRIGGER_RISING, "x8h7-flow", spidev);
++    if (ret < 0) {
++      dev_warn(&spi->dev, "x8h7: no interrupt on the flow line (%d), so a "
++                          "paused transfer polls it\n", ret);
++    } else {
++      spidev->flow_irq = firq;
++      dev_info(&spi->dev, "x8h7: flow line release wakes the wait, irq %d\n",
++               firq);
++    }
++  }
++  x8h7_flow_irq_nr = spidev->flow_irq;
+ 
+   /* Configure interrupt request */
+   if (spi->irq > 0) {
+@@ -2045,6 +2153,15 @@ static void x8h7_remove(struct spi_device *spi)
+   x8h7_hook_set(X8H7_PERIPH_PROTOCOL, NULL, NULL);
+   cancel_work_sync(&x8h7_proto_work);
+ 
++  /* Released here rather than left to devres, which would free it only after
++   * this function returns - past the kfree below. A release edge in that
++   * window would run x8h7_flow_isr against a freed wait queue.
++   */
++  if (spidev->flow_irq >= 0) {
++    devm_free_irq(&spi->dev, spidev->flow_irq, spidev);
++    spidev->flow_irq = -1;
++  }
++
+   /* make sure ops on existing fds can abort cleanly */
+   kfree(spidev);
+ 

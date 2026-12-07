@@ -170,6 +170,7 @@ SRC_URI = " \
     file://0020-give-the-byte-pipes-receive-queue-more-than-one-exchange-of-depth.patch \
     file://0021-make-the-fallback-one-state-and-boot-into-it.patch \
     file://0022-count-the-exchange-in-words-and-check-it-with-a-word.patch \
+    file://0023-wake-a-paused-transfer-on-the-flow-lines-release-instead-of-polling.patch \
 "
 SRCREV = "c0b3550691d234c043b5cd69b36275154cb19a8f"
 
