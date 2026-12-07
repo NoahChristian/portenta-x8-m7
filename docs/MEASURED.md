@@ -20240,3 +20240,34 @@ Not tried: undivided buses below the rate that needs the halving. The
 divider is a devicetree constant today, so this means the clock code
 choosing it per rung, with the flash wait states derived from the bus
 clock that results.
+
+## 2026-12-07 - 480, 240, 120 and 64 MHz re-swept on `0958b788`: no bad checks, about 0.8% slower
+
+The four rungs swept again on the image that resets SPI3 after an overrun,
+so the tables describe the image in use. Each rung from a debug-port reset,
+then `clk` to the rung, then `tools/linktable.py --sizes fine --safe-hz
+6300000`: nine lengths from 256 to 65536 bytes by six requested link
+clocks, 54 points a rung. The tables are `docs/measured/measured_480MHz.md`
+and its three siblings; the rows are in `sweep_log.csv`. Compared with
+each rung's previous sweep, which for 480, 240 and 120 MHz was on 0.1.11:
+
+| core | checks | bad checks | reverts | dropped | wire bytes a second, mean change over 54 cells | lowest and highest cell |
+|---:|---:|---:|---:|---:|---:|---|
+| 480 MHz | 97766 | 0 | 0 | 0 | -0.8% | -2.2% at 512 B, 25 MHz; +0.7% at 256 B, 8.4 MHz |
+| 240 MHz | 195001 | 0 | 0 | 0 | -0.8% | -2.1% at 256 B, 12.5 MHz; +0.1% at 65536 B, 8.4 MHz |
+| 120 MHz | 389648 | 0 | 0 | 0 | -0.8% | -1.8% at 512 B, 25 MHz; +0.1% at 65536 B, 8.4 MHz |
+| 64 MHz | 730419 | 0 | 0 | 0 | -0.8% | -2.1% at 512 B, 25 MHz; +0.2% at 65536 B, 8.4 MHz |
+
+- **Every point carried**, every length up to 65536 bytes at every rung,
+  with no bad check, revert or dropped exchange.
+- **The change is the same at every rung**, -0.8% on the mean. 32768
+  bytes at a 25 MHz link went from about 13.19 to 13.42 ms an exchange at
+  all four rungs alike. A cost that does not scale with the core clock is
+  not the coprocessor's processing; which side it is on was not measured.
+  The 64 MHz comparison is against the same version, 0.1.12, on an earlier
+  image, so the change is not the version step alone.
+- **65536 bytes at a 25 MHz link** took 28.5, 31.6, 37.7 and 48.5 ms an
+  exchange at 480, 240, 120 and 64 MHz, where 32768 bytes took 13.4 ms at
+  all four: the cost that grows as the core slows is at the two-slot
+  length, as the entry on back pressure at 32768 against 65536 bytes
+  found at 32 MHz.
