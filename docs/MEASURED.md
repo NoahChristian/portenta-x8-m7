@@ -19485,3 +19485,78 @@ The gate rises from 32768; every rise in the table above was from 256 and
 none failed. The application processor restart in the entry above was also
 a rise from 32768 to 65536. Two observations, one step, cause not read: no
 sweep is recorded on this image until the gate passes.
+
+## 2026-12-07 - the rise from 32768 armed a slot the new division did not have
+
+### Reproduced, and read where it stopped
+
+A scratch script stepped 256, 32768 with two seconds of traffic, then
+65536, at a 480 MHz core and a 12.5 MHz link, sending nothing further once
+a step failed. The first rise to 65536 failed: the board-side switch put
+the controller at 65536, then every verb went unanswered.
+
+One verb sent while stuck, with both ends read either side of it: the
+controller's transfer count rose by one and its transfer time by 45.9 ms,
+which is 65536 bytes at 12.5 MHz, and it logged an all-zero header. On the
+coprocessor, `TSIZE`, `SR` and `eot_n` did not move. The peripheral was
+enabled (`CR1` 0xE001) with end-of-transfer, underrun and overrun flags set
+and their interrupts enabled, and interrupt 51 pending in the interrupt
+controller but never taken, because the core was in a fault handler:
+
+| register | value | reading |
+|---|---|---|
+| `CFSR` | 0x01000000 | `UNALIGNED`, a usage fault |
+| `HFSR` | 0x40000000 | `FORCED`, escalated to hard fault |
+| `CCR` | 0x00070210 | alignment trapping off, so only doubleword, multiple and exclusive accesses fault this way |
+| halted at | `arch_system_halt` | Zephyr's fatal error path, with `_kernel.current` = `k_sys_work_q` |
+
+The work queue's own doubleword loads in `status_work_fn` are of 8-byte
+aligned counters, so the fault came from a pointer it followed rather than
+from its own code.
+
+### The slot table
+
+| | 0 | 1 | 2 | 3 |
+|---|---|---|---|---|
+| `rx_slot_at` | 24020200 | 24030200 | 24030200 | **24038200** |
+| `tx_slot_at` | 24000000 | 24010000 | 24010000 | **24018000** |
+
+with `rx_carved_for` and `rx_stride` both 65536. Slots 0 and 1 had been
+placed for the new division; 2 and 3 kept their 32768-byte places. 65536
+bytes from `0x24038200` ends at `0x24048200`, 32 KB past the arena's end
+at `0x24040200`, over `blk.1`, the thread objects, `slice_timeouts` and
+`k_sys_work_q`. The overrun itself was not observed in memory: the words
+after the arena were first taken for payload and are `blk.1`'s own
+pattern, present unchanged on a link that never overran.
+
+### Why the arming named slot 3
+
+`x8h7x_exchange_done` fills the next arming's descriptor with the ring's
+slot indices, and then `arm_or_park` applies the rise through
+`recarve_for_length`. The carve resets both rings to slot 0 and places only
+the new depth's slots, but the descriptor still held the old index. With
+four slots at 32768 bytes that index is 3 a quarter of the time. From 256,
+every slot of the division starts within the first kilobyte, so the same
+mistake ends inside the arena; that is why every rise from 256 worked. The
+thread-side fall already required both indices to be zero for this reason;
+the rise did not.
+
+### The fix, and what it measured
+
+After a carve that was applied, the arming takes its indices from the
+rings, which are zero. A slot index at or past the depth now parks instead
+of arming, as a backstop. Image `72413911`, still 0.1.12, flashed through
+the loader, `linkcheck` 87 checks passed, gated and confirmed.
+
+Predicted before the run: five of five rises from 32768 establish with no
+fault.
+
+| test | result |
+|---|---|
+| 256, 32768, 65536, 256, five cycles, 12.5 MHz link | **5 of 5**; 0 check errors, stalls or reverts at any step |
+| `tools/linklen.py`, 480 MHz, 12.5 MHz link | **9 of 9**, 65536 included, 0 bad checks; recorded in `length_gate.csv` |
+| returns from 65536, 6.3 MHz link, three cycles | 3 of 3, +33 or +34 completions, 0 check errors, 0 frozen |
+
+The application processor restart recorded two entries above was also a
+rise from 32768 to 65536, but nothing on the coprocessor writes the
+controller's memory, so this does not explain it.

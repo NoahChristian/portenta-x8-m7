@@ -1581,8 +1581,35 @@ static void arm_or_park(struct x8h7x_arm *a)
 	 * cannot succeed in a completion handler, so asking for one is a carve
 	 * plan and two refused calls per arming. 22193 of those were counted
 	 * in one ladder before the zero below was passed.
+	 *
+	 * ==================================================================
+	 * A CARVE MOVES THE RING TO SLOT 0, AND THE ARMING HAS TO FOLLOW.
+	 * ==================================================================
+	 *
+	 * `a` was filled by the ring before this call, with the slot indices
+	 * in force then. A carve resets both rings to slot 0 and places only
+	 * the slots of the new depth, so an index the arming still holds can
+	 * name a slot the new division does not have, whose address is left
+	 * over from the old one.
+	 *
+	 * Measured 2026-12-07, rising from 32768 to 65536 bytes: the arming
+	 * kept index 3, `rx_slot_at[3]` still held its 32768-byte place at
+	 * 96 KB into the arena, so a 65536-byte receive armed there ends
+	 * 32 KB past the arena, over the thread objects and kernel timeouts
+	 * that follow it. The system work queue was found halted on an
+	 * unaligned-access fault. A rise from 256 hid it, because every slot
+	 * of that division starts low enough for 65536 bytes to end inside
+	 * the arena.
 	 */
-	recarve_for_length(0);
+	{
+		uint32_t carves_before = recarve_n;
+
+		recarve_for_length(0);
+		if (recarve_n != carves_before) {
+			a->rx_buf = xchg.rx_slot;
+			a->tx_buf = xchg.tx_slot;
+		}
+	}
 
 	/*
 	 * ==================================================================
@@ -1606,6 +1633,16 @@ static void arm_or_park(struct x8h7x_arm *a)
 	/* Words times four, because the arena is measured in bytes. */
 	if ((uint32_t)x8h7x_exchange_words(&xchg) * X8H7_WORD_BYTES >
 	    rx_carved_for) {
+		a->park = 1u;
+	}
+	/*
+	 * NOR A SLOT THE DIVISION DOES NOT HAVE. A slot past the depth keeps
+	 * whatever address an earlier division gave it, which can lie so near
+	 * the end of the arena that the length in force runs past it. The
+	 * carve above now hands the arming slot 0, so this should never
+	 * fire; it is here because what it prevents is writes into the kernel.
+	 */
+	if (a->rx_buf >= rx_slots || a->tx_buf >= rx_slots) {
 		a->park = 1u;
 	}
 
