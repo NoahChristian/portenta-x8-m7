@@ -53,12 +53,8 @@ this and drop a tenant into the acquisition seam.
 The demonstration tenant is a high-resolution streaming acquisition platform: a
 24-bit simultaneous-sampling converter on the M7, streaming continuously, with
 the reduction boundary placed where measurement says it belongs rather than
-where it was guessed.
-
-**It is not a finished instrument.**
-Nothing here controls what it measures. The line is between
-*measuring* and *acting on what is measured*, and this repository stays on the
-measuring side of it.
+where it was guessed. This is an exemplar for using the STM32 Dual Core Processor
+to full capacity while enabling the full i.MX 5-core peripheral set and Linux RTOS.
 
 ## Status
 
