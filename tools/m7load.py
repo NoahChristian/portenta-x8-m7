@@ -85,7 +85,15 @@ M7_BASE = "0x8000000"
 # ours to go back to.
 VENDOR_IMAGE = "/usr/arduino/extra/STM32H747AII6_CM7.bin"
 
-STATE_DIR = "/var/lib/x8m7"
+# ON THE DATA PARTITION, NOT IN A ROOT FILESYSTEM. Until 2026-12-07 this was
+# /var/lib/x8m7, which belongs to one bank. The coprocessor's flash does not
+# change when the i.MX switches banks, so state about it kept in a bank went
+# stale on a switch and vanished on a fresh image: the new image never had
+# it, and the only copy was destroyed when the old bank was overwritten by a
+# clone. /data is mounted by both banks, so both read one record. A full
+# reflash of the eMMC still erases it - see docs/RECOVERY.md.
+STATE_DIR = "/data/x8m7"
+STATE_MOUNT = "/data"
 STAGED = posixpath.join(STATE_DIR, "staged.bin")
 STAGED_META = posixpath.join(STATE_DIR, "staged.json")
 PENDING = posixpath.join(STATE_DIR, "pending.json")
@@ -717,9 +725,15 @@ REVERT_UNIT = """\
 # debug answers whether or not that core is running, but the recovery is
 # manual. A second slot and a selector on the coprocessor would close that,
 # and the flash geometry allows one.
+#
+# THE PENDING RECORD IS ON THE DATA PARTITION, so this waits for it to mount.
+# If it never mounts there is no record to read, the condition below is
+# false and nothing runs - a revert with no record would have to guess its
+# target.
 Description=Revert an unconfirmed Cortex-M7 image
+RequiresMountsFor=@MOUNT@
 After=local-fs.target
-ConditionPathExists=/var/lib/x8m7/pending.json
+ConditionPathExists=@STATE@/pending.json
 
 [Service]
 Type=oneshot
@@ -728,7 +742,7 @@ ExecStart=/usr/local/sbin/x8m7revert
 
 [Install]
 WantedBy=multi-user.target
-"""
+""".replace("@STATE@", STATE_DIR).replace("@MOUNT@", STATE_MOUNT)
 
 REVERT_SCRIPT = """\
 #!/bin/sh
@@ -739,7 +753,7 @@ REVERT_SCRIPT = """\
 # the revert target was taken before the flash - when the previous image was
 # still known - rather than here, where it would have to be guessed.
 set -e
-P=/var/lib/x8m7/pending.json
+P=@STATE@/pending.json
 [ -f "$P" ] || exit 0
 TARGET=$(sed -n 's/.*"revert_to"[^"]*"\\([^"]*\\)".*/\\1/p' "$P" | head -1)
 if [ -z "$TARGET" ] || [ ! -f "$TARGET" ]; then
@@ -751,11 +765,11 @@ echo "x8m7revert: an unconfirmed image is on the coprocessor, writing $TARGET"
 openocd -f /usr/arduino/extra/openocd_script-imx_gpio.cfg \\
         -c "program $TARGET verify reset exit 0x8000000"
 SHA=$(sed -n 's/.*"sha256"[^"]*"\\([^"]*\\)".*/\\1/p' "$P" | head -1)
-mkdir -p /var/lib/x8m7
-echo "{\\"digests\\": [\\"$SHA\\"]}" > /var/lib/x8m7/failed.json
+mkdir -p @STATE@
+echo "{\\"digests\\": [\\"$SHA\\"]}" > @STATE@/failed.json
 rm -f "$P"
 echo "x8m7revert: reverted, and the image was recorded as failed"
-"""
+""".replace("@STATE@", STATE_DIR)
 
 
 def cmd_install_revert(args):
@@ -871,15 +885,26 @@ def cmd_selftest(args):
     # The revert script has to name the same state paths this tool writes, or
     # a revert reads a file nobody is writing and does nothing while
     # reporting success.
-    for needed in ("/var/lib/x8m7/pending.json", "revert_to", "sha256"):
+    for needed in ("P=%s" % PENDING, "revert_to", "sha256",
+                   "> %s" % FAILED):
         if needed not in REVERT_SCRIPT:
             fails.append("the revert script does not mention %s" % needed)
-    if "/var/lib/x8m7/pending.json" not in REVERT_UNIT:
+    if "ConditionPathExists=%s\n" % PENDING not in REVERT_UNIT:
         fails.append("the unit's ConditionPathExists does not name the "
                      "pending record, so it would run on every boot")
-    if STATE_DIR != "/var/lib/x8m7":
-        fails.append("STATE_DIR and the installed script disagree about "
-                     "where state lives")
+    # Both generated texts substitute the path; a placeholder left in either
+    # is a path that exists nowhere, and the unit would then never run.
+    for name, text in (("script", REVERT_SCRIPT), ("unit", REVERT_UNIT)):
+        if "@STATE@" in text or "@MOUNT@" in text:
+            fails.append("the revert %s still holds a placeholder" % name)
+    # The state is on a partition that mounts after early boot, so the unit
+    # must wait for it, and the state must be under the mount it waits for.
+    if "RequiresMountsFor=%s\n" % STATE_MOUNT not in REVERT_UNIT:
+        fails.append("the unit does not wait for %s to mount" % STATE_MOUNT)
+    if not STATE_DIR.startswith(STATE_MOUNT.rstrip("/") + "/"):
+        fails.append("STATE_DIR %s is not under %s" % (STATE_DIR, STATE_MOUNT))
+    if "/var/lib/x8m7" in REVERT_SCRIPT + REVERT_UNIT:
+        fails.append("the revert still names the old per-bank directory")
     # The flashing address has to be bank 1, or this writes over the other
     # core's image.
     if M7_BASE not in ("0x8000000", "0x08000000"):

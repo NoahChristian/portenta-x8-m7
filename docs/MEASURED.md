@@ -19219,10 +19219,23 @@ The five empty rows are left empty. The same image very likely took them,
 since nothing records a flash after 16:09, but the record that would say so
 is the one that was lost.
 
-**Open: the state belongs on `/data`, not in a bank.** A bank switch, a
-fresh image or a clone each lose it or roll it back, and the coprocessor's
-flash does not change when the i.MX changes banks. The boot-time revert
-service would need to start after `/data` mounts.
+**Moved to `/data/x8m7` the same day**, where both banks read one record:
+a bank switch, a fresh image or a clone each lost it or rolled it back,
+and the coprocessor's flash does not change when the i.MX changes banks.
+`tools/m7load.py` names the directory once and generates the revert script
+and unit from it. The unit now has `RequiresMountsFor=/data`, and the
+selftest checks the paths against that one setting; three planted faults
+were each refused. p2's files were copied across, compared by hash, and
+the old directory removed. p3 got the same script and unit, by hash, and
+its empty directory was removed.
+
+**And the unit had never been enabled on the new image.** The bundle
+copied it without an enable step, so a failed flash on that image would not
+have been reverted. Installing it created the enable link in p2, and p3 had
+none either. The bundle item now runs `daemon-reload` and `enable` after
+restoring the file. Afterwards a gate run read the digest from the new
+location and passed all nine lengths, and a new bundle,
+`20261207-m7state-on-data`, verified clean.
 
 ### The gate's digest column is a sixteen-hex tail now
 

@@ -30,6 +30,12 @@ Gated on 2026-11-29, before anything below:
 
 ### A copy that exists only on the board is not a backup
 
+**Moved on 2026-12-07:** the loader's state is in `/data/x8m7` now, on the
+data partition both banks mount, because the copy in a bank's root
+filesystem was lost when that bank was overwritten. That survives a bank
+switch, a fresh image and a clone. It does not survive a full reflash of
+the eMMC, which erases `/data` too, so everything below still holds.
+
 **The confirmed 256-byte image of ours exists nowhere except the board**, at
 `/var/lib/x8m7/previous.bin`. It cannot be fetched while the board is down,
 which is precisely when it is wanted. What is held off the board:

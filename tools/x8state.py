@@ -203,7 +203,14 @@ ITEMS = [
                "- its ConditionPathExists means an ordinary boot does "
                "nothing. Installed by `tools/m7load.py install-revert`, which "
                "generates both from strings it holds rather than from files "
-               "in the repository, so a capture is the only copy here",
+               "in the repository, so a capture is the only copy here. "
+               "ENABLED BY THE RESTORE, which until 2026-12-07 only copied "
+               "it: the new image carried the unit with no enable link, so "
+               "a failed flash would not have been reverted. The record it "
+               "reads is on /data, outside every bank, so no bundle carries "
+               "it",
+        "after": ["systemctl daemon-reload",
+                  "systemctl enable x8m7confirm.service"],
     },
     {
         "key": "resync",
