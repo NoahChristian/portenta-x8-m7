@@ -19715,7 +19715,7 @@ as an all-zero header. Falsified if the link answers after the return.
 |---|---|---|---|
 | `clk 8` reply | | `clk_status ok`, `clk_hz` 8000000 | |
 | `trials`, `auto_reverts`, `trial_armed` | 1, 1, 0 | 2, 1, 1 | **2, 2, 0** |
-| `RCC_PLL1DIVR` | 0x01010277, 480 MHz | 0x7777EE77, see below | **0x01010277**, 480 MHz |
+| `RCC_PLL1DIVR` | 0x01010277, 480 MHz | 0x7777EE77, 8 MHz | **0x01010277**, 480 MHz |
 | `wire` | answered | answered | **answered, 3 of 3** |
 | check errors, stalls, `rx_dropped`, SPI error flags | 0 | 0 | 0 |
 | `CFSR`, `HFSR` | 0 | 0 | 0 |
@@ -19729,9 +19729,10 @@ The 8 MHz rung also answered verbs while it held. The record of 97% bad
 checks at 8 MHz is a count under traffic; single verbs were all this run
 sent.
 
-The `RCC_PLL1DIVR` read at the rung, 0x7777EE77, is not a divider setting
-the clock code writes: its reply reported a divider of 120. Every other
-register in the same read was plausible. Unexplained, and not used.
+`RCC_PLL1DIVR` at the rung, 0x7777EE77, decodes as `DIVN` 120 and `DIVP`,
+`DIVQ` and `DIVR` all 120: an 8 MHz reference times 120, over 120, is
+8 MHz, and `DIVP` 120 is the divider the reply reported. The clock code
+sets all three output dividers, not only `DIVP`.
 
 ### What it shows about the 4 MHz failure
 
@@ -19748,3 +19749,90 @@ zeros, and no reply followed it. That narrows the 4 MHz entry's open
 question to that one exchange: whether the controller clocked the verb
 and the coprocessor's receive side delivered zeros, or the controller
 clocked zeros. Its packet log, on for the next 4 MHz attempt, decides it.
+
+## 2026-12-07 - 4 MHz again: the controller sent the verb, and the receive stream was off
+
+The same scratch script as the 8 MHz entry, at 4 MHz with a 30-second
+trial, and the controller's packet log switched on for one verb after the
+deadline. Image `72413911`, 0.1.12, link at 6.3 MHz and 256 bytes,
+coprocessor reset over the debug port before the trial and again only
+after every read below was taken. A diagnostic, kept out of the sweep
+log.
+
+Predicted: the link stops at the rung and stays dead after the step back.
+Confirmed: `clk 4` got no reply, the trial stepped back on its own
+(`auto_reverts` 2 to 3, `RCC_PLL1DIVR` back at 0x01010277), and the verb
+after it got no reply. The reset afterwards restored the link at once.
+
+### The controller sent the verb
+
+The packet log for that verb:
+
+```
+TX: len = 256, data = [ 0C 00 59 55 0A 01 08 00 A5 5A 83 02 12 01 ...
+RX: len = 256, data = [ 00 00 55 55 0A 01 E7 00 77 72 69 74 74 65 6E ...
+```
+
+The transmitted header is the verb's own, the same bytes a working verb
+carries in the 8 MHz entry. So the controller did not clock an empty
+frame; the coprocessor read zeros where a real header was sent. That
+settles the question the 4 MHz entry left open.
+
+The received bytes after the header are text, `written 0x3f3f7e1f`, then
+`clk_cr_on`, `clk_vos 3` and more: the body of the clock command's reply,
+still in the transmit buffer from before the link stopped.
+
+### The coprocessor's receive engine
+
+Direct memory access (DMA) controller 1, stream 1 is the receive engine
+(multiplexer channel 1); stream 0 transmits.
+
+| read | before the trial | at 4 MHz | after the deadline | after the debug verb |
+|---|---|---|---|---|
+| `S1CR` | 0x5415, enabled | **0x5414, disabled** | 0x5414 | 0x5414 |
+| `S1NDTR` | 63 | **0** | 0 | 0 |
+| `S1M0AR` | 0x24020400 | 0x24020500 | 0x24020500 | **0x24020200** |
+| `DMA1_LISR` | 0x411 | 0x440 | 0x440 | 0x441 |
+| `spi_ovr_n` | 0 | 3 | 3 | **62** |
+| `spi_udr_n` | 0 | 4 | 4 | 4 |
+| `eot_n`, `bad_hdr_n` | 8, 6 | 13, 10 | 13, 10 | 14, 11 |
+| `CFSR` | 0 | 0 | 0 | 0 |
+
+Read as follows, each from the row above it:
+
+- **The receive stream went off at the rung and stayed off.** `S1CR`
+  differs from its working value only in `EN`, and the count is zero.
+  The return to 480 MHz did not change either.
+- **The verb's exchange did reach the arming code.** `S1M0AR` moved to
+  slot 0 across it, so `dma_reload` wrote the stream's addresses. The
+  stream still read disabled with a zero count afterwards.
+- **One 256-byte exchange cost 59 overruns.** That fits a stream taking
+  no words: the peripheral's receive buffer fills after a few words of the
+  64, and each one after that overflows it. The counter counts handler
+  entries that found the overrun flag, not words, so the fit is an
+  inference.
+- `DMA1_LISR` bits: 0x411 is `FEIF0`, `HTIF0` and `HTIF1`; 0x440 is
+  `FEIF1` and `HTIF1`; 0x441 adds `FEIF0`. `FEIF1`, a first-in first-out
+  error flag on the receive stream, appears at the rung and stays set.
+  No transfer-error flag on either stream at any point.
+- The first two words of all four receive slots read zero at the rung and
+  after; there is no baseline read of them on a working link, so this is
+  not used.
+
+At 8 MHz none of this happened: `S1CR` stayed enabled and `spi_ovr_n`
+stayed 0.
+
+### What is and is not established
+
+- **Established:** the 4 MHz failure is the coprocessor's receive engine,
+  disabled at the rung, and nothing the step back or later arming does
+  turns it on again. The controller is not involved.
+- **Not established:** why the stream reads disabled with a zero count
+  right after a reload that wrote its address. Zephyr's
+  `dma_stm32_reload` disables the stream, writes the addresses and count,
+  and sets `EN` with no check of the stream's flags in `DMA1_LISR`, and
+  `FEIF1` was set at every read after the rung. Whether a set flag stops
+  `EN` from taking, or the stream starts and stops at once, was not read.
+- **Not read:** `arm_failures`, the stream's first-in first-out control
+  register `S1FCR`, and a working link's `DMA1_LISR` and slot contents to
+  compare with. Read all four next time, before the reset.
