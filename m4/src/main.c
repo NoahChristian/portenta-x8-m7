@@ -33,12 +33,46 @@
  */
 
 #include <zephyr/kernel.h>
+#include <zephyr/devicetree.h>
 #include <zephyr/sys/printk.h>
 
 #include "acq.h"
 #include "linkframe.h"
 #include "linkverb.h"
 #include "whoami_app.h"
+
+/* ------------------------------------------------- will the M7 start this */
+
+/*
+ * The Cortex-M7 decides whether to start this core by reading the first word
+ * of flash bank 2 and testing its top byte:
+ *
+ *   (first_word & 0xFF000000) == 0x10000000
+ *
+ * The first word of an Arm vector table is the initial stack pointer, so an
+ * image whose stack is not in 0x10xxxxxx is never started - with no error and
+ * no output. This assertion turns that into a failed build, because the
+ * failure it guards against cannot be observed on the board.
+ *
+ * It lives in this file because this is the image that ships, and continuous
+ * integration builds it on every push.
+ *
+ * The region is read from the device tree rather than written down here, so
+ * changing the board file changes this check too. See
+ * docs/HARDWARE_FROM_MANUAL.md for why two addresses name one memory.
+ */
+#if defined(CONFIG_SOC_STM32H747XX_M4)
+
+#define M4_STACK_REGION_BASE DT_REG_ADDR(DT_CHOSEN(zephyr_sram))
+
+BUILD_ASSERT((M4_STACK_REGION_BASE & 0xFF000000UL) == 0x10000000UL,
+	     "This Cortex-M4 image would be SILENTLY IGNORED by the Cortex-M7. "
+	     "Its stack must live in the D2 memory seen over AXI at "
+	     "0x10000000, not the same memory seen over AHB at 0x30000000. "
+	     "Point zephyr,sram at the 0x10000000 node in the board device "
+	     "tree. See docs/HARDWARE_FROM_MANUAL.md.");
+
+#endif /* CONFIG_SOC_STM32H747XX_M4 */
 
 #define FW_VERSION "0.1.0"
 

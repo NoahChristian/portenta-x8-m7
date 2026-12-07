@@ -6,8 +6,8 @@
 # The image lands in flash bank 2 at 0x08100000 and its stack must live in the
 # D2 memory seen over AXI, or the Cortex-M7 will not start it - see
 # docs/HARDWARE_FROM_MANUAL.md. Both of those come from the board definition
-# rather than from here, and app/src/main.c carries a build assertion that
-# fails loudly if the second one is ever undone.
+# rather than from here, and src/main.c carries a build assertion that fails
+# loudly if the second one is ever undone.
 
 cmake_minimum_required(VERSION 3.20.0)
 
