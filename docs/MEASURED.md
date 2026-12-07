@@ -19974,3 +19974,66 @@ directly, by the count; the `busy` reading is not used.
   registers (`RCC_D1CFGR` and `RCC_D2CFGR` each halve), against a 6.3 MHz
   link; that is a reading of the dividers, not a measurement of what the
   engine could carry.
+
+## 2026-12-07 - a reset of SPI3 alone clears the held request and restores the link
+
+Three recoveries tried over the debug port on a wedged link, with the core
+running, each followed by arming the receive stream by hand (count 64,
+`EN`) and reading it back with nothing clocked. Image `72413911`, 0.1.12,
+link at 6.3 MHz and 256 bytes. A diagnostic, kept out of the sweep log.
+
+### How often 4 MHz wedges
+
+Six trials of `clk 4 --hold 30` from a fresh reset today, counting the one
+the first 4 MHz entry recorded: five left the link dead after the step
+back. The sixth did not, and in that one `spi_ovr_n` read 0 after the
+rung, where every wedged trial read 3 or more. Every trial got no reply to
+`clk 4` itself.
+
+### Switching SPI3 off and on does not clear it
+
+| step | `S1NDTR` after arming |
+|---|---|
+| `SPE` cleared | **64, held**: the request drops while the peripheral is off |
+| `SPE` set again | **0**: the request is back at once |
+| `SPE` cleared, `RXDMAEN` cleared and set, `SPE` set | **0** |
+
+Three verbs afterwards went unanswered and `spi_ovr_n` rose from 63 to
+240. Whatever holds the request survives the peripheral's own enable bit.
+
+### A reset of SPI3 through the clock controller does
+
+On a second wedged link, in one attach:
+
+1. Receive stream off; `SPI3RST` in `RCC_APB1LRSTR` set and cleared. SPI3
+   then read its reset values (`CFG1` 0x00070007, `CRCPOLY` 0x107, every
+   other register 0).
+2. The configuration read before the reset written back with `SPE` clear:
+   `CFG1` 0x005FC01F, `CFG2` 0x04000000, `IER` 0x68, `CR2` 0x3F, `CRCPOLY`
+   0x04C11DB7.
+3. Receive stream armed: count 64, held.
+4. `CR1` back to 0xE001, `SPE` set: count **64, held**, and `SPI3_SR` 0.
+
+Then, with no reset of the coprocessor:
+
+| | before the writes | after |
+|---|---|---|
+| `wire` | no reply | **answered, 3 of 3** |
+| `spi_ovr_n` | 60 | 60, no further overruns |
+| `S1CR`, `S1NDTR` between exchanges | 0x5414, 0 | 0x5415, 63, as on a working link |
+
+The firmware carried on from where it was: the replies counted 15, 21 and
+27 exchanges since its start, so it had not restarted.
+
+### What this establishes
+
+- **The held request is inside SPI3.** Only a reset of that block clears
+  it; the DMA controller and the multiplexer were not touched.
+- **The rest of the firmware survives it.** With SPI3 reset and
+  reconfigured and the receive stream re-armed, the link resumed on the
+  same run of the firmware.
+- **A firmware recovery follows from it**: when the receive stream is
+  found finished with no exchange clocked, reset SPI3 through the clock
+  controller, reconfigure it and re-arm. Not built.
+- **Still open:** why the first overruns happen at 4 MHz at all, and
+  whether any overrun at any rung leaves the request held, or only these.
