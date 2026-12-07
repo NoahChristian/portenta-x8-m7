@@ -19690,3 +19690,61 @@ answered three seconds later at 480 MHz with 0 check errors.
   after the return from 4 MHz, delivered zeros. What the controller
   transmitted, read beside the coprocessor's receive buffer and its direct
   memory access (DMA) stream state, separates them.
+
+## 2026-12-07 - 8 MHz commanded with a 30-second trial: the return leaves the link working
+
+The 4 MHz entry above left the link dead after the trial's return. This
+repeats the trial one rung up, to see whether the return itself is at
+fault. A diagnostic, kept out of `docs/measured/sweep_log.csv` and the
+`measured_<N>MHz.md` files.
+
+Image `72413911`, 0.1.12, link at 6.3 MHz and 256 bytes. Coprocessor reset
+over the debug port, then a scratch script read both ends before the
+command, at the rung, and after the deadline, with no reset after the
+trial:
+
+    python tools/x8link.py clk 8 --hold 30 --host <board>
+
+Predicted before the run: the link stops at the rung, the part returns to
+480 MHz at the deadline, and the link stays dead with every verb arriving
+as an all-zero header. Falsified if the link answers after the return.
+
+### What it measured
+
+| read | before | at 8 MHz | after the deadline |
+|---|---|---|---|
+| `clk 8` reply | | `clk_status ok`, `clk_hz` 8000000 | |
+| `trials`, `auto_reverts`, `trial_armed` | 1, 1, 0 | 2, 1, 1 | **2, 2, 0** |
+| `RCC_PLL1DIVR` | 0x01010277, 480 MHz | 0x7777EE77, see below | **0x01010277**, 480 MHz |
+| `wire` | answered | answered | **answered, 3 of 3** |
+| check errors, stalls, `rx_dropped`, SPI error flags | 0 | 0 | 0 |
+| `CFSR`, `HFSR` | 0 | 0 | 0 |
+
+**The prediction is falsified.** The trial stepped back on its own,
+`auto_reverts` 1 to 2, and the link carried every verb after it. So a
+trial's return does not by itself leave the link dead; whatever did so at
+4 MHz depends on that rung.
+
+The 8 MHz rung also answered verbs while it held. The record of 97% bad
+checks at 8 MHz is a count under traffic; single verbs were all this run
+sent.
+
+The `RCC_PLL1DIVR` read at the rung, 0x7777EE77, is not a divider setting
+the clock code writes: its reply reported a divider of 120. Every other
+register in the same read was plausible. Unexplained, and not used.
+
+### What it shows about the 4 MHz failure
+
+The controller's packet log, switched on for one verb after the return,
+shows what a working verb looks like on the wire: one exchange carrying
+the verb's header (`0C 00 59 55`), then one all-zero transmit frame per
+reply frame, clocked to collect the reply. On the coprocessor that verb
+moved `eot_n` by 6 and `bad_hdr_n` by 5: the empty frames that collect a
+reply count as rejected headers on a healthy link.
+
+At 4 MHz each verb moved both counters by 1. So the exchange that should
+have carried the verb's header was the one the coprocessor read as all
+zeros, and no reply followed it. That narrows the 4 MHz entry's open
+question to that one exchange: whether the controller clocked the verb
+and the coprocessor's receive side delivered zeros, or the controller
+clocked zeros. Its packet log, on for the next 4 MHz attempt, decides it.
