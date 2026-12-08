@@ -11,13 +11,17 @@
 #
 # RUN IT AS A UNIT, NOT FROM A SHELL. Started from an SSH session, its
 # processes are killed when that session closes - measured: the log stopped
-# at the moment the script that started it exited. As a transient unit it
-# lasts until the next boot:
+# at the moment the script that started it exited. x8-precrash.service
+# starts it at every boot with --wait, which keeps this shell in the
+# foreground as the unit's main process, so systemd tracks the two writers
+# and `systemctl stop x8-precrash` ends both.
 #
-#     systemd-run --unit=x8-precrash --collect sh -c ". /path/x8-precrash; wait"
-#     systemctl stop x8-precrash
+# One pair of files per start, named for the start time, so each boot's
+# record is separate and nothing is overwritten.
 #
-# Sourced rather than run, so the `wait` above waits for the two writers.
+# Every write goes to the eMMC synchronously, about two a second: about 1.2
+# million small writes a week. The eMMC's rated endurance was not looked
+# up; the `sleep 0.5` below is the knob if it needs to be.
 #
 # The two reset-controller words are logged unread; their meaning on this
 # part is not established (see docs/MEASURED.md, "The light state's reset
@@ -38,15 +42,36 @@ p=/sys/module/x8h7_drv/parameters
 setsid sh -c "cat /dev/kmsg | dd of=$k bs=65536 oflag=dsync,append conv=notrunc status=none" </dev/null >/dev/null 2>&1 &
 echo $! > $d/pids
 
-setsid sh -c "while :; do
-  printf '%s exch=%s link=%s pause=%s trx_n=%s crc=%s/%s load=%s mem=%s\n' \
-    \"\$(cut -d' ' -f1 /proc/uptime)\" \
-    \"\$(cat $p/exchange_bytes 2>/dev/null)\" \"\$(cat $p/link_hz 2>/dev/null)\" \
-    \"\$(cat $p/flow_pause 2>/dev/null)\" \"\$(cat $p/t_trx_n 2>/dev/null)\" \
-    \"\$(cat $p/crc_errors 2>/dev/null)\" \"\$(cat $p/crc_checked 2>/dev/null)\" \
-    \"\$(cut -d' ' -f1-3 /proc/loadavg)\" \
-    \"\$(awk '/MemAvailable/{print \$2}' /proc/meminfo)\"
-  sleep 0.5
-done | dd of=$c bs=65536 oflag=dsync,append conv=notrunc status=none" </dev/null >/dev/null 2>&1 &
+# THE SHELL'S OWN `read`, NOT cat, cut AND awk. Those started about ten
+# processes a line, and the first version used 5.1 s of processor time in
+# its first 45 s - about 11% of one core, added to the load of the system
+# whose resets this is meant to record. Only `sleep` is a process now.
+counters() {
+  while :; do
+    read up _ < /proc/uptime
+    read l1 l5 l15 _ < /proc/loadavg
+    mem=
+    while read key val _; do
+      [ "$key" = "MemAvailable:" ] && { mem=$val; break; }
+    done < /proc/meminfo
+    ex= ln= pa= tn= ce= cc=
+    read ex 2>/dev/null < $p/exchange_bytes
+    read ln 2>/dev/null < $p/link_hz
+    read pa 2>/dev/null < $p/flow_pause
+    read tn 2>/dev/null < $p/t_trx_n
+    read ce 2>/dev/null < $p/crc_errors
+    read cc 2>/dev/null < $p/crc_checked
+    printf '%s exch=%s link=%s pause=%s trx_n=%s crc=%s/%s load=%s %s %s mem=%s\n' \
+      "$up" "$ex" "$ln" "$pa" "$tn" "$ce" "$cc" "$l1" "$l5" "$l15" "$mem"
+    sleep 0.5
+  done
+}
+# NO `</dev/null` ON THIS LINE: it would replace the pipe as dd's input, and
+# dd would read end-of-file at once and exit. That shipped once; the loop
+# kept running, because systemd ignores SIGPIPE, and wrote to nothing.
+counters | setsid dd of=$c bs=65536 oflag=dsync,append conv=notrunc status=none >/dev/null 2>&1 &
 echo $! >> $d/pids
 echo "logging to $k and $c"
+if [ "$1" = "--wait" ]; then
+  wait
+fi

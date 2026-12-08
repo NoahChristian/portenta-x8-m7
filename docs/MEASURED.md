@@ -20327,3 +20327,49 @@ condition of it was recorded. The logger stays on until the next boot, so
 a recurrence before then leaves a record. It is not started at boot; that
 would be a unit installed into both banks and an item in
 `tools/x8state.py`, not yet done.
+
+## 2026-12-08 - the pre-crash logger starts at boot in both banks
+
+`tools/x8-precrash.service` runs `tools/x8-precrash --wait` after `/data`
+mounts, and both are items in `tools/x8state.py` (`precrash`,
+`precrashunit`), so a bank written from a fresh image gets them back. The
+restart it is meant to catch is thought to have come from debugging rather
+than from running; this is for a soak of a week or so.
+
+**Installed in both banks, by hash.** p2, the running bank, through
+`systemctl enable`. p3 mounted offline, the two files written and the
+enable link made by hand; its `/etc/fstab` carries the `/data` line. p3
+has not booted with them.
+
+| file | sha256, first 16 |
+|---|---|
+| `/usr/local/sbin/x8-precrash` | `fe563c70712d4166` |
+| `/etc/systemd/system/x8-precrash.service` | `0e291bda2179e91a` |
+
+**Proved on p2 by a reboot**: a new `boot_id`, the unit active and
+enabled, its record opened 7.7 s after boot, and the counters file
+gaining 119 lines in 60 s, two a second.
+
+### Two faults in the first two versions, both found on the board
+
+- **11% of one core.** The first version built each counter line with
+  `cat`, `cut` and `awk`, about ten processes a line, and used 5.1 s of
+  processor time in its first 45 s. The shell's own `read` replaced them;
+  only `sleep` is a process now, and the unit used 0.72 s in 60 s, 1.2%.
+- **A counters file with only its header.** The second version put
+  `</dev/null` on the `dd` that writes it, which replaced the pipe as its
+  input: `dd` read end-of-file and exited at once. The loop kept running,
+  because systemd services ignore the broken-pipe signal (`SIGPIPE`), so
+  nothing reported it. The
+  1.1% that version measured was a loop writing to nothing; the figure
+  above is after the fix.
+
+### What a soak records, and what it does not
+
+Each boot leaves one pair of files in `/data/precrash/`, named for the
+start time. The record of the boot before a restart ends where the
+kernel's last message reached the partition. A panic's own report is
+printed after the scheduler stops, so it is not in the record.
+
+About 1.2 million synchronous writes a week, two a second. The eMMC's
+rated endurance was not looked up.

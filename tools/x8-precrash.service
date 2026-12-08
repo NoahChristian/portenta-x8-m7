@@ -1,0 +1,14 @@
+[Unit]
+Description=Pre-crash log of kernel messages and link counters on the data partition
+# The log is written to /data, so nothing here can start before that mount.
+RequiresMountsFor=/data
+After=data.mount
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/x8-precrash --wait
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

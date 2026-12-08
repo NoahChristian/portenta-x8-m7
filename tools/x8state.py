@@ -330,6 +330,31 @@ ITEMS = [
                   "systemctl enable x8-pstore.service",
                   "systemctl start x8-pstore.service"],
     },
+    {
+        "key": "precrash",
+        "path": "/usr/local/sbin/x8-precrash",
+        "mode": 0o755,
+        "why": "copies kernel messages and link counters to /data with "
+               "every write synchronous, so the lead-up to a reset is on "
+               "the partition afterwards. The persistent store cannot "
+               "record a panic, and an application-processor restart on a "
+               "rise to 65536 bytes left nothing for that reason",
+        "repo": "tools/x8-precrash",
+        "from_repo": True,
+    },
+    {
+        "key": "precrashunit",
+        "path": "/etc/systemd/system/x8-precrash.service",
+        "mode": 0o644,
+        "why": "starts the pre-crash log at every boot, after /data mounts. "
+               "Started from a login session instead, it is killed when "
+               "that session closes",
+        "repo": "tools/x8-precrash.service",
+        "from_repo": True,
+        "after": ["systemctl daemon-reload",
+                  "systemctl enable x8-precrash.service",
+                  "systemctl restart x8-precrash.service"],
+    },
 ]
 
 # State that is an ABSENCE, which a file-copying tool would otherwise lose.
