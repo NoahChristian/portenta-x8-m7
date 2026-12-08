@@ -140,6 +140,86 @@ GAPS = [
                     "is what the rest of the kernel uses. Vendor code, so "
                     "not folded into one of ours",
     },
+    {
+        "key": "return-edge-loss-small-lengths",
+        "claim": "linklen passes 9 of 9 lengths in both directions on "
+                 "firmware 0.2.0",
+        "why": "it did on 2026-12-08, but three earlier runs that day each "
+               "lost exactly one exchange of return fill at 256 bytes (244) "
+               "and one at 512 (500), with zero check errors, while 0.1.12 "
+               "lost none. A 4-second return leg at 256 lost nothing in 3.3 "
+               "MB, so the loss does not grow with time: something at the "
+               "edge of the window, intermittently. Not explained",
+        "exercise": "ten gate runs at 256 and 512 on 0.2.0 and on 0.1.12, "
+                    "counting failures; then the coprocessor's "
+                    "`fill_total` read against the last exchange it armed",
+    },
+    {
+        "key": "bcm4-reads-clear-at-boot",
+        "claim": "the M7 starts the M4 only when the part has not",
+        "why": "the boot record (periph 4, image a1763322 and 37199525, "
+               "2026-12-08) gives three readings of SYSCFG UR1 in time "
+               "order. Zephyr's start-up read came back SET: hardware "
+               "semaphore 4 is locked by the M7 (0x80000300), and soc_m7.c "
+               "locks it only on that branch. m4link_init(), after "
+               "x8h7_coreclock_init(), read 0x00010000 - BCM7 set, BCM4 "
+               "CLEAR - with the SYSCFG clock already on (APB4ENR "
+               "0x00010002), and again 1 ms later. Seconds later it reads "
+               "0x00010001. So the bit itself reads clear for a while after "
+               "start-up; it is not the clock. The boot request it causes "
+               "lands on a running core and does nothing",
+        "exercise": "read UR1 at several points in main() - before and "
+                    "after x8h7_coreclock_init(), and on a timer for the "
+                    "first second - to find when it reads clear and when it "
+                    "returns; and read FLASH_OPTSR_CUR beside it, which UR1 "
+                    "mirrors",
+    },
+    {
+        "key": "can-bit-rate-on-the-wire",
+        "claim": "both CAN controllers run at the bit rate the host asks "
+                 "for, on a 100 MHz clock from the second loop that a core "
+                 "clock trial does not move",
+        "why": "`ip link set can0 up` proves the bit-timing packet was "
+               "accepted, not that a frame left at that rate. Nothing on "
+               "this bench is a second CAN node, and a controller with no "
+               "other node on the bus never sees an acknowledgment",
+        "exercise": "a second node or a USB CAN adapter at 500 kbit/s, "
+                    "`cansend` and `candump` both ways, then the same at a "
+                    "120 MHz core clock",
+    },
+    {
+        "key": "serial-port-bytes",
+        "claim": "/dev/ttyX0 carries bytes both ways at the configured baud, "
+                 "with hardware flow control when asked",
+        "why": "the configuration packet is answered by "
+               "`uart_configure`'s return code; no byte has been seen on the "
+               "pins",
+        "exercise": "a jumper from the transmit pin to the receive pin, "
+                    "`stty` and a write and read through /dev/ttyX0 at "
+                    "115200 and at 921600",
+    },
+    {
+        "key": "interrupts-reach-the-host",
+        "claim": "a pin-expander edge and a clock alarm each raise an "
+                 "interrupt the host's modules deliver",
+        "why": "both paths queue an unsolicited packet and ring the bus; "
+               "neither has been triggered",
+        "exercise": "`gpiomon` on an expander pin driven by a jumper from "
+                    "another expander pin set as an output; an alarm a "
+                    "minute ahead through `/sys/class/rtc/rtc1/wakealarm`",
+    },
+    {
+        "key": "analog-scale",
+        "claim": "each Industrial I/O (IIO) raw value is a 16-bit count of "
+                 "the converter's reference span, and input N in the host's "
+                 "numbering is the pin the board labels AN",
+        "why": "no known voltage has been applied to any input, so neither "
+               "the span nor the mapping from number to pin has been "
+               "checked against a source",
+        "exercise": "a bench supply at 1.000 V on each input in turn, read "
+                    "through `in_voltageN_raw` and through the `block` verb, "
+                    "with the other seven grounded",
+    },
 ]
 
 

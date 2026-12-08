@@ -59,18 +59,32 @@ extern "C" {
 /*
  * SIZED TO FIT ONE FRAME, which is a measured constraint rather than a round
  * number. The transport caps a payload at LINKF_MAX_PAYLOAD (1016 bytes). A
- * set of four channels costs 4 x 4 bytes of sample plus 1 byte of provenance,
- * so 17 bytes per set, and the block header is 16:
+ * sample costs 4 bytes and a set costs 1 byte of provenance on top of its
+ * samples, and the block header is 16:
  *
- *     16 + 48 x 17 = 832 bytes, inside 1016 with room to spare.
+ *     16 + 192 x 4 + 48 x 1 = 832 bytes, inside 1016 with room to spare.
+ *
+ * THE BOUND IS ON SAMPLES, NOT ON CHANNELS TIMES SETS. Until 2026-12-08 it was
+ * 4 channels by 48 sets, which is the same 192 samples. The converter that
+ * arrived that day is eight analog inputs, and 8 x 48 is 1552 bytes, which
+ * no frame carries. Raising the channel limit alone would have let a block
+ * be built that cannot be encoded; bounding the product keeps every block
+ * that can be built inside one frame, whatever its shape. Eight channels get
+ * 24 sets, four still get 48.
  *
  * 48 sets is also far above the floor the link measurement set: at four
  * channels and 4 kSPS, one exchange per sample set would need 4000 exchanges
  * per second and the link sustains about 2380. Batching is not an
  * optimization here, it is the only thing that works.
  */
-#define ACQ_MAX_CHANNELS 4u
+#define ACQ_MAX_CHANNELS 8u
 #define ACQ_MAX_SETS     48u
+#define ACQ_MAX_SAMPLES  192u
+
+/* The most sets a block of `channels` can hold. */
+#define ACQ_SETS_FOR(channels) \
+	((ACQ_MAX_SAMPLES / (channels)) < ACQ_MAX_SETS ? \
+	 (ACQ_MAX_SAMPLES / (channels)) : ACQ_MAX_SETS)
 
 /* One flag per SAMPLE SET, not per channel: the converter this is built for
  * samples all channels simultaneously, so a conversion is good or bad for the
@@ -87,7 +101,7 @@ struct acq_block {
 	uint16_t sets;         /* sample sets held */
 	uint8_t  channels;
 	uint8_t  reserved;     /* zero; the escape hatch for a format change */
-	int32_t  sample[ACQ_MAX_SETS * ACQ_MAX_CHANNELS];
+	int32_t  sample[ACQ_MAX_SAMPLES];
 	uint8_t  flag[ACQ_MAX_SETS];
 };
 

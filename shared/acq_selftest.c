@@ -81,6 +81,29 @@ int acq_selftest(void)
 	CHECK(acq_push(&b, vals, ACQ_F_GOOD) == ACQ_E_FULL,
 	      "MUST REFUSE a set past capacity");
 
+	/* MUST REFUSE: past the SAMPLE bound, which binds before the set
+	 * bound once a block is wide. Eight channels hold 24 sets; the 25th
+	 * would make a block that no frame can carry. */
+	CHECK(acq_begin(&b, 0u, ACQ_MAX_CHANNELS) == ACQ_OK,
+	      "begin accepts the widest block");
+	for (i = 0; i < ACQ_SETS_FOR(ACQ_MAX_CHANNELS); i++) {
+		CHECK(acq_push(&b, vals, ACQ_F_GOOD) == ACQ_OK,
+		      "a wide block takes every set its samples allow");
+	}
+	CHECK(acq_push(&b, vals, ACQ_F_GOOD) == ACQ_E_FULL,
+	      "MUST REFUSE a set past the sample bound");
+	CHECK(acq_encode(&b, wire, sizeof(wire), &n) == ACQ_OK && n <= 1016u,
+	      "the widest full block still fits one frame payload");
+	CHECK(acq_decode(&c, wire, n) == ACQ_OK && c.sets == b.sets &&
+	      c.channels == ACQ_MAX_CHANNELS,
+	      "the widest full block round trips");
+	/* A header claiming more samples than the bound, with bytes enough
+	 * behind it, must be refused before anything is indexed. */
+	wire[12] = (uint8_t)(ACQ_SETS_FOR(ACQ_MAX_CHANNELS) + 1u);
+	wire[13] = 0u;
+	CHECK(acq_decode(&c, wire, sizeof(wire)) == ACQ_E_ARG,
+	      "MUST REFUSE a received block past the sample bound");
+
 	/* ---- INVARIANT 1: the interval is measured, not nominal -------- */
 	/* The block is built as if 48 sets at 250 us (12 ms nominal), but
 	 * closed over 13 ms. It must report 13, not 12. */

@@ -285,8 +285,12 @@ int main(void)
 	}
 
 	printk("acq selftest\n");
-	printk("  block        %u sets x %u channels max\n",
-	       (unsigned)ACQ_MAX_SETS, (unsigned)ACQ_MAX_CHANNELS);
+	printk("  block        %u samples max: %u sets x %u channels, "
+	       "%u sets x %u channels\n",
+	       (unsigned)ACQ_MAX_SAMPLES,
+	       (unsigned)ACQ_SETS_FOR(ACQ_MAX_CHANNELS),
+	       (unsigned)ACQ_MAX_CHANNELS,
+	       (unsigned)ACQ_SETS_FOR(1u), 1u);
 	printk("  failures     %d\n", acq_fails);
 	if (acq_fails != 0) {
 		printk("  first failing case: %s\n",

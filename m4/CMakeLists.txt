@@ -16,6 +16,7 @@ project(portenta_x8_m4)
 
 target_sources(app PRIVATE
 	src/main.c
+	src/transport_ipc.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/linkframe.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/linkverb.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/whoami_core.c

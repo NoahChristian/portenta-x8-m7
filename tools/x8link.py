@@ -143,6 +143,22 @@ V_DWT = 0x18
 # clock an image reports against the clock it asked for.
 V_CLK = 0x19
 
+# The bridged peripherals' counters, since 0.2.0, in sections because all of
+# them are over two kilobytes and a reply is one frame: 0 queues, 1 analog
+# inputs and pulse outputs, 2 CAN, 3 serial port, clock and pin expander,
+# 4 the Cortex-M4 channel. See m7/src/periph.h.
+V_PERIPH = 0x1A
+PERIPH_SECTIONS = 5
+
+# ADC1 and ADC2 together, streamed on the byte pipe: `start <code>`, `stop`,
+# or nothing for the counters. Driven by tools/adcdual.py; from here only the
+# bare, read-only form is sent. See m7/src/adcdual.c.
+V_ADCDUAL = 0x1B
+
+# The Cortex-M4's verbs, passed across by the M7: shared/m4route.h.
+V_M4_WHOAMI = 0x80
+V_M4_STATS = 0x91
+
 S_OK = 0x00
 S_UNKNOWN = 0x01
 S_DENIED = 0x02
@@ -281,11 +297,19 @@ class RelayOverSsh:
     THE RELAY IS PUSHED EVERY TIME. It is about three kilobytes, and a stale
     copy on the board answering with an older protocol would be a result
     nobody could place.
+
+    ONE COPY PER SESSION, named for it, since 2026-12-08. The path was fixed
+    and `close` removes it, so a second session that closed - a counter read
+    while a gate ran - deleted the file the first had already pushed and
+    marked as pushed. The first then failed with "can't open file" at its
+    next length, and `linklen` recorded a working length as a failed one.
     """
 
-    RELAY_REMOTE = "/tmp/x8relay_board.py"
+    RELAY_DIR = "/tmp"
 
     def __init__(self, host, password=None, timeout=3.0):
+        self.RELAY_REMOTE = "%s/x8relay_board.%d.%s.py" % (
+            self.RELAY_DIR, os.getpid(), os.urandom(4).hex())
         self.host = host
         self.password = password or os.environ.get("X8_PASSWORD")
         self.timeout = timeout
@@ -514,7 +538,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Talk to the coprocessor.")
     ap.add_argument("verb", nargs="?", default="whoami",
                     choices=["whoami", "stats", "wire", "exch", "crcpol",
-                             "flowhold", "proto", "txfill", "dwt", "clk"])
+                             "flowhold", "proto", "txfill", "dwt", "clk",
+                             "periph", "m4whoami", "m4stats", "adcdual"])
     ap.add_argument("length", nargs="?", type=int,
                     help="for exch: bytes per exchange, a multiple of 128 "
                          "from 256 to 65536. The host's own module parameter "
@@ -621,12 +646,24 @@ def main(argv=None):
     # than parsed. Parsing them here would put a second definition of their
     # field names on this side, and the firmware already owns that list.
     if args.verb in ("stats", "wire", "exch", "crcpol", "flowhold", "proto",
-                     "txfill", "dwt", "clk"):
+                     "txfill", "dwt", "clk", "periph", "m4whoami", "m4stats",
+                     "adcdual"):
         verb = {"stats": V_STATS, "wire": V_WIRE, "exch": V_EXCH,
                 "crcpol": V_CRCPOL, "flowhold": V_FLOWHOLD,
                 "proto": V_PROTO, "txfill": V_TXFILL,
-                "dwt": V_DWT, "clk": V_CLK}[args.verb]
+                "dwt": V_DWT, "clk": V_CLK, "periph": V_PERIPH,
+                "m4whoami": V_M4_WHOAMI, "m4stats": V_M4_STATS,
+                "adcdual": V_ADCDUAL}[args.verb]
         payload = b""
+
+        # `periph` takes its section as ONE BYTE, not text: the firmware
+        # reads args[0] as a number. Omitted, it asks for section 0.
+        if args.verb == "periph" and args.length is not None:
+            if not 0 <= args.length < PERIPH_SECTIONS:
+                print("periph sections are 0 to %d" % (PERIPH_SECTIONS - 1),
+                      file=sys.stderr)
+                return 2
+            payload = bytes([args.length])
 
         if args.verb in ("exch", "crcpol", "flowhold", "txfill"):
             payload = str(args.length).encode("ascii")

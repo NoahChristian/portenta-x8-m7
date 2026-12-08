@@ -32,7 +32,10 @@ driver, so a register-level question goes to ST first.
 | **Completion drives the exchange cycle**, through the end-of-transfer interrupt, rather than a slave-select edge | ST's driver signals a finished transfer through its completion callback and enables the peripheral's interrupt to do it | BSD-3 |
 | The end-of-transfer, overrun and underrun interrupt helpers, and the flag-clear helpers | `stm32h7xx_ll_spi.h` | BSD-3 |
 
-## The one GPL-sourced item, stated plainly
+## The first GPL-sourced item, stated plainly
+
+It was the only one until 0.2.0 brought back the bridged peripherals; the
+facts that work needed are in the next section.
 
 **`SPI_NSS_SOFT` versus hardware slave-select.** `SPI_NSS_SOFT` is ST's own
 constant and the behavior is in ST's reference manual; what Arduino's firmware
@@ -43,6 +46,58 @@ It was also independently confirmed on hardware here rather than taken on
 trust: with hardware slave-select the peripheral counted 24 slave-select edges
 and never shifted a frame in either direction, which is recorded in
 `docs/MEASURED.md` with the register dumps.
+
+## The bridged peripherals, added to this record 2026-12-08
+
+Firmware 0.2.0 serves identifiers `0x01` to `0x07` again: the analog inputs,
+pulse outputs, both controller area network (CAN) controllers, the serial
+port, the real-time clock and the pin expander. Every one of them answers a
+host module that already exists, so what each needed was two kinds of fact:
+**what the host sends and expects back**, which only the host's modules
+define, and **which pin of the part each host-side number means**, which is
+board wiring.
+
+**From Arduino's GPL-2.0 kernel modules**, the interface each one speaks.
+All of it is wire format:
+
+| fact | where it is used |
+|---|---|
+| per-peripheral opcode values, and each payload's field order, widths and byte order | `m7/src/p_*.c`, one file per peripheral |
+| the converter read: one opcode per input, reply in the same opcode with a 16-bit little-endian value | `m7/src/p_adc.c` |
+| the pulse-output packet: enable and polarity in the low bits of the first word, the period in the second | `m7/src/p_pwm.c` |
+| the CAN bit-timing packet, the filter packet, the frame layout with its extended and remote flags in the top bits of the identifier, and the status packet's two bytes | `m7/src/p_can.c` |
+| the serial port's configuration word: data bits, stop bits, parity, flow control, baud | `m7/src/p_uart.c` |
+| the clock's date reply as exactly seven bytes, month counted from zero and year from 2000 | `m7/src/p_rtc.c` |
+| the pin expander's direction modes, its read reply as exactly two bytes, and its unsolicited interrupt packet | `m7/src/p_gpio.c` |
+| how long each host reader waits for its answer | the reason replies leave ahead of the stream in `x8h7_build_outgoing()` |
+| that the CAN module computes bit timing against 100 MHz | the second phase-locked loop in the M7 overlay |
+
+**From Arduino's GPL-3.0 coprocessor firmware**, board wiring and start-up
+state. Each is a fact about which copper goes where, or what state a host
+finds at boot:
+
+| fact | where it is used |
+|---|---|
+| which pin is analog input 0 to 7 | `m7/src/p_adc.c`, `adcN` pin control in the M7 overlay |
+| which pin is pulse output 0 to 9 | `m7/src/p_pwm.c` |
+| the order of the 34 pins behind the expander's numbers | `m7/src/p_gpio.c` |
+| which pins carry both CAN controllers and the serial port, flow control included | the M7 overlay |
+| that the clock runs from the external 32.768 kHz crystal | `m7/src/p_rtc.c` |
+| that both CAN controllers accept every frame until the host installs a filter | the default filters in `m7/src/p_can.c` |
+
+**From ST, as before**, everything a pin connects to inside the part: which
+converter input, which timer channel and alternate function, which kernel
+clock selector, the clock's register sequence, the 127 and 255 prescalers
+that divide 32.768 kHz to one hertz, the boot request for the second core.
+The pin-control labels in the overlay are ST's own names for these
+combinations, from the Zephyr tree.
+
+**What was not taken** is the same as for the modules below: no control flow,
+no data structure, no comment, nothing pasted. The vendor firmware serves
+these peripherals through ST's hardware abstraction; this one drives the
+timers and the clock at register level and the rest through Zephyr's
+drivers, so the two are not structurally alike. The vendor firmware was read
+from a scratch copy outside this repository, and none of it is tracked.
 
 ## The kernel modules, added to this record 2026-12-03
 

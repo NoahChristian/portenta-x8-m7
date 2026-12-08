@@ -3473,6 +3473,19 @@ static void slave_loop(void *a, void *b, void *c)
 		 * pass that serviced an exchange.
 		 */
 		if (!xchg_rx_take(&done, &done_len, &bad)) {
+			/*
+			 * A DOORBELL WITH NO EXCHANGE BEHIND IT IS A KICK:
+			 * something outside this thread queued an answer -
+			 * a bridged peripheral, an interrupt, the M4 - and
+			 * rang to say so (x8h7_bus_kick). Ask for a clock
+			 * now rather than at the next idle timeout, which is
+			 * 50 ms away and half of what the host's converter
+			 * read waits. The same guard as the idle path: never
+			 * while an exchange is being clocked.
+			 */
+			if (!exchange_in_progress() && x8h7_bus_pending() != 0) {
+				request_assert();
+			}
 			continue;
 		}
 
@@ -4293,6 +4306,18 @@ const struct x8h7x_stats *x8h7_xchg_stats(void)
 	return &xchg.stats;
 }
 
+/*
+ * Ring the bus thread's doorbell because an answer was queued from outside
+ * it. Callable from any context, interrupt handlers included. The thread
+ * finds no exchange behind the ring and treats it as a kick: see the take in
+ * slave_loop(). A ring absorbed by the semaphore's limit loses nothing,
+ * because the thread is already due to wake.
+ */
+void x8h7_bus_kick(void)
+{
+	k_sem_give(&exchange_done);
+}
+
 uint32_t x8h7_arm_failures(void)
 {
 	return arm_failures;
@@ -4712,7 +4737,11 @@ void x8h7_tx_ring(uint32_t *depth, uint32_t *full, uint32_t *free_slots,
  */
 void x8h7_m4_state(int *bcm4, int *released)
 {
-	int set = (SYSCFG->UR1 & SYSCFG_UR1_BCM4) ? 1 : 0;
+	int set;
+
+	/* The mirror reads 0 with the SYSCFG clock off; see m7/src/m4link.c. */
+	LL_APB4_GRP1_EnableClock(LL_APB4_GRP1_PERIPH_SYSCFG);
+	set = (SYSCFG->UR1 & SYSCFG_UR1_BCM4) ? 1 : 0;
 
 	if (bcm4 != NULL) {
 		*bcm4 = set;

@@ -18,9 +18,17 @@ invariants the format rests on are documented once, in shared/acq.h.
 
 import struct
 
-MAX_CHANNELS = 4
+# The bound is on samples, not channels times sets: see shared/acq.h, where
+# the same three numbers are defined and the reason is written down.
+MAX_CHANNELS = 8
 MAX_SETS = 48
+MAX_SAMPLES = 192
 HDR_BYTES = 16
+
+
+def sets_for(channels):
+    """The most sets a block of `channels` can hold."""
+    return min(MAX_SAMPLES // channels, MAX_SETS)
 
 F_GOOD = 0x00
 F_FILLED = 0x01
@@ -113,6 +121,10 @@ def decode(data):
     if sets > MAX_SETS:
         raise BlockError("set count %d exceeds the %d this build accepts"
                          % (sets, MAX_SETS))
+    if sets * channels > MAX_SAMPLES:
+        raise BlockError("%d sets x %d channels is %d samples, past the %d "
+                         "this build accepts" % (sets, channels,
+                                                 sets * channels, MAX_SAMPLES))
 
     need = encoded_size(sets, channels)
     if len(data) < need:

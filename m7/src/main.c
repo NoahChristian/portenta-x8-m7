@@ -48,6 +48,10 @@
 #include "linkframe.h"
 #include "linkstatus.h"
 #include "linkverb.h"
+#include "adcdual.h"
+#include "m4link.h"
+#include "m4route.h"
+#include "periph.h"
 #include "whoami_app.h"
 #include "x8h7.h"
 
@@ -410,8 +414,19 @@
  * joining the runtime clock sequence, so 64 and 4 MHz can be commanded.
  * Because the length gate is keyed on the version, a pass recorded against
  * any 0.1.11 image does not admit a sweep of this one.
+ *
+ * ==========================================================================
+ * 0.2.0: THE BRIDGED PERIPHERALS ANSWER AGAIN, AND THE M4 IS REACHABLE.
+ * ==========================================================================
+ *
+ * 2026-12-08. The criterion this version marks: identifiers 0x01 to 0x07 are
+ * answered - converter, pulse outputs, both CAN controllers, the serial port,
+ * the clock and the pin expander - so Linux gets its devices back, and the
+ * eight analog inputs replace the synthetic source as what `block` returns.
+ * Verbs 0x80 to 0xBF are carried to the Cortex-M4. A minor rather than a
+ * patch step because the host sees a different device set, not a fix.
  */
-#define FW_VERSION "0.1.12"
+#define FW_VERSION "0.2.0"
 
 /*
  * The string the vendor's flashing script compares against what is in the
@@ -519,6 +534,29 @@ static const char fw_version_string[] = "portenta-x8-m7 " FW_VERSION;
  * quantities named for their unit.
  */
 #define V_CLK      0x19u
+
+/*
+ * THE BRIDGED PERIPHERALS' COUNTERS, AND THE M4 CHANNEL'S. Read-only, in the
+ * `key value` grammar `wire` uses. One verb for both because both answer the
+ * same question - what this firmware is doing on someone else's behalf - and
+ * because the M4's state is what explains a routed verb that went unanswered.
+ */
+#define V_PERIPH   0x1Au
+
+/*
+ * THE DUAL-CONVERTER STREAM: ADC1 and ADC2 converting together, sent to the
+ * host on the byte pipe as fast as the link carries. `start <code>` with a
+ * sampling-time code 0..7, `stop`, or nothing for the counters alone. The
+ * reply is always the counters, with `cmd_rc` saying what the command did,
+ * so a capture holding the start and stop replies holds the whole run's
+ * accounting. See m7/src/adcdual.c.
+ */
+#define V_ADCDUAL  0x1Bu
+
+/* Requests for the M4's verbs passed across, and ones answered here instead
+ * because the M4 could not be reached. */
+static uint32_t m4_routed;
+static uint32_t m4_refused;
 
 static struct acq_slot g_slot;
 static struct acq_stats g_acq_stats;
@@ -2492,8 +2530,107 @@ report:
 	return LINKV_S_OK;
 }
 
+static uint8_t verb_periph(void *ctx, const uint8_t *args, uint16_t args_len,
+                           uint8_t *out, size_t out_cap, size_t *out_len)
+{
+	uint8_t section = 0u;
+	size_t used;
+	int n;
+
+	ARG_UNUSED(ctx);
+
+	/*
+	 * ONE SECTION PER REPLY, chosen by an optional argument byte. Every
+	 * counter at once is over two kilobytes and a reply is one frame, so
+	 * the sections are sized to fit: see periph_report().
+	 */
+	if (args_len > 1u) {
+		return LINKV_S_BAD_ARGS;
+	}
+	if (args_len == 1u) {
+		section = args[0];
+	}
+	if (section < PERIPH_REPORT_SECTIONS) {
+		n = periph_report((char *)out, out_cap, section);
+		if (n < 0) {
+			return LINKV_S_TOO_BIG;
+		}
+		*out_len = (size_t)n;
+		return LINKV_S_OK;
+	}
+	if (section != PERIPH_REPORT_SECTIONS) {
+		return LINKV_S_BAD_ARGS;
+	}
+	n = m4link_report((char *)out, out_cap);
+	if (n < 0) {
+		return LINKV_S_TOO_BIG;
+	}
+	used = (size_t)n;
+	n = snprintk((char *)&out[used], out_cap - used,
+	             "m4_routed %u\nm4_refused %u\n",
+	             (unsigned)m4_routed, (unsigned)m4_refused);
+	if (n < 0 || (size_t)n >= out_cap - used) {
+		return LINKV_S_TOO_BIG;
+	}
+	*out_len = used + (size_t)n;
+	return LINKV_S_OK;
+}
+
+static uint8_t verb_adcdual(void *ctx, const uint8_t *args,
+                            uint16_t args_len, uint8_t *out, size_t out_cap,
+                            size_t *out_len)
+{
+	char cmd[16];
+	size_t i = 0u;
+	size_t k = 0u;
+	int rc = 0;
+	int n;
+	int used;
+
+	(void)ctx;
+
+	while (i < args_len && args[i] == ' ') {
+		i++;
+	}
+	while (i < args_len && args[i] != ' ' && k + 1u < sizeof(cmd)) {
+		cmd[k++] = (char)args[i++];
+	}
+	cmd[k] = '\0';
+	while (i < args_len && args[i] == ' ') {
+		i++;
+	}
+
+	if (strcmp(cmd, "start") == 0) {
+		uint32_t code = 0u;
+		int digits = 0;
+
+		while (i < args_len && args[i] >= '0' && args[i] <= '9' &&
+		       digits < 2) {
+			code = code * 10u + (uint32_t)(args[i++] - '0');
+			digits++;
+		}
+		rc = (digits == 0) ? -EINVAL : adcdual_start((uint8_t)code);
+	} else if (strcmp(cmd, "stop") == 0) {
+		rc = adcdual_stop();
+	} else if (k != 0u) {
+		return LINKV_S_BAD_ARGS;
+	}
+
+	n = snprintk((char *)out, out_cap, "cmd_rc %d\n", rc);
+	if (n < 0 || (size_t)n >= out_cap) {
+		return LINKV_S_TOO_BIG;
+	}
+	used = adcdual_report((char *)out + n, out_cap - (size_t)n);
+	if (used < 0) {
+		return LINKV_S_TOO_BIG;
+	}
+	*out_len = (size_t)n + (size_t)used;
+	return LINKV_S_OK;
+}
+
 static const struct linkv_row verb_rows[] = {
 	{ LINKV_V_WHOAMI, LINKV_OPEN, "whoami", whoami_app_verb },
+	{ V_PERIPH,       LINKV_OPEN, "periph", verb_periph },
 	{ V_BLOCK,        LINKV_OPEN, "block",  verb_block },
 	{ V_STATS,        LINKV_OPEN, "stats",  verb_stats },
 	{ V_WIRE,         LINKV_OPEN, "wire",   verb_wire },
@@ -2504,6 +2641,7 @@ static const struct linkv_row verb_rows[] = {
 	{ V_PROTO,        LINKV_OPEN, "proto",  verb_proto },
 	{ V_DWT,          LINKV_OPEN, "dwt",    verb_dwt },
 	{ V_CLK,          LINKV_OPEN, "clk",    verb_clk },
+	{ V_ADCDUAL,      LINKV_OPEN, "adcdual", verb_adcdual },
 };
 
 static const struct linkv_table verb_table = {
@@ -2554,6 +2692,41 @@ static void queue_out(void *ctx, const uint8_t *data, size_t n)
  * and reporting the two separately rather than the difference is what lets
  * a reader see that the nesting was accounted for.
  */
+/*
+ * A reply this core writes on the M4's behalf, when the M4 cannot be asked.
+ * Same shape as any verb reply - verb, sequence, status, reason - so the host
+ * reads a refusal with a sentence in it rather than waiting out a timeout.
+ */
+static void m4_refuse(const uint8_t *payload, uint16_t len, const char *why)
+{
+	uint8_t body[3 + 64];
+	size_t why_len = strlen(why);
+	size_t n = 0;
+
+	if (why_len > sizeof(body) - 3u) {
+		why_len = sizeof(body) - 3u;
+	}
+	body[0] = payload[0];
+	body[1] = (len >= 2u) ? payload[1] : 0u;
+	body[2] = LINKV_S_FAILED;
+	memcpy(&body[3], why, why_len);
+	if (linkf_encode(LINKV_T_REPLY, body, 3u + why_len, g_tx_buf,
+	                 sizeof(g_tx_buf), &n) == LINKF_OK) {
+		queue_out(NULL, g_tx_buf, n);
+	}
+}
+
+/*
+ * Frames from the M4 are whole replies, one per message, so they go onto the
+ * outbound stream as they are. Called from the inter-core channel's own
+ * context; queue_out takes the stream's lock.
+ */
+static void on_m4_bytes(const uint8_t *data, size_t len)
+{
+	queue_out(NULL, data, len);
+	x8h7_bus_kick();
+}
+
 static int on_frame(void *ctx, uint8_t type, const uint8_t *payload,
                     uint16_t len)
 {
@@ -2562,6 +2735,30 @@ static int on_frame(void *ctx, uint8_t type, const uint8_t *payload,
 
 	ARG_UNUSED(ctx);
 	feed_frames++;
+
+	/*
+	 * THE M4's VERBS ARE PASSED ACROSS, re-framed whole, before this
+	 * core's table sees them. See shared/m4route.h for the range.
+	 */
+	if (type == LINKV_T_REQUEST && len >= 1u &&
+	    M4_VERB_IS_ROUTED(payload[0])) {
+		size_t n = 0;
+		const char *why = m4link_why_not();
+
+		if (why != NULL) {
+			m4_refused++;
+			m4_refuse(payload, len, why);
+		} else if (linkf_encode(type, payload, len, g_tx_buf,
+		                        sizeof(g_tx_buf), &n) != LINKF_OK ||
+		           m4link_send(g_tx_buf, n) != 0) {
+			m4_refused++;
+			m4_refuse(payload, len, "m4 channel refused the request");
+		} else {
+			m4_routed++;
+		}
+		add_cycles(&verb_cycles, t0);
+		return 1;
+	}
 	rc = linkv_handle(&verb_table, &g_verb_counters, type, payload, len,
 	                  queue_out, NULL, g_tx_buf, sizeof(g_tx_buf));
 	add_cycles(&verb_cycles, t0);
@@ -2714,6 +2911,20 @@ static int on_subframe(void *ctx, uint8_t periph, uint8_t opcode,
 			return 0;
 		}
 
+	case X8H7_PERIPH_ADC:
+	case X8H7_PERIPH_PWM:
+	case X8H7_PERIPH_FDCAN1:
+	case X8H7_PERIPH_FDCAN2:
+	case X8H7_PERIPH_UART:
+	case X8H7_PERIPH_RTC:
+	case X8H7_PERIPH_GPIO:
+		/*
+		 * The bridged peripherals. Copied onto a queue and served on
+		 * their own thread, because nothing that waits on hardware may
+		 * run here: see m7/src/periph.h.
+		 */
+		return periph_request(periph, opcode, data, len);
+
 	default:
 		/* A peripheral this firmware does not serve. Returning 0 has
 		 * it counted, so traffic for a device we dropped is visible
@@ -2782,6 +2993,15 @@ size_t x8h7_build_outgoing(uint8_t *buf, size_t cap)
 			g_status_deferred++;
 		}
 	}
+
+	/*
+	 * THE BRIDGED PERIPHERALS' ANSWERS, after the identity reply and the
+	 * status package and before the stream. Each one has a reader in the
+	 * host's kernel waiting on it with a timeout - a tenth of a second for
+	 * a converter read - while the stream's bytes keep. A record that does
+	 * not fit waits whole for the next exchange; see periph_out_drain().
+	 */
+	periph_out_drain(&b);
 
 	/*
 	 * AS MUCH OF THE STREAM AS FITS, AND THE REST KEEPS.
@@ -2889,6 +3109,10 @@ size_t x8h7_build_outgoing(uint8_t *buf, size_t cap)
 			want -= (uint32_t)take;
 		}
 	}
+
+	/* The dual-converter stream, after everything with a reader waiting
+	 * on a timeout. It takes whatever room is left; see adcdual_drain. */
+	adcdual_drain(&b);
 	k_spin_unlock(&g_out_lock, key);
 
 	if (x8h7_finish(&b, &total) != X8H7_OK) {
@@ -2937,6 +3161,12 @@ int x8h7_bus_pending(void)
 	 */
 	pending = (g_out_len > 0u) || g_h7_reply_pending;
 	k_spin_unlock(&g_out_lock, key);
+	/* And the peripherals' answers, which have their own lock. */
+	pending = pending || periph_out_pending();
+	/* And the dual-converter stream, which has pairs waiting whenever it
+	 * runs: asking for the wire is how it reaches the link's ceiling
+	 * rather than the rate the host happens to clock at. */
+	pending = pending || adcdual_pending();
 	return pending;
 }
 
@@ -2960,18 +3190,20 @@ __weak int x8h7_bus_start(void)
 static K_THREAD_STACK_DEFINE(acq_stack, ACQ_STACK);
 static struct k_thread acq_thread;
 
-static struct acq_synth_cfg synth_cfg = {
-	.channels = 4u,
-	.sets_per_block = ACQ_MAX_SETS,
-	.period_sets = 256u,
-	.amplitude = 8388607,
-	.fill_every = 97u,
-	.set_interval_us = 250u,
-};
-
+/*
+ * THE EIGHT ANALOG INPUTS, since 0.2.0. The synthetic source this replaces
+ * is still in shared/ and still exercised by the selftests, where a signal
+ * with a known answer is what a test needs.
+ *
+ * The source paces itself from a periodic timer (m7/src/p_adc.c): 24 sets of
+ * eight inputs at 1 ms a set, so a block spans 24 ms nominal. The bounds are
+ * half and four times that, wide on purpose for the same reason the
+ * synthetic source's were: they exist to catch a clock step or a stalled
+ * thread, not to police scheduling jitter.
+ */
 static const struct acq_limits acq_bounds = {
-	.min_interval_us = 6000u,
-	.max_interval_us = 48000u,
+	.min_interval_us = 12000u,
+	.max_interval_us = 96000u,
 };
 
 static void acq_loop(void *a, void *b, void *c)
@@ -2985,9 +3217,15 @@ static void acq_loop(void *a, void *b, void *c)
 	ARG_UNUSED(b);
 	ARG_UNUSED(c);
 
-	src = acq_synth_source(&synth_cfg);
-	if (src.start(src.ctx) != ACQ_OK) {
-		return;
+	/*
+	 * RETRIED, NOT ABANDONED. The converters are set up on the peripheral
+	 * thread, which may not have got there yet when this thread starts;
+	 * giving up on the first refusal would leave `block` empty for the
+	 * whole run over an ordering accident at boot.
+	 */
+	src = p_adc_acq_source();
+	while (src.start(src.ctx) != ACQ_OK) {
+		k_msleep(100);
 	}
 
 	for (;;) {
@@ -2997,8 +3235,6 @@ static void acq_loop(void *a, void *b, void *c)
 			k_msleep(100);
 			continue;
 		}
-		k_msleep((int32_t)((synth_cfg.sets_per_block *
-		                    synth_cfg.set_interval_us) / 1000u));
 
 		if (acq_close(&blk, now_us(), &acq_bounds, &g_acq_stats) != ACQ_OK) {
 			continue;
@@ -3107,6 +3343,15 @@ int main(void)
 	(void)status_build();
 	status_due();
 	(void)k_work_schedule(&g_status_work, STATUS_PERIOD);
+
+	/*
+	 * The peripherals before the bus, so their thread exists by the time
+	 * a request can arrive; a request that beats their own setup waits on
+	 * the queue. Then the M4: started, if bank 2 holds an image for it,
+	 * and its channel opened.
+	 */
+	periph_init();
+	m4link_init(on_m4_bytes);
 
 	k_thread_create(&acq_thread, acq_stack, K_THREAD_STACK_SIZEOF(acq_stack),
 	                acq_loop, NULL, NULL, NULL, ACQ_PRIORITY, 0, K_NO_WAIT);

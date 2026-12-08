@@ -31,7 +31,8 @@ int acq_push(struct acq_block *b, const int32_t *values, uint8_t flag)
 	if (b == NULL || values == NULL || b->channels == 0u) {
 		return ACQ_E_ARG;
 	}
-	if (b->sets >= ACQ_MAX_SETS) {
+	if (b->sets >= ACQ_MAX_SETS ||
+	    ((size_t)b->sets + 1u) * (size_t)b->channels > ACQ_MAX_SAMPLES) {
 		return ACQ_E_FULL;
 	}
 
@@ -212,10 +213,11 @@ int acq_decode(struct acq_block *b, const uint8_t *in, size_t len)
 	if (channels == 0u || channels > ACQ_MAX_CHANNELS) {
 		return ACQ_E_ARG;
 	}
-	if (sets > ACQ_MAX_SETS) {
+	if (sets > ACQ_MAX_SETS ||
+	    (size_t)sets * (size_t)channels > ACQ_MAX_SAMPLES) {
 		return ACQ_E_ARG;
 	}
-	need = HDR_BYTES + ((size_t)sets * (size_t)channels * 4u) + (size_t)sets;
+	need =HDR_BYTES + ((size_t)sets * (size_t)channels * 4u) + (size_t)sets;
 	if (len < need) {
 		return ACQ_E_ARG;
 	}

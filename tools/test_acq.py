@@ -14,6 +14,7 @@ an unchecked count has handed the sender control of this process.
 """
 
 import pathlib
+import struct
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -174,18 +175,35 @@ def test_roundtrip_and_fit():
     # cannot know this one is a microsecond count.
     b.t_start_us = 281474976710655   # 2**48 - 1 us, about 8.9 years
     b.interval_us = 12000
-    b.sets = acq.MAX_SETS
+    # Every legal shape at its fullest, because the sample bound binds at
+    # some widths and the set bound at others, and a frame must hold both.
+    for channels in range(1, acq.MAX_CHANNELS + 1):
+        b.channels = channels
+        b.sets = acq.sets_for(channels)
+        b.sample = [((-1) ** i) * (i * 1000)
+                    for i in range(b.sets * b.channels)]
+        b.flag = [acq.F_GOOD] * b.sets
+        raw = acq.encode(b)
+        check(len(raw) == acq.encoded_size(b.sets, b.channels),
+              "a full %d-channel block encodes to its computed size" % channels)
+        check(len(raw) <= 1016,
+              "a full %d-channel block fits one frame payload" % channels)
+        back = acq.decode(raw)
+        check(back.sample == b.sample,
+              "a full %d-channel block round trips, signs included" % channels)
+        check(back.t_start_us == b.t_start_us, "a large timestamp survives")
+
+    # One set more than the sample bound allows, with every byte present,
+    # so the refusal can only come from the bound.
     b.channels = acq.MAX_CHANNELS
-    b.sample = [((-1) ** i) * (i * 1000) for i in range(b.sets * b.channels)]
-    b.flag = [acq.F_GOOD] * b.sets
-    raw = acq.encode(b)
-    check(len(raw) == acq.encoded_size(b.sets, b.channels),
-          "a full block encodes to its computed size")
-    check(len(raw) <= 1016,
-          "a full block fits one frame payload, which is why 48 sets was chosen")
-    back = acq.decode(raw)
-    check(back.sample == b.sample, "a full block round trips, signs included")
-    check(back.t_start_us == b.t_start_us, "a large timestamp survives")
+    b.sets = acq.sets_for(acq.MAX_CHANNELS) + 1
+    raw = (struct.pack("<QIHBB", 0, 12000, b.sets, b.channels, 0)
+           + b"\x00" * (b.sets * b.channels * 4 + b.sets))
+    try:
+        acq.decode(raw)
+        check(False, "MUST REFUSE a block past the sample bound", True)
+    except acq.BlockError:
+        check(True, "MUST REFUSE a block past the sample bound", True)
 
 
 def main():

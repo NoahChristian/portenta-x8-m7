@@ -35,8 +35,10 @@
 #include <zephyr/kernel.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/sys/printk.h>
+#include <soc.h>
 
 #include "acq.h"
+#include "m4route.h"
 #include "linkframe.h"
 #include "linkverb.h"
 #include "whoami_app.h"
@@ -74,17 +76,28 @@ BUILD_ASSERT((M4_STACK_REGION_BASE & 0xFF000000UL) == 0x10000000UL,
 
 #endif /* CONFIG_SOC_STM32H747XX_M4 */
 
-#define FW_VERSION "0.1.0"
+#define FW_VERSION "0.2.0"
 
 /* ------------------------------------------------------------------- verbs */
 
 /*
- * Verb identifiers above the ones the transport reserves. WHOAMI is 0x01 and
- * is defined by the transport because a host needs it before it knows what
- * any other number here means.
+ * SINCE 0.2.0 EVERY VERB HERE IS IN THE M4's RANGE, shared/m4route.h, because
+ * the host reaches this core only through the Cortex-M7, which answers 0x01
+ * and everything else below 0x80 itself. Identity is 0x80, the same verb
+ * offset into the range.
  */
-#define V_BLOCK  0x10u   /* the most recent acquisition block */
-#define V_STATS  0x11u   /* counters: what we are not being told */
+#define V_WHOAMI M4_V_WHOAMI  /* identity, as the M7's 0x01 */
+#define V_BLOCK  M4_V_BLOCK   /* the most recent acquisition block */
+#define V_STATS  M4_V_STATS   /* counters: what we are not being told */
+
+/* The channel's counters, kept in transport_ipc.c. */
+extern uint32_t x8_ipc_sent;
+extern uint32_t x8_ipc_send_errors;
+extern uint32_t x8_ipc_unbound_drops;
+extern uint32_t x8_ipc_received;
+extern uint32_t x8_ipc_too_big;
+int x8_ipc_start(void);
+int x8_ipc_bound(void);
 
 static struct acq_slot g_slot;
 static struct acq_stats g_acq_stats;
@@ -147,7 +160,9 @@ static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
 	n = snprintk((char *)out, out_cap,
 	             "blocks %u\nrejected %u\ngap_us %llu\nfilled %u\n"
 	             "overwritten %u\nframes %u\ncrc_errors %u\nresyncs %u\n"
-	             "unknown_type %u\nrequests %u\ndenied %u\n",
+	             "unknown_type %u\nrequests %u\ndenied %u\n"
+	             "ipc_bound %d\nipc_sent %u\nipc_send_errors %u\n"
+	             "ipc_unbound_drops %u\nipc_received %u\n",
 	             (unsigned)g_acq_stats.blocks,
 	             (unsigned)g_acq_stats.rejected,
 	             (unsigned long long)g_acq_stats.gap_us,
@@ -158,7 +173,11 @@ static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)g_rx.stats.resyncs,
 	             (unsigned)g_rx.stats.unknown_type,
 	             (unsigned)g_verb_counters.requests,
-	             (unsigned)g_verb_counters.denied);
+	             (unsigned)g_verb_counters.denied,
+	             x8_ipc_bound(), (unsigned)x8_ipc_sent,
+	             (unsigned)x8_ipc_send_errors,
+	             (unsigned)x8_ipc_unbound_drops,
+	             (unsigned)x8_ipc_received);
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}
@@ -175,9 +194,9 @@ static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
  * verb rather than allowing it.
  */
 static const struct linkv_row verb_rows[] = {
-	{ LINKV_V_WHOAMI, LINKV_OPEN, "whoami", whoami_app_verb },
-	{ V_BLOCK,        LINKV_OPEN, "block",  verb_block },
-	{ V_STATS,        LINKV_OPEN, "stats",  verb_stats },
+	{ V_WHOAMI, LINKV_OPEN, "whoami", whoami_app_verb },
+	{ V_BLOCK,  LINKV_OPEN, "block",  verb_block },
+	{ V_STATS,  LINKV_OPEN, "stats",  verb_stats },
 };
 
 static const struct linkv_table verb_table = {
@@ -300,17 +319,156 @@ static void acq_loop(void *a, void *b, void *c)
 	}
 }
 
+/* ---------------------------------------------------------------- identity */
+
+/*
+ * THIS CORE'S IDENTITY IS A SECOND PROCESSOR'S, relayed. The host reaches it
+ * only through the Cortex-M7, which passes the report through exactly as it
+ * was emitted here, so the report says what this chip is and what its role
+ * is doing - not what the board is, which is the M7's report to make.
+ */
+
+/* The clock this core runs at, read from the registers that set it. The
+ * Cortex-M7 moves the first loop at run time (its `clk` verb), and this
+ * core's clock is derived from the same loop, so a figure fixed at boot
+ * would go on naming the old rate through every clock trial. */
+static uint32_t ahb_div(uint32_t code)
+{
+	static const uint16_t div[8] = { 2, 4, 8, 16, 64, 128, 256, 512 };
+
+	return (code & 0x8u) ? div[code & 0x7u] : 1u;
+}
+
+static uint32_t m4_hz_now(void)
+{
+	uint32_t hsi = 64000000u >> ((RCC->CR & RCC_CR_HSIDIV_Msk) >>
+	                             RCC_CR_HSIDIV_Pos);
+	uint32_t sws = (RCC->CFGR & RCC_CFGR_SWS_Msk) >> RCC_CFGR_SWS_Pos;
+	uint64_t sys = hsi;
+
+	if (sws == 3u) {
+		/* The first loop. This board runs it from the internal
+		 * oscillator; another source reads as unreported rather than
+		 * as a rate computed from the wrong reference. */
+		uint32_t src = (RCC->PLLCKSELR & RCC_PLLCKSELR_PLLSRC_Msk) >>
+		               RCC_PLLCKSELR_PLLSRC_Pos;
+		uint32_t m = (RCC->PLLCKSELR & RCC_PLLCKSELR_DIVM1_Msk) >>
+		             RCC_PLLCKSELR_DIVM1_Pos;
+		uint32_t n = ((RCC->PLL1DIVR & RCC_PLL1DIVR_N1_Msk) >>
+		              RCC_PLL1DIVR_N1_Pos) + 1u;
+		uint32_t p = ((RCC->PLL1DIVR & RCC_PLL1DIVR_P1_Msk) >>
+		              RCC_PLL1DIVR_P1_Pos) + 1u;
+
+		if (src != 0u || m == 0u) {
+			return 0u;
+		}
+		sys = ((uint64_t)hsi / m) * n / p;
+	} else if (sws != 0u) {
+		return 0u;
+	}
+	sys /= ahb_div((RCC->D1CFGR & RCC_D1CFGR_D1CPRE_Msk) >>
+	               RCC_D1CFGR_D1CPRE_Pos);
+	sys /= ahb_div((RCC->D1CFGR & RCC_D1CFGR_HPRE_Msk) >>
+	               RCC_D1CFGR_HPRE_Pos);
+	return (uint32_t)sys;
+}
+
+/* What started this core. With the BCM4 option byte clear the part does not
+ * start it, so the only thing that can have is the M7's boot request. */
+static const char *who_started(void)
+{
+	return (SYSCFG->UR1 & SYSCFG_UR1_BCM4) ?
+	       "by the part at power-up (BCM4 set)" :
+	       "by the Cortex-M7's boot request";
+}
+
+/* The channel this report travels on, as it stands now. */
+static const char *channel_state(void)
+{
+	static char s[64];
+
+	(void)snprintk(s, sizeof(s), "%s, %u in, %u out, %u too big",
+	               x8_ipc_bound() ? "bound" : "not bound",
+	               (unsigned)x8_ipc_received, (unsigned)x8_ipc_sent,
+	               (unsigned)x8_ipc_too_big);
+	return s;
+}
+
+static const char *acq_state(void)
+{
+	static char s[64];
+
+	(void)snprintk(s, sizeof(s), "%u blocks, %u refused, %u sets filled",
+	               (unsigned)g_acq_stats.blocks,
+	               (unsigned)g_acq_stats.rejected,
+	               (unsigned)g_acq_stats.filled_sets);
+	return s;
+}
+
+/* This core's own reset flags, read once at boot and then cleared, so the
+ * next start reports its own cause rather than this one's. */
+static char reset_text[96];
+
+static void capture_reset_cause(void)
+{
+	uint32_t r = RCC_C2->RSR;
+	size_t n = 0;
+
+	reset_text[0] = '\0';
+#define RESET_FLAG(bit, word)                                                  \
+	do {                                                                   \
+		if ((r & (bit)) && n < sizeof(reset_text)) {                   \
+			n += (size_t)snprintk(&reset_text[n],                  \
+			                      sizeof(reset_text) - n, "%s%s",  \
+			                      n ? ", " : "", (word));          \
+		}                                                              \
+	} while (0)
+	RESET_FLAG(RCC_RSR_PORRSTF, "power-on");
+	RESET_FLAG(RCC_RSR_BORRSTF, "brown-out");
+	RESET_FLAG(RCC_RSR_PINRSTF, "pin");
+	RESET_FLAG(RCC_RSR_SFT1RSTF, "software, from the M7");
+	RESET_FLAG(RCC_RSR_SFT2RSTF, "software, this core");
+	RESET_FLAG(RCC_RSR_IWDG2RSTF, "independent watchdog");
+	RESET_FLAG(RCC_RSR_WWDG2RSTF, "window watchdog");
+	RESET_FLAG(RCC_RSR_LPWR2RSTF, "low-power");
+#undef RESET_FLAG
+	if (n == 0u) {
+		(void)snprintk(reset_text, sizeof(reset_text), "no flag set");
+	}
+	RCC_C2->RSR |= RCC_RSR_RMVF;
+}
+
+static const char *reset_cause(void)
+{
+	return reset_text;
+}
+
+static const struct whoami_app_field m4_fields[] = {
+	{ "role",    "acquisition, behind the Cortex-M7", NULL },
+	{ "source",  "synthetic, 4 channels, 250 us a set", NULL },
+	{ "acquire", NULL, acq_state },
+	{ "channel", NULL, channel_state },
+	{ "started", NULL, who_started },
+	{ "reset",   NULL, reset_cause },
+};
+
 /* ------------------------------------------------------------------ main */
 
 int main(void)
 {
 	struct whoami_app_cfg id = {
 		.fw = FW_VERSION,
-		.project = "Portenta X8 bring-up",
+		.project = "Portenta X8 bring-up, Cortex-M4 coprocessor",
 		.board = CONFIG_BOARD_TARGET,
 		.uptime_ms = uptime_ms,
+		.cpu_hz = CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC,
+		.cpu_hz_now = m4_hz_now,
+		.link = "inter-core channel, relayed by the Cortex-M7",
+		.fields = m4_fields,
+		.field_count = ARRAY_SIZE(m4_fields),
 	};
 
+	capture_reset_cause();
 	acq_slot_init(&g_slot);
 	whoami_app_init(&id);
 
@@ -324,6 +482,9 @@ int main(void)
 	                acq_loop, NULL, NULL, NULL,
 	                ACQ_PRIORITY, 0, K_NO_WAIT);
 	k_thread_name_set(&acq_thread, "acq");
+
+	/* The channel to the M7, after the frame layer it feeds exists. */
+	(void)x8_ipc_start();
 
 	printk("m4: %s fw %s, %u verbs, %u-set blocks x %u channels\n",
 	       WHOAMI_APP_TOKEN, FW_VERSION, (unsigned)ARRAY_SIZE(verb_rows),

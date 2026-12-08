@@ -50,6 +50,21 @@ target_sources(app PRIVATE
 	# coreclock_plan_selftest.c is NOT listed here - it is linked only by
 	# the test application, so the cases cost the image nothing.
 	src/coreclock_plan.c
+	# The bridged peripherals, identifiers 0x01 to 0x07, since 0.2.0.
+	# periph.c is the two queues and the thread; each p_*.c is one
+	# peripheral. See periph.h for why requests do not run on the bus
+	# thread.
+	src/periph.c
+	src/p_adc.c
+	src/p_pwm.c
+	src/p_can.c
+	src/p_uart.c
+	src/p_rtc.c
+	src/p_gpio.c
+	# Starting the Cortex-M4 and carrying its verbs, since 0.2.0.
+	src/m4link.c
+	# ADC1 and ADC2 together, streamed at the link's ceiling.
+	src/adcdual.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/x8h7.c
 	# x8h7_xchg.c replaced x8h7_phase.c on 2026-11-29: one transfer per
 	# exchange rather than two. The reason given at the time - that the

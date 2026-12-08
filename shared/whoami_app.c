@@ -232,7 +232,22 @@ size_t whoami_app_render(char *buf, size_t cap, int requested_major)
 
 	/* This project's own extras, in the same columns as the required
 	 * fields because whoami_field keeps the grid. */
-	whoami_field(sink_line, &s, "link", "x8h7 byte pipe, framed");
+	whoami_field(sink_line, &s, "link",
+	             (s_cfg.link != NULL) ? s_cfg.link : "x8h7 byte pipe, framed");
+
+	{
+		size_t i;
+
+		for (i = 0u; i < s_cfg.field_count && s_cfg.fields != NULL; i++) {
+			const struct whoami_app_field *f = &s_cfg.fields[i];
+			const char *v = (f->value_fn != NULL) ? f->value_fn()
+			                                      : f->value;
+
+			if (f->label != NULL && v != NULL && v[0] != '\0') {
+				whoami_field(sink_line, &s, f->label, v);
+			}
+		}
+	}
 
 	/*
 	 * THE CORE CLOCK, in the identity report rather than only in the

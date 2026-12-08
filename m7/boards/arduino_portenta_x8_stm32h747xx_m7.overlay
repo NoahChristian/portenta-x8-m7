@@ -240,9 +240,112 @@
 };
 
 &adc3 {
+	/* A5, A6 and A7 of the bridged analog inputs; see m7/src/p_adc.c. */
+	pinctrl-0 = <&adc3_inp3_pf7 &adc3_inp2_pf9 &adc3_inp4_pf5>;
+	pinctrl-names = "default";
 	status = "okay";
 };
 
 &die_temp {
+	status = "okay";
+};
+
+/*
+ * ======================================================================
+ * THE BRIDGED PERIPHERALS, SINCE 0.2.0.
+ * ======================================================================
+ *
+ * Everything below gives the host back a device it had on the stock
+ * firmware. Which pin is which comes from the board's pinout; which
+ * converter input, timer or alternate function a pin reaches comes from
+ * ST's datasheet, and the pin-control labels used here are ST's own names
+ * for those combinations. docs/PROVENANCE.md has the table.
+ *
+ * The pulse outputs and the pin expander are NOT here: they are driven
+ * through registers and the GPIO driver at runtime, because the host decides
+ * at runtime which of those pins is which.
+ */
+
+/*
+ * The first two converters, A0 to A4. Same asynchronous clock as the third,
+ * and for the same reason - see the note above `adc3_common`. The kernel
+ * clock selector is shared by all three converters, so the two nodes must
+ * agree or whichever initializes last wins.
+ */
+&adc12_common {
+	clocks = <&rcc STM32_CLOCK(AHB1, 5)>,
+		 <&rcc STM32_SRC_CKPER ADC_SEL(2)>;
+	clock-names = "adcx", "adc_ker";
+	st,adc-clock-source = "ASYNC";
+	st,adc-prescaler = <2>;
+	status = "okay";
+};
+
+&adc1 {
+	pinctrl-0 = <&adc1_inp2_pf11>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&adc2 {
+	pinctrl-0 = <&adc2_inp3_pa6 &adc2_inp2_pf13 &adc2_inp5_pb1
+		     &adc2_inp4_pc4>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+/*
+ * THE SECOND LOOP, FOR THE CAN CONTROLLERS AND NOTHING ELSE.
+ *
+ * The host's CAN module computes its bit timing against 100 MHz, because
+ * that is its fallback and this board's host device tree does not say
+ * otherwise. So the controllers need exactly 100 MHz, and the first loop
+ * cannot give it: its Q output is tied to the core divider, which moves at
+ * runtime. This loop is independent of that change, so the CAN bit rate
+ * stays right through a core clock trial.
+ *
+ *     64 MHz internal oscillator / 8 = 8 MHz reference
+ *     x 100 = 800 MHz, inside the high-range oscillator's limits
+ *     / 8 = 100 MHz on all three outputs
+ */
+&pll2 {
+	div-m = <8>;
+	mul-n = <100>;
+	div-p = <8>;
+	div-q = <8>;
+	div-r = <8>;
+	clocks = <&clk_hsi>;
+	status = "okay";
+};
+
+&fdcan1 {
+	clocks = <&rcc STM32_CLOCK(APB1_2, 8)>,
+		 <&rcc STM32_SRC_PLL2_Q FDCAN_SEL(2)>;
+	pinctrl-0 = <&fdcan1_rx_pd0 &fdcan1_tx_pd1>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&fdcan2 {
+	clocks = <&rcc STM32_CLOCK(APB1_2, 8)>,
+		 <&rcc STM32_SRC_PLL2_Q FDCAN_SEL(2)>;
+	pinctrl-0 = <&fdcan2_rx_pb5 &fdcan2_tx_pb6>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+/*
+ * The serial port the host sees as /dev/ttyX0. Clocked from the internal
+ * oscillator's kernel output rather than the peripheral bus, so its baud
+ * rate does not move when the core clock does: the bus divides the core,
+ * the oscillator does not.
+ */
+&usart2 {
+	clocks = <&rcc STM32_CLOCK(APB1, 17)>,
+		 <&rcc STM32_SRC_HSI_KER USART2345678_SEL(3)>;
+	pinctrl-0 = <&usart2_tx_pd5 &usart2_rx_pd6 &usart2_rts_pd4
+		     &usart2_cts_pd3>;
+	pinctrl-names = "default";
+	current-speed = <115200>;
 	status = "okay";
 };

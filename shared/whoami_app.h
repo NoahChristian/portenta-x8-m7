@@ -154,6 +154,36 @@ struct whoami_app_cfg {
 	 * because they answer two questions.
 	 */
 	uint32_t (*cpu_hz_now)(void);
+
+	/*
+	 * How this image is reached, for the `link` line. NULL keeps the
+	 * Cortex-M7's wording, "x8h7 byte pipe, framed", so an image that does
+	 * not set it reports exactly what it reported before this field
+	 * existed. The Cortex-M4 is not on the byte pipe at all - the M7
+	 * relays it - and saying otherwise would send a reader to the wrong
+	 * transport when its answers stop.
+	 */
+	const char *link;
+
+	/*
+	 * This image's own state lines, after `link` and in this order. A
+	 * second processor reports what its role is doing - the shape a
+	 * relayed identity takes on this bench, where the host passes the
+	 * second chip's report through exactly as that chip emitted it.
+	 *
+	 * Each row gives a fixed `value` or a `value_fn` called per request;
+	 * a function is for state that moves, and must not do input or output
+	 * - see the note at the top of this file. A row whose value comes out
+	 * NULL or empty is left out rather than printed blank.
+	 */
+	const struct whoami_app_field *fields;
+	size_t field_count;
+};
+
+struct whoami_app_field {
+	const char *label;            /* ten characters at most */
+	const char *value;
+	const char *(*value_fn)(void);
 };
 
 /* Assemble the report's fixed parts. Call once, before serving anything. */

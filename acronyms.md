@@ -150,6 +150,8 @@ customization point; the checker is not.
 | `TLS` | transport layer security — it provides confidentiality, which is a different property from the signature that decides whether an image may run |
 | `ULPI` | UTMI+ low pin interface — the universal serial bus transceiver interface |
 | `UART` | universal asynchronous receiver/transmitter |
+| `USART` | universal synchronous/asynchronous receiver/transmitter — ST's serial peripheral; USART2 is the host's `/dev/ttyX0` |
+| `LSE` | low-speed external oscillator — the 32.768 kHz crystal the real-time clock runs from |
 | `DBP` | disable backup domain protection - the bit in this chip's power control register that makes the clock and its backup registers writable. Set means writable, which reads backwards |
 | `ESRCH` | the POSIX error code for "no such process", which a shell reports as that phrase. A suspend that unwinds with it is not talking about a process; see docs/MEASURED.md |
 | `WFI` | wait for interrupt - the Arm instruction that puts a core to sleep until one arrives. Halting a core asleep in one reports the program counter of the instruction AFTER it |
