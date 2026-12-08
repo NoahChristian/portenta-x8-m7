@@ -171,6 +171,7 @@ SRC_URI = " \
     file://0021-make-the-fallback-one-state-and-boot-into-it.patch \
     file://0022-count-the-exchange-in-words-and-check-it-with-a-word.patch \
     file://0023-wake-a-paused-transfer-on-the-flow-lines-release-instead-of-polling.patch \
+    file://0024-send-an-empty-header-when-nothing-is-queued.patch \
 "
 SRCREV = "c0b3550691d234c043b5cd69b36275154cb19a8f"
 

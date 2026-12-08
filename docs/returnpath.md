@@ -1004,6 +1004,25 @@ is not being fed for the whole transfer. The ceiling is also the only length
 whose transfer exactly equals `XCHG_STRIDE` and fills its arena slot, which
 is worth suspecting before anything subtler.
 
+## 2026-12-07: the reverts were the controller's idle headers, fixed in 0024
+
+Of the two questions above, the first is answered. When the controller has
+nothing to send it clocked a header of four zero bytes, which is not an
+empty superframe (size 0, check `0x5555`), so the coprocessor counted every
+such exchange as invalid. Driving the coprocessor-to-host direction makes
+nearly every exchange one where the controller has nothing to send, so once
+the settling window was spent, eight in a row reverted the length. Measured
+at 1024: `bad_hdr` +6238 in about 6260 exchanges, every captured header
+`0x00000000`.
+
+Driver patch 0024 sends a proper empty header. On it, every length from
+256 to 65536 holds under full return-path load with no revert, no bad check
+and no underrun, at about 840 kB/s of payload regardless of length. The
+second question - the ceiling short-exchanging on its own - was not
+reproduced: 65536 read zero underruns, though `short_exchanges` itself was
+not read. Numbers and what is still open are in `docs/MEASURED.md`,
+2026-12-07, "driver 0024".
+
 ## Reproducing it
 
 Both modes need `X8_PASSWORD` and leave the link at the fallback.

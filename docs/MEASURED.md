@@ -20373,3 +20373,101 @@ printed after the scheduler stops, so it is not in the record.
 
 About 1.2 million synchronous writes a week, two a second. The eMMC's
 rated endurance was not looked up.
+
+## 2026-12-07 - driver 0024: the coprocessor-to-host direction holds every length
+
+Coprocessor image `0958b788`, 480 MHz core, 12.5 MHz link clock. Driver
+patch 0024 is the only change between the two runs below.
+
+### Before: every length above the fallback reverted, and why
+
+`tools/linkfill.py --ladder 256,512,1024,4096,16384,65536 --seconds 2 --fill
+240` on driver 0023: 5 of 5 lengths above 256 reverted inside the window,
+with 21120 to 489519 bytes lost a rung and 58 to 448 transmit underruns.
+
+The `stats` verb read either side of one 1024 rung:
+
+```
+bad_hdr            34231 -> 40469     +6238 in about 6260 exchanges
+bad_hdr_first      0x00000000
+bad_hdr_last       0x00000000
+idle_run_max       8
+forgiven           256
+```
+
+**The controller sent an all-zero header on almost every exchange.** The
+coprocessor raises its request line to stream, the controller clocks an
+exchange with nothing queued, and its transmit buffer is still the zeros
+the previous send wiped it to: size 0, check 0. An empty superframe is size
+0, check `0x5555`, so each one fails `x8h7_parse_header` and advances
+`x8h7x_note_invalid`. The settling window forgives the first 256, the next
+eight arrive in a row, and the length reverts. This is the falsifier the
+2026-12-06 entry set for this account, and it held: `bad_hdr` climbed at the
+exchange rate and every captured header was zero.
+
+### The fix
+
+`kernel/x8h7/0024-send-an-empty-header-when-nothing-is-queued.patch`: the
+send path stamps check `0x5555` on a size-0 header before the check field
+is computed over it. `x8h7_pkt_enq` was the only place that wrote a header.
+The driver's own receive path has refused size 0 with check 0 since 0014,
+for the reason recorded there, so the two directions now follow one rule.
+
+Built with `kernel/lmp_build.sh 3`, installed with
+`kernel/deploy_x8h7_modules.py`; all nine modules on the board match the
+build by digest, `x8h7_drv.ko` 50176 bytes `f3dcdd452d122a62`.
+
+### After: same ladder, 5 s a rung
+
+```
+length  received  lost  reverts  bad_rx  udr  win_chk  win_bad
+   256   4048006     0        0       0    0    16861        0
+   512   2490240   240        0       0    0    10374        0
+  1024   1415760     0        0       0    0     5897        0
+  4096    393840     0        0       0    0     1639        0
+ 16384    101520     0        0       0    0      421        0
+ 65536     25920     0        0       0    0      106        0
+bad_hdr 0 -> 0, idle_run_max 0
+```
+
+**No revert, no bad check, no underrun at any length.** The underruns and
+the driver's check errors went with the reverts, so on this image they came
+from the two ends changing length under a running stream rather than from
+the transmit side failing to keep pace at a fixed length.
+
+### What the direction carries
+
+Each length filled to its region, `--fill` length less 8, one rung a run,
+5 s:
+
+| length | window exchanges | payload kB/s | bad | reverts | udr |
+|---:|---:|---:|---:|---:|---:|
+| 256 | 16872 | 837 | 0 | 0 | 0 |
+| 512 | 8390 | 846 | 0 | 0 | 0 |
+| 1024 | 4145 | 842 | 0 | 0 | 0 |
+| 4096 | 1032 | 844 | 0 | 0 | 0 |
+| 16384 | 259 | 848 | 0 | 0 | 0 |
+| 65536 | 66 | 865 | 0 | 0 | 0 |
+
+Payload kB/s is window exchanges times fill over 5 s, in units of 1000
+bytes. **Flat with length**, at about 54% of the 1.5625 MB/s the 12.5 MHz
+link clock moves. The limit is therefore a cost paid per byte, not per
+exchange, and where it is paid - the generator, the controller's software
+check over each received word, or the byte pipe's copy to the reader - is
+not measured.
+
+### Still open
+
+- **One single-exchange loss** at 256 (244 bytes) and one at 512 (240
+  bytes), each one break, across eight runs. Neither is explained, and 256
+  is the fallback, which 0024 does not change.
+- **Installing the modules oopsed the kernel.** Immediately after the new
+  driver logged `exchange_bytes now 256` on load, the pre-crash logger
+  recorded `Unable to handle kernel paging request at virtual address
+  ffffffc000f4fb98`, a level 3 translation fault, and the board restarted on
+  the new modules. That address is in the module area, which fits a handler
+  of the unloaded driver still registered, but the record ends before a
+  backtrace, so that is not established. The 0023 install reset the board
+  the same way, with no record.
+- **`tools/linklen.py` still reads one direction**; the gap in
+  `tools/linkgaps.py` stands.
