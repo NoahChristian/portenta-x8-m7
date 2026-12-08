@@ -20475,8 +20475,9 @@ is the controller's wire rate, the same in both directions, and at 65536
 the link spends 97% of its time clocking.
 
 Of the time outside `trx` at 65536, 412 us of `turn` (749 us) is the
-coprocessor building the next 64 KB, by its own build counter; **the other
-337 us is not attributed**. `pre` (616 us) grows with length from 4.5 us at
+coprocessor building the next 64 KB, by its own build counter; the other
+337 us was not attributed here. **The entry below attributes it, and the
+build turns out to be hidden rather than in series.** `pre` (616 us) grows with length from 4.5 us at
 256 - about 9.3 ns a byte, consistent with the driver's software check
 field and buffer wipe over the transfer, not separately timed.
 
@@ -20511,3 +20512,86 @@ idle per burst costs 8% of the wire time.
   the same way, with no record.
 - **`tools/linklen.py` still reads one direction**; the gap in
   `tools/linkgaps.py` stands.
+
+## 2026-12-07 - the return path's `turn` at 65536 is the host's own work, not the coprocessor's
+
+Same image, driver and link clock as the entry above. The question was the
+337 us of the 749 us `turn` that the coprocessor's build did not cover.
+
+### The coprocessor's side, read over the debug port
+
+`tools/m7peek.py` read `isr_cycles`, `thread_cycles`, `build_cycles`,
+`consume_cycles` and `thread_iters` 10 s apart inside a 30 s uncapped
+65536-byte run, addresses from `nm` on the ELF whose binary hashes to
+`0958b788`; the driver's timers were read either side in the same window.
+Per pass, 480 MHz core:
+
+```
+completion interrupt     4.5 us
+thread pass            449.3 us     build 416.6, consume 0.0, other 32.7
+driver turn            753.3 us     wake 20.1, pre 618.0, trx 45648.5
+```
+
+The thread pass ends with `request_assert`, so the coprocessor raises its
+request about 455 us after its own end of transfer. **About 300 us of
+`turn` is not coprocessor work.**
+
+### Why the host can hold the request
+
+The request interrupt is registered `IRQF_TRIGGER_FALLING | IRQF_ONESHOT`,
+so the line is masked from the hard handler until `x8h7_threaded_isr`
+returns - and that handler runs all of `x8h7_pkt_send`: `pre`, the
+transfer, and everything after `spi_sync`. A request edge arriving before
+it returns is latched and reaches `x8h7_hard_isr` only at the unmask, which
+is where `turn` ends. So `turn` is whichever finishes later: the
+coprocessor's request, or the host's work after the transfer.
+
+### The test that separates them
+
+Predicted: at a 240 MHz core the coprocessor's pass doubles to about
+900 us. If the 300 us is a fixed latency on the coprocessor or edge path,
+`turn` becomes about 1200 us; if it is the host holding the edge, the
+coprocessor now finishes last and `turn` follows it, about 900 us.
+
+Commanded with `tools/x8link.py clk 240 --hold 120`, same run:
+
+```
+build, live clock        823.5 us     linkfill's bld us/x
+turn                     861.5 us
+pre                      619.8 us     unchanged: host work
+trx                    45635.9 us     unchanged: the wire
+```
+
+**861 us: the fixed-latency account is falsified.** At 240 MHz `turn`
+tracks the coprocessor; at 480 MHz it does not, and reads about 750 us
+whatever the coprocessor does. The host's work after the transfer is
+therefore about 750 us at 65536 bytes, and at 480 MHz it hides the
+coprocessor's build completely.
+
+The handler thread's own CPU time agrees: `/proc/<pid>/schedstat` for
+`irq/47-x8h7` read 1509 us a transfer at both core clocks, of which `pre`
+is 618, leaving about 890 us for the post-transfer work plus whatever
+`spi_sync` spends on the CPU mapping 64 KB each way.
+
+### What it changes
+
+- **At 480 MHz, overlapping the coprocessor's build would recover
+  nothing.** The previous entry named it as one of two gaps in series. It
+  is not in series; the host is.
+- **About 1.37 ms of every 47.1 ms exchange is host software**: 618 us
+  before the transfer and about 750 after. What inside the 750 dominates -
+  the software check over the received 64 KB, the superframe walk and the
+  copy to the byte pipe, or the buffer wipe - is not separated. The kernel
+  has no function tracer (`kernel/tracing/portenta-x8-tracing.cfg`), so
+  that needs a timer in the driver.
+- **`turn` is not a coprocessor latency** whenever the host's
+  post-transfer work is the longer of the two. Read it beside the
+  coprocessor's own thread time, never alone.
+
+### One slip during the test
+
+`x8link.py clk 480 --keep`, meant to end the trial early, kept the
+**trial's** rate instead: `--keep` ignores the value and holds whatever the
+running trial reached, so it canceled the return and left the core at
+240 MHz. A bare `clk 480` restored it; `clk_hz 480000000`,
+`clk_trial_armed 0`, and `whoami` answered afterwards.
