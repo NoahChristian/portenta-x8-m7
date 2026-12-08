@@ -331,10 +331,15 @@ identity and it is written down in `docs/HARDWARE_FROM_MANUAL.md`.
   it improved the licensing position rather than only the tooling: a Zephyr
   Cortex-M7 firmware is a clean-room implementation of a documented wire
   protocol, not a fork of the vendor's copyleft bridge firmware, so the tree
-  stays permissively licensed throughout.
+  stays permissively licensed throughout. *Superseded 2026-12-03: not
+  clean-room - the vendor's GPL firmware and modules were read.
+  `docs/PROVENANCE.md` has the record.*
 - **Userspace only on the Linux side.** No kernel module, no device-tree
   change, no operating-system image rebuild. The generic byte pipe the vendor's
-  kernel modules already expose is enough.
+  kernel modules already expose is enough. *Superseded: the vendor's bridge
+  driver now carries 27 patches from this tree (`kernel/x8h7/`), the serial
+  controller driver two more (`kernel/spi-imx/`), and the operating-system
+  image is built here (`kernel/README.md`).*
 - **Streaming rather than burst acquisition**, so the platform does not carry
   a duty-cycle hole.
 - **The reduction boundary is deferred to measurement**, and the frame format

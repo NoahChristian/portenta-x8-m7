@@ -30,9 +30,14 @@ The inter-chip link already exists and is worth using rather than replacing.
 The i.MX is the serial peripheral interface (SPI) master, the STM32 is the
 slave, and Linux kernel modules demultiplex a small framed protocol into
 ordinary Linux devices. One of those modules exposes a generic byte pipe at
-`/dev/x8h7_ui`, which is what lets this project carry an application protocol
-with no kernel module, no device-tree change and no operating-system image
-rebuild.
+`/dev/x8h7_ui`, and the application protocol rides that pipe.
+
+The plan was to need no kernel work at all, and that did not hold. The
+vendor's bridge driver now carries 27 patches from `kernel/x8h7/` - header
+validation, the check field, runtime length negotiation, flow control, timing
+counters and a clean unload among them - and the controller's driver two more
+from `kernel/spi-imx/`. The operating-system image is built from this tree;
+`kernel/README.md` has how.
 
 The application protocol rides inside that byte pipe. The pipe gives no message
 boundaries of its own, so frames self-delimit:

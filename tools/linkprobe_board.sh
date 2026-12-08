@@ -21,7 +21,8 @@
 set -u
 
 CFG=/usr/arduino/extra/openocd_script-imx_gpio.cfg
-RELAY=/home/fio/x8relay_board.py
+# Where tools/x8link.py pushes the relay (RELAY_REMOTE); override with X8_RELAY.
+RELAY=${X8_RELAY:-/tmp/x8relay_board.py}
 STATS=/sys/class/spi_master/spi2/statistics
 OUT=/tmp/linkprobe.out
 REPLY=/tmp/linkprobe.reply

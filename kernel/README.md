@@ -341,8 +341,9 @@ EXTRA_OEMAKE:append:pn-x8h7        CFLAGS_MODULE=-DDEBUG
 ```
 
 Kernel 6.1.24 from the platform vendor's fork, branch `6.1-1.0.x-imx-xeno4`.
-The board currently runs 5.10.93, so this is a large jump as well as a
-different scheduling model.
+The board ran 5.10.93 when this was written, so this was a large jump as
+well as a different scheduling model. It now runs `6.1.24-lmp-xeno4`, built
+from this tree; `docs/MEASURED.md` records it from the board.
 
 ### The prediction worth writing down before the first boot
 

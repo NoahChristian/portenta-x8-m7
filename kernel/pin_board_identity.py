@@ -74,7 +74,7 @@ VERIFY IN THE IMAGE, THEN ON THE BOARD. This edits build inputs and proves
 nothing on its own:
 
     grep ethaddr deploy/images/portenta-x8/uEnv.txt
-    wic ls <image>.wic:2/home/fio/.ssh/
+    wic ls <image>.wic:2/home/<login account>/.ssh/
     then, after flashing:  ip link show eth0   and a key-based login
 """
 

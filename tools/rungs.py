@@ -55,11 +55,12 @@ TOOLS = HERE
 # its /mnt mount. Both are overridable, because a bench that builds natively
 # needs no subsystem at all.
 WSL = (os.environ.get("X8_WSL") or "wsl -d Ubuntu-22.04").split()
-BUILD_HOME = os.environ.get("X8_BUILD_HOME", "/home/builder")
-ZEPHYR_BASE = os.environ.get("X8_ZEPHYR_BASE", BUILD_HOME + "/zephyrproject"
-                                                            "/zephyr")
-BUILD_PYTHON = os.environ.get("X8_BUILD_PYTHON", BUILD_HOME + "/.x8venv/bin"
-                                                              "/python")
+# THE BUILD HOME IS READ FROM THE SUBSYSTEM, not written here. It was a fixed
+# path naming one machine's account; `build_home()` asks
+# the subsystem for its own `$HOME` the first time a build needs it.
+BUILD_HOME = os.environ.get("X8_BUILD_HOME")
+ZEPHYR_BASE = os.environ.get("X8_ZEPHYR_BASE")
+BUILD_PYTHON = os.environ.get("X8_BUILD_PYTHON")
 CROSS = os.environ.get("X8_CROSS_COMPILE", "/usr/bin/arm-none-eabi-")
 
 BOARD = "arduino_portenta_x8/stm32h747xx/m7"
@@ -152,9 +153,33 @@ def out(argv):
                           text=True).stdout
 
 
+def build_home():
+    """Fill in BUILD_HOME, ZEPHYR_BASE and BUILD_PYTHON, asking the subsystem
+    for `$HOME` when X8_BUILD_HOME is not set. Returns None, or a sentence
+    saying why the home could not be read. Standard input is closed, so the
+    query cannot wait on a terminal."""
+    global BUILD_HOME, ZEPHYR_BASE, BUILD_PYTHON
+    if not BUILD_HOME:
+        r = subprocess.run(WSL + ["--", "bash", "-lc", 'printf %s "$HOME"'],
+                           capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL)
+        home = r.stdout.strip()
+        if r.returncode != 0 or not home.startswith("/"):
+            return ("could not read $HOME from %s (exit %d); set X8_BUILD_HOME"
+                    % (" ".join(WSL), r.returncode))
+        BUILD_HOME = home
+    ZEPHYR_BASE = ZEPHYR_BASE or BUILD_HOME + "/zephyrproject/zephyr"
+    BUILD_PYTHON = BUILD_PYTHON or BUILD_HOME + "/.x8venv/bin/python"
+    return None
+
+
 def build(mhz, mul_n, div_p, scratch):
     """Configure and build this rung, and read the clock back out of the
     generated configuration rather than trusting the command line."""
+    why = build_home()
+    if why is not None:
+        print("  %s" % why, flush=True)
+        return None
     d = "%s/x8build/rung%d" % (BUILD_HOME, mhz)
     src = wsl_path(REPO / "m7")
     ovl = src + "/boards/coreclock.overlay"
@@ -296,7 +321,7 @@ def selftest():
     checks.append(("the drive letter is lowercased",
                    wsl_path("C:/X") == "/mnt/c/X"))
     checks.append(("a path already in the subsystem is unchanged",
-                   wsl_path("/home/builder/x") == "/home/builder/x"))
+                   wsl_path("/srv/build/x") == "/srv/build/x"))
     # Which answer is right depends on where the checkout lives. A Windows
     # checkout has to reach the subsystem through /mnt; a Linux one, such as
     # continuous integration's, is already in the subsystem's namespace and

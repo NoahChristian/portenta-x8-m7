@@ -1538,20 +1538,28 @@ def cmd_write(args):
             #
             # The compressed artifact is a fifth of the size and the running
             # bank has room for it on disk, so neither trade is necessary.
-            stage = "/home/fio/x8bank-image.gz"
+            # The login account's own home, read from the board rather than
+            # written as one image's account name.
+            home = board.client.exec_command(
+                'printf %s "$HOME"')[1].read().decode().strip()
+            if not home.startswith("/"):
+                print("REFUSED: could not read the login account's home on "
+                      "the board (got %r)" % home, file=sys.stderr)
+                return 1
+            stage = home + "/x8bank-image.gz"
             total = os.path.getsize(args.image)
             local_gz = hashlib.sha256()
             with open(args.image, "rb") as fh:
                 for block in iter(lambda: fh.read(1 << 20), b""):
                     local_gz.update(block)
-            out, _ = board.sudo("df --output=avail -k /home/fio | tail -1")
+            out, _ = board.sudo("df --output=avail -k %s | tail -1" % home)
             try:
                 avail = int(out.strip()) * 1024
             except ValueError:
                 avail = 0
             if avail and avail < total * 1.1:
-                print("REFUSED: /home/fio has %.1f MB free and the artifact "
-                      "is %.1f MB" % (avail / 1e6, total / 1e6),
+                print("REFUSED: %s has %.1f MB free and the artifact "
+                      "is %.1f MB" % (home, avail / 1e6, total / 1e6),
                       file=sys.stderr)
                 return 1
             print("  staging %.1f MB on disk (%.1f MB free)"

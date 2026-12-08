@@ -66,7 +66,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sshtrust  # noqa: E402  - same directory, deliberate
 
-REMOTE_DIR_ADB = "/home/fio"
+# Both transports stage the script in /tmp. The debug-bridge one used the
+# login account's home by name, which is one image's account.
+REMOTE_DIR_ADB = "/tmp"
 REMOTE_DIR_SSH = "/tmp"
 SCRIPT_NAME = "bringup.sh"
 DEFAULT_USER = "fio"

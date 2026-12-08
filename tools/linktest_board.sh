@@ -20,7 +20,8 @@ set -u
 
 STATS=/sys/class/spi_master/spi2/statistics
 OUT=/tmp/linktest.out
-RELAY=/home/fio/x8relay_board.py
+# Where tools/x8link.py pushes the relay (RELAY_REMOTE); override with X8_RELAY.
+RELAY=${X8_RELAY:-/tmp/x8relay_board.py}
 
 # THE OUTPUT PATH IS PREDICTABLE AND /tmp IS WORLD-WRITABLE, so check what is
 # there before writing to it as root. A symlink waiting at this path would

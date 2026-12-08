@@ -21,9 +21,11 @@
 # docs/MEASURED.md, 2026-11-24, where the coprocessor was erased, rewritten
 # and restarted while Linux kept running.
 #
-# MIT, not GPL. This is a clean-room implementation of the superframe protocol
-# from its published document rather than a fork of the vendor's firmware, so
-# nothing here inherits that firmware's license. See docs/LICENSING.md.
+# MIT, not GPL. The superframe protocol is implemented from its published
+# document, not forked from the vendor's firmware. It is NOT clean-room: the
+# vendor's GPL firmware and kernel modules were read as a working reference.
+# docs/PROVENANCE.md records which fact came from which source, and
+# docs/LICENSING.md the position that follows from it.
 
 cmake_minimum_required(VERSION 3.20.0)
 

@@ -19,8 +19,8 @@
  *   vendor's update path working.
  *
  *   0x0A, the generic byte pipe. This is the one our own protocol rides, and
- *   it already exists as a character device on the Linux side - which is the
- *   whole reason this project needs no kernel work.
+ *   it already exists as a character device on the Linux side. The plan of
+ *   needing no kernel work did not hold; kernel/x8h7/ has the driver patches.
  *
  * THE LAYERS BELOW ARE ALL TESTED ELSEWHERE. tests/linkframe runs five
  * selftests on a simulated Cortex-M: the superframe protocol, the inner
