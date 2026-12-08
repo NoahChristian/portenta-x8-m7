@@ -1494,12 +1494,18 @@ def main(argv=None):
                 # row whose result was `pass` without reading its lengths, so
                 # a single-length run shadowed the full ladder and this line
                 # printed "proven on this build".
-                print("    There IS a pass for it, %s, but only over these "
-                      "lengths: %s" % (attested["stamp"],
-                                       attested["lengths"]))
-                print("    It does not cover: %s"
-                      % ", ".join(str(s) for s in
-                                  linklen.missing_lengths(attested)))
+                print("    There IS a pass for it, %s, over lengths %s and "
+                      "directions %s"
+                      % (attested["stamp"], attested["lengths"],
+                         attested.get("directions") or "(none recorded)"))
+                gone = linklen.missing_lengths(attested)
+                if gone:
+                    print("    It does not cover lengths: %s"
+                          % ", ".join(str(s) for s in gone))
+                gone = linklen.missing_directions(attested)
+                if gone:
+                    print("    It does not cover directions: %s"
+                          % ", ".join(gone))
                 print("    A pass over a subset attests to that subset.")
             print("    A sweep of the lengths that happen to work is a "
                   "measurement of those lengths, not of the envelope.")

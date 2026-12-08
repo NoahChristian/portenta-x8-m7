@@ -90,25 +90,14 @@ GAPS = [
     # since it kept a counter no decision read. Dated in docs/MEASURED.md,
     # 2026-12-06. Left as a comment rather than deleted so the next reader
     # finds the refutation instead of re-deriving the estimate.
-    {
-        "key": "length-gate-one-direction",
-        "claim": "`tools/linklen.py` passing at a rung means the lengths on "
-                 "it carry traffic, and it reports 0 bad at every length",
-        "why": "that zero is read from the DRIVER's `crc_errors` and "
-               "`crc_checked`, which count the host-to-coprocessor "
-               "direction only. The coprocessor's own `check_errors` counts "
-               "the other one and the gate never reads it. Measured "
-               "2026-12-05: the gate passed 9 of 9 lengths at a 480 MHz "
-               "core while that unread counter took about 43 errors a "
-               "length, and `docs/returnpath.md` records the same lengths "
-               "reverting to the fallback within two seconds once the "
-               "coprocessor-to-host direction was driven. A gate that reads "
-               "one direction attests to one direction",
-        "exercise": "read the coprocessor's `check_errors` through the "
-                    "`wire` verb either side of each length's traffic and "
-                    "fail the gate on it, which is the same bracket "
-                    "`tools/linkfill.py --ladder` already takes",
-    },
+    # CLOSED 2026-12-08. `length-gate-one-direction` lived here: the gate
+    # read only the driver's check counters and drove only host-to-
+    # coprocessor traffic. `tools/linklen.py` now runs a return leg with the
+    # counting pattern at every length and fails on the coprocessor's own
+    # `check_errors`, `short_exchanges`, `spi_udr` and `size_reverts`. Its
+    # first board run passed 9 of 9 lengths in both directions on image
+    # `938cba92`, recorded in `length_gate.csv` with `directions` `forward
+    # return` and dated in docs/MEASURED.md.
     {
         "key": "length-mismatch-warning",
         "claim": "the length-disagreement warning fires and names both "

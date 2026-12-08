@@ -20869,3 +20869,41 @@ the host's 282 us, so `t_held` is 9 us either way and `turn` is again the
 host's own work plus handler exit. Throughput rose 0.23%. 0 bytes lost, 0
 check errors, 0 reverts. The rest of the build is the copy into the slot,
 which any real producer also pays.
+
+## 2026-12-08 - the length gate drives both directions, and passes
+
+`tools/linklen.py` had read only the driver's `crc_errors` and
+`crc_checked` and driven only host-to-coprocessor traffic, so a pass said
+nothing about the coprocessor's own receive checks or about the return
+path. It now runs two legs at every length: the forward traffic as before,
+and a 1 s return leg with the counting pattern filling every exchange
+(`--cap 0`). Each leg fails if the coprocessor's `check_errors`,
+`short_exchanges`, `spi_udr` or `size_reverts` move, read through the `wire`
+verb either side. The return leg also fails on any byte the generator
+produced and the host did not receive, on a break in the pattern, and on a
+bad driver check inside the window. `length_gate.csv` gained a
+`directions` column, and the sweep accepts only a pass naming both.
+
+Firmware 0.1.12, image `938cba92`, driver 0027, 480 MHz core, 12.5 MHz
+link:
+
+```
+length  forward: transfers  cp exchanges   return: bytes  drv checks  cp exchanges
+   256              1444          1485            826342        3381          3396
+   512               868           903           1050914        2099          2109
+  1024               489           521           1214311        1198          1206
+  2048               260           292           1310551         643           651
+  4096               135           167           1368103         334           342
+  8192                69           101           1402055         170           178
+ 16384                35            67           1435364          86            94
+ 32768                18            50           1468348          43            51
+ 65536                 9            41           1501164          21            29
+```
+
+Every cell clean: 0 bad driver checks, 0 bytes lost, and all four
+coprocessor counters flat across both legs at every length. The about 43
+coprocessor check errors a length recorded on 2026-12-05 are not present on
+this image. `cp exchanges` exceeds the driver's count by 8 to 41 because
+its bracket is the wider one - it spans the `wire` reads and the board
+script's start - and that difference was not attributed further. The return-leg byte counts are over about 1 s each, not
+a rate measurement.

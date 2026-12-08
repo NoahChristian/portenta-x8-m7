@@ -34,6 +34,29 @@ WHAT IT CHECKS, PER LENGTH:
     checked count of zero would pass a comparison against zero errors while
     proving nothing was examined.
 
+BOTH DIRECTIONS, AND EACH END'S OWN COUNTERS. Since 2026-12-08.
+
+Until then every check above came from the DRIVER: `crc_errors` and
+`crc_checked`, the host's view. The coprocessor's own `check_errors`, which
+is what fails when its receiver gets a bad exchange, was never read - and
+the traffic was the host's, so the coprocessor-to-host direction was never
+loaded at all. On 2026-12-05 this gate passed nine of nine lengths while
+that unread counter took about 43 errors a length, and the same lengths
+reverted within two seconds once the coprocessor was the one sending.
+
+So each length now runs two legs, and a row records which ones it passed:
+
+  - FORWARD, host to coprocessor: the traffic above, with the coprocessor's
+    `check_errors`, `short_exchanges`, `spi_udr` and `size_reverts` read
+    through the `wire` verb either side and required to be flat;
+  - RETURN, coprocessor to host: the counting pattern of
+    tools/linkfill.py filling every exchange, every byte accounted for by
+    the generator's own total, the driver's checks bracketed on the board
+    around the window alone, and the same four coprocessor counters flat.
+
+A row written before this has an empty `directions` field and attests to
+neither, so the sweep refuses until this gate has been run again.
+
 WHY A FAST CORE CLOCK, AND WHY IT REFUSES A SLOW ONE.
 
 The length axis is a property of the code; the rungs measure what the silicon
@@ -75,7 +98,19 @@ sys.path.insert(0, str(HERE))
 # carried the length axis is worth more than the latest line.
 ATTEST = REPO / "docs" / "measured" / "length_gate.csv"
 ATTEST_COLUMNS = ("stamp", "fw", "image_sha_tail", "core_mhz",
-                  "clock_req_hz", "lengths", "result")
+                  "clock_req_hz", "lengths", "result", "directions")
+
+# The two legs a full pass covers, as written in the `directions` column.
+# `forward` is host to coprocessor, `return` is coprocessor to host.
+DIRECTIONS = ("forward", "return")
+
+# The coprocessor counters that must not move across either leg, as the
+# `wire` verb names them.
+CP_FLAT = ("check_errors", "short_exchanges", "spi_udr", "size_reverts")
+
+# Return-path window per length. At 65536 bytes one exchange is about 46 ms,
+# so this is about twenty exchanges at the ceiling and thousands at 256.
+RETURN_SECONDS = 1.0
 
 
 def sha_tail(digest):
@@ -138,6 +173,12 @@ def row_lengths(row):
     return out
 
 
+def row_directions(row):
+    """The legs a recorded row passed, as a set. Unknown words are dropped,
+    so a row cannot attest to a direction it does not name exactly."""
+    return set((row.get("directions") or "").split()) & set(DIRECTIONS)
+
+
 def required_sizes():
     """The ladder a pass has to cover before it attests to the length axis.
 
@@ -152,7 +193,7 @@ def required_sizes():
     return sizes
 
 
-def attest_lookup(fw, digest, path=ATTEST, require=None):
+def attest_lookup(fw, digest, path=ATTEST, require=None, directions=None):
     """What the gate record says about this image.
 
     Returns one of:
@@ -189,16 +230,22 @@ def attest_lookup(fw, digest, path=ATTEST, require=None):
     `require` is the set of lengths a pass must cover, defaulting to the
     sweep's own ladder. A reduced run is still recorded and still honest about
     what it ran; it just no longer speaks for lengths it never drove.
+
+    `directions` is the same rule on the other axis: a pass must name every
+    leg asked for, defaulting to both. A row that predates the column names
+    none, so it is `partial` however many lengths it covered.
     """
     if not fw:
         return ("absent", None)
     if require is None:
         require = required_sizes()
     want = set(require)
+    want_dirs = set(DIRECTIONS if directions is None else directions)
 
     mine = [r for r in attest_rows(path) if r.get("fw") == fw]
     passes = [r for r in mine if r.get("result") == "pass"]
-    covering = [r for r in passes if want <= row_lengths(r)]
+    covering = [r for r in passes if want <= row_lengths(r)
+                and want_dirs <= row_directions(r)]
 
     exact = [r for r in covering
              if digest and r.get("image_sha_tail") == sha_tail(digest)]
@@ -206,12 +253,19 @@ def attest_lookup(fw, digest, path=ATTEST, require=None):
         return ("passed", exact[-1])
     if covering:
         return ("version", covering[-1])
-    # A RECORDED FAILURE OUTRANKS A REDUCED PASS. Both refuse the sweep, and
-    # naming the failure is what tells the operator the axis was tried and
-    # did not hold rather than merely under-tested.
-    fails = [r for r in mine if r.get("result") != "pass"]
-    if fails:
-        return ("failed", fails[-1])
+    # A FAILURE NEWER THAN EVERY PASS OUTRANKS A REDUCED PASS. Both refuse
+    # the sweep, and naming the failure tells the operator the axis was tried
+    # and did not hold rather than merely under-tested. An OLDER failure is
+    # not the reason any more: on 2026-12-08 every 0.1.12 pass lost its
+    # standing by naming no direction, and a failure from before those
+    # passes was printed as the cause while the missing return leg went
+    # unnamed.
+    # Positions, not `list.index`: two rows written in the same second can be
+    # equal dictionaries, and `index` would find the first of them.
+    fail_at = [i for i, r in enumerate(mine) if r.get("result") != "pass"]
+    pass_at = [i for i, r in enumerate(mine) if r.get("result") == "pass"]
+    if fail_at and (not pass_at or fail_at[-1] > pass_at[-1]):
+        return ("failed", mine[fail_at[-1]])
     if passes:
         return ("partial", passes[-1])
     return ("absent", None)
@@ -224,13 +278,33 @@ def missing_lengths(row, require=None):
     return sorted(set(require) - row_lengths(row))
 
 
-def record(fw, digest, core_mhz, hz, sizes, ok, path=ATTEST):
-    """Append one line, writing the header when the file is new."""
+def missing_directions(row, directions=None):
+    """Which required legs a row does not name, in the order of DIRECTIONS."""
+    want = DIRECTIONS if directions is None else directions
+    have = row_directions(row)
+    return [d for d in DIRECTIONS if d in want and d not in have]
+
+
+def record(fw, digest, core_mhz, hz, sizes, ok, path=ATTEST,
+           directions=DIRECTIONS):
+    """Append one line, writing the header when the file is new.
+
+    AN EXISTING FILE WITH ANOTHER HEADER IS REFUSED, not appended to. A row
+    with one more field than its header is dropped by `attest_rows`, so an
+    append under an old header would record a pass that no lookup can see.
+    """
     new = not os.path.exists(path)
+    if not new:
+        with open(path, encoding="utf-8") as fh:
+            head = fh.readline().rstrip("\n")
+        if head != ",".join(ATTEST_COLUMNS):
+            raise RuntimeError("%s has the header %r, not %r; not appending"
+                               % (path, head, ",".join(ATTEST_COLUMNS)))
     stamp = datetime.datetime.now().astimezone().strftime(
         "%Y-%m-%dT%H:%M:%S%z")
     row = (stamp, fw or "", sha_tail(digest), str(core_mhz), str(hz),
-           " ".join(str(s) for s in sizes), "pass" if ok else "fail")
+           " ".join(str(s) for s in sizes), "pass" if ok else "fail",
+           " ".join(directions))
     with open(path, "a", encoding="utf-8", newline="\n") as fh:
         if new:
             fh.write(",".join(ATTEST_COLUMNS) + "\n")
@@ -269,6 +343,78 @@ def verdict(size, why, row):
         return (False, "ended at %d bytes rather than %d, so it did not hold"
                        % (after, size))
     return (True, "%d transfers, 0 of %d checks bad" % (moved, checked))
+
+
+def counter_delta(before, after, name):
+    """What a 32-bit counter moved by, or None when either read lacks it."""
+    if not before or not after or name not in before or name not in after:
+        return None
+    return (after[name] - before[name]) & 0xFFFFFFFF
+
+
+def cp_verdict(size, before, after):
+    """The coprocessor's end of one leg, from two `wire` reads.
+
+    Returns (ok, sentence). AN UNREAD COUNTER FAILS, because the whole defect
+    this closes is a counter the gate never read: a missing reply, or a reply
+    without one of CP_FLAT, is not a zero.
+    """
+    if not before or not after:
+        return (False, "the coprocessor's counters could not be read, so its "
+                       "end was not checked")
+    moved = counter_delta(before, after, "exchanges")
+    if not moved:
+        return (False, "the coprocessor completed no exchange")
+    bad = []
+    for name in CP_FLAT:
+        d = counter_delta(before, after, name)
+        if d is None:
+            return (False, "the coprocessor did not report `%s`" % name)
+        if d:
+            bad.append("%s +%d" % (name, d))
+    if bad:
+        return (False, "coprocessor: %s in %d exchanges"
+                       % (", ".join(bad), moved))
+    held = after.get("exchange_bytes")
+    if held != size:
+        return (False, "the coprocessor ended at %s bytes rather than %d"
+                       % (held, size))
+    return (True, "coprocessor 0 bad in %d exchanges" % moved)
+
+
+def return_verdict(size, why, res, prod, meta):
+    """The host's end of the return leg: the pattern and the driver's checks.
+
+    `why` is the capture's own failure sentence or None; `res`, `prod` and
+    `meta` are what `linkfill.capture` returns. Every byte the generator
+    produced must arrive, the pattern must be unbroken, and the driver must
+    have checked a nonzero count inside the window with none bad.
+    """
+    import linkfill
+    if why is not None:
+        return (False, "return path not driven: %s" % why)
+    lost, note = linkfill.verdict(prod, res["counted"])
+    if lost is None:
+        return (False, note)
+    if not prod or res["counted"] <= 0:
+        return (False, "the generator produced nothing, so nothing crossed")
+    if lost:
+        return (False, "%d of %d bytes lost" % (lost, prod))
+    if res["gaps"]:
+        return (False, "%d discontinuities in the pattern" % len(res["gaps"]))
+    meta = meta or {}
+    chk = counter_delta(meta.get("drv_before"), meta.get("drv_after"),
+                        "crc_checked")
+    bad = counter_delta(meta.get("drv_before"), meta.get("drv_after"),
+                        "crc_errors")
+    if not chk:
+        return (False, "the driver checked nothing inside the window")
+    if bad is None:
+        return (False, "the driver's `crc_errors` was not read")
+    if bad:
+        return (False, "%d of %d driver checks bad" % (bad, chk))
+    return (True, "%d bytes, 0 lost, 0 of %d checks bad"
+                  % (res["counted"], chk))
 
 
 def selftest():
@@ -418,6 +564,112 @@ def selftest():
         check(256 in required_sizes() and 65536 in required_sizes(),
               "the default requirement is the sweep's own ladder")
 
+    # ==================================================================
+    # DIRECTIONS, which is the one-direction false clean this gate had
+    # until 2026-12-08. Every check here fails against the lookup without
+    # the `directions` column.
+    # ==================================================================
+    with tempfile.TemporaryDirectory() as tmp:
+        path = pathlib.Path(tmp) / "length_gate.csv"
+        record("0.4.0", "aa", 480, GATE_HZ, want, True, path)
+        check(attest_lookup("0.4.0", "aa", path, want)[0] == "passed",
+              "a pass over both legs attests to both")
+        record("0.4.1", "bb", 480, GATE_HZ, want, True, path,
+               directions=("forward",))
+        state, row = attest_lookup("0.4.1", "bb", path, want)
+        check(state == "partial",
+              "a forward-only pass over every length is partial")
+        check(missing_directions(row) == ["return"],
+              "and the leg it never drove is named")
+        check(attest_lookup("0.4.1", "bb", path, want,
+                            directions=("forward",))[0] == "passed",
+              "it still attests to the leg it ran")
+        record("0.4.2", "cc", 480, GATE_HZ, want, True, path, directions=())
+        check(attest_lookup("0.4.2", "cc", path, want)[0] == "partial",
+              "a row naming no direction, as every older row does, is "
+              "partial")
+
+        # THE 0.1.12 RECORD AS IT STOOD: an early failure, then passes that
+        # name no direction. The answer must be the missing leg, not the
+        # failure that later passes superseded.
+        record("0.4.4", "ee", 480, GATE_HZ, want, False, path)
+        record("0.4.4", "ee", 480, GATE_HZ, want, True, path, directions=())
+        state, row = attest_lookup("0.4.4", "ee", path, want)
+        check(state == "partial",
+              "an old failure does not mask a newer one-direction pass")
+        check(missing_directions(row) == ["forward", "return"],
+              "and both legs are named as missing")
+        record("0.4.4", "ee", 480, GATE_HZ, want, False, path)
+        check(attest_lookup("0.4.4", "ee", path, want)[0] == "failed",
+              "a failure newer than the last pass is still the answer")
+
+    # A FILE UNDER THE OLD HEADER IS REFUSED rather than appended to, because
+    # a row longer than its header is dropped on read and the pass would be
+    # recorded where no lookup can see it.
+    with tempfile.TemporaryDirectory() as tmp:
+        path = pathlib.Path(tmp) / "length_gate.csv"
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(",".join(ATTEST_COLUMNS[:-1]) + "\n")
+        try:
+            record("0.4.3", "dd", 480, GATE_HZ, want, True, path)
+            appended = True
+        except RuntimeError:
+            appended = False
+        check(not appended, "a record under another header is refused")
+
+    # ---------------------------------------------------- coprocessor end
+    cp0 = {"exchanges": 100, "check_errors": 5, "short_exchanges": 2,
+           "spi_udr": 7, "size_reverts": 1, "exchange_bytes": 1024}
+    cp1 = dict(cp0, exchanges=400)
+    ok, why = cp_verdict(1024, cp0, cp1)
+    check(ok, "flat coprocessor counters across 300 exchanges pass")
+    refused(cp_verdict(1024, cp0, dict(cp1, check_errors=48)),
+            "43 coprocessor check errors, the count this gate never read")
+    refused(cp_verdict(1024, cp0, dict(cp1, short_exchanges=3)),
+            "one short exchange")
+    refused(cp_verdict(1024, cp0, dict(cp1, spi_udr=8)), "one underrun")
+    refused(cp_verdict(1024, cp0, dict(cp1, size_reverts=2)),
+            "a coprocessor revert")
+    refused(cp_verdict(1024, cp0, dict(cp1, exchange_bytes=256)),
+            "a coprocessor that ended at the fallback")
+    refused(cp_verdict(1024, cp0, dict(cp1, exchanges=100)),
+            "a coprocessor that completed nothing")
+    refused(cp_verdict(1024, cp0, None), "an unanswered `wire` read")
+    gone = dict(cp1)
+    del gone["check_errors"]
+    refused(cp_verdict(1024, cp0, gone),
+            "a reply missing a counter, which is not a zero")
+    check(counter_delta({"x": 0xFFFFFFF0}, {"x": 0x10}, "x") == 0x20,
+          "a counter that wrapped still gives its rise")
+
+    # ------------------------------------------------------- return leg
+    flow = {"counted": 50000, "gaps": [], "frames": [], "tail": 0}
+    win = {"drv_before": {"crc_checked": 10, "crc_errors": 3},
+           "drv_after": {"crc_checked": 210, "crc_errors": 3}}
+    ok, why = return_verdict(1024, None, flow, 50000, win)
+    check(ok, "every byte arrived, pattern unbroken, 200 clean checks")
+    refused(return_verdict(1024, "the capture produced no bytes", None, None,
+                           {}), "a capture that failed")
+    refused(return_verdict(1024, None, flow, 50240, win),
+            "one exchange of fill lost")
+    refused(return_verdict(1024, None, dict(flow, gaps=[(9, 30)]), 50000,
+                           win), "a discontinuity with the totals agreeing")
+    refused(return_verdict(1024, None, dict(flow, counted=0), 0, win),
+            "a generator that produced nothing")
+    refused(return_verdict(1024, None, flow, None, win),
+            "a capture with no fill_total to size it")
+    refused(return_verdict(1024, None, flow, 50000,
+                           {"drv_before": win["drv_before"],
+                            "drv_after": dict(win["drv_after"],
+                                              crc_errors=4)}),
+            "one bad driver check inside the window")
+    refused(return_verdict(1024, None, flow, 50000,
+                           {"drv_before": win["drv_before"],
+                            "drv_after": win["drv_before"]}),
+            "a window in which the driver checked nothing")
+    refused(return_verdict(1024, None, flow, 50000, {}),
+            "a window the board did not bracket")
+
     print("")
     print("selftest: %d of %d checks passed" % (checks - bad, checks))
     return 1 if bad else 0
@@ -436,7 +688,10 @@ def main():
                     help="the one link clock to hold still while the length "
                          "moves")
     ap.add_argument("--seconds", type=float, default=GATE_SECONDS,
-                    help="traffic per length")
+                    help="forward traffic per length")
+    ap.add_argument("--return-seconds", type=float, default=RETURN_SECONDS,
+                    help="return-path window per length, with the "
+                         "coprocessor filling every exchange")
     ap.add_argument("--min-mhz", type=int, default=MIN_MHZ,
                     help="refuse to run below this core clock, where a "
                          "failure would be the rung rather than the length "
@@ -455,11 +710,13 @@ def main():
         print("linklen: set X8_PASSWORD", file=sys.stderr)
         return 2
 
+    import linkcell
+    import linkfill
     import linktable
     import m7load
     import x8link
 
-    sizes = ([int(s) for s in args.sizes.split(",")] if args.sizes
+    sizes =([int(s) for s in args.sizes.split(",")] if args.sizes
              else list(linktable.SIZES_FINE))
     sizes.sort()
     if linktable.FALLBACK not in sizes:
@@ -477,6 +734,13 @@ def main():
           "carry")
     print("    lengths, bytes: %s" % ", ".join(str(s) for s in sizes))
     print("    link clock held at %d Hz for all of them" % args.clock)
+    print("    each length runs forward (host to coprocessor), then return "
+          "(coprocessor to host)")
+
+    def wire_now():
+        text = linkcell.read_verb(client, x8link, x8link.V_WIRE, board,
+                                  linktable)
+        return linkcell.parse_fields(text) if text else None
 
     results = []
     ok_all = True
@@ -527,6 +791,7 @@ def main():
                 why = "establishing it raised %s: %s" % (type(exc).__name__,
                                                          exc)
             row = None
+            cp_a = wire_now() if why is None else None
             if why is None:
                 try:
                     out, _ = linktable.sudo(
@@ -547,10 +812,40 @@ def main():
                                                         exc)
 
             good, sentence = verdict(size, why, row)
+            if good:
+                cp_b = wire_now()
+                good, cp_says = cp_verdict(size, cp_a, cp_b)
+                sentence = (sentence + "; " + cp_says if good else cp_says)
+            print("  %-6s %-7s %-6s %s" % (size, "forward",
+                                           "ok" if good else "FAILED",
+                                           sentence))
+            fwd_ok = good
+
+            # THE RETURN LEG RUNS ONLY ON A LENGTH THAT IS STILL IN FORCE.
+            # After a forward failure the length may have reverted, and a
+            # return leg run at the fallback would pass for the wrong length.
+            if fwd_ok:
+                cp_a = wire_now()
+                try:
+                    res, prod, meta, cwhy = linkfill.capture(
+                        board, size - 8, args.return_seconds, 0, 0.5)
+                except Exception as exc:                    # noqa: BLE001
+                    res, prod, meta = None, None, {}
+                    cwhy = "%s: %s" % (type(exc).__name__, exc)
+                good, sentence = return_verdict(size, cwhy, res, prod, meta)
+                if good:
+                    cp_b = wire_now()
+                    good, cp_says = cp_verdict(size, cp_a, cp_b)
+                    sentence = (sentence + "; " + cp_says if good
+                                else cp_says)
+            else:
+                good, sentence = (False, "not run: the forward leg failed")
+            print("  %-6s %-7s %-6s %s" % ("", "return",
+                                           "ok" if good else "FAILED",
+                                           sentence))
+            good = fwd_ok and good
             results.append((size, good, sentence))
             ok_all = ok_all and good
-            print("  %-6s %-5s %s" % (size, "ok" if good else "FAILED",
-                                      sentence))
 
         # BACK TO THE FALLBACK BEFORE ANYTHING ELSE RUNS, whatever happened
         # above. A gate that leaves the link at the last length it tried
@@ -578,7 +873,8 @@ def main():
     print("")
     if ok_all:
         print("linklen: PASS. %d of %d lengths established and carried "
-              "clean traffic." % (len(results), len(results)))
+              "clean traffic in both directions."
+              % (len(results), len(results)))
         return 0
     print("linklen: FAIL. These lengths did not carry the link: %s"
           % ", ".join(str(s) for s in failed))

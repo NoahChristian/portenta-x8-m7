@@ -29,9 +29,11 @@ description of the link now.
 
 Still open: the ceiling short-exchanging with no traffic at all
 (2026-12-06) did not recur on 0024, but `short_exchanges` was not read
-there, so it is not settled; `tools/linklen.py` still gates one
-direction only; and two single-exchange losses, one at 256 and one at
-512, are unexplained.
+there, so it is not settled; and two single-exchange losses, one at
+256 and one at 512, are unexplained. `tools/linklen.py` has gated both
+directions since 2026-12-08, reading the coprocessor's
+`short_exchanges` among its counters, and passed 9 of 9 lengths that
+way on the board the same day.
 
 ## The instrument, and why it needs two measurements
 
