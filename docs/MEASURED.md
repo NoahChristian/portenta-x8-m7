@@ -20663,3 +20663,60 @@ it would take to cut, none of it tried:
 **`t_held` is the direct reading the previous entry inferred.** Read it
 beside `turn`: a small `t_held` means the coprocessor's request waited on
 this side, and a large one means this side waited on the coprocessor.
+
+## 2026-12-08 - driver 0026: the check field at eight bytes a step
+
+`kernel/x8h7/0026-check-eight-bytes-a-step.patch` replaces the
+byte-at-a-time `x8h7_crc32_words` with the eight-table form
+(slicing-by-8): two words are XORed into the register and all eight bytes
+are looked up at once, so the eight loads no longer wait on each other. The
+algorithm is unchanged - CRC-32, polynomial `0x04C11DB7`, initial value
+`0xFFFFFFFF`, most significant bit first - and only the host changes. A word
+assembled as a little-endian value already holds its bytes in the order the
+coprocessor's register consumes them, so the word reversal costs nothing.
+
+8 KiB of tables, built at attach. The selftest now refuses the attach if
+any of the 2048 entries differs from the bit-serial definition, or if the
+eight-table walk differs from the byte-at-a-time walk at any word count
+from 1 to 64; the odd counts take the four-table tail. The same comparison
+was run first on the build workstation, over every entry and 0 to 1024 words of random
+data. `x8h7_drv.ko` 57192 bytes `3be79a0509a1f237`; the other eight modules
+are byte-identical to the 0025 set. No new compiler warning.
+
+The install restarted the board partway through, the fourth install to do
+so. The driver came back on the new hash with all nine modules loaded, so
+the selftest passed.
+
+### Predicted, then measured
+
+Image `0958b788`, 480 MHz core, 12.5 MHz link, 65536 bytes, uncapped.
+Predicted: each check field drops from about 615 us to between 100 and
+250 us, and `t_held` grows, because the host would now finish its work
+before the coprocessor finishes building the next frame (about 410 us).
+
+| per exchange, us | 0025 | 0026 |
+|---|---:|---:|
+| `t_txcrc` - outgoing check field | 612.6 | **158.6** |
+| `t_rxcrc` - incoming check field | 620.4 | **162.0** |
+| `pre` | 616.3 | 162.5 |
+| `t_parse` | 105.8 | 105.7 |
+| `t_wipe` | 14.4 | 14.6 |
+| after the transfer, the three summed | 740.5 | 282.3 |
+| `t_held` | 10.2 | **125.5** |
+| `turn` | 755.4 | 408.9 |
+| coprocessor frame build | - | 409.5 |
+
+Both predictions held. Each check field now takes about 2.4 ns a byte,
+down from 9.4. 263 exchanges in the timed run and 445 in the throughput
+run, 0 check errors.
+
+### What it bought, and what now sets `turn`
+
+20 s uncapped `linkfill` at 65536: 28262685 bytes received, 0 lost, 0
+reverts. That is **1.41 MB/s** of payload, up from 1.39 MB/s, and the
+exchange period falls from 47.1 to about 46.2 ms. The 911 us taken out of
+the check fields does not all reach the period. `t_held` shows the host now
+finishes first and waits about 125 us for the coprocessor, whose frame
+build takes about 410 us an exchange. So `turn` is now set by the
+coprocessor's build, not by the host. The transfer itself is 45.6 ms,
+98.7% of the period.
