@@ -8,18 +8,30 @@ acquisition, which is the other one. This file is what happened the
 first time it was driven, on 2026-12-05 at a 480 MHz core, firmware
 0.1.11, image `c5ba84b2`.
 
-The headline is one sentence: **moving both ends to any length is
-clean, and no length above the 256-byte fallback holds up under
-sustained traffic on the coprocessor-to-host direction.** It is a
-margin rather than a structural fault: 52 consecutive exchanges at
-65536 have run clean with every counter flat, and the collapse when it
-comes is abrupt - inside one 6.7-millisecond snapshot - with no
-precursor in completions, armings, errors, underruns or chip-select
-edges. The onset is stochastic rather than a count. What causes it is
-NOT established; five candidate mechanisms have been eliminated and
-the file says which. Driving the ceiling takes the part to a
-self-restart reproducibly, three times on 2026-12-05, and it recorded
-its own reason each time and recovered.
+The headline, as of 2026-12-08: **the coprocessor-to-host direction
+carries every length from 256 to 65536 bytes under sustained traffic,
+with no revert, no bad check and no underrun, and at 65536 bytes it
+moves 1.416 MB/s of payload** - 12.5 MHz link clock, 480 MHz core,
+driver 0027, coprocessor image `938cba92`. On driver 0026 the transfer
+itself was 98.7% of each exchange, so the link clock is what sets the
+rate. `docs/MEASURED.md`, 2026-12-07 and 2026-12-08, carries the
+captures.
+
+What broke it from 2026-12-05 to 2026-12-07 was the controller's idle
+header. With nothing queued it clocked four zero bytes, which is not an
+empty superframe, so every exchange where only the coprocessor had
+anything to send counted as invalid at the coprocessor; once the
+settling window was spent, eight in a row reverted the length. Driver
+patch 0024 sends a proper empty header. The section dated 2026-12-07
+records the fix. Everything between here and there is the search for
+it, kept for its eliminations and its withdrawn claims, not as a
+description of the link now.
+
+Still open: the ceiling short-exchanging with no traffic at all
+(2026-12-06) did not recur on 0024, but `short_exchanges` was not read
+there, so it is not settled; `tools/linklen.py` still gates one
+direction only; and two single-exchange losses, one at 256 and one at
+512, are unexplained.
 
 ## The instrument, and why it needs two measurements
 
