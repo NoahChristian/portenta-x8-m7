@@ -1017,10 +1017,11 @@ at 1024: `bad_hdr` +6238 in about 6260 exchanges, every captured header
 
 Driver patch 0024 sends a proper empty header. On it, every length from
 256 to 65536 holds under full return-path load with no revert, no bad check
-and no underrun, at about 840 kB/s of payload regardless of length. The
-second question - the ceiling short-exchanging on its own - was not
-reproduced: 65536 read zero underruns, though `short_exchanges` itself was
-not read. Numbers and what is still open are in `docs/MEASURED.md`,
+and no underrun. It carries 1.39 MB/s of payload at 65536 bytes and a
+12.5 MHz link, 97% of the controller's measured wire rate, which costs the
+same 2.79 us a word in both directions. The second question - the ceiling
+short-exchanging on its own - was not reproduced: 65536 read zero
+underruns, though `short_exchanges` itself was not read. Numbers and what is still open are in `docs/MEASURED.md`,
 2026-12-07, "driver 0024".
 
 ## Reproducing it

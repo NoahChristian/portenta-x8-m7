@@ -20435,26 +20435,54 @@ the driver's check errors went with the reverts, so on this image they came
 from the two ends changing length under a running stream rather than from
 the transmit side failing to keep pace at a fixed length.
 
+These runs used `linkfill.py`'s default `--cap` of 4 MiB, so each capture
+ended at about 4.2 MB, before its 5 s window. The counts above are over
+however long that took; they say nothing about rate.
+
 ### What the direction carries
 
-Each length filled to its region, `--fill` length less 8, one rung a run,
-5 s:
+**Corrected the same day.** This section first reported about 840 kB/s,
+flat with length, and called the limit an unexplained per-byte cost. That
+figure was the 4 MiB cap divided by 5 s, which is why it was flat. There is
+no per-byte cost beyond the wire.
 
-| length | window exchanges | payload kB/s | bad | reverts | udr |
-|---:|---:|---:|---:|---:|---:|
-| 256 | 16872 | 837 | 0 | 0 | 0 |
-| 512 | 8390 | 846 | 0 | 0 | 0 |
-| 1024 | 4145 | 842 | 0 | 0 | 0 |
-| 4096 | 1032 | 844 | 0 | 0 | 0 |
-| 16384 | 259 | 848 | 0 | 0 | 0 |
-| 65536 | 66 | 865 | 0 | 0 | 0 |
+Re-measured with `--cap 0`: `linkfill.py --ladder <length> --fill
+<length-8> --seconds 30 --cap 0`, with the driver's four interval timers
+and the controller's own transfer and byte counters read twice inside the
+window, 14 s apart, so every delta is traffic at one length:
 
-Payload kB/s is window exchanges times fill over 5 s, in units of 1000
-bytes. **Flat with length**, at about 54% of the 1.5625 MB/s the 12.5 MHz
-link clock moves. The limit is therefore a cost paid per byte, not per
-exchange, and where it is paid - the generator, the controller's software
-check over each received word, or the byte pipe's copy to the reader - is
-not measured.
+| length | transfers | period us | `trx` us | `turn` us | `wake` us | `pre` us | in `trx` | payload kB/s |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 47380 | 295.5 | 258.2 | 16.0 | 16.6 | 4.5 | 87.4% | 839 |
+| 4096 | 4589 | 3050.8 | 2936.4 | 56.8 | 18.4 | 39.4 | 96.2% | 1340 |
+| 65536 | 297 | 47104.4 | 45764.8 | 748.6 | 20.6 | 615.9 | 97.2% | 1391 |
+
+`trx` is the `spi_sync` call, `turn` the end of a transfer to the
+coprocessor's next request interrupt, `wake` that interrupt to the threaded
+handler, `pre` the handler to the next `spi_sync`. The four sum to the
+period within 0.1% at every length, so nothing is spent outside them.
+Payload kB/s is transfers times fill over the 14 s span, 1000 bytes to the
+kB. One verb transfer at 256 fell inside the 4096 and 65536 spans; it moves
+the means by under 0.1%. No check error, no flow pause, 0 bad.
+
+**`trx` is a straight line: 80 us plus 0.697 us a byte.** It predicts
+2935 us at 4096 against 2936 measured. 0.697 us a byte is 2.79 us a 32-bit
+word, against 2.56 us for the bits themselves at 12.5 MHz: the same 2.798
+us a word the 2026-12-07 one-burst-per-refill entry measured driving the
+other direction, where about 7.6 us of idle per 32-word burst was put down
+to the SDMA refill under the ERR009165 workaround. So the per-byte cost
+is the controller's wire rate, the same in both directions, and at 65536
+the link spends 97% of its time clocking.
+
+Of the time outside `trx` at 65536, `turn` (749 us) includes the
+coprocessor building the next 64 KB, whose own build time read 412 us an
+exchange, and `pre` (616 us) grows with length from 4.5 us at 256 - about
+9.3 ns a byte, consistent with the driver's software check field and
+buffer wipe over the transfer, not separately timed.
+
+The return path therefore carries **1.39 MB/s of payload at 65536 bytes
+and 12.5 MHz, 97% of the 1.435 MB/s the wire rate allows**. Raising it
+means a faster link clock or a shorter idle per burst.
 
 ### Still open
 
