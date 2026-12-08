@@ -20595,3 +20595,71 @@ is 618, leaving about 890 us for the post-transfer work plus whatever
 running trial reached, so it canceled the return and left the core at
 240 MHz. A bare `clk 480` restored it; `clk_hz 480000000`,
 `clk_trial_armed 0`, and `whoami` answered afterwards.
+
+## 2026-12-07 - driver 0025: the host's 1.37 ms is two software checksums
+
+`kernel/x8h7/0025-time-the-send-paths-own-work-and-how-long-a-request-waits-on-it.patch`
+splits the send path's own work into five timers and adds `t_held`, from
+the threaded handler returning - which unmasks the request line - to the
+next hard interrupt. Sums in nanoseconds beside counts, read like the
+other `t_*` parameters. `x8h7_drv.ko` 55504 bytes `6e652a83a5c49e8f`; the
+other eight modules are byte-identical to the 0024 set. No new compiler
+warning: the three in `x8h7_drv.c` are the 8 KB stack buffer in the debug
+packet dump and two pointer-to-`int` casts in the flow pin's probe, all
+code 0025 does not touch.
+
+The install restarted the board partway through, the third install to do
+so. This time the pre-crash record ends at `x8h7_uart_remove` with no
+fault line.
+
+### Predicted, then measured
+
+Same image, 12.5 MHz link, 65536 bytes, uncapped 30 s run, read 10 s apart
+inside the window. Predicted at 480 MHz: the three timers after the
+transfer sum to about 750 us, the transmit check is most of `pre`, and
+`t_held` is a few microseconds. At 240 MHz: `t_held` about 110 us.
+
+| per exchange, us | 480 MHz core | 240 MHz core |
+|---|---:|---:|
+| `t_txcrc` - outgoing check field | 612.6 | 614.9 |
+| `t_flow` - flow-line wait | 1.8 | - |
+| `pre`, which contains both | 616.3 | - |
+| `t_rxcrc` - incoming check field | **620.4** | 616.9 |
+| `t_parse` - header checks and superframe walk, hooks included | 105.8 | 105.4 |
+| `t_wipe` - clearing both buffers | 14.4 | 14.5 |
+| after the transfer, the three summed | 740.5 | 736.8 |
+| `t_held` | **10.2** | **123.1** |
+| `turn` | 755.4 | 864.0 |
+
+All four predictions held. At 480 MHz `turn` is the 740.5 us of host work
+plus 10.2 us held plus a few microseconds of handler exit; at 240 MHz the
+host work is unchanged and `t_held` takes up the 123 us by which the
+coprocessor now finishes later.
+
+### Where the 1.37 ms goes
+
+**1233 us of every 65536-byte exchange is the check field, computed in
+software twice** - 613 us over the outgoing transfer, 620 over the
+incoming one - about 9.4 ns a byte each way. Both run in series with the
+wire: one before the transfer, one inside the window that holds the
+coprocessor's next request. That is 2.6% of the 47.1 ms exchange. The
+superframe walk, including the byte pipe's copy, is 106 us, and the wipe
+is 14.
+
+`x8h7_crc32_words` is one table lookup per byte with each word walked
+backwards: CRC-32 polynomial `0x04C11DB7`, initial value `0xFFFFFFFF`,
+most significant bit first, matching the coprocessor's peripheral. What
+it would take to cut, none of it tried:
+
+- a multi-byte-per-step software form of the same checksum, which changes
+  only the host;
+- the A53's CRC32 instructions, which compute the bit-reflected form, so
+  either the data and result are bit-reversed around them or the
+  coprocessor's peripheral is switched to reflected input and output -
+  the second is a firmware change on both ends;
+- or not checking the outgoing direction at all on a streaming exchange
+  whose payload the host sent empty, which is a protocol decision.
+
+**`t_held` is the direct reading the previous entry inferred.** Read it
+beside `turn`: a small `t_held` means the coprocessor's request waited on
+this side, and a large one means this side waited on the coprocessor.

@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x8 <x8@localhost>
+Date: Mon, 7 Dec 2026 20:49:35 -0800
+Subject: [PATCH] patch 0025
+
+---
+ x8h7_drv.c | 77 +++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 76 insertions(+), 1 deletion(-)
+
+diff --git a/x8h7_drv.c b/x8h7_drv.c
+index 5d6748f..1bc9fc0 100644
+--- a/x8h7_drv.c
++++ b/x8h7_drv.c
+@@ -204,6 +204,62 @@ module_param_named(t_pre_sum,  x8h7_pre_sum,  ulong, 0444);
+ module_param_named(t_pre_max,  x8h7_pre_max,  ulong, 0444);
+ module_param_named(t_hard_n,   x8h7_hard_n,   ulong, 0444);
+ 
++/*
++ * THE SEND PATH'S OWN WORK, split where it divides, because `pre` and the
++ * time after `spi_sync` were each one undivided figure. Measured 2026-12-07
++ * at 65536 bytes: 618 us before the transfer and about 750 after, and the
++ * request line is masked for all of it (IRQF_ONESHOT), so the coprocessor's
++ * request waits on this work and `turn` reports it as if it were the
++ * coprocessor's latency.
++ *
++ * t_txcrc   the outgoing check field, computed over the whole transfer
++ * t_flow    the wait on the coprocessor's flow line
++ * t_rxcrc   the incoming check field, recomputed and compared
++ * t_parse   the header checks and the superframe walk, including every
++ *           peripheral hook it calls - the byte pipe's copy among them
++ * t_wipe    clearing both buffers for the next exchange
++ * t_held    from the threaded handler returning, which unmasks the request
++ *           line, to the next hard interrupt. Near zero means the request
++ *           was already waiting on this side's work; large means this side
++ *           was waiting on the coprocessor
++ *
++ * Sums in nanoseconds with a count beside each, read before and after a run
++ * and divided, like the four above.
++ */
++static unsigned long x8h7_txcrc_n, x8h7_txcrc_sum;
++static unsigned long x8h7_flow_n, x8h7_flow_sum;
++static unsigned long x8h7_rxcrc_n, x8h7_rxcrc_sum;
++static unsigned long x8h7_parse_n, x8h7_parse_sum;
++static unsigned long x8h7_wipe_n, x8h7_wipe_sum;
++static unsigned long x8h7_held_n, x8h7_held_sum, x8h7_held_max;
++module_param_named(t_txcrc_n,   x8h7_txcrc_n,   ulong, 0444);
++module_param_named(t_txcrc_sum, x8h7_txcrc_sum, ulong, 0444);
++module_param_named(t_flow_n,    x8h7_flow_n,    ulong, 0444);
++module_param_named(t_flow_sum,  x8h7_flow_sum,  ulong, 0444);
++module_param_named(t_rxcrc_n,   x8h7_rxcrc_n,   ulong, 0444);
++module_param_named(t_rxcrc_sum, x8h7_rxcrc_sum, ulong, 0444);
++module_param_named(t_parse_n,   x8h7_parse_n,   ulong, 0444);
++module_param_named(t_parse_sum, x8h7_parse_sum, ulong, 0444);
++module_param_named(t_wipe_n,    x8h7_wipe_n,    ulong, 0444);
++module_param_named(t_wipe_sum,  x8h7_wipe_sum,  ulong, 0444);
++module_param_named(t_held_n,    x8h7_held_n,    ulong, 0444);
++module_param_named(t_held_sum,  x8h7_held_sum,  ulong, 0444);
++module_param_named(t_held_max,  x8h7_held_max,  ulong, 0444);
++
++/* The moment the threaded handler last returned, which is when the request
++ * line was unmasked. */
++static ktime_t x8h7_t_unmask;
++
++static inline void x8h7_span(unsigned long *n, unsigned long *sum, ktime_t t0)
++{
++  s64 ns = ktime_to_ns(ktime_sub(ktime_get(), t0));
++
++  if (ns > 0) {
++    (*n)++;
++    *sum += (unsigned long)ns;
++  }
++}
++
+ /* The moments the four intervals are measured between. Plain ktime_t rather
+  * than anything synchronized: every interval is a difference taken on one
+  * processor within a few hundred microseconds, and the counters are summed
+@@ -1589,6 +1645,7 @@ static int x8h7_pkt_send(void)
+   int                   len;
+   int                   ret;
+   bool                  crc_bad = false;
++  ktime_t               tp0;
+   /*
+    * READ ONCE, INTO A LOCAL, and used for the rest of this exchange.
+    *
+@@ -1639,6 +1696,7 @@ static int x8h7_pkt_send(void)
+    * been placed in the buffer.
+    */
+   if (crc_enable) {
++    const ktime_t tc0 = ktime_get();
+     /*
+      * THE LAST WORD OF THE TRANSFER, not two bytes past it.
+      *
+@@ -1663,6 +1721,7 @@ static int x8h7_pkt_send(void)
+     spidev->x8h7_txb[body + 1] = (uint8_t)((txc >> 8) & 0xFF);
+     spidev->x8h7_txb[body + 2] = (uint8_t)((txc >> 16) & 0xFF);
+     spidev->x8h7_txb[body + 3] = (uint8_t)((txc >> 24) & 0xFF);
++    x8h7_span(&x8h7_txcrc_n, &x8h7_txcrc_sum, tc0);
+   }
+ 
+   /*
+@@ -1696,7 +1755,12 @@ static int x8h7_pkt_send(void)
+   /* Hold off while the coprocessor still has an uncollected exchange, so
+    * this transfer does not overwrite it.
+    */
+-  x8h7_flow_wait(spidev);
++  {
++    const ktime_t tf0 = ktime_get();
++
++    x8h7_flow_wait(spidev);
++    x8h7_span(&x8h7_flow_n, &x8h7_flow_sum, tf0);
++  }
+ 
+   /*
+    * THE RETURN IS CHECKED, and ignoring it was reachable in a new way.
+@@ -1741,6 +1805,7 @@ static int x8h7_pkt_send(void)
+    * hide the error rate that is the whole point of having it.
+    */
+   if (crc_enable) {
++    const ktime_t tr0 = ktime_get();
+     const unsigned int body = exch - X8H7_CRC_BYTES;
+     uint32_t want = x8h7_crc32_words(spidev->x8h7_rxb, body / 4u);
+     uint32_t got  =
+@@ -1749,6 +1814,7 @@ static int x8h7_pkt_send(void)
+       ((uint32_t)spidev->x8h7_rxb[body + 2] << 16) |
+       ((uint32_t)spidev->x8h7_rxb[body + 3] << 24);
+ 
++    x8h7_span(&x8h7_rxcrc_n, &x8h7_rxcrc_sum, tr0);
+     x8h7_crc_checked++;
+     if (want != got) {
+       x8h7_crc_errors++;
+@@ -1782,6 +1848,7 @@ static int x8h7_pkt_send(void)
+    * the buffer, because a correct checksum over an absurd length is still
+    * not something this buffer can hold.
+    */
++  tp0 = ktime_get();
+   if (!crc_bad) {
+     if (!hdr->size) {
+       /*
+@@ -1854,6 +1921,7 @@ static int x8h7_pkt_send(void)
+       }
+     }
+   }
++  x8h7_span(&x8h7_parse_n, &x8h7_parse_sum, tp0);
+ 
+   /*
+    * This exchange's bytes including the check field, so a stale value from
+@@ -1880,9 +1948,11 @@ static int x8h7_pkt_send(void)
+   {
+     unsigned int next = exchange_bytes;
+     unsigned int wipe = (next > exch) ? next : exch;
++    const ktime_t tw0 = ktime_get();
+ 
+     memset(spidev->x8h7_txb, 0, wipe);
+     memset(spidev->x8h7_rxb, 0, wipe);
++    x8h7_span(&x8h7_wipe_n, &x8h7_wipe_sum, tw0);
+   }
+   spidev->x8h7_txl = 0;
+ 
+@@ -1931,6 +2001,9 @@ static irqreturn_t x8h7_hard_isr(int irq, void *data)
+ {
+   x8h7_t_hard = ktime_get();
+   x8h7_hard_n++;
++  if (x8h7_t_unmask)
++    x8h7_acc(&x8h7_held_n, &x8h7_held_sum, &x8h7_held_max,
++             ktime_to_ns(ktime_sub(x8h7_t_hard, x8h7_t_unmask)));
+   if (x8h7_t_trx_end)
+     x8h7_acc(&x8h7_turn_n, &x8h7_turn_sum, &x8h7_turn_max,
+              ktime_to_ns(ktime_sub(x8h7_t_hard, x8h7_t_trx_end)));
+@@ -1955,6 +2028,8 @@ static irqreturn_t x8h7_threaded_isr(int irq, void *data)
+   x8h7_pkt_send();
+   mutex_unlock(&spidev->lock);
+ 
++  /* The last thing before the line is unmasked; see t_held. */
++  x8h7_t_unmask = ktime_get();
+   return IRQ_HANDLED;
+ }
+ 
+-- 
+2.55.0.windows.5
+
