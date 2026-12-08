@@ -20474,15 +20474,27 @@ to the SDMA refill under the ERR009165 workaround. So the per-byte cost
 is the controller's wire rate, the same in both directions, and at 65536
 the link spends 97% of its time clocking.
 
-Of the time outside `trx` at 65536, `turn` (749 us) includes the
-coprocessor building the next 64 KB, whose own build time read 412 us an
-exchange, and `pre` (616 us) grows with length from 4.5 us at 256 - about
-9.3 ns a byte, consistent with the driver's software check field and
-buffer wipe over the transfer, not separately timed.
+Of the time outside `trx` at 65536, 412 us of `turn` (749 us) is the
+coprocessor building the next 64 KB, by its own build counter; **the other
+337 us is not attributed**. `pre` (616 us) grows with length from 4.5 us at
+256 - about 9.3 ns a byte, consistent with the driver's software check
+field and buffer wipe over the transfer, not separately timed.
 
-The return path therefore carries **1.39 MB/s of payload at 65536 bytes
-and 12.5 MHz, 97% of the 1.435 MB/s the wire rate allows**. Raising it
-means a faster link clock or a shorter idle per burst.
+The return path therefore carries **1.39 MB/s of payload at 65536 bytes**,
+at a 12.5 MHz bit clock (11.5 Mbit/s effective, after the idle per burst)
+and a 480 MHz coprocessor core. On wire bytes, 297 transfers of 65536 in
+13.99 s is 1.391 MB/s against the 1.435 MB/s the `trx` slope allows: 96.9%.
+The 8 bytes of header and check per exchange are under 0.02% of that gap.
+
+**What would raise it.** The link clock is the main lever: the wire is 97%
+of the period. Both gaps outside the wire run in series with the transfer
+and neither is a fixed limit, but together they are worth at most 3%: the
+coprocessor's build could overlap the previous transfer, if its transmit
+ring has a free slot to build into, which was not checked; and the
+driver's check field could use the core's CRC32 instructions, if their
+polynomial and bit order match the coprocessor's peripheral, which was not
+checked either, and the wipe could be dropped. Inside `trx`, the 7.6 us
+idle per burst costs 8% of the wire time.
 
 ### Still open
 
