@@ -20720,3 +20720,110 @@ finishes first and waits about 125 us for the coprocessor, whose frame
 build takes about 410 us an exchange. So `turn` is now set by the
 coprocessor's build, not by the host. The transfer itself is 45.6 ms,
 98.7% of the period.
+
+## 2026-12-08 - driver 0027: reloading the bridge modules no longer restarts the board
+
+Every reload of the nine bridge modules had restarted the board, including
+every run of `kernel/deploy_x8h7_modules.py`. The fault first recorded on
+2026-11-29 was in the remove paths. Unloading never faulted. What faulted
+was the next insert, tripping over what the unloaded modules had left
+behind.
+`kernel/x8h7/0027-undo-at-remove-what-each-module-registered-at-probe.patch`
+fixes it. Final set: `x8h7_drv.ko` `6125c39ea2d1e9f3`, `x8h7_h7.ko`
+`ad17fe6ecf7465a7`. No new compiler warning; the three in `x8h7_drv.c` are
+the known ones.
+
+### Prediction, then the trace
+
+Read from source first: the general-purpose input/output (GPIO) module adds
+an interrupt domain at probe and never removes it, and the domain's `ops`
+table lives in the module. `irq_domain_add` puts a new domain at the head
+of the global list, and `spi_probe` calls `of_irq_get`, which walks that
+list reading `ops->select`, before the driver's own probe runs. Predicted:
+unloading all nine modules is clean, and the fault comes on the next
+insert, in `irq_find_matching_fwspec`.
+
+Run with `panic_on_oops` 0 so the trace could survive, and the kernel log
+streamed off the board: nine `rmmod` returned 0, nothing for 15 s with no
+module loaded, then 4.6 ms after `insmod` printed `exchange_bytes now 256`:
+
+```
+[ 5314.356983] Internal error: SP/PC alignment exception: 000000008a000000 [#1] PREEMPT SMP
+[ 5314.357138] pc : 0x11000100000955
+[ 5314.357147] lr : irq_find_matching_fwspec+0xe4/0x120
+[ 5314.357277]  of_irq_get+0x88/0xe0
+[ 5314.357287]  spi_probe+0x4c/0xf0
+[ 5314.357359]  x8h7_driver_init+0x20/0x1000 [x8h7_drv]
+```
+
+The stale `ops` memory had already been reused, so the kernel jumped to a
+garbage pointer instead of reading an unmapped page; the two reloads the
+pre-crash record caught earlier the same day show the unmapped-page form,
+`Unable to handle kernel paging request` at a module address, 4.5 to 5 ms
+after the same line. The pre-crash logger kept the whole trace this time,
+because the oops did not panic.
+
+**Cost of the method:** the killed `insmod` died inside the lookup, which
+holds the domain list's lock. A clean `systemctl reboot` then hung in
+shutdown, and the board was off the network for about 98 minutes. The record
+cannot say whether it restarted on its own or was power-cycled. After an
+oops with `panic_on_oops` 0, restart with `echo b > /proc/sysrq-trigger`,
+not a clean reboot.
+
+### Five more faults, found one reload at a time
+
+Each fix let the reload get further and show the next one.
+
+| what was left behind | what it did on the next reload |
+|---|---|
+| the GPIO interrupt domain, and its mapped interrupts pointing at the module's `irq_chip` | the oops above, on every insert |
+| `/sys/kernel/x8h7_firmware` from `x8h7_h7` | the new probe could not create it (`sysfs: cannot create duplicate filename`), and the deploy script's first read ran the old module's freed `show` function |
+| the request line's trigger type: the device tree declares level-low (type 8), the driver requests falling-edge, and freeing the handler leaves the mapping retyped | `irq: type mismatch, failed to map hwirq-9`, so `spi->irq` was 0, the driver skipped the request without a word, and the link carried 2 exchanges and stopped |
+| (first fix for that, disposing the mapping) | the next request failed outright: the line belongs to the i.MX GPIO controller's domain |
+| a failed request in probe set an error and carried on, publishing `x8h7_spidev` and scheduling work, then freed it | `Unable to handle kernel NULL pointer dereference at 0x378` ten seconds later |
+
+The trigger type is now saved at probe and restored at remove, and a failed
+request ends the probe. The patch also closes the same class where no
+reload has tripped it yet: the analog-to-digital converter (ADC), GPIO, pulse-width
+modulation (PWM) and real-time clock (RTC) modules left their receive hooks
+attached; the ADC left its industrial I/O device registered; GPIO left its
+work queue; `x8h7_h7` left the debug hook; the universal asynchronous
+receiver-transmitter (UART) module destroyed its
+queue before the port that feeds it; and the bridge driver freed its state
+before devres released the request interrupt. Hooks are now set under the
+link lock, so a detached hook is not still running on another core.
+
+### The reload, with the fixed set unloading
+
+Booted into the 0027 set, then unloaded and reloaded all nine by hand:
+
+```
+26.55 rmmod x8h7_drv rc=0
+26.65 insmod drv rc=0 irq_registered=1 trx_n=4
+28.71 version: portenta-x8-m7 0.1.12 rc=0
+x8h7-resync: link already up, firmware portenta-x8-m7 0.1.12; no reset needed
+30.37 end trx_n=15 hard_n=8 crc=0/15 loaded=9
+```
+
+No oops, no type mismatch, no sysfs warning, the request interrupt
+registered, and the coprocessor needed no reset. Then `tools/linklen.py`
+on the reloaded driver: 256, 4096 and 65536 bytes all established, 0 of
+17826, 1679 and 103 checks bad.
+
+The clock read (`/sys/class/rtc/rtc1/time`) times out after the reload,
+and it does at every clean boot too, 14 times per boot in each of the last
+four records. That is this coprocessor image not answering the clock, not
+the reload.
+
+### What is still open
+
+- `deploy_x8h7_modules.py` adds 2 check-field bytes to `--expect-bytes`.
+  Since 0022 the check field is inside the exchange, so a correct driver
+  now fails that test (`EXPECTED 258 BYTES PER TRANSFER, GOT 256`). Pass
+  `--expect-bytes 0` until the script is corrected.
+- `x8h7-resync` judges the link by reading `/sys/kernel/x8h7_firmware/version`.
+  With a stale file left by an unfixed module it got an I/O error and
+  reported the link silent whatever its state.
+- The first install of 0027 over an older set still restarts the board,
+  because the modules being unloaded are the old ones. From then on,
+  reloads are clean.

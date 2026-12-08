@@ -1,0 +1,361 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x8 <x8@localhost>
+Date: Tue, 8 Dec 2026 12:00:00 -0800
+Subject: [PATCH] undo at remove what each module registered at probe
+
+Reloading the bridge modules restarted the board every time. The GPIO
+module never removed its interrupt domain, whose ops table lives in the
+module, and the next driver insert walked the domain list inside
+spi_probe -> of_irq_get -> irq_find_matching_fwspec and called through it.
+Captured 2026-12-08 with the oops left non-fatal.
+
+The same class elsewhere: adc, gpio, pwm and rtc left their receive hooks
+attached after unload; adc left its industrial I/O device registered; gpio
+left its work queue and mapped interrupts; h7 left the debug hook and
+/sys/kernel/x8h7_firmware, whose show functions the deploy script's first
+read after a reload ran in freed text; uart
+destroyed its queue before the port that feeds it; the bridge driver freed
+its state before devres released the request-line interrupt, and left that
+interrupt's mapping retyped to falling-edge, so the next probe's lookup was
+refused as a type mismatch and the reloaded driver ran with no request
+interrupt at all; the device tree's type is now restored at remove. A failed
+request now fails the probe instead of carrying on into freed memory. Hooks
+are now
+set under the link lock, so a detached hook is not still running.
+
+  x8h7_adc.c  | 11 +++++++++
+  x8h7_drv.c  | 76 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--
+  x8h7_gpio.c | 48 +++++++++++++++++++++++++++++++++++++-
+  x8h7_h7.c   | 19 ++++++++++++++++
+  x8h7_pwm.c  |  3 +++
+  x8h7_rtc.c  | 14 +++++++++++-
+  x8h7_uart.c | 13 ++++++++---
+  7 files changed, 177 insertions(+), 7 deletions(-)
+
+diff --git a/x8h7_adc.c b/x8h7_adc.c
+index 3a3ef22..a86d5eb 100644
+--- a/x8h7_adc.c
++++ b/x8h7_adc.c
+@@ -207,8 +207,19 @@ static int x8h7_adc_probe(struct platform_device *pdev)
+   return 0;
+ }
+ 
++/*
++ * This was empty, so the industrial I/O device stayed registered after the
++ * unload with `info` pointing at x8h7_adc_info in this module's memory, and
++ * the receive hook stayed attached to x8h7_adc_hook. A read of an ADC
++ * attribute, or an ADC package from the coprocessor, then ran freed code.
++ * The hook goes first so no package lands in a device being torn down.
++ */
+ static int x8h7_adc_remove(struct platform_device *pdev)
+ {
++  struct iio_dev *indio_dev = platform_get_drvdata(pdev);
++
++  x8h7_hook_set(X8H7_ADC_PERIPH, NULL, NULL);
++  iio_device_unregister(indio_dev);
+   return 0;
+ }
+ 
+diff --git a/x8h7_drv.c b/x8h7_drv.c
+index 44a16b0..6420227 100644
+--- a/x8h7_drv.c
++++ b/x8h7_drv.c
+@@ -36,6 +36,7 @@
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/interrupt.h>
++#include <linux/irq.h>     /* the request line's trigger type, kept across a reload */
+ #include <linux/delay.h>   /* usleep_range, the flow-control wait's fallback */
+ #include <linux/gpio/consumer.h>  /* gpiod_to_irq, for the flow line's edge */
+ #include <linux/wait.h>    /* the flow-control wait, woken by that edge */
+@@ -98,6 +99,9 @@ struct spidev_data {
+    * counted and an unbalanced pair leaves the count wrong for every later
+    * suspend, not just this one. */
+   bool                irq_wake_armed;
++  /* The request line's trigger type as the device tree mapped it, before the
++   * request below rewrote it to falling-edge. Restored at remove; see there. */
++  unsigned int        irq_dt_type;
+ };
+ 
+ /*-------------------------------------------------------------------------*/
+@@ -2085,24 +2089,51 @@ static int x8h7_pkt_send(void)
+ }
+ 
+ /**
++ * Attach or detach a peripheral's receive hook.
++ *
++ * UNDER THE LINK LOCK, because detaching is how a peripheral module promises
++ * this driver will not call into it again, and its next step is to be
++ * unloaded. Hooks are called from the parse at the end of a transfer, and
++ * every transfer holds `spidev->lock`, so taking the lock here waits out a
++ * call already running on another core; once it is released, no call can
++ * start with the old pointer. Without it a hook could be cleared while a
++ * transfer on another core was already inside it, and that call would run
++ * on in the text of a module being freed.
++ *
++ * No hook calls this, so taking the lock cannot deadlock against the parse.
++ * Before this driver has bound there is no lock and no transfer to wait for.
+  */
+ int x8h7_hook_set(uint8_t idx, x8h7_hook_t hook, void *priv)
+ {
++  struct spidev_data *spidev = x8h7_spidev;
++
+   if (idx >= X8H7_PERIPH_NUM) {
+     return -1;
+   }
++  if (spidev)
++    mutex_lock(&spidev->lock);
+   x8h7_hook[idx] = hook;
+   x8h7_hook_priv[idx] = priv;
++  if (spidev)
++    mutex_unlock(&spidev->lock);
+   return 0;
+ }
+ EXPORT_SYMBOL_GPL(x8h7_hook_set);
+ 
+ /**
++ * The per-transfer debug hook, under the link lock for the same reason as
++ * x8h7_hook_set: it is called from inside a transfer.
+  */
+ int x8h7_dbg_set(void (*hook)(void*, uint8_t*, uint16_t), void *priv)
+ {
++  struct spidev_data *spidev = x8h7_spidev;
++
++  if (spidev)
++    mutex_lock(&spidev->lock);
+   x8h7_dbg = hook;
+   x8h7_dbg_priv = priv;
++  if (spidev)
++    mutex_unlock(&spidev->lock);
+   return 0;
+ }
+ EXPORT_SYMBOL_GPL(x8h7_dbg_set);
+@@ -2309,13 +2340,26 @@ static int x8h7_probe(struct spi_device *spi)
+   /* Configure interrupt request */
+   if (spi->irq > 0) {
+     int ret;
++    /* Before the request rewrites it; remove puts it back. */
++    spidev->irq_dt_type = irq_get_trigger_type(spi->irq);
+     ret = devm_request_threaded_irq(&spi->dev, spi->irq,
+                                     x8h7_hard_isr, x8h7_threaded_isr,
+                                     IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+                                     "x8h7", spidev);
++    /* A FAILED REQUEST ENDS THE PROBE HERE. It used to set an error status
++     * and carry on: the global pointer was published, the protocol hook
++     * attached and its work scheduled, and only then was `spidev` freed - so
++     * a reload whose request failed dereferenced freed memory ten seconds
++     * later and restarted the board. Measured 2026-12-08. And it is said
++     * outside the debug build, with the code, because a debug-only message
++     * left this failure invisible in every build that runs. */
+     if (ret) {
+-      DBG_ERROR("Failed request IRQ #%d\n", spi->irq);
+-      status = -ENODEV;
++      dev_err(&spi->dev, "x8h7: request of irq %d failed (%d)\n",
++              spi->irq, ret);
++      if (spidev->flow_irq >= 0)
++        devm_free_irq(&spi->dev, spidev->flow_irq, spidev);
++      kfree(spidev);
++      return ret;
+     }
+     DBG_PRINT("IRQ request irq %d OK\n", spi->irq);
+ 
+@@ -2388,6 +2432,34 @@ static void x8h7_remove(struct spi_device *spi)
+     spidev->flow_irq = -1;
+   }
+ 
++  /* THE REQUEST LINE'S INTERRUPT TOO, for the same reason. It was left to
++   * devres, which releases it after this function returns, so a request from
++   * the coprocessor in that window ran x8h7_threaded_isr - which takes
++   * `spidev->lock` and transfers through `spidev` - on the memory freed
++   * below. devm_free_irq waits for a running handler to finish.
++   */
++  if (spi->irq > 0) {
++    devm_free_irq(&spi->dev, spi->irq, spidev);
++    /* AND THE TRIGGER TYPE, or the next load has no request interrupt.
++     * The device tree declares this line level-low; the request asks for
++     * falling-edge, which rewrites the type on the mapping, and freeing the
++     * handler leaves it rewritten. The next probe's lookup then finds a
++     * mapping whose type disagrees with the device tree and the core refuses
++     * it - "irq: type mismatch, failed to map hwirq-9" - so spi->irq is 0
++     * and the reloaded driver hears none of the coprocessor's requests.
++     *
++     * RESTORED, NOT DISPOSED. Disposing the mapping was tried first: the
++     * line belongs to the i.MX GPIO controller's domain, and the request on
++     * the next probe then failed outright. Both measured 2026-12-08.
++     */
++    if (spidev->irq_dt_type != IRQ_TYPE_NONE)
++      irq_set_irq_type(spi->irq, spidev->irq_dt_type);
++  }
++
++  /* No transfer can run now, so nothing may find this pointer again: the
++   * hook setter takes the lock through it. */
++  x8h7_spidev = NULL;
++
+   /* make sure ops on existing fds can abort cleanly */
+   kfree(spidev);
+ 
+diff --git a/x8h7_gpio.c b/x8h7_gpio.c
+index 8c50c3b..458bb6a 100644
+--- a/x8h7_gpio.c
++++ b/x8h7_gpio.c
+@@ -681,9 +681,55 @@ static int x8h7_gpio_probe(struct platform_device *pdev)
+   return 0;
+ }
+ 
++/*
++ * UNDO EVERYTHING PROBE REGISTERED OUTSIDE DEVRES, OR THE NEXT LOAD FAULTS.
++ *
++ * This was an empty function, and three things outlived the module:
++ *
++ * - THE INTERRUPT DOMAIN. irq_domain_add_linear put it on the kernel's global
++ *   domain list with `ops` pointing at x8h7_gpio_irq_ops, a table in this
++ *   module's memory. Every later interrupt lookup walks that list and reads
++ *   `ops->select` from each entry, and irq_domain_add puts new domains at the
++ *   head, so the stale one is read first. The bridge driver's own insert does
++ *   such a lookup - spi_probe calls of_irq_get before the driver's probe - so
++ *   every reload faulted there, inside irq_find_matching_fwspec, and with
++ *   panic_on_oops set the board restarted. Captured on 2026-12-08 with the
++ *   oops left non-fatal; docs/MEASURED.md carries the trace.
++ * - THE MAPPED INTERRUPTS, whose descriptors point at x8h7_gpio_irq_chip,
++ *   also in this module's memory. Disposed before the domain is removed,
++ *   because a domain with mappings left on it cannot be removed cleanly.
++ * - THE RECEIVE HOOK and THE WORK QUEUE. A GPIO interrupt package arriving
++ *   after the unload called x8h7_gpio_hook in freed text, which queued work
++ *   for gpio_irq_work_func, also freed.
++ *
++ * The order is the reverse of the path an interrupt takes: hook first, so no
++ * package can queue work; the queue next, which runs anything already queued
++ * to completion; the mappings and the domain last, once nothing can deliver
++ * to them. The GPIO chip and the pin controller are devres and go after this
++ * returns, and x8h7_gpio_to_irq already refuses a NULL domain in that window.
++ */
+ static int x8h7_gpio_remove(struct platform_device *pdev)
+ {
+-//  struct x8h7_gpio_info *inf = platform_get_drvdata(pdev);
++  struct x8h7_gpio_info *inf = platform_get_drvdata(pdev);
++  int i;
++
++  x8h7_hook_set(X8H7_GPIO_PERIPH, NULL, NULL);
++
++  if (inf->workqueue) {
++    destroy_workqueue(inf->workqueue);
++    inf->workqueue = NULL;
++  }
++
++  if (inf->irq) {
++    for (i = 0; i < X8H7_GPIO_NUM; i++) {
++      unsigned int virq = irq_find_mapping(inf->irq, i);
++
++      if (virq)
++        irq_dispose_mapping(virq);
++    }
++    irq_domain_remove(inf->irq);
++    inf->irq = NULL;
++  }
+ 
+   return 0;
+ }
+diff --git a/x8h7_h7.c b/x8h7_h7.c
+index 6ef0b2d..d225d0f 100644
+--- a/x8h7_h7.c
++++ b/x8h7_h7.c
+@@ -556,6 +556,25 @@ static int x8h7_h7_remove(struct platform_device *pdev)
+   struct x8h7_h7_priv *priv = platform_get_drvdata(pdev);
+ 
+   x8h7_hook_set(X8H7_H7_PERIPH, NULL, NULL);
++  /* The debug-mode ioctl attaches x8h7_h7_dbg to every transfer and only the
++   * same ioctl detached it, so an unload in debug mode left the bridge
++   * driver calling freed code on every exchange. This module is the only
++   * setter, so clearing it unconditionally detaches nothing else. */
++  x8h7_dbg_set(NULL, NULL);
++  /* /sys/kernel/x8h7_firmware was created at probe and never removed, so
++   * after an unload `version` and `chip_uid` stayed in sysfs pointing at
++   * show functions in freed text. The next probe then could not create them
++   * ("Cannot create 'x8h7_firmware' sysfs file"), and the first read - the
++   * deploy script's link check, right after the reload - ran freed code and
++   * restarted the board. Measured 2026-12-08. */
++  if (kobj_ref_x8h7_firmware_version) {
++    sysfs_remove_file(kobj_ref_x8h7_firmware_version,
++                      &x8h7_chip_uid_attr.attr);
++    sysfs_remove_file(kobj_ref_x8h7_firmware_version,
++                      &x8h7_firmware_version_attr.attr);
++    kobject_put(kobj_ref_x8h7_firmware_version);
++    kobj_ref_x8h7_firmware_version = NULL;
++  }
+   cdev_del(&priv->cdev);
+   device_destroy(priv->cl, priv->dev_num);
+   class_destroy(priv->cl);
+diff --git a/x8h7_pwm.c b/x8h7_pwm.c
+index ef04ea3..8bf15ff 100644
+--- a/x8h7_pwm.c
++++ b/x8h7_pwm.c
+@@ -221,6 +221,9 @@ static int x8h7_pwm_remove(struct platform_device *pdev)
+ {
+   struct x8h7_pwm_chip *x8h7_pwm = platform_get_drvdata(pdev);
+ 
++  /* The hook was left attached to x8h7_pwm_hook, so a PWM package after the
++   * unload ran freed code. Detached before the chip goes. */
++  x8h7_hook_set(X8H7_PWM_PERIPH, NULL, NULL);
+   pwmchip_remove(&x8h7_pwm->chip);
+ 
+   return 0;
+diff --git a/x8h7_rtc.c b/x8h7_rtc.c
+index 5a3a8c7..630df74 100644
+--- a/x8h7_rtc.c
++++ b/x8h7_rtc.c
+@@ -302,6 +302,17 @@ out:
+   return err;
+ }
+ 
++/*
++ * There was no remove at all. The clock device is devres and went with the
++ * driver, but the receive hook stayed attached to x8h7_rtc_hook, so an RTC
++ * package after the unload ran freed code.
++ */
++static int x8h7_rtc_remove(struct platform_device *pdev)
++{
++  x8h7_hook_set(X8H7_RTC_PERIPH, NULL, NULL);
++  return 0;
++}
++
+ static const struct of_device_id x8h7_rtc_dt_ids[] = {
+   { .compatible = "portenta,x8h7_rtc", },
+   { /* sentinel */ },
+@@ -313,7 +324,8 @@ static struct platform_driver x8h7_rtc_driver = {
+     .name           = DRIVER_NAME,
+     .of_match_table = of_match_ptr(x8h7_rtc_dt_ids),
+   },
+-  .probe = x8h7_rtc_probe,
++  .probe  = x8h7_rtc_probe,
++  .remove = x8h7_rtc_remove,
+ };
+ 
+ module_platform_driver(x8h7_rtc_driver);
+diff --git a/x8h7_uart.c b/x8h7_uart.c
+index 9e1705f..cd36a7d 100644
+--- a/x8h7_uart.c
++++ b/x8h7_uart.c
+@@ -669,11 +669,18 @@ static int x8h7_uart_remove(struct platform_device *pdev)
+ {
+   struct x8h7_uart_port *sport = platform_get_drvdata(pdev);
+ 
++  /*
++   * REVERSED, because the queue was destroyed while the port could still
++   * queue transmit work on it and the hook could still deliver to it. Hook
++   * first, so nothing arrives; the port next, which ends transmission; the
++   * queue last, which runs anything already queued. Removing the port also
++   * calls release_port, which detached the hook in the original - this does
++   * it before the port goes rather than as part of it.
++   */
++  x8h7_hook_set(X8H7_UART_PERIPH, NULL, NULL);
++  uart_remove_one_port(&x8h7_uart, &sport->port);
+   DBG_PRINT("destroying work queue\n");
+   destroy_workqueue(sport->workqueue);
+-  if (sport) {
+-    uart_remove_one_port(&x8h7_uart, &sport->port);
+-  }
+   return 0;
+ }
+ 
+-- 
+2.34.1

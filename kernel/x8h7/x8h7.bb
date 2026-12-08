@@ -174,6 +174,7 @@ SRC_URI = " \
     file://0024-send-an-empty-header-when-nothing-is-queued.patch \
     file://0025-time-the-send-paths-own-work-and-how-long-a-request-waits-on-it.patch \
     file://0026-check-eight-bytes-a-step.patch \
+    file://0027-undo-at-remove-what-each-module-registered-at-probe.patch \
 "
 SRCREV = "c0b3550691d234c043b5cd69b36275154cb19a8f"
 
