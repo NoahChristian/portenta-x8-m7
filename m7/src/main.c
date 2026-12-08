@@ -648,16 +648,25 @@ static struct k_spinlock g_out_lock;
  * reset between exchanges - that continuity is the whole point, because it is
  * what makes a duplicate or a gap visible at the far end.
  *
- * ONE PAGE OF SCRATCH, STATIC. The pattern is written into it and handed to
- * the builder, which copies. A buffer this size on the bus thread's stack
- * would be 1020 bytes of a stack that also carries the parse, and the
- * generator is not worth that risk; filling it costs the same writes a copy
- * would.
+ * THE PATTERN IS WRITTEN ONCE AND READ FROM AN OFFSET. `g_fill_ring` holds
+ * the counting sequence 0, 1, ... 255, 0, 1, ... for one subframe past a full
+ * cycle, so the run of `take` bytes starting at any value `v` is
+ * `&g_fill_ring[v]`, and the builder copies it straight into the slot.
+ *
+ * It replaced a scratch page refilled one byte at a time before every
+ * subframe. Sampling the program counter at a 65536-byte exchange put about
+ * 70% of the 410 us frame build on that loop and about 20% on the copy after
+ * it, and the build is what the host's request waits on once the host's own
+ * check field is fast (`t_held` 125 us on driver 0026). Filled on the first
+ * use, because nothing reads it before the generator is switched on.
  */
+#define G_FILL_RING_BYTES  (256u + X8H7_PEER_SUBPKT_MAX)
+
 static uint32_t g_fill_bytes;
 static uint8_t g_fill_next;
 static uint64_t g_fill_total;
-static uint8_t g_fill_page[X8H7_PEER_SUBPKT_MAX];
+static uint8_t g_fill_ring[G_FILL_RING_BYTES];
+static bool g_fill_ring_ready;
 
 /*
  * ONE PENDING REPLY FOR THE IDENTITY PERIPHERAL.
@@ -2841,10 +2850,18 @@ size_t x8h7_build_outgoing(uint8_t *buf, size_t cap)
 	if (g_fill_bytes > 0u) {
 		uint32_t want = g_fill_bytes;
 
+		if (!g_fill_ring_ready) {
+			size_t i;
+
+			for (i = 0u; i < G_FILL_RING_BYTES; i++) {
+				g_fill_ring[i] = (uint8_t)i;
+			}
+			g_fill_ring_ready = true;
+		}
+
 		while (want > 0u) {
 			size_t room = x8h7_room(&b);
 			size_t take = want;
-			size_t i;
 
 			if (take > room) {
 				take = room;
@@ -2855,22 +2872,19 @@ size_t x8h7_build_outgoing(uint8_t *buf, size_t cap)
 			if (take == 0u) {
 				break;
 			}
-			for (i = 0u; i < take; i++) {
-				g_fill_page[i] = g_fill_next++;
-			}
+			/*
+			 * The counter moves only after the subframe is in.
+			 * A generator that skipped values would show at the
+			 * far end as a gap, and a gap is what a LOST exchange
+			 * looks like - the one thing this pattern exists to
+			 * detect.
+			 */
 			if (x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA,
-			             g_fill_page, (uint16_t)take) != X8H7_OK) {
-				/*
-				 * The counter has already advanced over bytes
-				 * that are not going out, so wind it back. A
-				 * generator that skips values would show at
-				 * the far end as a gap, and a gap is what a
-				 * LOST exchange looks like - the one thing
-				 * this pattern exists to detect.
-				 */
-				g_fill_next = (uint8_t)(g_fill_next - take);
+			             &g_fill_ring[g_fill_next],
+			             (uint16_t)take) != X8H7_OK) {
 				break;
 			}
+			g_fill_next = (uint8_t)(g_fill_next + take);
 			g_fill_total += take;
 			want -= (uint32_t)take;
 		}

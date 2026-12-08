@@ -20827,3 +20827,45 @@ the reload.
 - The first install of 0027 over an older set still restarts the board,
   because the modules being unloaded are the old ones. From then on,
   reloads are clean.
+
+## 2026-12-08 - image `938cba92`: the return-path generator copies its pattern instead of writing it
+
+With driver 0026 the host finished its work first and waited for the
+coprocessor: `t_held` 125 us at 65536 bytes, against a frame build of about
+410 us. Sampling the coprocessor's program counter (`DWT_PCSR`,
+`0xE000101C`, read with `tools/m7peek.py --samples` while `linkfill`
+streamed; it does not halt the core) put about 70% of the build's samples
+on the generator's byte loop in `x8h7_build_outgoing`, writing the counting
+pattern into a scratch page one byte at a time, and about 20% on `memcpy`
+copying that page into the slot. That is about 110 samples, so the shares
+are rough.
+
+The generator now copies from `g_fill_ring`, which holds the sequence 0 to
+255 for one subframe past a full cycle and is filled once, so the run
+starting at any value is a pointer into it. The bytes on the wire are
+unchanged, and the counter advances only after a subframe is added.
+`m7/src/main.c`; 63260 bytes of flash. `tools/linkcheck.py` passed before
+the flash and `tools/linklen.py` passed 9 of 9 lengths after it.
+
+### Predicted, then measured
+
+Driver 0027 (`6125c39e`), which leaves the transfer, check and timing code as
+0026 had it. The baseline was re-measured on 0027 before the flash. 480 MHz
+core, 12.5 MHz link, 65536 bytes, uncapped. Predicted: the build drops to
+120-150 us, `t_held` to a few microseconds, `turn` to about the host's 282
+us, and throughput gains about 0.3%.
+
+| per exchange | image `0958b788` | image `938cba92` |
+|---|---:|---:|
+| coprocessor frame build, us (`linkfill` `bld us/x`) | 411.8 | **189** (76 on the first run after reset) |
+| `t_held`, us | 125.1 | **8.7 to 9.1** |
+| `turn`, us | 408.4 | **292** |
+| payload over 20 s, bytes | 28262685 | 28327957 |
+| payload rate | 1.413 MB/s | **1.416 MB/s** |
+
+The build came in faster than predicted on the first run, then settled
+at 189 us on three later runs, and that is not explained. Both are below
+the host's 282 us, so `t_held` is 9 us either way and `turn` is again the
+host's own work plus handler exit. Throughput rose 0.23%. 0 bytes lost, 0
+check errors, 0 reverts. The rest of the build is the copy into the slot,
+which any real producer also pays.
