@@ -36,6 +36,7 @@
 #include "coreclock.h"
 #include "coreclock_plan.h"
 #include "periph.h"   /* p_pwm_clock_changed(): the outputs follow the clock */
+#include "x8h7_slave.h"  /* x8h7_flow_hold(): the link holds across a change */
 
 /*
  * THE BUS PRESCALER IS A DEVICE-TREE CONSTANT AND IS READ FROM THERE RATHER
@@ -136,16 +137,11 @@ BUILD_ASSERT(IS_ENABLED(CONFIG_SOC_STM32H747XX_M7),
  * waits before looking. It is released explicitly on every path out; this
  * value is the backstop, and `x8h7_flow_hold` runs it off a timer so the
  * release does not depend on this thread running again.
+ *
+ * The hold is taken inside this file rather than around the call in the verb
+ * so that a second caller cannot forget it.
  */
 #define HOLD_MS  10u
-
-/*
- * Declared here rather than taken from a header because that is this tree's
- * convention for the transport's interface - `main.c` declares the same
- * functions the same way. The hold is taken inside this file rather than
- * around the call in the verb so that a second caller cannot forget it.
- */
-int x8h7_flow_hold(uint32_t ms);
 
 static uint32_t boot_hz;
 static uint32_t loop_hz;       /* the loop in force; moves with the multiplier */

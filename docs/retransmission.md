@@ -25,10 +25,10 @@ down, because the second is the argument against building it.
 Three facts, each from one place in the tree:
 
 - **A failed check discards the superframe and asks for nothing.**
-  `m7/src/x8h7_slave.c`, the `bad` branch of the consumer: the payload is
-  dropped before its header is parsed, because a four-byte header guarded by
-  one exclusive-or of its own length will usually still check out over
-  corrupted bytes.
+  `m7/src/x8h7_slave_thread.c`, the `bad` branch of the consumer: the
+  payload is dropped before its header is parsed, because a four-byte header
+  guarded by one exclusive-or of its own length will usually still check out
+  over corrupted bytes.
 - **The outgoing slot is freed on clock-out.** `shared/x8h7_xchg.c`,
   `x8h7x_exchange_done`: "THE OUTGOING SLOT HAS BEEN CLOCKED, so it is free."
   The slot is released before and regardless of what the far end made of it,

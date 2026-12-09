@@ -13,7 +13,7 @@ WHY THE ARMING FRAME IS SENT FROM INSIDE THE CAPTURE.
 ==========================================================================
 
 The generator's counter runs from boot and is never restarted - see the note
-beside V_TXFILL in m7/src/main.c, which explains that restarting it would look
+beside V_TXFILL in m7/src/verbs.c, which explains that restarting it would look
 exactly like the duplicated exchange the pattern exists to detect. So the only
 way to know how many bytes it produced during a window is to read `fill_total`
 at both ends of that window.

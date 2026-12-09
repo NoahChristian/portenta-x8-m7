@@ -34,7 +34,15 @@ project(portenta_x8_m7)
 
 target_sources(app PRIVATE
 	src/main.c
+	# The verb handlers and their table, sharing verbs.h with main.c.
+	src/verbs.c
+	# The transport, in four files sharing x8h7_slave_priv.h: the buffers,
+	# arming and completion interrupt; the thread; bringing it up; and the
+	# counters' accessors.
 	src/x8h7_slave.c
+	src/x8h7_slave_thread.c
+	src/x8h7_slave_start.c
+	src/x8h7_slave_stats.c
 	# The restart counter, kept in the backup domain's registers. In m7/
 	# rather than shared/ because it is the only file here that reads this
 	# part's registers for something other than the bus.

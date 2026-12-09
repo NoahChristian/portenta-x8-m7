@@ -2,6 +2,13 @@
 
 Design reasoning and history moved out of the source's comments. The source keeps what each piece does and the constraint that keeps it correct; each heading here is the name a comment in the source cites.
 
+**These notes cover `verbs.c` too.** On 2026-12-09 the verb handlers, their
+numbers and `verb_rows` moved from `main.c` into `verbs.c`, and `verbs.h`
+holds what the two share: the verb table `main.c` routes through, and the
+counters and status fields `main.c` keeps for the verbs to report. Verbs are
+reached through the table, so no call crosses the cut, and no function in
+the image changed size.
+
 ## What this image replaces, and what is tested
 
 **What this replaces, and what that costs.** The vendor's firmware on this core
@@ -391,7 +398,7 @@ different 0.1.11 image. That is the right trade for a number that would
 otherwise move three times in an afternoon, and it is why the note printed in
 that case names the attested image's digest.
 
-`X8H7_DWT_LSU` in x8h7_slave.c is the instrument, and the core's own
+`X8H7_DWT_LSU` in x8h7_slave_priv.h is the instrument, and the core's own
 `DWT_LSUCNT` is what it reads: a layout-sensitive load-store stall is
 precisely what that counter measures, which revives it for a different
 reason than the timing peak it was first asked for and then retired.
@@ -958,7 +965,7 @@ and the verb stopped answering. A verb of its own costs one table row and
 leaves that margin alone.
 
 Read as **deltas** across one length's traffic, and never compared against
-another image: see X8H7_DWT_LSU in x8h7_slave.c for why.
+another image: see X8H7_DWT_LSU in x8h7_slave_priv.h for why.
 
 ## Short-exchange fields in dwt
 

@@ -67,7 +67,7 @@ of four. That bound keeps every block inside one frame.
    generator, so they take only the room nobody with a waiting reader wanted.
 4. **Give it a verb**, for start, stop and the counters: a `V_` number below
    `0x80` (the next free is `0x1C`), a handler, and a row in `verb_rows` in
-   `m7/src/main.c`. `verb_adcdual` is the model: every reply carries the
+   `m7/src/verbs.c`. `verb_adcdual` is the model: every reply carries the
    counters, so the start and stop replies hold the whole run's accounting.
 5. **Read it on the host.** On the board, read `/dev/x8h7_ui` raw and split it
    at each boundary: `A5 5A` begins a frame, `AD` plus your kind begins a

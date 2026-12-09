@@ -21805,3 +21805,55 @@ running kernel's, so whatever it names was already absent there. Nine
 **Not done:** the image was built, not written to the board. Adding the
 layer to a tree from a fresh `repo sync` has not been run either; only this
 switch of an existing tree has.
+
+## 2026-12-09 - the coprocessor's two largest files split, and the link runs the same
+
+`m7/src/x8h7_slave.c` (3,743 lines) became four files sharing
+`x8h7_slave_priv.h`, and the verb handlers left `m7/src/main.c` (2,706
+lines) for `verbs.c`. Lines were moved, not rewritten. Compared as
+multisets, every line of the two old files is in the new ones, apart from
+`static` dropped on the shared names, the hand-written prototypes now in
+`x8h7_slave.h`, and five build-time handles marked `__unused` in the
+private header. The cut and its reasoning are in
+`docs/notes/m7/x8h7_slave.md`, "The four files, since 2026-12-09".
+
+The firmware version stays 0.2.2, because nothing the other end can observe
+changed. Images are told apart by digest. `f6c0310b` is the split.
+`28b14f35` is the 0.2.2 image that was running before the flash, and
+`b365270b` is the same source rebuilt here as the size baseline. No commit
+since `28b14f35` was built touched a file in the image. The two digests
+differ because the two builds ran in different directories.
+
+**Code size, by symbol, against `b365270b`:**
+
+| symbol | before | after |
+|---|---:|---:|
+| `x8h7_spi_isr`, the completion interrupt | `0x23c` | `0x23c` |
+| `arm_or_park`, the arming | `0x274` | `0x274` |
+| `slave_loop`, the thread | `0x5fc` | `0x628` |
+| all function code | 88,796 B | 88,824 B |
+
+No verb handler changed size. Both builds had 0 compiler warnings.
+
+**On the board.** `linkcheck` passed 87 checks before the flash. The image
+was flashed and read back equal, `gate` answered `portenta-x8-m7 fw 0.2.2`,
+`tools/linklen.py` passed 9 of 9 lengths in both directions (row in
+`length_gate.csv`), and the image was confirmed.
+
+**Throughput at 256 bytes**, where the thread's share of each exchange is
+largest. The coprocessor was reset over the debug port before each pair of
+runs. Each run was `linkfill.py --ladder 256 --fill 248 --seconds 20 --cap
+0`, and every run lost 0 bytes, with 0 bad checks:
+
+| image | exchanges in the 20 s window | build us per exchange | core cycles per arming |
+|---|---:|---:|---:|
+| before, `28b14f35`, run 1 | 72,872 | 2.3 | 782.1 |
+| before, run 2 | 72,369 | 2.3 | 782.1 |
+| after, `f6c0310b`, run 1 | 72,853 | 2.0 | 800.1 |
+| after, run 2 | 72,808 | 2.4 | 800.0 |
+
+The exchange count is the same within the 0.7% spread between runs of one
+image. Arming took 18 more cycles a time, 37 ns at 480 MHz, with
+`arm_or_park` the same size. The arming instrument depends on code layout,
+and its own source says not to compare it across images, so that figure
+belongs to the new layout and is not a regression in the arming code.

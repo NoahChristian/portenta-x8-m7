@@ -820,7 +820,7 @@ restart    could not announce a waiting reply
 ```
 
 That is `BOOTEPOCH_REASON_MUTE`, set by `mute_restart` in
-`m7/src/x8h7_slave.c:2280` and stored in a register the reset does not clear.
+`m7/src/x8h7_slave_thread.c` and stored in a register the reset does not clear.
 The condition is `X8H7_MUTE_LIMIT` idle-timer wake-ups - about ten seconds -
 with a reply built and the request line never clocked. The comment beside it
 says why a restart rather than a retry: being mute cannot be inspected from

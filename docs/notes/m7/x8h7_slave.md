@@ -4,6 +4,48 @@ Design reasoning and history moved out of the source's comments. The source
 keeps what each piece does and the constraint that keeps it correct; each
 heading here is the name a comment in the source cites.
 
+## The four files, since 2026-12-09
+
+The transport was one 3,743-line file until 2026-12-09. It is now four,
+sharing `x8h7_slave_priv.h`, with `x8h7_slave.h` as the interface the rest
+of the image uses:
+
+| File | Holds |
+|---|---|
+| `x8h7_slave.c` | the buffers and their carving, the arming, the completion interrupt, and `program_peripheral` |
+| `x8h7_slave_thread.c` | the thread: parsing, building, the stall path, the request line, and `x8h7_command_exchange` |
+| `x8h7_slave_start.c` | clocks, pins, the direct memory access channels and starting the thread |
+| `x8h7_slave_stats.c` | the counters' accessors |
+
+**The cut follows what the compiler inlines.** At `-O2` a function called
+from another file is no longer inlined, so everything the arming and the
+completion interrupt inline stayed with them: `program_peripheral` is still
+in `x8h7_slave.c`. The thread's own inlined helpers moved with the thread:
+`recarve_fall`, `request_release` and `request_assert`. The two helpers
+both sides inline, `rx_carve_plan` and `cyc_add`, are `static inline` in
+the private header.
+
+**The pin and controller handles are one static copy per file**, in the
+private header. As statics they are build-time constants the compiler folds
+into the code. As externs, every use would load them from memory, the arming
+included.
+
+**What the split changed in the image**, by symbol size against the image
+built from the commit before it:
+
+- `x8h7_spi_isr` (`0x23c`) and `arm_or_park` (`0x274`), the completion
+  interrupt and the arming, are the same size;
+- `slave_loop` grew 44 bytes, from `0x5fc` to `0x628`. The counters it
+  updates are now defined in another file, so it loads each one's address
+  separately instead of reaching them from one base address;
+- `x8h7_bus_start` calls `rx_carve_apply`, `dwt_lsu_init` and
+  `program_peripheral` where it used to inline them. That costs nothing
+  measurable, because it runs once;
+- all function code together grew 28 bytes, from 88,796 to 88,824.
+
+The thread's throughput after the split is in `docs/MEASURED.md`,
+2026-12-09.
+
 ## Transport design and history
 
 The slave-select edge driven transport.
