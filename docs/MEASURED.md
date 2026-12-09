@@ -21534,5 +21534,59 @@ halt also added exactly one to the driver's `rx_bad_header` count, logged as
 header from the stalled coprocessor. So the coprocessor sent a serial-port
 frame the host had already accepted a second time after it resumed, and
 nothing on the host recognizes a repeat. Seen only with the core halted by a
-debugger; not yet traced in the coprocessor's exchange code, and no other
-condition that leaves an exchange unprepared has been tried.
+debugger; traced below.
+
+### The repeated frame, traced: a delivered exchange counted as short
+
+Five more halts, one at a time, with the coprocessor's `wire` report read
+(`tools/x8link.py wire`) before and after each:
+
+| Halt | Serial stream | Host `rx_bad_header` | Coprocessor `short_exchanges` |
+|---|---|---|---|
+| 1 | 60,000 of 60,000 in place | unchanged | unchanged |
+| 2 | 3 bytes received twice | +1 | +1 |
+| 3 | 3 bytes received twice | +1 | +1 |
+| 4 | 3 bytes received twice | +1 | +1 |
+| 5 | 4 bytes received twice | +1 | +1 |
+
+One for one, and the halt without a repeat moved neither count. Every other
+error count in the report stayed put: `check_errors`, `stalls`,
+`size_reverts`, `arm_failures`, `rx_dropped`, `spi_ovr`, `spi_udr`. The
+image's own record of its latest short exchange, read with `tools/m7peek.py`
+at the addresses `nm` gives for release 0.2.1: `short_armed_words` 63,
+`short_moved_words` 62, with the length in force 64 words. So it was a full
+256-byte exchange counted one word short.
+
+The sequence, from the counts above and the code:
+
+1. A halt stops the core, not the serial peripheral bus (SPI) peripheral or
+   its direct memory access (DMA). The exchange already armed is clocked
+   whole, and Linux accepts its frame: the bytes that later repeat.
+2. Re-arming happens only in the end-of-transfer interrupt
+   (`x8h7_spi_isr_body`), which cannot run while the core is halted. Linux
+   starts the next exchange anyway: it waits only on the back-pressure line,
+   which says the receive ring is full, not that the engine is armed. That
+   exchange meets an unarmed peripheral, and Linux discards its all-zero
+   header: `rx_bad_header` +1.
+3. On resume, the interrupt reads 62 moved of 63 armed, after the unarmed
+   exchange had clocked the peripheral. `x8h7x_exchange_done` in
+   `shared/x8h7_xchg.c` counts it short, `short_exchanges` +1. A short
+   exchange is taken to mean the outgoing superframe did not all go out, so
+   the handler returns before clearing that slot's header and arms the same
+   slot again.
+4. The next exchange carries the same frame. The frame has no sequence
+   number, so Linux delivers its bytes a second time.
+
+Why the count read 62 is not established. What is established is that a short count does not
+prove the controller missed the frame. It reads short here after the
+controller had accepted the frame whole. Re-sending on a short count
+therefore delivers twice whenever the count is wrong, and dropping the
+resend would lose the frame whenever it is right. Only a receiver that can
+tell a repeat from new data handles both, which means a sequence number in
+the frame and a change to the wire format at both ends.
+
+**Reachable without a debugger?** Only if the end-of-transfer interrupt stays
+unserviced until Linux starts its next exchange. Linux's turnaround averaged
+about 158 us in these runs (`t_turn_sum` over `t_turn_n`). Nothing measured
+so far delays the interrupt that long, and no search for something that
+could has been made.
