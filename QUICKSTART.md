@@ -1,15 +1,20 @@
 # Quickstart
 
-Three paths, each needing more than the one before. Every version below is the
-one this tree was last built and tested with, on 2026-12-07; a different
-version is untested, not forbidden.
+Three paths, each needing more than the one before. Where a version is given
+as "tested with", it is the one this tree was last built and tested with; a
+different version is untested, not forbidden.
+
+Commands run the same in PowerShell and in sh or bash, except where a
+block shows both forms.
 
 ## 1. Host tests only — no board, no toolchain
 
-Python **3.14.6** and **cryptography 50.0.2**, which `tools/imgsign.py` and
-`tools/m7load.py` sign their test images with. Everything else is standard
-library. Without it, `m7load.py rehearse` refuses to run, and
-`imgsign.py selftest` skips its signing checks and still prints a pass.
+Python **3.13 or newer** and the **cryptography** package, which
+`tools/imgsign.py` and `tools/m7load.py` sign their test images with.
+Continuous integration runs Python 3.13 and 3.14; tested with 3.14.6 and
+cryptography 50.0.2. Everything else is standard library. Without
+cryptography, `m7load.py rehearse` refuses to run, and `imgsign.py selftest`
+skips its signing checks and still prints a pass.
 
 ```sh
 pip install -r tools/requirements-ci.txt   # cryptography, at that version
@@ -45,11 +50,11 @@ image inside it has SHA-256 `d893e87a4368f85e25022e59008e3abef4019d09fce663c7538
 and path 3 rebuilds it byte for byte from the tag. An image you built and
 signed yourself goes through the same commands.
 
-```powershell
+```sh
 gh release download v0.2.1 -R NoahChristian/portenta-x8-m7 -p 'm7-0.2.1.signed.bin' -p SHA256SUMS
 ```
 
-Host: Python 3.14.6 with **paramiko 5.1.0**.
+Host: path 1's Python, plus the **paramiko** package (tested with 5.1.0).
 
 **The board can run the vendor's stock image or path 3's.** The stock Linux
 microPlatform (LmP) image cannot be published from here: it carries the chip
@@ -69,8 +74,20 @@ says what is missing; `flash` refuses until every row is ok. It also needs
 `python3`, OpenOCD and `/dev/x8h7_ui` on the board, which the gate and the
 writer use.
 
+The board password, for account `fio` over secure shell (SSH), goes in an
+environment variable:
+
 ```powershell
-$env:X8_PASSWORD = '<board password>'          # account fio, over secure shell (SSH)
+$env:X8_PASSWORD = '<board password>'          # PowerShell
+```
+
+```sh
+export X8_PASSWORD='<board password>'          # sh or bash
+```
+
+Then:
+
+```sh
 python tools/linkcheck.py                      # mandatory before any flash
 python tools/imgsign.py checksig --pub tools/update_pubkey.h --core m7 --in m7-0.2.1.signed.bin
 python tools/m7load.py prepare   --host <host> # once per board; read-only check: preflight
@@ -82,7 +99,7 @@ python tools/m7load.py confirm --host <host>   # only this marks the image good
 
 **Revert, one line:**
 
-```powershell
+```sh
 python tools/m7load.py revert --host <host> --yes-flash
 ```
 
@@ -182,10 +199,12 @@ python3 <this repo>/kernel/apply_local_fixes.py --mac AA:BB:CC:11:22:33 --pubkey
 <this repo>/kernel/lmp_build.sh               # parse, fetch, kernel, driver, image
 ```
 
+`apply_local_fixes.py` makes twelve changes to the build tree; the last two
+install this project's MIT bridge driver and the kernel patch and
+configuration fragments, including processor speed control. Each step is
+listed in `docs/bringup_sop.md`, section 1.
+
 Then verify the image and write it to the embedded MultiMediaCard (eMMC) with
 the chip vendor's Universal Update Utility **uuu 1.5.243** (`libuuu_1.5.243-0-g230f1b1`),
 which must run on the computer the board's Universal Serial Bus (USB) cable is
-plugged into: `docs/bringup_sop.md`, sections 3 and 4. `apply_local_fixes.py`
-exits 3 when its step 11, the driver patch, still needs the hand steps it
-prints, including `bitbake -c unpack x8h7` first. Exit 3 means those steps
-remain, and the image built without them lacks the driver's header check.
+plugged into: `docs/bringup_sop.md`, sections 3 and 4.

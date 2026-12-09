@@ -1,5 +1,14 @@
 # Portenta X8 - M7 Interface — a compute-on-every-core acquisition platform
 
+- **You need:** an Arduino Portenta X8, and Python on your computer. The full
+  build also needs Ubuntu 22.04, natively or under the Windows Subsystem for
+  Linux (WSL2).
+- **You get:** MIT-licensed firmware for both STM32 cores that still gives
+  Linux its analog inputs, pulse-width modulation outputs, controller area
+  network ports, serial port, clock and general-purpose pins, plus signed
+  flashing that reverts by itself if the new image fails.
+- **Start at:** `QUICKSTART.md`. Its first path needs no board.
+
 ## The problem this exists to solve
 
 The Portenta X8 carries two processors and seven programmable cores, and ships
@@ -46,7 +55,8 @@ capacity while keeping the i.MX's full peripheral set and Linux.
 arrangement the M7 answers the inter-chip link on behalf of the STM32's
 peripherals, and Linux sees each one as an ordinary kernel device. Here the M7
 runs this project's own Zephyr firmware, and it answers the same identifiers,
-so the vendor's Linux drivers, unmodified, register the same devices:
+so Linux registers the same devices. The Linux side is this project's own MIT
+modules, `kernel/x8h7_host/`, which replaced the vendor's in 2026-12:
 
 | Identifier | Device | Checked on the board | Not exercised yet |
 |---|---|---|---|
@@ -58,10 +68,9 @@ so the vendor's Linux drivers, unmodified, register the same devices:
 | `0x07` | the 34-pin general-purpose input/output (GPIO) expander | all 34 lines registered; two pins jumpered: levels 20 of 20 both ways, and 20 of 20 edges reaching Linux as interrupts | the other 32 lines on a pin |
 
 The third column is what was measured, each with its figures in
-`docs/MEASURED.md`. Two of those results need this project's patches to the
-host's driver, not the vendor's modules as shipped: the serial port's whole
-writes (patches 0028 and 0029) and the clock alarm (0030).
-`tools/linkgaps.py` lists each open item with the exercise that would close
+`docs/MEASURED.md`. Two of those results need this project's modules and fail
+with the vendor's as shipped: the serial port's whole writes and the clock
+alarm. `tools/linkgaps.py` lists each open item with the exercise that would close
 it. Beside these, `0x09` is the coprocessor describing itself, `0x0A` the byte
 pipe the application protocol rides in, and `0x0B` the transport describing
 itself; the table of identifiers is `docs/PROTOCOL.md`'s, from
@@ -93,11 +102,6 @@ What it does cost:
   output does not drive while it measures. It is refused, as a timeout on the
   host, when another output on the same timer is running, because measuring
   would stop that output and change its period.
-- **The host's PWM module shares one settings packet across all ten
-  outputs**, so exporting an output in sysfs can start it driving with
-  another output's period. Wire one PWM pin to another only through a series
-  resistor. The fix belongs in the host module, which this project patches
-  but has not changed for this.
 - **Resetting the coprocessor takes every bridged device down with it**, and
   flashing the M7 resets it. Linux's devices stop answering until the link
   comes back.

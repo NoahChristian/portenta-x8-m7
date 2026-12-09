@@ -58,5 +58,5 @@ rung it was commanded from:
    `coreclock_plan.h`
 3. any other multiplier in the band, highest loop first
 
-`freq_table.md` lists the choice for every whole-megahertz rate, and
+`docs/freq_table.md` lists the choice for every whole-megahertz rate, and
 `tools/freqtable.py` generates it from the same rule.

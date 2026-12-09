@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Write freq_table.md: every core clock the coprocessor's loop can produce.
+"""Write docs/freq_table.md: every core clock the coprocessor's loop can produce.
 
-    python tools/freqtable.py            write freq_table.md at the repo root
+    python tools/freqtable.py            write docs/freq_table.md
     python tools/freqtable.py --check    exit 1 if the file is out of date
     python tools/freqtable.py --selftest
 
@@ -19,7 +19,7 @@ import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(os.path.dirname(HERE), "freq_table.md")
+OUT = os.path.join(os.path.dirname(HERE), "docs", "freq_table.md")
 
 OSC_HZ = 64_000_000          # the internal oscillator the loop is fed from
 DIVM = 8                     # m7 board device tree, unchanged by any rung

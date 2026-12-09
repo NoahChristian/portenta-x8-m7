@@ -10,17 +10,17 @@ SPDX-License-Identifier: MIT
 
 Runs on the build host, in the same directory as the scripts it drives.
 
-WHY THIS EXISTS. `docs/bringup_sop.md` lists eleven scripts and the order
-they go in, and a person reading that list types eleven commands. Four of
+WHY THIS EXISTS. `docs/bringup_sop.md` lists twelve scripts and the order
+they go in, and a person reading that list types twelve commands. Six of
 them touch files a `repo sync` reverts, so the list gets retyped after every
 sync, and the step that gets skipped is whichever one the reader's eye
 jumped. The runbook names this absence as its own gap.
 
 WHAT THIS DOES NOT DO, AND THE RESERVATION IS THE POINT.
 
-It does not decide whether a step was already applied. Every one of the
-nine scripts that has a `--check` mode exits 0 in that mode whether the
-change is present or absent, and the two states are told apart only by the
+It does not decide whether a step was already applied. Steps 3 to 10 exit
+0 in `--check` mode whether the change is present or absent, and the two
+states are told apart only by the
 wording each script prints - "would add" against "already present, would be
 replaced", differently phrased in each. A driver that read those strings
 would be a control resting on nine separate pieces of prose, and the first
@@ -29,11 +29,16 @@ exit code is what is believed here, with one meaning per value, and the
 already-applied question is left where it is answered correctly: inside each
 script, every one of which is idempotent and says what it found.
 
-It does not take a build-tree location either. Nine of the eleven scripts
-have `~/lmp` compiled into them, so an option here could not be honored for
-them. An option honored for two steps out of eleven would move those two and
-leave the other nine silently writing the old tree. Changing the tree root
-means changing those scripts.
+Steps 11 and 12 are the two installers, and their `--check` means something
+else: exit 0 when the layer already matches this repository, 1 when it does
+not yet. So in check mode a 1 from either is reported as "would install",
+not as a failure; in apply mode a 1 still means the install did not take.
+
+It does not take a build-tree location either. Steps 1 to 10 have `~/lmp`
+compiled into them, so an option here could not be honored for them. An
+option honored for two steps out of twelve would move those two and leave
+the other ten silently writing the old tree. Changing the tree root means
+changing those scripts.
 
 THE ORDER IS NOT ARBITRARY AND TWO PLACES IN IT ARE LOAD-BEARING.
 
@@ -41,21 +46,20 @@ Step 3 pins the bootloader version before anything touches the bootloader
 patch series. Against the newer bootloader the vendor's patches need six
 separate repairs; pinned, they apply untouched.
 
-Step 11 edits source that only exists after that recipe has been unpacked,
-so it is checked for and reported as blocked rather than run into a bare
-"not found". It is also the one step this cannot finish - see below.
+Step 11 replaces the vendor's bridge driver recipe with this repository's
+MIT one, `kernel/x8h7_host/`. Until 2026-12-09 step 11 patched the vendor
+driver instead, and needed a hand-made patch afterwards; that driver is no
+longer built, so neither is the patch.
 
-EXIT CODES, AND 3 IS NOT A FAILURE.
+Step 12 puts the kernel patch and configuration fragments in: the direct
+memory access (DMA) burst patch, tracing, the persistent store for oops
+logs, and processor speed control.
+
+EXIT CODES
 
     0   every selected step reached its end state
     1   a step reported a state it did not expect; nothing after it ran
     2   a prerequisite is missing - the build tree, or an argument
-    3   every step that could be completed was, and manual work remains
-
-3 exists because step 11 is two actions and only the first is a script: the
-patch still has to be generated from git and added to the recipe. Reporting
-0 there would be this project's recurring defect in a new place, a tool
-announcing success for a change that is half applied.
 """
 import argparse
 import os
@@ -66,24 +70,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.expanduser("~/lmp/build")
 LOCAL_CONF = os.path.join(BUILD, "conf/local.conf")
 
-# Step 11 edits this, and it exists only after `bitbake -c unpack x8h7`.
-X8H7_SRC = os.path.join(
-    BUILD, "tmp-lmp_base/work/portenta_x8-lmp-linux/x8h7/0.1-r1/git",
-    "x8h7_drv.c")
-
-UNPACK_HINT = "bitbake -c unpack x8h7"
-
-# After step 11's script runs, these are still owed. The script edits the
-# fetched tree; bitbake builds from the recipe, so an edit that is not
-# captured as a patch is discarded by the next clean and the driver would
-# otherwise report the fix applied when the build will not carry it.
-STEP11_REMAINING = [
-    "cd <x8h7 source tree> && git diff > \\",
-    "    <layer>/recipes-kernel/kernel-modules/x8h7/\\",
-    "    0001-validate-the-received-header.patch",
-    "add file://0001-validate-the-received-header.patch to SRC_URI in x8h7.bb",
-    "bitbake -c clean x8h7 && bitbake x8h7",
-]
+# The installers: their --check exits 1 for "not installed yet".
+INSTALLERS = (11, 12)
 
 
 class Step(object):
@@ -101,7 +89,7 @@ class Step(object):
 
 
 def steps(a):
-    """The eleven steps, with the arguments this invocation gives them."""
+    """The twelve steps, with the arguments this invocation gives them."""
     parallel = []
     # Forward only what was asked for. The build host's thread and job counts
     # belong to the machine it compiled on, so there are no numbers here and
@@ -144,8 +132,10 @@ def steps(a):
              True, True, identity),
         Step(10, "hold_m7_firmware.py", "hold the coprocessor reflash",
              False, True),
-        Step(11, "fix_x8h7_header_check.py", "driver validates the header",
+        Step(11, "install_x8h7_host.py", "the MIT bridge driver recipe",
              True, True),
+        Step(12, "install_kernel_extras.py",
+             "kernel patch and configuration fragments", True, True),
     ]
 
 
@@ -234,7 +224,7 @@ def run(step, check):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="apply the local fixes in order, steps 1 to 11")
+        description="apply the local fixes in order, steps 1 to 12")
     ap.add_argument("--check", action="store_true",
                     help="report what each step would do, change nothing")
     ap.add_argument("--from", dest="from_step", type=int, default=1,
@@ -276,7 +266,6 @@ def main():
 
     done = []
     skipped = []
-    manual = []
     failed = None
 
     for s in chosen:
@@ -302,20 +291,13 @@ def main():
             skipped.append(s)
             continue
 
-        if s.n == 11 and not os.path.isfile(X8H7_SRC):
-            print("    BLOCKED: the unpacked source is not there yet.")
-            print("    %s" % X8H7_SRC)
-            print("    Run this first, then re-run with --only 11:")
-            print("        %s" % UNPACK_HINT)
-            skipped.append(s)
-            continue
-
         rc = run(s, a.check)
         if rc == 0:
             print("    step %d ok" % s.n)
             done.append(s)
-            if s.n == 11 and not a.check:
-                manual.append(s)
+        elif rc == 1 and a.check and s.n in INSTALLERS:
+            print("    step %d: not installed yet, would install" % s.n)
+            done.append(s)
         elif rc == 2:
             print("    step %d: a prerequisite is missing (exit 2)" % s.n)
             failed = (s, rc)
@@ -345,17 +327,8 @@ def main():
               % ", ".join(str(s.n) for s in layer))
         print("  confirm with the two git status commands in the runbook.")
 
-    if manual:
-        print()
-        print("  STEP 11 IS NOT FINISHED. The source is edited; bitbake")
-        print("  builds from the recipe, so this is still owed:")
-        for line in STEP11_REMAINING:
-            print("    %s" % line)
-
     if failed:
         return 2 if failed[1] == 2 else 1
-    if manual:
-        return 3
     return 0
 
 

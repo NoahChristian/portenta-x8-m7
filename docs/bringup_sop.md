@@ -62,7 +62,7 @@ procedure end to end leaves all of them true at once.
 
 ## 1. Reapply the local fixes, in this order
 
-`kernel/apply_local_fixes.py` runs all eleven in order:
+`kernel/apply_local_fixes.py` runs all twelve in order:
 
 ```
 python3 apply_local_fixes.py --check --mac AA:BB:CC:11:22:33 --pubkey <path>
@@ -73,11 +73,10 @@ It stops at the first step that reports a state it did not expect, says which
 step and how to resume (`--from N`), and refuses to start at all when the
 build configuration is absent or step 9 has neither an address nor a key - so
 a missing argument surfaces before eight steps have written rather than
-after. Exit 3 means every step that could be completed was and only step 11's
-patch is still owed; that is a result, not a failure.
+after.
 
-Order matters where noted, and every script is safe to re-run. **Nine of the
-eleven take `--check`; steps 1 and 2 do not have one** and write whenever they
+Order matters where noted, and every script is safe to re-run. **Ten of the
+twelve take `--check`; steps 1 and 2 do not have one** and write whenever they
 run, which is why the driver names them and does not call them in check mode -
 a dry run that called them would change the tree it was asked to leave alone.
 
@@ -93,25 +92,17 @@ a dry run that called them would change the tree it was asked to leave alone.
 | 8 | `add_image_packages.py` | `local.conf`: device trees, debug tooling, boot-environment tools, file utilities | no |
 | 9 | `pin_board_identity.py --mac AA:BB:CC:11:22:33 --pubkey <path>` | **layer** + class: fixed hardware address, and an authorized key inside the image | address **yes**, key no |
 | 10 | `hold_m7_firmware.py` | `local.conf` + class: stops the image reflashing the coprocessor on first boot | no |
-| 11 | `fix_x8h7_header_check.py`, then regenerate the patch (below) | **layer**: the driver validates the received header | **yes** |
+| 11 | `install_x8h7_host.py` | **layer**: replaces the vendor's bridge driver recipe with this project's MIT one, `kernel/x8h7_host/` | **yes** |
+| 12 | `install_kernel_extras.py` | **layer**: the kernel's direct memory access (DMA) burst patch, and the tracing, oops-log store and processor speed control fragments | **yes** |
 
 **Step 3 must precede any work on the bootloader patch series.** Pinned to
 the older bootloader the vendor patches apply untouched; against the newer
 one they need six separate repairs, which is how that afternoon was spent.
 
-**Step 11 is two actions.** The script edits the fetched source; the patch is
-then generated from git and installed into the recipe:
-
-```
-bitbake -c unpack x8h7
-python3 fix_x8h7_header_check.py
-cd <x8h7 source tree> && git diff > <layer>/recipes-kernel/kernel-modules/x8h7/0001-validate-the-received-header.patch
-# and add `file://0001-validate-the-received-header.patch` to SRC_URI in x8h7.bb
-bitbake -c clean x8h7 && bitbake x8h7
-```
-
-Generate the patch with git. Two hand-written patches in this project failed
-on hunk arithmetic before that became a rule.
+**Steps 11 and 12 are installers.** Their `--check` exits 1 while the layer
+does not yet match this repository, and the driver reports that as "would
+install". Until 2026-12-09 step 11 patched the vendor's driver by hand; that
+driver is no longer built.
 
 ### Confirm the layer edits are present
 
@@ -256,11 +247,11 @@ board was flashed.
 - **Step 0 is unordered.** The first-session environment scripts are present
   and individually documented; their sequence is not recorded.
 - **The entry point does not report what was already applied.**
-  `kernel/apply_local_fixes.py` applies steps 1 through 11 in order and is
-  safe to re-run after a sync. What it does not do is classify a step as
-  already-applied, because all nine `--check` modes exit 0 whether the change
+  `kernel/apply_local_fixes.py` applies steps 1 through 12 in order and is
+  safe to re-run after a sync. What it does not do is classify steps 3 to 10
+  as already-applied, because their `--check` modes exit 0 whether the change
   is present or absent and only each script's own wording separates the two.
-  Reading that wording would rest the answer on nine pieces of prose, and the
+  Reading that wording would rest the answer on eight pieces of prose, and the
   first reworded message would report a step applied that was not. So the
   driver believes exit codes, and each script says for itself what it found.
 - **Five of the eleven have not been applied through the driver.** Steps 1,
