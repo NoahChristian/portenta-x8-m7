@@ -21461,5 +21461,45 @@ A CAN frame counts in `tx packets` only once the bus has acknowledged it, so
 measured from a reader that started partway through a second, which is why
 it is under 15.
 
-Not covered here: hardware flow control on the serial port, `can0` (no
-transceiver on this carrier), and analog converter 2.
+Not covered here: hardware flow control on the serial port (next section),
+`can0` (no transceiver on this carrier), and analog converter 2.
+
+## 2026-12-09 - serial port hardware flow control, held and released
+
+The MIT serial module sends bit 8 of the configure word when `CRTSCTS` is set,
+and the coprocessor passes it to `uart_configure()` as
+`UART_CFG_FLOW_CTRL_RTS_CTS`. This run checks that the bit reaches the
+peripheral and that clear to send really gates transmit. No flash, no new
+wiring: the core was neither halted nor reset.
+
+**Wiring, as found.** Transmit (PD5) is jumpered to receive (PD6), as for the
+loopback runs on 2026-12-08. Request to send (PD4) is also connected to clear
+to send (PD3). Found by measurement, not from a drawing. With flow control
+off, PD4 is not driven and both pins read 1 on PD3's pull-up. With flow control
+on, the peripheral drives PD4 low (asserted) and PD3 follows it to 0. Switching
+PD3's pull-up on and off over the debug port therefore changed nothing,
+because the request-to-send driver outranks the pull.
+
+**Method.** To deassert clear to send, PD4 was taken off the peripheral and
+driven high as a plain output. That meant writing `GPIOD_BSRR` and then
+`GPIOD_MODER` over the debug port with `tools/openocd_peek.cfg`, which uses
+`reset_config none`. To release it, PD4 was handed back to the peripheral.
+Registers were read the same way: USART2 `CR3` (`RTSE` bit 8, `CTSE` bit 9),
+`ISR` (`CTS` bit 10, `TXE` bit 7, `TC` bit 6), and the `GPIOD` mode, pull and input
+registers. The traffic ran at 115200 baud, a counting pattern compared byte
+for byte in place.
+
+| Step | Registers | Result |
+|---|---|---|
+| `stty -crtscts` | `RTSE` 0, `CTSE` 0 | 2000 of 2000 in place |
+| flow control off, PD4 forced high | PD3 reads 1 | 1000 of 1000 in place: clear to send is ignored, as it should be |
+| `stty crtscts`, PD4 still high | `RTSE` 1, `CTSE` 1, `ISR` `CTS` 0 | 0 of 1000 bytes in 3 s; afterward `TXE` 0 and `TC` 0, a byte waiting in the transmit register |
+| PD4 released | `ISR` `CTS` 1, PD3 reads 0 | the held 1000 arrive, 1000 of 1000 in place |
+| 20,000-byte write, flow control on | | 20,000 of 20,000 in place, 11,379 bytes/s (the line carries 11,520) |
+| 80,000-byte stream, held after 1 s for 3 s | `TXE` 0, `TC` 0 during the hold | 11,376 before the hold; 1317 during the debug write and a 0.3 s settle; **0 in the 3 s hold**, where the line would carry about 34,500; then 80,000 of 80,000 in place |
+| `stty -crtscts` at the end | `RTSE` 0, `CTSE` 0 | PD4 back on the peripheral and PD3's pull as found |
+
+Clear to send gates transmit, the gate opens with nothing lost, and turning
+`CRTSCTS` off clears both enable bits. Request to send was seen only asserted.
+The coprocessor empties its receive register in the interrupt, so it never
+fell behind far enough to deassert request to send in this run.
