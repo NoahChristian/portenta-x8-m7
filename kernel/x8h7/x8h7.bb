@@ -175,6 +175,8 @@ SRC_URI = " \
     file://0025-time-the-send-paths-own-work-and-how-long-a-request-waits-on-it.patch \
     file://0026-check-eight-bytes-a-step.patch \
     file://0027-undo-at-remove-what-each-module-registered-at-probe.patch \
+    file://0028-size-each-serial-chunk-to-the-exchange-and-stop-tracing-every-packet.patch \
+    file://0029-keep-a-transmit-window-on-the-serial-port-from-the-coprocessor-status.patch \
 "
 SRCREV = "c0b3550691d234c043b5cd69b36275154cb19a8f"
 

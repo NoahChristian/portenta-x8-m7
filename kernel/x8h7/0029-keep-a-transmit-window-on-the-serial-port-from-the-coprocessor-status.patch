@@ -1,0 +1,299 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x8 <x8@localhost>
+Date: Tue, 8 Dec 2026 13:00:00 -0800
+Subject: [PATCH] keep a transmit window on the serial port from the
+ coprocessor's status
+
+The coprocessor holds what this module sends in a 4096-byte ring drained at
+the baud rate, and drops what does not fit. With chunks no longer refused at
+the host, one 20000-byte write at 115200 baud kept 4226 bytes: the link
+carries tens of kilobytes a second and the line about eleven. Measured
+2026-12-08.
+
+The coprocessor now sends status opcode 0x02 with its ring's size and two
+counts from its boot: bytes accepted from the host and bytes taken out of the
+ring. It sends one when the port is configured, at its boot, each quarter of
+the ring drained, and when the ring runs empty. This module counts what it
+sends on the same scale and sends only while sent - taken is under the ring's
+size. A closed window leaves the characters in the transmit buffer and the
+next status resumes the work, so nothing waits or times out on it; a writer
+that fills the buffer blocks in the tty layer. Writers are now woken as the
+buffer drains, which this module never did.
+
+The counts are resynchronized to the coprocessor's when in-flight bytes fall
+outside 0..ring, which is a module loaded after the coprocessor booted or a
+coprocessor reset under an open port. Bytes are counted as sent before they
+are enqueued and taken back if refused, so a status cannot overtake its own
+count.
+
+tx_empty reports empty only when the coprocessor has taken every byte sent
+and said its ring is empty, so a drain waits for the line. Until the first
+status nothing is paced; a configure waits up to 100 ms for one, and a
+coprocessor that never answers is sent to as before.
+---
+ x8h7_uart.c | 172 ++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 166 insertions(+), 6 deletions(-)
+
+diff --git a/x8h7_uart.c b/x8h7_uart.c
+index 3935b09..e30d751 100644
+--- a/x8h7_uart.c
++++ b/x8h7_uart.c
+@@ -18,6 +18,7 @@
+ #include <linux/workqueue.h>
+ #include <asm/io.h>
+ #include <asm/irq.h>
++#include <asm/unaligned.h>
+ 
+ #include "x8h7.h"
+ 
+@@ -144,8 +145,36 @@ struct x8h7_uart_port {
+   int                       rx_cnt;
+   x8h7_pkt_t                rx_pkt;
+   uint8_t                   status; // used to handle busy tx and other stuff
++
++  /*
++   * THE TRANSMIT WINDOW. The coprocessor holds what this side sends in a
++   * ring that drains at the baud rate, and a write the ring has no room for
++   * is dropped there. Its status reports the ring's size and, counted from
++   * its boot, the bytes it has accepted and the bytes it has taken out of
++   * the ring. This side counts what it has sent on the same scale, and sends
++   * only while sent - taken is under the ring's size.
++   *
++   * Without it one 20000-byte write at 115200 baud kept 4226 bytes,
++   * measured 2026-12-08: the link carries tens of kilobytes a second and
++   * the line about eleven.
++   *
++   * There is no timeout on a closed window. It opens when the coprocessor
++   * reports the ring drained, which takes as long as the line takes.
++   *
++   * fc_on is set by the first status. Until then nothing is paced, which is
++   * what a coprocessor that never sends one gets.
++   */
++  spinlock_t                fc_lock;
++  bool                      fc_on;
++  bool                      fc_empty;
++  u32                       fc_ring;
++  u32                       fc_sent;
++  u32                       fc_taken;
+ };
+ 
++/* The status body: flags, ring size, accepted, taken. */
++#define X8H7_UART_STATUS_BYTES 13
++
+ struct x8h7_uart_port x8h7_uart_ports[X8H7_UART_NR_PORTS];
+ 
+ static void x8h7_uart_stop_tx(struct uart_port *port);
+@@ -154,6 +183,69 @@ static void x8h7_uart_rx_chars(struct x8h7_uart_port *sport);
+ static void x8h7_uart_tx_chars(struct x8h7_uart_port *sport);
+ 
+ 
++/*
++ * Room left in the window, or UINT_MAX before the first status.
++ */
++static unsigned int x8h7_uart_window(struct x8h7_uart_port *sport)
++{
++  unsigned long flags;
++  unsigned int  room = UINT_MAX;
++  u32           out;
++
++  spin_lock_irqsave(&sport->fc_lock, flags);
++  if (sport->fc_on) {
++    out = sport->fc_sent - sport->fc_taken;
++    room = out >= sport->fc_ring ? 0 : sport->fc_ring - out;
++  }
++  spin_unlock_irqrestore(&sport->fc_lock, flags);
++  return room;
++}
++
++static void x8h7_uart_status(struct x8h7_uart_port *sport, const uint8_t *d,
++                             uint16_t size)
++{
++  unsigned long flags;
++  u32           ring, accepted, taken;
++  s32           ahead;
++
++  if (size < 1)
++    return;
++  sport->status = d[0];
++  if (size < X8H7_UART_STATUS_BYTES)
++    return;
++  ring     = get_unaligned_le32(&d[1]);
++  accepted = get_unaligned_le32(&d[5]);
++  taken    = get_unaligned_le32(&d[9]);
++  if (ring == 0)
++    return;
++
++  spin_lock_irqsave(&sport->fc_lock, flags);
++  /*
++   * RESYNCHRONIZED WHEN THE COUNTS DISAGREE. What this side has sent and the
++   * coprocessor not yet accepted is in flight, and the window keeps that
++   * between 0 and the ring's size. Outside it the two counts do not share a
++   * start: this module was loaded after the coprocessor booted, or the
++   * coprocessor was reset under an open port. The coprocessor's count is the
++   * one that describes its ring, so it is taken. Bytes in flight across a
++   * reset are not counted; the next status corrects for them the same way.
++   */
++  ahead = (s32)(sport->fc_sent - accepted);
++  if (!sport->fc_on || ahead < 0 || (u32)ahead > ring)
++    sport->fc_sent = accepted;
++  sport->fc_ring  = ring;
++  sport->fc_taken = taken;
++  sport->fc_empty = d[0] & X8H7_UART_STATUS_TX_EMPTY;
++  sport->fc_on    = true;
++  spin_unlock_irqrestore(&sport->fc_lock, flags);
++
++  wake_up(&sport->wait);
++  /* The work finds nothing to do if nothing waits on the window. The hook
++   * is attached before probe creates the queue, and a status the
++   * coprocessor sends at its boot can arrive in between. */
++  if (sport->workqueue)
++    queue_work(sport->workqueue, &sport->work);
++}
++
+ /**
+  */
+ static void x8h7_uart_hook(void *priv, x8h7_pkt_t *pkt)
+@@ -168,7 +260,7 @@ static void x8h7_uart_hook(void *priv, x8h7_pkt_t *pkt)
+     x8h7_uart_rx_chars(sport);
+     break;
+   case X8H7_UART_OC_STATUS:
+-    sport->status = sport->rx_pkt.data[0]; // @TODO: implement this on H7 side
++    x8h7_uart_status(sport, sport->rx_pkt.data, sport->rx_pkt.size);
+     break;
+   }
+ 
+@@ -295,9 +387,23 @@ static void x8h7_uart_stop_rx(struct uart_port *port)
+ static unsigned int x8h7_uart_tx_empty(struct uart_port *port)
+ {
+   struct x8h7_uart_port  *sport = to_x8h7_uart_port(port);
++  unsigned long           flags;
++  bool                    drained = true;
++
+   DBG_PRINT("Tx empty : %x\n", sport->flags);
+   queue_work(sport->workqueue, &sport->work);
+-  return ((sport->flags & X8H7_UART_TRANSMIT) ? 0 : TIOCSER_TEMT);
++  if (sport->flags & X8H7_UART_TRANSMIT)
++    return 0;
++  /*
++   * With the window kept, empty means the coprocessor has taken every byte
++   * sent and said its ring is empty, so a drain waits for the line and not
++   * only for the link.
++   */
++  spin_lock_irqsave(&sport->fc_lock, flags);
++  if (sport->fc_on)
++    drained = sport->fc_empty && sport->fc_taken == sport->fc_sent;
++  spin_unlock_irqrestore(&sport->fc_lock, flags);
++  return drained ? TIOCSER_TEMT : 0;
+ }
+ 
+ /**
+@@ -615,14 +721,31 @@ static struct uart_driver x8h7_uart = {
+ static void x8h7_uart_send(struct x8h7_uart_port *sport, uint8_t *b,
+                            unsigned int size)
+ {
+-  unsigned int tries = 0;
++  unsigned int  tries = 0;
++  unsigned long flags;
+ 
+   while (size) {
+     unsigned int room = x8h7_pkt_room();
+     unsigned int n = size < room ? size : room;
+-
+-    if (x8h7_pkt_send_sync(X8H7_UART_PERIPH, X8H7_UART_OC_DATA,
+-                           (uint16_t)n, b) < 0) {
++    int          rc;
++
++    /*
++     * Counted as sent BEFORE it is enqueued and taken back if refused. A
++     * status counting these bytes as accepted can arrive the moment they
++     * are on the link; counted after, that status would find the
++     * coprocessor ahead of this side and resynchronize, and the late count
++     * would then hold n bytes of the window closed for good.
++     */
++    spin_lock_irqsave(&sport->fc_lock, flags);
++    sport->fc_sent += n;
++    spin_unlock_irqrestore(&sport->fc_lock, flags);
++
++    rc = x8h7_pkt_send_sync(X8H7_UART_PERIPH, X8H7_UART_OC_DATA,
++                            (uint16_t)n, b);
++    if (rc < 0) {
++      spin_lock_irqsave(&sport->fc_lock, flags);
++      sport->fc_sent -= n;
++      spin_unlock_irqrestore(&sport->fc_lock, flags);
+       if (++tries >= 3) {
+         pr_warn_ratelimited("x8h7_uart: the link refused %u characters "
+                             "three times; they were not sent\n", size);
+@@ -653,6 +776,17 @@ static void x8h7_uart_work_func(struct work_struct *work)
+     sport->flags &= ~X8H7_UART_CFG_SEND;
+     x8h7_pkt_send_sync(X8H7_UART_PERIPH, X8H7_UART_OC_CONFIGURE,
+                        sizeof(sport->cfg), &sport->cfg);
++    /*
++     * The coprocessor answers a configure with a status, if it keeps the
++     * window at all. Waited for here, once, so the first write after the
++     * port opens is paced rather than sent whole into a ring of unknown
++     * size. This bounds a capability question, not back pressure: a
++     * coprocessor with no status costs each configure 100 ms and is then
++     * sent to unpaced.
++     */
++    if (!READ_ONCE(sport->fc_on))
++      wait_event_timeout(sport->wait, READ_ONCE(sport->fc_on),
++                         msecs_to_jiffies(100));
+   }
+   if (sport->flags & X8H7_UART_TRANSMIT) {
+     struct circ_buf  *xmit = &sport->port.state->xmit;
+@@ -664,10 +798,24 @@ static void x8h7_uart_work_func(struct work_struct *work)
+     uint8_t           txb[X8H7_SUBPKT_MAX];
+     unsigned int      size;
+     unsigned int      room;
++    unsigned int      window;
++    unsigned long     lflags;
+ 
+     sport->flags &= ~X8H7_UART_TRANSMIT;
+ 
+     while (!uart_circ_empty(xmit)) {
++      /*
++       * A CLOSED WINDOW ENDS THIS PASS WITH THE CHARACTERS STILL QUEUED.
++       * The next status queues this work again, so nothing here waits or
++       * times out; a writer that fills the transmit buffer meanwhile blocks
++       * in the tty layer, which is the back pressure reaching it.
++       */
++      window = x8h7_uart_window(sport);
++      if (window == 0) {
++        sport->flags |= X8H7_UART_TRANSMIT;
++        break;
++      }
++
+       /*
+        * BOUNDED BY THE EXCHANGE IN FORCE, NOT BY THE SUBFRAME LIMIT ALONE.
+        * The enqueue refuses a record that does not fit the exchange being
+@@ -677,11 +825,22 @@ static void x8h7_uart_work_func(struct work_struct *work)
+        * they were lost and the writer was told nothing. Measured 2026-12-08.
+        */
+       room = x8h7_pkt_room();
++      if (room > window)
++        room = window;
++      /*
++       * Under the port lock, which is what the tty layer holds when it adds
++       * to this buffer, and which uart_write_wakeup requires. Writers are
++       * woken as room frees: without that a blocked writer was never told.
++       */
++      spin_lock_irqsave(&sport->port.lock, lflags);
+       for (size = 0; size < room && !uart_circ_empty(xmit); size++) {
+         txb[size] = xmit->buf[xmit->tail];
+ 
+         xmit->tail = (xmit->tail + 1) & (UART_XMIT_SIZE - 1);
+       }
++      if (uart_circ_chars_pending(xmit) < WAKEUP_CHARS)
++        uart_write_wakeup(&sport->port);
++      spin_unlock_irqrestore(&sport->port.lock, lflags);
+ 
+       x8h7_uart_send(sport, txb, size);
+     }
+@@ -697,6 +856,7 @@ static int x8h7_uart_probe(struct platform_device *pdev)
+   int i = 0;
+ 
+   init_waitqueue_head(&x8h7_uart_ports[i].wait);
++  spin_lock_init(&x8h7_uart_ports[i].fc_lock);
+ 
+   x8h7_uart_ports[i].port.type     = 150;
+   x8h7_uart_ports[i].port.fifosize = 32;

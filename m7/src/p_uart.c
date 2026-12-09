@@ -13,17 +13,39 @@
  *                     bits 31..9 baud rate
  *   0x01 data       bytes to transmit, host to here; bytes received,
  *                   here to host, same opcode
+ *   0x02 status     here to host only, 13 bytes:
+ *                     byte 0      bit 0 set when the transmit ring is empty
+ *                     bytes 1-4   transmit ring size in bytes
+ *                     bytes 5-8   bytes accepted from the host since boot,
+ *                                 counting any the ring had no room for
+ *                     bytes 9-12  bytes taken out of the ring since boot
+ *                   all little-endian. Defined by this project: the host's
+ *                   module named the opcode and stored its first byte, and
+ *                   nothing sent it.
  *
  * Which universal synchronous/asynchronous receiver/transmitter (USART) and
  * which pins: USART2, transmit PD5, receive PD6, request to send PD4, clear
  * to send PD3 - the board's pinout. Set in the application overlay.
  *
  * TWO RINGS, because neither side may wait for the other. The host's writes
- * arrive a subframe at a time with nothing on the link to say "slow down",
- * and at 9600 baud a full subframe takes a quarter of a second to leave. So
- * writes land in a transmit ring the interrupt drains, and a write that does
- * not fit is COUNTED, not blocked on. Received bytes land in a receive ring
- * the interrupt fills and the peripheral thread empties into subframes.
+ * arrive a subframe at a time, and at 9600 baud a full subframe takes a
+ * quarter of a second to leave. So writes land in a transmit ring the
+ * interrupt drains, and a write that does not fit is COUNTED, not blocked
+ * on. Received bytes land in a receive ring the interrupt fills and the
+ * peripheral thread empties into subframes.
+ *
+ * BACK PRESSURE IS A WINDOW THE HOST KEEPS, from the status above. The host
+ * sends only while what it has sent, less what this side reports taken, is
+ * under the ring's size, so a host that keeps to it never overfills the
+ * ring. Without it a single 20000-byte write at 115200 baud overflowed the
+ * ring and lost all but 4226 bytes, measured 2026-12-08.
+ *
+ * The counts run from boot and are never reset, so a status lost or sent
+ * twice changes nothing: the next one carries the whole state. A status goes
+ * out when the host configures the port, at boot, each time another
+ * UART_TX_REPORT_BYTES have been taken, and when the ring runs empty. The
+ * last is what lets a host whose window is full always resume: the ring
+ * empties, and that is reported.
  */
 
 #include <zephyr/kernel.h>
@@ -36,10 +58,22 @@
 #include "x8h7.h"
 
 #define OP_DATA      0x01u
+#define OP_STATUS    0x02u
 #define OP_CONFIGURE 0x10u
 
 #define UART_TX_RING_BYTES 4096u
 #define UART_RX_RING_BYTES 2048u
+
+/*
+ * How much the ring drains between status reports while it is not empty.
+ * A quarter of the ring, so a host whose window is full gets room back
+ * while three quarters are still queued and the line never runs dry
+ * waiting for the link. At 921600 baud that is one status every 11 ms.
+ */
+#define UART_TX_REPORT_BYTES (UART_TX_RING_BYTES / 4u)
+
+#define UART_STATUS_BYTES 13u
+#define UART_STATUS_TX_EMPTY 0x01u
 
 /*
  * The most received bytes put in one subframe. Small enough that a burst is
@@ -64,6 +98,20 @@ static uint32_t config_errors;
 static int last_config_rc;
 static uint32_t baud_now;
 static uint32_t bad_op_n;
+
+/* The window's two counts, from boot, wrapping. Accepted is written by the
+ * peripheral thread, taken by the transmit interrupt. */
+static uint32_t tx_accepted_bytes;
+static volatile uint32_t tx_taken_bytes;
+/* Taken as of the last status the reply queue accepted, and as of the last
+ * wake the interrupt raised for one. */
+static uint32_t tx_reported_bytes;
+static uint32_t tx_wake_mark_bytes;
+/* Set by configure, at boot, and by the interrupt each UART_TX_REPORT_BYTES
+ * taken; a status goes out whatever the counts. */
+static volatile int status_due;
+static uint32_t status_sent;
+static uint32_t status_refused;
 
 static void isr(const struct device *dev, void *user)
 {
@@ -100,8 +148,19 @@ static void isr(const struct device *dev, void *user)
 				} else {
 					tx_dropped_bytes++;
 				}
+				/* Taken either way: the ring has the room back. */
+				tx_taken_bytes++;
+				if (tx_taken_bytes - tx_wake_mark_bytes >=
+				    UART_TX_REPORT_BYTES) {
+					tx_wake_mark_bytes = tx_taken_bytes;
+					status_due = 1;
+					periph_wake();
+				}
 			} else {
 				uart_irq_tx_disable(dev);
+				/* Empty: the thread reports it if the host
+				 * has not heard the final count. */
+				periph_wake();
 			}
 		}
 		uart_irq_update(dev);
@@ -115,7 +174,11 @@ void p_uart_init(void)
 	}
 	(void)uart_irq_callback_user_data_set(port, isr, NULL);
 	uart_irq_rx_enable(port);
+	/* A host that had the port open across a reset of this side holds
+	 * counts from before it; the first status tells it they restarted. */
+	status_due = 1;
 	ready = 1;
+	periph_wake();
 }
 
 static void configure(const uint8_t *d)
@@ -172,6 +235,9 @@ void p_uart_handle(uint8_t opcode, const uint8_t *d, uint16_t n)
 			return;
 		}
 		configure(d);
+		/* Answered with a status whether or not it took: it is how
+		 * the host learns this side keeps the window at all. */
+		status_due = 1;
 		return;
 
 	case OP_DATA:
@@ -183,6 +249,10 @@ void p_uart_handle(uint8_t opcode, const uint8_t *d, uint16_t n)
 		key = irq_lock();
 		put = ring_buf_put(&tx_ring, d, n);
 		irq_unlock(key);
+		/* All n, stored or not: the host counted all n as sent, and
+		 * the difference shows up as dropped, not as a window that
+		 * never closes. */
+		tx_accepted_bytes += n;
 		tx_dropped_bytes += (uint32_t)n - put;
 		if (put > 0u) {
 			uart_irq_tx_enable(port);
@@ -195,6 +265,67 @@ void p_uart_handle(uint8_t opcode, const uint8_t *d, uint16_t n)
 	}
 }
 
+static void put_le32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)v;
+	p[1] = (uint8_t)(v >> 8);
+	p[2] = (uint8_t)(v >> 16);
+	p[3] = (uint8_t)(v >> 24);
+}
+
+/*
+ * Send a status if one is due. Not sent is not lost: tx_reported_bytes moves
+ * only when the reply queue accepts one, so a refused status is tried again
+ * on the next pass, and the empty-ring rule below keeps it due until then.
+ */
+static void status_retry_fn(struct k_timer *t)
+{
+	ARG_UNUSED(t);
+	periph_wake();
+}
+
+/*
+ * A refused status is retried on a timer rather than on the next traffic,
+ * because there may be none: a host whose window is full sends nothing
+ * until it hears this status, and with the ring empty the interrupt raises
+ * nothing either.
+ */
+static K_TIMER_DEFINE(status_retry, status_retry_fn, NULL);
+
+static void status_service(void)
+{
+	uint8_t s[UART_STATUS_BYTES];
+	unsigned int key;
+	uint32_t taken;
+	int empty;
+	int due;
+
+	/* Claimed before the counts are read, so one the interrupt sets
+	 * after this point is kept for the next pass. */
+	key = irq_lock();
+	due = status_due;
+	status_due = 0;
+	taken = tx_taken_bytes;
+	empty = ring_buf_is_empty(&tx_ring);
+	irq_unlock(key);
+
+	if (!due && !(empty && taken != tx_reported_bytes)) {
+		return;
+	}
+	s[0] = empty ? UART_STATUS_TX_EMPTY : 0u;
+	put_le32(&s[1], UART_TX_RING_BYTES);
+	put_le32(&s[5], tx_accepted_bytes);
+	put_le32(&s[9], taken);
+	if (periph_reply(X8H7_PERIPH_UART, OP_STATUS, s, sizeof(s)) != 0) {
+		status_refused++;
+		status_due = 1;
+		k_timer_start(&status_retry, K_MSEC(1), K_NO_WAIT);
+		return;
+	}
+	status_sent++;
+	tx_reported_bytes = taken;
+}
+
 void p_uart_service(void)
 {
 	uint8_t chunk[UART_RX_CHUNK_BYTES];
@@ -204,6 +335,7 @@ void p_uart_service(void)
 	if (!ready) {
 		return;
 	}
+	status_service();
 	for (;;) {
 		key = irq_lock();
 		got = ring_buf_get(&rx_ring, chunk, sizeof(chunk));
@@ -226,12 +358,16 @@ int p_uart_report(char *out, size_t cap)
 	                 "uart_config_errors %u\nuart_config_rc %d\n"
 	                 "uart_tx_bytes %u\nuart_tx_dropped_bytes %u\n"
 	                 "uart_rx_bytes %u\nuart_rx_dropped_bytes %u\n"
-	                 "uart_bad_op %u\n",
+	                 "uart_bad_op %u\nuart_tx_accepted_bytes %u\n"
+	                 "uart_tx_taken_bytes %u\nuart_status_sent %u\n"
+	                 "uart_status_refused %u\n",
 	                 ready, (unsigned)baud_now, (unsigned)configs,
 	                 (unsigned)config_errors, last_config_rc,
 	                 (unsigned)tx_bytes, (unsigned)tx_dropped_bytes,
 	                 (unsigned)rx_bytes, (unsigned)rx_dropped_bytes,
-	                 (unsigned)bad_op_n);
+	                 (unsigned)bad_op_n, (unsigned)tx_accepted_bytes,
+	                 (unsigned)tx_taken_bytes, (unsigned)status_sent,
+	                 (unsigned)status_refused);
 
 	return (n < 0 || (size_t)n >= cap) ? -1 : n;
 }

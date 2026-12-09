@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x8 <x8@localhost>
+Date: Tue, 8 Dec 2026 12:00:00 -0800
+Subject: [PATCH] size each serial chunk to the exchange and stop tracing every
+ packet
+
+The serial module sized its transmit chunks to the 1020-byte record limit,
+and the enqueue refuses a record that does not fit the exchange being
+clocked. At the 256-byte fallback every write longer than 239 characters was
+refused whole with -ENOMEM after its characters had left the transmit
+buffer, so they were lost and the writer was told nothing. Chunks are now
+sized from x8h7_pkt_room(), a new export giving the most one record can
+carry at the length in force; a refused chunk is resent in pieces that fit,
+or after the exchange's deferred records are sent, and reported if it is
+still refused.
+
+The series is built with DEBUG for the packet dump, which turned every
+DBG_PRINT in this module into a printk on a 115200 baud console. The host
+spent 179 ms parsing each exchange and a loopback carried 87 bytes per
+second at any baud rate; with the console quieted the same loopback carried
+10107 bytes per second. DBG_PRINT is compiled out of this module; DBG_ERROR
+stays. Measured 2026-12-08.
+---
+ x8h7.h      |  6 +++++
+ x8h7_drv.c  | 15 +++++++++++
+ x8h7_uart.c | 75 ++++++++++++++++++++++++++++++++++++++++++++++++-----
+ 3 files changed, 89 insertions(+), 7 deletions(-)
+
+diff --git a/x8h7.h b/x8h7.h
+index 7273e4a..2a0a7ec 100644
+--- a/x8h7.h
++++ b/x8h7.h
+@@ -255,6 +255,12 @@ typedef void (*x8h7_hook_t)(void *priv, x8h7_pkt_t *pkt);
+ int x8h7_pkt_send_sync(uint8_t peripheral, uint8_t opcode, uint16_t size, void *data);
+ int x8h7_pkt_send_defer(uint8_t peripheral, uint8_t opcode, uint16_t size, void *data);
+ int x8h7_pkt_send_now(void);
++/* The most one record can carry in an otherwise empty exchange at the length
++ * in force, never more than X8H7_SUBPKT_MAX. Read without the link lock, so
++ * the length can change before the record is sent; a sender that cannot lose
++ * the bytes has to handle the refusal.
++ */
++unsigned int x8h7_pkt_room(void);
+ int x8h7_hook_set(uint8_t idx, x8h7_hook_t hook, void *priv);
+ int x8h7_dbg_set(void (*hook)(void*, uint8_t*, uint16_t), void *priv);
+ #endif  /* __X8H7_H */
+diff --git a/x8h7_drv.c b/x8h7_drv.c
+index 6420227..7a266b4 100644
+--- a/x8h7_drv.c
++++ b/x8h7_drv.c
+@@ -1459,6 +1459,21 @@ int x8h7_pkt_send_now(void)
+ }
+ EXPORT_SYMBOL_GPL(x8h7_pkt_send_now);
+ 
++/**
++ * The most one record can carry in an otherwise empty exchange at the length
++ * in force. The enqueue's test is strict - header, record header and body
++ * must stay BELOW the region - so the body gets one byte less than the region
++ * leaves after the record header.
++ */
++unsigned int x8h7_pkt_room(void)
++{
++  unsigned int room = X8H7_REGION_BYTES(READ_ONCE(exchange_bytes)) -
++                      (unsigned int)sizeof(x8h7_subpkt_t) - 1u;
++
++  return room < X8H7_SUBPKT_MAX ? room : X8H7_SUBPKT_MAX;
++}
++EXPORT_SYMBOL_GPL(x8h7_pkt_room);
++
+ /**
+  * Function to parse data coming from h7
+  * and dispatch to peripheral
+diff --git a/x8h7_uart.c b/x8h7_uart.c
+index cd36a7d..3935b09 100644
+--- a/x8h7_uart.c
++++ b/x8h7_uart.c
+@@ -26,6 +26,22 @@
+ //#define DEBUG
+ #include "debug.h"
+ 
++/*
++ * NO TRACE PRINTS IN THIS MODULE, EVEN WHEN THE SERIES IS BUILT WITH DEBUG.
++ * The build defines DEBUG for every bridge module so the packet dump can be
++ * compiled in, and that turned every DBG_PRINT here into a printk. Several
++ * run per received packet and per transmit pass, and the console is a
++ * 115200 baud serial port written synchronously at log level 7: the host
++ * spent 179 ms parsing each exchange, and a loopback carried 87 bytes per
++ * second at any baud rate. With the console quieted for one run the same
++ * loopback carried 10107 bytes per second and parsing took 73 us. Measured
++ * 2026-12-08.
++ *
++ * DBG_ERROR is left alone: it fires on faults, not on traffic.
++ */
++#undef DBG_PRINT
++#define DBG_PRINT(fmt, ...) do { } while (0)
++
+ #define PORT_X8H7_UART    1000 // @TODO: add this define in serial.h
+ 
+ 
+@@ -584,6 +600,45 @@ static struct uart_driver x8h7_uart = {
+   .cons        = NULL,
+ };
+ 
++/*
++ * Send `size` characters already taken out of the transmit buffer, so a
++ * refusal here loses them unless it is retried.
++ *
++ * Two refusals are recoverable. The exchange length can drop to the fallback
++ * between sizing a chunk and sending it, and the chunk then no longer fits:
++ * the room is read again and the rest goes in pieces that do. Or another
++ * module deferred records into the exchange, leaving less room than an empty
++ * one: those are sent first and the piece retried. A piece refused three
++ * times is reported and dropped, rather than retried for as long as the link
++ * keeps refusing it.
++ */
++static void x8h7_uart_send(struct x8h7_uart_port *sport, uint8_t *b,
++                           unsigned int size)
++{
++  unsigned int tries = 0;
++
++  while (size) {
++    unsigned int room = x8h7_pkt_room();
++    unsigned int n = size < room ? size : room;
++
++    if (x8h7_pkt_send_sync(X8H7_UART_PERIPH, X8H7_UART_OC_DATA,
++                           (uint16_t)n, b) < 0) {
++      if (++tries >= 3) {
++        pr_warn_ratelimited("x8h7_uart: the link refused %u characters "
++                            "three times; they were not sent\n", size);
++        return;
++      }
++      if (x8h7_pkt_room() == room)
++        x8h7_pkt_send_now();
++      continue;
++    }
++    tries = 0;
++    sport->port.icount.tx += n;
++    b += n;
++    size -= n;
++  }
++}
++
+ /**
+  * main workqueue for uart module
+  */
+@@ -607,22 +662,28 @@ static void x8h7_uart_work_func(struct work_struct *work)
+      * against a 16 KB stack.
+      */
+     uint8_t           txb[X8H7_SUBPKT_MAX];
+-    uint16_t          size;
++    unsigned int      size;
++    unsigned int      room;
+ 
+     sport->flags &= ~X8H7_UART_TRANSMIT;
+ 
+     while (!uart_circ_empty(xmit)) {
+-
+-      for (size = 0; size < X8H7_SUBPKT_MAX && !uart_circ_empty(xmit); size++) {
++      /*
++       * BOUNDED BY THE EXCHANGE IN FORCE, NOT BY THE SUBFRAME LIMIT ALONE.
++       * The enqueue refuses a record that does not fit the exchange being
++       * clocked, and a 1020-byte chunk does not fit a 256-byte one: at the
++       * fallback every write longer than 239 characters was refused whole
++       * with -ENOMEM after its characters had left the transmit buffer, so
++       * they were lost and the writer was told nothing. Measured 2026-12-08.
++       */
++      room = x8h7_pkt_room();
++      for (size = 0; size < room && !uart_circ_empty(xmit); size++) {
+         txb[size] = xmit->buf[xmit->tail];
+ 
+         xmit->tail = (xmit->tail + 1) & (UART_XMIT_SIZE - 1);
+       }
+ 
+-      //send pkt
+-      x8h7_pkt_send_sync(X8H7_UART_PERIPH, X8H7_UART_OC_DATA, size, txb);
+-
+-      sport->port.icount.tx += size;
++      x8h7_uart_send(sport, txb, size);
+     }
+     //uart_circ_clear(xmit);
+   }

@@ -85,6 +85,7 @@ customization point; the checker is not.
 | `AXI` | advanced extensible interface |
 | `ASCII` | American Standard Code for Information Interchange — the character set the transport's status package is written in |
 | `CAN` | controller area network |
+| `SDO` | service data object — the CANopen request and reply for reading or writing one entry of a node's object dictionary |
 | `CS` | chip select |
 | `CPU` | central processing unit — here, time a thread spent executing on one, as `/proc/<pid>/schedstat` counts it |
 | `ADB` | Android Debug Bridge — the vendor's documented route to the board over universal serial bus; the daemon is absent from the image this board currently runs |

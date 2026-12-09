@@ -20907,3 +20907,294 @@ this image. `cp exchanges` exceeds the driver's count by 8 to 41 because
 its bracket is the wider one - it spans the `wire` reads and the board
 script's start - and that difference was not attributed further. The return-leg byte counts are over about 1 s each, not
 a rate measurement.
+
+## 2026-12-08 - the small-length return loss is in the release too: ten runs on each image
+
+The question was whether the single lost exchange at 256 and 512 bytes is new
+in 0.2.0, because three gate runs on 0.2.0 had each lost one and one earlier
+run on 0.1.12 had lost none. Ten runs of `tools/linklen.py --sizes 256,512`
+on each image, the coprocessor reset by its reset line before each run, 12.5
+MHz link, 480 MHz core. Each run is a forward leg and a return leg per
+length; the return leg is the coprocessor filling every exchange with the
+counting pattern for about 1 s.
+
+| Image | Runs with a loss | Return legs with a loss | Forward legs with a loss |
+|---|---|---|---|
+| 0.2.0, `dbca7886` | 3 of 10 | 3 of 20 (one at 256, two at 512) | 0 of 20 |
+| 0.1.12 release, `938cba92` | 6 of 10 | 8 of 20 (four at 256, four at 512) | 0 of 20 |
+
+Every loss was exactly one exchange of payload: 244 bytes at 256, 500 at 512.
+No leg that lost data had a check error. So the loss is not a 0.2.0
+regression: the release does it, and more often in this sample. The earlier
+"0.1.12 lost none" was one run. The cause is not found; the next reading is
+in the `return-edge-loss-small-lengths` entry of `tools/linkgaps.py`. Each run
+is also a row in `docs/measured/length_gate.csv`, failures included.
+
+Reverting the 0.1.12 trial afterwards marked `938cba92` as failed in
+`m7load.py`'s record, so `stage` refuses it from now on. That record is how
+the tool ends a trial, not a finding about the image.
+
+## 2026-12-08 - pulse-width modulation: capture served, and the frequency holds across core clock changes
+
+Image `acf36cde`, built from 0.2.0 with `m7/src/p_pwm.c` rewritten. Gate
+passed, `tools/linklen.py` 9 of 9 lengths in both directions, confirmed.
+
+**Wiring:** PWM3 (PB10, timer 2) to PWM5 (PD15, timer 4) through a series
+resistor of about 1 kOhm. Each timer carries only that one output. The
+resistor is needed: the host's module keeps one packet for all ten outputs,
+so exporting PWM5 in sysfs enabled it with the 20 ms frame last sent for
+PWM3. This run shows that directly: `pwm5` read `20000000 1` straight after
+export, and `pwm_untaken` stayed 0. PD15 was then driving against PB10, and
+the resistor held that to at most 3.3 mA.
+
+**Method:** `pwmtest.py`, a bench script, set PWM3 to each of three signals
+through `/sys/class/pwm/pwmchip0/pwm3` and read `pwm5/capture` three times at
+each core clock. The core clock was moved with `x8link.py clk N --hold 120`
+and brought back with `clk 480` between rungs. Every capture went through the
+host's unmodified module.
+
+**Prediction, stated before the run:** all 36 captures return the requested
+period and high time exactly. Without re-timing, the 1 ms signal would read 2,
+4 and 15 ms at 240, 120 and 32 MHz.
+
+| PWM3 set to (period / high, ns) | Captures | Read back, at 480, 240, 120 and 32 MHz |
+|---|---|---|
+| 1,000,000 / 250,000 (1 kHz, 25%) | 12 | all 1000000 250000 |
+| 100,000 / 70,000 (10 kHz, 70%) | 12 | all 100000 70000 |
+| 20,000,000 / 1,500,000 (50 Hz servo frame) | 12 | all 20000000 1500000 |
+
+Counters afterwards: `pwm_captures` 36, `pwm_capture_replied` 36,
+`pwm_capture_restarts` 0, `pwm_capture_no_signal` 0,
+`pwm_capture_clock_moved` 0, `pwm_retimed` 36 (two running timers × three
+clocks × down and back up).
+
+**What this does and does not show.** Capture and generation both convert
+through `timer_hz()`, which reads the clock tree's registers. So exact
+agreement shows that each output keeps the period it was asked for across
+clock changes, relative to the timers' own clock. It does not check that
+clock against an outside reference; nothing on this bench measures time
+independently of the part.
+
+**The image before it, `e726b49f`, measured wrong, and the wrong values
+pointed at the fault.** In its 36 captures, 13 periods came back short,
+and every one kept the true low time: period minus high time was exactly
+750,000 ns in all five at 1 kHz, and 29,996 or 30,000 in all eight at 10 kHz. The second and third edges were right
+and the first was late. That capture enabled the channel before connecting
+the pin to the timer, and connecting a pin that was high registered as a
+rising edge, wherever the signal was in its cycle. The 20 ms frame never
+showed it, because its pin is low 92% of the time. Fixed by connecting the
+pin first and by not timing any rising edge until a falling edge has gone by.
+
+## 2026-12-08 - the first known voltage on an analog input: 1.000 V on A5
+
+1.000 V applied to the pin the board labels A5. Eight reads of all eight
+inputs through `/sys/bus/iio/devices/iio:device0/in_voltageN_raw`:
+
+| Host input | Reads (counts of 65535) |
+|---|---|
+| 5 | 21014 to 21256, mean 21145 |
+| 0-4, 6, 7 | 10148 to 13842, wandering: unconnected |
+
+Host input 5 is A5 (PF7, converter 3, channel 3), the first check of the
+number-to-pin mapping against a source. Against a 3.3 V reference, 21145
+counts is 1.065 V. So either the reference is about 3.10 V (1.000 V × 65535
+/ 21145), or the converter has a gain or offset error; one voltage cannot
+separate them. The host module reports `in_voltage_scale` as 0.000976562,
+which would make this reading 20.6 mV; that figure is the module's, not the
+firmware's.
+
+A first attempt the same session read 0 to 188 counts on input 5 with the
+source connected, which is 0 to 9 mV at the pin. A retry read the figures
+above. What changed at the bench between the two was not recorded here.
+
+### The line: seven voltages from one source
+
+Then a bench source-measure unit drove A5 against the board's ground, in
+voltage mode with a 5 mA limit, stepped 0 to 3.0 V by 0.5 V. Each point is
+the mean of 10 reads of `in_voltage5_raw`, each read bracketed by two
+readings of the node from the source's own voltmeter, averaged. That
+voltmeter is the reference here; its own accuracy is not checked by this.
+
+| Set (V) | Node, measured (V) | A5 mean (counts) | sd | min | max | Residual from the fit |
+|---|---|---|---|---|---|---|
+| 0.000 | -0.000915 | 1.0 | 3.2 | 0 | 10 | +2.05 mV |
+| 0.500 | 0.499406 | 10500.3 | 65.6 | 10409 | 10603 | -1.42 mV |
+| 1.000 | 0.999340 | 21048.5 | 125.9 | 20880 | 21225 | -2.19 mV |
+| 1.500 | 1.498905 | 31714.2 | 147.3 | 31501 | 31927 | +2.98 mV |
+| 2.000 | 1.999568 | 42242.5 | 173.5 | 41971 | 42616 | +0.54 mV |
+| 2.500 | 2.499854 | 52666.4 | 238.3 | 52330 | 53111 | -6.46 mV |
+| 3.000 | 3.000001 | 63466.8 | 216.0 | 63131 | 63770 | +4.50 mV |
+
+Least squares over the seven: **21131.6 counts per volt, offset -22.9 counts
+(-1.08 mV)**, so 65535 counts is **3.1013 V**. The offset is within noise
+and the converter is linear over the range: every residual is 1 to 2
+standard errors of its own mean (sd / sqrt(10) is 20 to 75 counts). So the
+reference is 3.10 V, or 3.3 V with a 6.4% gain error and no offset, which
+reads the same; a meter on the reference pin would tell them apart.
+
+The read noise grows with the voltage: 3 counts sd at 0 V, about 220 at
+3 V. A noisy reference would do that, since every reading is a fraction of
+it; that was not checked further. The 0 V point is clipped at 0 counts, so
+its mean of 1.0 is not centered and its residual is not meaningful.
+
+At 2.000 V the unconnected input 7, converted next after input 5 on the same
+converter, rose from about 13,000 counts to 21,700-24,100. That is what the
+sampling capacitor left charged by input 5 would do to an input with nothing
+driving it. It describes a floating input, not a driven one, and was not
+tested further.
+
+## 2026-12-08 - A0 against the same source: one line for converters 1 and 3
+
+The same sweep as A5 above, same source, same limits, same method: seven
+set points 0 to 3.0 V, each the mean of 10 reads of `in_voltage0_raw`, with
+the node measured by the source's own voltmeter before and after each read.
+
+| Set (V) | Node, measured (V) | A0 mean (counts) | sd | min | max | Residual from the fit |
+|---|---|---|---|---|---|---|
+| 0.000 | -0.000901 | 56.0 | 155.9 | 0 | 496 | +3.18 mV |
+| 0.500 | 0.499429 | 10514.6 | 52.9 | 10433 | 10590 | -2.71 mV |
+| 1.000 | 0.999354 | 21112.7 | 168.6 | 20776 | 21312 | -1.60 mV |
+| 1.500 | 1.498917 | 31643.7 | 145.4 | 31386 | 31798 | -3.31 mV |
+| 2.000 | 1.999632 | 42475.8 | 119.6 | 42291 | 42715 | +8.07 mV |
+| 2.500 | 2.499888 | 52773.5 | 239.4 | 52451 | 53103 | -5.35 mV |
+| 3.000 | 3.000059 | 63503.1 | 356.2 | 62933 | 63916 | +1.72 mV |
+
+Least squares over the seven: **21152.6 counts per volt, offset +7.7 counts
+(+0.36 mV)**, so 65535 counts is **3.0982 V**. A5 gave 21131.6 counts per
+volt and 3.1013 V: the two inputs, on different converters, agree to 0.10%,
+which is inside the spread of either one's residuals. So the span is the
+shared reference, about 3.10 V, and neither converter shows a gain error
+of its own large enough to see here.
+
+**Only input 0 followed the drive.** Over the sweep it rose 63,447 counts;
+the other seven, unconnected, moved between -281 and +178. That checks the
+host's number 0 against the pin labeled A0, the second of the eight checked.
+
+The 0 V point read up to 496 counts with an sd of 156, against 10 and 3.2
+on A5. It is clipped at 0, so its mean is not centered and its residual is
+not meaningful; why A0 is noisier at 0 V was not looked into.
+
+## 2026-12-08 - pins, the controller area network, the real-time clock and the serial port, end to end
+
+Each test drives a peripheral through the host's own interfaces (sysfs,
+SocketCAN, `/dev/rtc`, `/dev/ttyX0`) and reads the coprocessor's counters
+(`x8link.py periph 3`) before and after. Firmware 0.2.0 throughout. The
+serial runs were at the 256-byte fallback exchange and a 12.5 MHz link
+clock.
+
+### General-purpose input/output (GPIO): passes
+
+PB10 (host GPIO 186) to PD15 (188), through the 1 kOhm resistor from the
+pulse-width modulation test above, with both exported through the legacy
+`/sys/class/gpio` interface.
+
+| Test | Result |
+|---|---|
+| PB10 driven, PD15 read | 20 of 20 levels followed |
+| PD15 driven, PB10 read | 20 of 20 levels followed |
+| PB10 as input with `edge=both`, PD15 toggled, `poll()` on the value file | 20 of 20 edges raised an event; median 18.5 ms from the write that drove PD15 to `poll()` returning |
+| PD15 as interrupt input | refused by the firmware: its external-interrupt line is the link's |
+
+The 18.5 ms is from one write to another process seeing it, across two
+sysfs writes, one exchange out and one exchange back. It is not an
+interrupt latency, and how it divides between those steps was not measured.
+
+### Controller area network (CAN): passes on `can1` with a second node
+
+`can1` is the coprocessor's FDCAN2 (PB5, PB6), the controller wired to the
+carrier's own transceiver and screw terminal. A sibling project on this bench
+was the second node on that bus.
+
+| Test at 500 kbit/s | Result |
+|---|---|
+| 20 frames sent with `cansend` | all 20 received by the other node; `can2_tx_done` 20, no error counters moved |
+| A CANopen service data object (SDO) read of the identity object 0x1018, subindex 2 | the other node's reply received by `candump` on the board |
+
+`can0` (FDCAN1, PD0 and PD1) has no transceiver on this carrier, so it has
+no bus to be tested on. The bit rate is shown only by a second node agreeing
+with it; nothing timed a bit on the wire.
+
+### Real-time clock (RTC): rate not settled, alarm refused by the host
+
+**Rate:** the clock read against the host's monotonic clock across 300 s:
+299 s of clock against 299.0063 s, **-21 ppm**. Each read waits for the
+clock's seconds edge, and one read takes 12.8 ms, so a 300 s run resolves
+only **+/- 43 ppm**. The rate is unsettled; resolving 1 ppm needs a run of
+about three and a half hours at this read time.
+
+**Alarm:** `RTC_ALM_SET` returns `EINVAL` before the coprocessor is asked.
+The host's `x8h7_rtc.c` has `read_alarm`, `set_alarm` and
+`alarm_irq_enable` inside `#if 0`, so the device registers no alarm
+operations. The coprocessor serves the alarm opcodes; the host never sends
+them.
+
+### Serial port `/dev/ttyX0`: 87 bytes per second, then the line rate
+
+USART2 (PD5 transmit, PD6 receive) with transmit jumpered to receive on the
+carrier's breakout. Each run writes a counting pattern and compares what
+comes back byte for byte, in place.
+
+**First result: every byte arrived, at 87 bytes per second at any baud
+rate.** 600 bytes at 115200 took 6.9 s. The exchanges carried about 15 bytes
+each and the host's own timers put the time in parsing each received
+exchange: **179 ms each**, against 0.29 ms for the transfer.
+
+**The cause was the kernel console.** The bridge modules are built with
+`DEBUG` so the driver's packet dump can be compiled in, and that turned
+every `DBG_PRINT` in the serial module into a `printk`. Several run per
+received packet. The console is the 115200 baud serial port, written
+synchronously, and the board boots at console log level 7, so every one of
+them was printed before the parse could continue. With the log level at 4
+for one run:
+
+| | Log level 7 | Log level 4 |
+|---|---|---|
+| Parse time per exchange | 179 ms | 73 us |
+| 600 bytes at 115200, 200-byte writes | 87 bytes/s | 10,107 bytes/s |
+| 20,000 bytes at 115200, 200-byte writes | - | 10,275 bytes/s, all intact |
+| 20,000 bytes at 921600, 200-byte writes | - | 29,304 bytes/s, all intact |
+
+**Driver 0028** compiles `DBG_PRINT` out of the serial module (`DBG_ERROR`
+stays) and fixes a loss found on the way: the module sized each transmit
+record to the 1020-byte record limit, and at the 256-byte fallback exchange
+the enqueue refuses any record over 239 bytes with `-ENOMEM`, after its
+characters had left the transmit buffer. Chunks are now sized by
+`x8h7_pkt_room()`, a new export from the driver giving the largest record
+the exchange in force can carry. With the console back at level 7:
+
+| Write | Result |
+|---|---|
+| 20,000 bytes at 921600, 200-byte writes | 43,076 bytes/s, all intact |
+| 20,000 bytes at 115200, one write | 4,628 received, 4,226 in place before the first mismatch |
+| 50,000 bytes at 921600, one write | 11,425 received, 5,020 in place |
+
+No refusals at the host and no trace lines in the kernel log. The single
+writes lost data on the coprocessor instead: `uart_tx_dropped_bytes` rose
+by 53,947. The host now sent faster than the line drains, and the
+coprocessor's 4096-byte transmit ring overflowed.
+
+**Driver 0029 and the coprocessor's status message add back pressure.** The
+coprocessor sends status opcode 0x02 with its ring's size and two counts
+from boot, bytes accepted from the host and bytes taken out of the ring, at
+boot, at each configure, at every 1024 bytes taken and when the ring runs
+empty. The host sends only while what it has sent, less what was taken, is
+under the ring's size, and leaves the rest in its transmit buffer until the
+next status, with no timeout. Image `2f801a6e` (gate passed, confirmed,
+linkcheck 87 checks), console at level 7:
+
+| Write | Result |
+|---|---|
+| 20,000 bytes at 115200, one write | **20,000 of 20,000** in place, 11,521 bytes/s (the line carries 11,520) |
+| 50,000 bytes at 921600, one write | **50,000 of 50,000** in place, 73,709 bytes/s, 80% of the line |
+| 20,000 bytes at 921600, 200-byte writes | 20,000 of 20,000, 43,050 bytes/s |
+
+Coprocessor counters across the three: `uart_tx_accepted_bytes`,
+`uart_tx_taken_bytes`, `uart_tx_bytes` and `uart_rx_bytes` all 90,000;
+`uart_tx_dropped_bytes` 0; `uart_status_sent` 1 to 194; `uart_status_refused`
+0. Nothing from the serial module in the kernel log after the reload.
+
+At 921600 the single write reaches 80% of the line and the 200-byte writes
+47%. What limits them is not measured. One candidate: the receive
+interrupt fires per byte with the first-in first-out buffer off and wakes
+the peripheral thread each time, so a reply to the host can carry as little
+as one byte. Hardware flow control was not exercised.

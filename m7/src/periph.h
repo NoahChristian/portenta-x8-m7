@@ -110,6 +110,9 @@ int p_adc_report(char *out, size_t cap);
 void p_pwm_init(void);
 void p_pwm_handle(uint8_t opcode, const uint8_t *d, uint16_t n);
 int p_pwm_report(char *out, size_t cap);
+/* Re-time the running outputs for the timer clock now in force. Called after
+ * every core clock change; see p_pwm.c. */
+void p_pwm_clock_changed(void);
 
 void p_can_init(void);
 void p_can_handle(uint8_t which, uint8_t opcode, const uint8_t *d, uint16_t n);

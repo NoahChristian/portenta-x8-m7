@@ -144,15 +144,19 @@ GAPS = [
         "key": "return-edge-loss-small-lengths",
         "claim": "linklen passes 9 of 9 lengths in both directions on "
                  "firmware 0.2.0",
-        "why": "it did on 2026-12-08, but three earlier runs that day each "
-               "lost exactly one exchange of return fill at 256 bytes (244) "
-               "and one at 512 (500), with zero check errors, while 0.1.12 "
-               "lost none. A 4-second return leg at 256 lost nothing in 3.3 "
-               "MB, so the loss does not grow with time: something at the "
-               "edge of the window, intermittently. Not explained",
-        "exercise": "ten gate runs at 256 and 512 on 0.2.0 and on 0.1.12, "
-                    "counting failures; then the coprocessor's "
-                    "`fill_total` read against the last exchange it armed",
+        "why": "a pass is a draw, and the release does it too. Ten gate "
+               "runs at 256 and 512 on each image, 2026-12-08, the "
+               "coprocessor reset before each: 0.2.0 (dbca7886) lost a "
+               "return leg in 3 runs of 10, 3 legs of 20; the 0.1.12 "
+               "release (938cba92) in 6 of 10, 8 legs of 20. Every loss was "
+               "exactly one exchange of payload (244 or 500 bytes), with no "
+               "check errors, and all 40 forward legs were whole. So it is "
+               "not a 0.2.0 regression, and a single passing gate run says "
+               "little about these two lengths. Cause not found",
+        "exercise": "read the coprocessor's `fill_total` against the last "
+                    "exchange it armed, at the end of a failing return leg, "
+                    "to tell a fill that was never sent from one the host "
+                    "dropped",
     },
     {
         "key": "bcm4-reads-clear-at-boot",
@@ -179,46 +183,51 @@ GAPS = [
         "claim": "both CAN controllers run at the bit rate the host asks "
                  "for, on a 100 MHz clock from the second loop that a core "
                  "clock trial does not move",
-        "why": "`ip link set can0 up` proves the bit-timing packet was "
-               "accepted, not that a frame left at that rate. Nothing on "
-               "this bench is a second CAN node, and a controller with no "
-               "other node on the bus never sees an acknowledgment",
-        "exercise": "a second node or a USB CAN adapter at 500 kbit/s, "
-                    "`cansend` and `candump` both ways, then the same at a "
-                    "120 MHz core clock",
+        "why": "`can1` at 500 kbit/s exchanged frames both ways with a "
+               "second node, 2026-12-08, with no core clock trial running. "
+               "`can0` has no transceiver on this carrier and has never "
+               "been on a bus",
+        "exercise": "the same `cansend` and `candump` exchange on `can1` "
+                    "during a 120 MHz core clock trial; `can0` needs a "
+                    "transceiver",
     },
     {
         "key": "serial-port-bytes",
         "claim": "/dev/ttyX0 carries bytes both ways at the configured baud, "
                  "with hardware flow control when asked",
-        "why": "the configuration packet is answered by "
-               "`uart_configure`'s return code; no byte has been seen on the "
-               "pins",
-        "exercise": "a jumper from the transmit pin to the receive pin, "
-                    "`stty` and a write and read through /dev/ttyX0 at "
-                    "115200 and at 921600",
+        "why": "bytes are measured (2026-12-08): 20000 of 20000 at 115200 "
+               "and 50000 of 50000 at 921600 through a transmit-to-receive "
+               "jumper. Hardware flow control has never been asked for",
+        "exercise": "request-to-send jumpered to clear-to-send, `stty "
+                    "crtscts`, and a write held while clear-to-send is "
+                    "forced off",
     },
     {
         "key": "interrupts-reach-the-host",
         "claim": "a pin-expander edge and a clock alarm each raise an "
                  "interrupt the host's modules deliver",
-        "why": "both paths queue an unsolicited packet and ring the bus; "
-               "neither has been triggered",
-        "exercise": "`gpiomon` on an expander pin driven by a jumper from "
-                    "another expander pin set as an output; an alarm a "
-                    "minute ahead through `/sys/class/rtc/rtc1/wakealarm`",
+        "why": "pin edges do (2026-12-08, 20 of 20 on PB10). The alarm "
+               "cannot be asked for: the host's x8h7_rtc.c has its alarm "
+               "operations inside `#if 0`, so `RTC_ALM_SET` returns EINVAL",
+        "exercise": "enable the alarm operations in the host's clock module, "
+                    "then an alarm a minute ahead through "
+                    "`/sys/class/rtc/rtc1/wakealarm`",
     },
     {
         "key": "analog-scale",
         "claim": "each Industrial I/O (IIO) raw value is a 16-bit count of "
                  "the converter's reference span, and input N in the host's "
                  "numbering is the pin the board labels AN",
-        "why": "no known voltage has been applied to any input, so neither "
-               "the span nor the mapping from number to pin has been "
-               "checked against a source",
-        "exercise": "a bench supply at 1.000 V on each input in turn, read "
-                    "through `in_voltageN_raw` and through the `block` verb, "
-                    "with the other seven grounded",
+        "why": "two inputs of eight (2026-12-08, docs/MEASURED.md). A5 "
+               "(converter 3) fits 21131.6 counts/V, A0 (converter 1) "
+               "21152.6, so 65535 counts is 3.10 V on both, and each reads "
+               "on its own host number and no other. Converter 2 and the "
+               "mapping of the other six numbers to pins are unchecked. The "
+               "host module's `in_voltage_scale` (0.000976562) matches none "
+               "of it",
+        "exercise": "the same sweep on A1 (converter 2), then 1.000 V on "
+                    "each remaining input in turn through `in_voltageN_raw` "
+                    "and the `block` verb",
     },
 ]
 

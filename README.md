@@ -39,43 +39,64 @@ the reduction boundary placed where measurement says it belongs rather than
 where it was guessed. It is an exemplar for using both STM32 cores to full
 capacity while keeping the i.MX's full peripheral set and Linux.
 
-## What it costs: Linux loses the bridged peripherals
+## What it costs
 
-In the stock arrangement the M7 answers the inter-chip link on behalf of the
-STM32's peripherals, and Linux sees each one as an ordinary kernel device. Here
-the M7 runs this project's own Zephyr firmware, which answers three of the
-link's peripheral identifiers and no others. Every bridged device goes:
+**Linux keeps the bridged peripherals, since firmware 0.2.0.** In the stock
+arrangement the M7 answers the inter-chip link on behalf of the STM32's
+peripherals, and Linux sees each one as an ordinary kernel device. Here the M7
+runs this project's own Zephyr firmware, and it answers the same identifiers,
+so the vendor's Linux drivers, unmodified, register the same devices:
 
-| Identifier | What Linux no longer has |
-|---|---|
-| `0x01` | the analog-to-digital converter (ADC) inputs |
-| `0x02` | the pulse-width modulation (PWM) outputs |
-| `0x03`, `0x04` | both controller area network (CAN) controllers, FDCAN1 and FDCAN2 |
-| `0x05` | the serial port, a universal asynchronous receiver/transmitter (UART) |
-| `0x06` | the real-time clock (RTC) |
-| `0x07` | the general-purpose input/output (GPIO) expander |
+| Identifier | Device | Checked on the board | Not exercised yet |
+|---|---|---|---|
+| `0x01` | eight analog-to-digital converter (ADC) inputs | eight readings; A0 to A7 streamed for 10 s with nothing lost; A5 driven 0 to 3.0 V reads on input 5 only, linear at 21132 counts per volt with a 1 mV offset, so full scale is 3.101 V | the other seven inputs against a source |
+| `0x02` | ten pulse-width modulation (PWM) outputs | all ten registered; PWM3 captured on PWM5 through a jumper, exact at three signals and four core clocks, capture included | the other eight outputs on a pin |
+| `0x03`, `0x04` | both controller area network (CAN) controllers, FDCAN1 and FDCAN2 | `can0` up at 500 kbit/s | no frame on a bus: there is no second node on the bench |
+| `0x05` | the serial port `/dev/ttyX0`, a universal asynchronous receiver/transmitter (UART) | its configuration accepted | no byte seen on the pins |
+| `0x06` | the real-time clock (RTC) | counting | its alarm reaching Linux |
+| `0x07` | the 34-pin general-purpose input/output (GPIO) expander | all 34 lines registered | a pin interrupt reaching Linux |
 
-A read of any of them returns an error, and that error is the expected result,
-not a regression. What still answers is `0x09`, the coprocessor describing
-itself; `0x0A`, the byte pipe the application protocol rides in; and `0x0B`,
-the transport describing itself. The table is `docs/PROTOCOL.md`'s, from
+Registering and answering is all the third column claims.
+`tools/linkgaps.py` lists each open item with the exercise that would close
+it. Beside these, `0x09` is the coprocessor describing itself, `0x0A` the byte
+pipe the application protocol rides in, and `0x0B` the transport describing
+itself; the table of identifiers is `docs/PROTOCOL.md`'s, from
 `shared/x8h7.h`.
 
-**The Arduino sketch on the STM32's M4 goes with them.** The two role columns
-above are exclusive, one or the other, never a mixture. In the stock
-arrangement both STM32 cores belong to Arduino's ecosystem: the M7 operates
-the peripherals on Linux's behalf and ferries the M4's data across the link,
-and the M4 runs the sketch. Here both belong to this project, so the cores
-change role together.
+**The M7 bridges and computes at once, and its image stays MIT.** Forking the
+vendor's firmware would have given the same split, with that firmware's
+license, the GNU General Public License (GPL) version 3, governing the whole M7
+image. The handlers here are this project's own code, written against the wire
+format the vendor's Linux modules define. That is not clean-room;
+`docs/PROVENANCE.md` sets out what was read.
 
-**That exclusivity is a consequence of choosing Zephyr, not a property of the
-board.** A middle arrangement exists: fork Arduino's firmware, keep every
-peripheral handler, and add application opcodes beside them, so the M7
-bridges and computes at once. It was declined because that firmware's license,
-the GNU General Public License (GPL) version 3, would then govern the whole M7
-image. Once the M7 is Zephyr instead, nothing answers the vendor's peripheral
-identifiers and no Mbed sketch has an inter-core channel to reach, which is
-what removes the middle.
+What it does cost:
+
+- **The Arduino sketch on the STM32's M4.** Both STM32 cores run this
+  project's firmware, so there is no Mbed sketch, and nothing on the M7 for one
+  to call. The M4 is reached through the M7 instead: byte-pipe requests
+  `0x80`-`0xBF` are routed to it, and it answers `whoami` with its own report.
+- **A peripheral read shares the link with acquisition.** It waits for the
+  exchange in progress to finish, and one 65536-byte exchange takes 21 ms to
+  clock at 25 MHz.
+- **The two-converter stream owns ADC1 and ADC2 while it runs.** Linux reads
+  of A0 to A4 are refused for that time; A5 to A7 still answer.
+- **Expander pin 28 cannot raise an interrupt.** It is PD15, and its
+  interrupt line is line 15, which the link uses to see each exchange begin on
+  PA15. The pin still works as an input and an output.
+- **A PWM capture stops that output, and is refused beside a running
+  sibling.** Capture measures a signal applied to the output's pin, so the
+  output does not drive while it measures. It is refused, as a timeout on the
+  host, when another output on the same timer is running, because measuring
+  would stop that output and change its period.
+- **The host's PWM module shares one settings packet across all ten
+  outputs**, so exporting an output in sysfs can start it driving with
+  another output's period. Wire one PWM pin to another only through a series
+  resistor. The fix belongs in the host module, which this project patches
+  but has not changed for this.
+- **Resetting the coprocessor takes every bridged device down with it**, and
+  flashing the M7 resets it. Linux's devices stop answering until the link
+  comes back.
 
 ## Where the rest is
 

@@ -78,6 +78,7 @@
 
 #include "coreclock.h"
 #include "coreclock_plan.h"
+#include "periph.h"   /* p_pwm_clock_changed(): the outputs follow the clock */
 
 /*
  * THE BUS PRESCALER IS A DEVICE-TREE CONSTANT AND IS READ FROM THERE RATHER
@@ -1149,6 +1150,7 @@ int x8h7_coreclock_set(uint32_t target_hz)
 
 	k_mutex_lock(&x8h7_clk_lock, K_FOREVER);
 	rc = coreclock_apply(target_hz);
+	p_pwm_clock_changed();
 	k_mutex_unlock(&x8h7_clk_lock);
 	return rc;
 }
@@ -1170,6 +1172,7 @@ int x8h7_coreclock_set_for(uint32_t target_hz, uint32_t hold_s)
 	counters.trial_armed = 0u;
 
 	rc = coreclock_apply(target_hz);
+	p_pwm_clock_changed();
 
 	/*
 	 * ARMED ONLY ON SUCCESS. A refusal left the part where it was, so
@@ -1227,6 +1230,7 @@ static void x8h7_clk_trial_expired(struct k_work *work)
 		counters.trial_armed = 0u;
 		counters.auto_reverts++;
 		(void)coreclock_apply(boot_hz);
+		p_pwm_clock_changed();
 	}
 	k_mutex_unlock(&x8h7_clk_lock);
 }
