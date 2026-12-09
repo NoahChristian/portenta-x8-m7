@@ -67,14 +67,15 @@ thinking as possible; the decisions live here where they can be tested on a
 host. That split is what let the two-phase bugs be found in a selftest rather
 than on a board.
 
-**One question deliberately left as it was.** When an exchange completes and the
-protocol layer has not yet finished building the next superframe, this arms
-**The same buffer again** - identical behavior to x8h7_phase, so that moving to one
-phase changes one thing only. That means the previous superframe is clocked a
-second time, and a receiver that does not de-duplicate would act on it twice.
-The alternative is to arm a permanently-empty superframe, which the protocol
-allows: a side with nothing to say still clocks the other side's bytes. Worth
-doing, and worth doing as its own change with its own measurement.
+**Nothing built means an empty superframe.** When an exchange completes and the
+protocol layer has not yet finished building the next superframe, the slot
+just clocked out is armed again, and the transport has already written a
+header declaring zero payload into it. So the next exchange carries no
+subframes, which the protocol allows: a side with nothing to say still clocks
+the other side's bytes. `tx_empty` counts these exchanges. The first
+single-phase design armed the same buffer with its contents intact, as
+x8h7_phase did, so the far end received every subframe in it a second time;
+"The outgoing ring" below records that and the change that ended it.
 
 ## Exchange length counted in words
 
@@ -391,8 +392,10 @@ so be invisible.
 
 ## Completing an exchange
 
-`x8h7x_exchange_done`: a slave-select rising edge ended an exchange that moved
-`moved` bytes.
+`x8h7x_exchange_done`: the peripheral's end-of-transfer interrupt ended an
+exchange whose memory-access engine moved `moved` words. That is one word
+short of the transferred length, because the check unit sends the last word
+from a register.
 
 Returns X8H7X_TAKEN if that was a complete exchange **and** the ring had a free
 slot for it, so the caller should publish the slot it just filled and build

@@ -408,7 +408,8 @@ struct x8h7x {
 void x8h7x_init(struct x8h7x *x, struct x8h7x_arm *arm);
 
 /*
- * A slave-select rising edge ended an exchange that moved `moved` bytes.
+ * The end-of-transfer interrupt ended an exchange whose memory-access engine
+ * moved `moved` words, one short of the transferred length.
  *
  * Returns X8H7X_TAKEN if that was a complete exchange AND the ring had a free
  * slot for it, so the caller should publish the slot it just filled and build
