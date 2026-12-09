@@ -28,46 +28,67 @@ OUTPUT
 """
 
 import os
-import signal
 import sys
+import threading
 import time
 
 DEVICE = "/dev/x8h7_ui"
 
+# ======================================================================
+# THE PIPE IS READ BY A THREAD WITH NO TIMER, because a timer can throw
+# away a read that already completed.
+# ======================================================================
+#
+# The driver has no poll handler and ignores O_NONBLOCK, so the only way to
+# bound a read on one thread is a timer signal whose handler raises. This
+# script used to end a read that way after every request, about 125 times a
+# second at the default period. If the signal lands after `read` has
+# returned bytes but before Python has stored them, the exception unwinds
+# past the result, and those bytes have already left the driver's queue.
+# The same race in tools/linkfill_board.py lost exactly one exchange of
+# payload in about a fifth of its captures, recorded in docs/MEASURED.md on
+# 2026-12-08, with no check error anywhere to show it.
+#
+# Here the reader blocks in `read` and is never interrupted, so every read
+# that returns is stored. The main thread writes requests on the clock.
+# Neither holds anything the other waits for: the driver's read sleeps
+# before it takes its queue lock, and writes do not touch that lock.
+#
+# THE WINDOW'S END IS A SNAPSHOT, NOT A STOP. The reader is still blocked in
+# `read` when the window closes and cannot be woken, so the bytes are taken
+# at that instant and the process exits with the thread still waiting. Each
+# read is appended whole under the lock, so the snapshot holds whole reads
+# only. Bytes that arrive after it belong to no request this window counts.
 
-class _Tick(Exception):
-    pass
 
+class Reader(threading.Thread):
+    """Append every read from `fd` to `got`, until the process exits."""
 
-def _alarm(signum, frame):
-    del signum, frame
-    raise _Tick()
+    def __init__(self, fd):
+        super().__init__(daemon=True)
+        self.fd = fd
+        self.lock = threading.Lock()
+        self.got = bytearray()
+        self.error = None
 
-
-def read_for(fd, seconds):
-    """Read until `seconds` pass. The driver has no poll and ignores
-    O_NONBLOCK, so a timer signal is the only way to bound a read - see
-    tools/x8relay_board.py for the measurement behind that."""
-    got = bytearray()
-    deadline = time.monotonic() + seconds
-    old = signal.signal(signal.SIGALRM, _alarm)
-    try:
+    def run(self):
         while True:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                break
-            signal.setitimer(signal.ITIMER_REAL, left)
             try:
-                chunk = os.read(fd, 65536)
-            except _Tick:
-                break
-            finally:
-                signal.setitimer(signal.ITIMER_REAL, 0)
-            if chunk:
-                got += chunk
-    finally:
-        signal.signal(signal.SIGALRM, old)
-    return bytes(got)
+                chunk = os.read(self.fd, 65536)
+            except OSError as exc:
+                self.error = exc
+                return
+            if not chunk:
+                return
+            with self.lock:
+                self.got += chunk
+
+    def take(self):
+        """Everything read so far, removed from the buffer."""
+        with self.lock:
+            out = bytes(self.got)
+            self.got = bytearray()
+        return out
 
 
 def main(argv):
@@ -80,22 +101,37 @@ def main(argv):
     period = float(argv[3])
 
     fd = os.open(DEVICE, os.O_RDWR)
-    out = bytearray()
+    reader = Reader(fd)
+    reader.start()
+
+    # Whatever an earlier user left queued is not this window's data.
+    time.sleep(0.2)
+    reader.take()
+
     requests = 0
     t0 = time.monotonic()
-    try:
-        # Whatever an earlier user left queued is not this window's data.
-        read_for(fd, 0.2)
-        t0 = time.monotonic()
-        while time.monotonic() - t0 < seconds:
-            os.write(fd, request)
-            requests += 1
-            out += read_for(fd, period)
-        # The last request's answer.
-        out += read_for(fd, 0.3)
-    finally:
-        os.close(fd)
+    while True:
+        now = time.monotonic()
+        if now - t0 >= seconds:
+            break
+        os.write(fd, request)
+        requests += 1
+        # Requests leave on a fixed schedule from t0, so a slow write does
+        # not stretch every later period.
+        nxt = t0 + requests * period
+        wait = nxt - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+    # The last request's answer.
+    time.sleep(0.3)
+    out = reader.take()
     elapsed = time.monotonic() - t0
+
+    if reader.error is not None:
+        print("adcstream_board: the read failed: %s" % reader.error,
+              file=sys.stderr)
+        sys.stdout.flush()
+        os._exit(1)
 
     hexed = out.hex()
     for i in range(0, len(hexed), 16384):
@@ -103,7 +139,11 @@ def main(argv):
     print("requests %d" % requests)
     print("bytes %d" % len(out))
     print("elapsed_s %.3f" % elapsed)
-    return 0
+    sys.stdout.flush()
+    # The reader is still blocked in `read` and nothing can wake it, so the
+    # process leaves without waiting for it or closing the descriptor under
+    # it.
+    os._exit(0)
 
 
 if __name__ == "__main__":

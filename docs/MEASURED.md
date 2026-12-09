@@ -21342,4 +21342,34 @@ payload, no check error. They were not instrumented one by one, so they are
 attributed to the tool by that signature and not by a discarded read seen
 in each. Those rows stay as measured, because they are what the gate
 reported. `tools/adcstream_board.py` ends its window the same way
-and has not been changed or retested.
+and has not been changed or retested. (Changed the same day: see the next
+section.)
+
+## 2026-12-08 - the analog stream's board script reads without a timer
+
+`tools/adcstream_board.py` had the same race, and met it far more often. It
+ended a read with the timer after every request, 125 times a second at the
+default 8 ms period. A clock-ended window with a long watchdog, the linkfill
+fix, does not fit here: after each reply the read blocks, and requests could
+then leave only when the watchdog fires.
+
+So the timer is gone. A thread blocks in `read` and is never interrupted, and
+the main thread writes requests on a fixed schedule. The driver's read
+sleeps before taking its queue lock, and its write path does not use that
+lock, so neither thread can block the other. At the end of the window the
+bytes read so far are taken under the lock, so only whole reads are kept, and
+the process exits with the reader still blocked in `read`. The output format
+is unchanged, so `tools/adcstream.py` needed no change.
+
+**Measured** on 0.2.1 (`d893e87a`), 480 MHz core, 12.5 MHz link, 256-byte
+exchanges. Four 10 s streams, every one whole: all joins contiguous, 0
+blocks lost, 0 frame check errors. The one read in full: 1250 requests, 1250
+replies (418 blocks, 832 "no new block yet"), 417 of 417 joins contiguous,
+10032 sets in 10.032 s of board time, 1000.0 sets/s. With every request
+answered, no reply was thrown away. A bench source was still connected to
+A0 from the A0 sweep, so A0 read about 2.11 V. The other inputs read 0.49
+to 0.61 V, as recorded with nothing connected.
+
+The old script was not run beside this one, so whether its timer ever cost
+a reply is not measured. A lost reply there would usually have been covered
+by the next request, because each block is requested three times.
