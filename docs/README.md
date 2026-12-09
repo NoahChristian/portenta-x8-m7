@@ -37,7 +37,8 @@ vendor's bridge driver grew 30 patches - header validation, the check field,
 runtime length negotiation, flow control, timing counters and a clean unload
 among them - and was then replaced by this project's own MIT modules in
 `kernel/x8h7_host/`, which keep its interface. The controller's driver carries
-two patches from `kernel/spi-imx/`. The operating-system image is built from this tree;
+two patches from `kernel/spi-imx/`. The operating-system image is built from this tree,
+with every change to the fetched layers in this project's layer `kernel/meta-portenta-x8-m7`;
 `kernel/README.md` has how.
 
 The application protocol rides inside that byte pipe. The pipe gives no message

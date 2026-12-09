@@ -2,11 +2,15 @@
 
 **The bridge driver described below is the vendor's, and it has been
 replaced.** Since 2026-12-08 the host runs this project's own MIT modules,
-`kernel/x8h7_host/`, built by `kernel/build_x8h7_host.sh` or by the recipe
-that `kernel/install_x8h7_host.py` puts in the layer, and installed with
-`kernel/deploy_x8h7_modules.py`. Their packet dump is always compiled in
-(`pkt_debug`). The image build below is unchanged; where it names the
-vendor's module or its recipe, read it as the history of how this started.
+`kernel/x8h7_host/`, built by `kernel/build_x8h7_host.sh` or by the image
+build, and installed with `kernel/deploy_x8h7_modules.py`. Their packet dump
+is always compiled in (`pkt_debug`). Where this file names the vendor's
+module or its recipe, read it as the history of how this started.
+
+**Every change to the build now lives in one layer,
+`kernel/meta-portenta-x8-m7`**, since 2026-12-09; its README lists them. Where
+this file names a script that edited the fetched layers or `local.conf`,
+that script is retired, and its fix is in the layer.
 
 The goal is two things that happen to need the same build: the x8h7 driver's
 own **packet dump**, which is the only instrument that can show what the
@@ -817,7 +821,7 @@ display stack with it. On the newer u-boot the display gate was a dead name
 and then explicitly disabled by an LmP fragment, so the bootloader was coming
 out headless and nobody had decided that.
 
-`kernel/pin_uboot_version.py` applies the pin. It repeats the machine
+`kernel/meta-portenta-x8-m7/conf/portenta-x8-m7.inc` applies the pin. It repeats the machine
 override, because bitbake resolves by override specificity rather than file
 order and a plain `PREFERRED_VERSION_u-boot-fio` in `local.conf` would
 silently lose to the layer's.
@@ -896,8 +900,8 @@ has to be empty first:
   zero times. The same silent no-op, moved from the bootloader image to the
   bootloader.
 
-So the choice belongs in the machine configuration, and
-`kernel/fix_uboot_config_style.py` edits that line, with `--revert`. Two
+So the machine's own line has to go, and
+the layer's `px8m7-uboot-config` class deletes that line before the check runs. Two
 details that would have caused quiet damage:
 
 - **The type is named `emmc`, never `fspi` or `nand`.** Both `imx-boot` and
@@ -922,7 +926,7 @@ oldconfig` path - the one that spent 10.8 GB on a prompt it could not answer
 **The M7 hold is now explicit rather than structural.** A full image carries
 firmware 0.0.5 in its rootfs, so `program-h7.sh` would see a mismatch against
 the board's 0.0.2 and reflash on first boot. That is what
-`kernel/hold_m7_firmware.py` is for, and on this route it is load-bearing -
+the layer's `hold-m7` class is for, and on this route it is load-bearing -
 unlike the kernel-only route, where leaving the rootfs alone would have held
 the M7 by itself.
 

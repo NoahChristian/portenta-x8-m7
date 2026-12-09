@@ -21745,3 +21745,63 @@ readings taken before and after. Proved both ways on the board: `--check`
 read 24 transfers of exactly 256 bytes; a reinstall with `--expect-bytes 256`
 passed; and the same reinstall with `--expect-bytes 1024` refused with exit 3,
 `EXPECTED 1024 BYTES PER TRANSFER, GOT 256`.
+
+## 2026-12-09 - the build's changes move into one layer, and the image comes out the same
+
+Twelve scripts used to edit `local.conf` and the fetched layers, six of them
+in files a `repo sync` reverts. They are replaced by
+`kernel/meta-portenta-x8-m7`. The question was whether the layer reproduces
+what the scripts did, so the bench's build tree was switched over and
+compared before and after, with the scripts' edits backed up first.
+
+**The switch.** `meta-partner-arduino` and `meta-lmp` were returned to their
+pinned commits, 0 changes left in either; their untracked leftovers and the
+three classes in `build/classes` were moved aside; nine `local.conf` lines
+were commented out; and the layer was added with
+`require conf/portenta-x8-m7.inc`.
+
+**Variables.** `bitbake -e` for eight recipes, before and after. Identical:
+`UBOOT_MACHINE=" portenta-x8_config"`, `UBOOT_CONFIG="emmc"`,
+`UBOOT_BINARIES=" u-boot.bin"`, `IMXBOOT_TARGETS="flash_evk_spl flash_evk"`,
+`IMAGE_FSTYPES`, `IMAGE_INSTALL`, `MACHINE_FEATURES`, `DISTRO`, the kernel
+provider, the U-Boot version, and the firmware recipe's `do_compile`. Three
+differences, each expected:
+
+- `INHERIT` names the layer's classes;
+- `x8h7` is read from `kernel/x8h7_host/x8h7.bb`, and its leftover
+  `CFLAGS_MODULE=-DDEBUG` is gone (these modules have no debug-only code);
+- the kernel's `SRC_URI` lists `portenta-x8-tracing.cfg` after the button
+  patch, not before. A `:append` cannot insert mid-list.
+
+**The U-Boot change** is the one that cannot be made by assignment: the
+machine's `UBOOT_MACHINE:portenta-x8` beats a plain assignment, an override
+assignment masks the value `uboot-config.bbclass` appends, and this
+BitBake's `unset` regular expression, `unset\s+([a-zA-Z0-9\-_+.${}/~]+)$`,
+has no colon, so it cannot name an override. A class in `INHERIT` deletes
+the override from its anonymous function, which runs before the recipe's
+own classes. The values above show it worked.
+
+**Task signatures.** `bitbake -S none lmp-base-console-image`: 5,826 tasks
+before and after. The changed ones are the kernel, the out-of-tree modules
+and device tree built against it, `u-boot-base-scr` (the address is now
+appended by the recipe), `x8h7`, `xenomai4` and the image.
+
+**The build.** `bitbake lmp-base-console-image` through the layer, exit 0.
+
+| Output | Against before |
+|---|---|
+| kernel `.config` | identical, comments aside |
+| kernel `Image`, 23,003,648 bytes | byte-identical (`cmp`) |
+| `uEnv.txt` | the `ethaddr` line identical; only the comment above it differs |
+| files in the image | unchanged from the 2026-12-06 image, by build history |
+| packages | unchanged except the bridge driver: the vendor's `x8h7` 0.1 replaced by this project's 0.2.2 |
+| in the root file system | `hold-m7.conf`, `authorized_keys`, `x8h7_drv.ko`, `blacklist.conf`, `openocd`, `fw_printenv`, `libevl` |
+
+The kernel's configuration check warned that some requested values did not
+reach the final configuration. The final configuration is identical to the
+running kernel's, so whatever it names was already absent there. Nine
+`obsolete-license` notes are the vendor's own module recipes.
+
+**Not done:** the image was built, not written to the board. Adding the
+layer to a tree from a fresh `repo sync` has not been run either; only this
+switch of an existing tree has.

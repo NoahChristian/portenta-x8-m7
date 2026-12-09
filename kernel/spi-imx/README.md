@@ -11,7 +11,7 @@ on.
   (2026-12-07), and the reference manual says why - in master mode this
   controller has no setting that holds chip select across several bursts.
   It stays in the tree as the record of what was tried, and
-  `kernel/install_kernel_extras.py` removes it from the kernel build.
+  the layer, `kernel/meta-portenta-x8-m7`, does not list it in the kernel build.
 - `0002` makes each memory-access burst one transmit refill long instead of
   one word, which is the fix - see "Growing the burst is the fix" below.
   **Run on 2026-12-07: 2.798 us a word against 3.126, about 11.6% more
@@ -160,8 +160,8 @@ confirmed live rather than taken from that file.
 to swap: landing it means a kernel rebuild and an image deploy. That is the
 real cost of this change and the reason it is written down before being run.
 
-`kernel/install_kernel_extras.py` copies `0002` into the build layer and
-lists it in the kernel's append, and takes `0001` out of that list. By hand:
+The layer `kernel/meta-portenta-x8-m7` lists `0002` in the kernel's append;
+`0001` is not listed. By hand:
 
 ```sh
 cd <kernel source>

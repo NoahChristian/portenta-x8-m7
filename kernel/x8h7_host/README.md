@@ -31,8 +31,8 @@ people who had read Arduino's driver, not a clean-room one.
 
 ## Building
 
-Through the image build, after `python3 kernel/install_x8h7_host.py` has
-placed `x8h7.bb` and these sources in the layer:
+Through the image build: the layer `kernel/meta-portenta-x8-m7` builds
+`x8h7.bb` from this directory, in place of the vendor's recipe.
 
 ```
 bitbake x8h7

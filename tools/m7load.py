@@ -117,7 +117,7 @@ class Layout(object):
 
 # The vendor's boot-time reflash. Its unit also loads the bridge modules, so
 # the hold empties ExecStart alone; masking the unit would unload Linux's
-# view of every bridged peripheral. Same text as kernel/hold_m7_firmware.py
+# view of every bridged peripheral. Same text as the layer's hold-m7 class
 # writes into this project's image, so every tool that looks for the marker
 # finds either one.
 REFLASH_UNIT = "stm32h7-program.service"

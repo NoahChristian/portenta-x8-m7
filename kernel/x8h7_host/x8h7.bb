@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: MIT
 #
 # The host's bridge modules, built from this repository's own sources in
-# kernel/x8h7_host/. kernel/install_x8h7_host.py copies this recipe over the
-# layer's recipes-kernel/kernel-modules/x8h7.bb and the sources beside it.
+# kernel/x8h7_host/. The layer kernel/meta-portenta-x8-m7 builds this recipe
+# in place, at a higher priority than the vendor's x8h7.bb, which is then not
+# built.
 #
 # Module and recipe are both MIT; nothing is fetched from the vendor.
+
+# The sources are beside this file, not in a subdirectory.
+FILESEXTRAPATHS:prepend := "${THISDIR}:"
 
 SUMMARY = "Portenta X8 inter-chip link modules"
 LICENSE = "MIT"

@@ -193,16 +193,18 @@ cp <this repo>/kernel/lmp-pinned.xml .repo/manifests/pinned.xml
 repo init -m pinned.xml && repo sync --no-clone-bundle --no-tags
 <this repo>/kernel/lmp_layers.sh
 git -C layers/meta-partner-arduino checkout ddfd1b4342a1b76e1b5e3a7ac78ad95d5f84d6db
-<this repo>/kernel/lmp_conf.sh
-<this repo>/kernel/lmp_build.sh 1             # parse only: the fixes need it
-python3 <this repo>/kernel/apply_local_fixes.py --mac AA:BB:CC:11:22:33 --pubkey <your SSH public key>
+<this repo>/kernel/lmp_conf.sh               # adds this project's layer
 <this repo>/kernel/lmp_build.sh               # parse, fetch, kernel, driver, image
 ```
 
-`apply_local_fixes.py` makes twelve changes to the build tree; the last two
-install this project's MIT bridge driver and the kernel patch and
-configuration fragments, including processor speed control. Each step is
-listed in `docs/bringup_sop.md`, section 1.
+Every change the build makes to the pinned layers is in this project's layer,
+`kernel/meta-portenta-x8-m7`, whose README lists them: the real-time kernel
+and its patches, this project's MIT bridge driver, processor speed control,
+and the bootloader settings. `lmp_conf.sh` adds the layer and the one
+`local.conf` line that turns it on. Two optional values go in `local.conf`
+by hand, per bench and never committed: a fixed hardware address and your
+secure shell (SSH) public key, as its README shows. Without the key, the
+image has no login over SSH.
 
 Then verify the image and write it to the embedded MultiMediaCard (eMMC) with
 the chip vendor's Universal Update Utility **uuu 1.5.243** (`libuuu_1.5.243-0-g230f1b1`),

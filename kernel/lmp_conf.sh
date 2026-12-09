@@ -15,6 +15,9 @@ set -euo pipefail
 
 WORK="${WORK:-$HOME/lmp}"
 BUILDDIR="${BUILDDIR:-build}"
+# This script's own directory, kernel/ in the repository: add_layer.py and
+# the project's layer, meta-portenta-x8-m7, are beside it.
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 cd "$WORK"
 
@@ -34,7 +37,13 @@ echo "=== adding the one layer the manifest does not carry"
 # than by a sed whose escaping produced a layer directory literally named
 # backslash - and which was fixed in the generated FILE on one host while the
 # generator kept producing it, so a clean host reproduced it exactly.
-python3 "$WORK/add_layer.py" "$WORK/layers/meta-partner-arduino" 	"$CONF/bblayers.conf"
+python3 "$HERE/add_layer.py" "$WORK/layers/meta-partner-arduino" 	"$CONF/bblayers.conf"
+
+echo
+echo "=== adding this project's layer"
+# Before local.conf requires its configuration file: BitBake cannot find
+# conf/portenta-x8-m7.inc until the layer is on BBPATH.
+python3 "$HERE/add_layer.py" "$HERE/meta-portenta-x8-m7" "$CONF/bblayers.conf"
 
 echo
 echo "=== local.conf additions"
@@ -50,17 +59,6 @@ if ! grep -q "$MARK" "$CONF/local.conf"; then
 		echo '# kernel/NXP-EULA-v49-September-2023.txt). Section 2.2 grants use and'
 		echo '# NOT redistribution of the resulting image.'
 		echo 'ACCEPT_FSL_EULA = "1"'
-		echo ""
-		echo '# Turn on the x8h7 driver own packet dump. The source gates it with'
-		echo '# a plain `#ifdef DEBUG` and ships that commented out, so defining it'
-		echo '# through the module build flags needs no patch to their source:'
-		echo '#   x8h7_drv.c:49   //#define DEBUG'
-		echo '#   x8h7_drv.c:123  pkt_dump()   real'
-		echo '#   x8h7_drv.c:167  pkt_dump()   empty stub'
-		echo '# This is the whole reason for building an image: it prints the bytes'
-		echo '# the application processor actually read off the link, which nothing'
-		echo '# on the coprocessor side can observe.'
-		echo 'EXTRA_OEMAKE:append:pn-x8h7 = " CFLAGS_MODULE=-DDEBUG"'
 		echo ""
 		echo '# Keep what was built, so a second build is minutes rather than hours.'
 		echo 'INHERIT += "rm_work"'
@@ -80,6 +78,18 @@ else
 	echo "  already present"
 fi
 
+# Its own check, so a build directory configured before the layer existed
+# gains the line too.
+if ! grep -q '^require conf/portenta-x8-m7.inc' "$CONF/local.conf"; then
+	{
+		echo ""
+		echo "# This project's build configuration, from kernel/meta-portenta-x8-m7."
+		echo "# Optional, per bench: PX8_ETHADDR and PX8_SSH_PUBKEY, see its README."
+		echo "require conf/portenta-x8-m7.inc"
+	} >> "$CONF/local.conf"
+	echo "  layer configuration required"
+fi
+
 echo
 echo "=== bblayers.conf"
 grep -vE '^\s*#|^\s*$' "$CONF/bblayers.conf"
@@ -91,4 +101,4 @@ sed -n "/$MARK/,\$p" "$CONF/local.conf"
 echo
 echo "CONFIGURED. Still blocked on the privileged package install:"
 echo "    ~/lmp/lmp_setup.sh"
-echo "The kernel choice is deliberately NOT set - see kernel/README.md."
+echo "The kernel and distribution come from conf/portenta-x8-m7.inc."

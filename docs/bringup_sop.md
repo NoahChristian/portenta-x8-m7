@@ -3,15 +3,14 @@
 How to get from a synced build tree to a running board, and what to check at
 each step. Written 2026-11-25, after doing it the long way.
 
-**Why this file exists.** Every local change below lives in a layer that
-`repo sync` reverts, or in a build directory that a fresh checkout does not
-have. Without a list, a re-sync silently undoes the work and nothing says
-what was lost. The scripts are individually documented and idempotent; what
-was missing was the order and the inventory.
+**Why this file exists.** It is the order and the inventory: what to build,
+how to write it to the board, and what to check at each step. The build's own
+changes live in this project's layer, `kernel/meta-portenta-x8-m7`, since
+2026-12-09; before that they were scripts a `repo sync` undid.
 
 **No addresses, keys or host paths are written here.** The board's hardware
-address and the authorized key are arguments to the scripts, because they
-identify this bench. Substitute your own wherever a placeholder appears.
+address and the authorized key go in `local.conf`, because they identify
+this bench. Substitute your own wherever a placeholder appears.
 
 ## Read this before you put the board on a network
 
@@ -60,69 +59,61 @@ procedure end to end leaves all of them true at once.
   it was not re-derived in the session that wrote this file. Treat step 0 as
   a gap to close rather than as done.
 
-## 1. Reapply the local fixes, in this order
+## 1. The project's layer
 
-`kernel/apply_local_fixes.py` runs all twelve in order:
+Every change the build makes is in `kernel/meta-portenta-x8-m7`, and
+`kernel/lmp_conf.sh` adds it and the `local.conf` line that turns it on. The
+fetched layers are left exactly as pinned, so a `repo sync` reverts nothing
+and there is nothing to reapply. The layer's README lists each change and
+why. Two values stay in `local.conf`, per bench and never committed:
+`PX8_ETHADDR` and `PX8_SSH_PUBKEY`. Build parallelism stays there too, set by
+`kernel/fix_parallelism.py`, because it belongs to the build machine.
+
+Confirm the layer is in force:
 
 ```
-python3 apply_local_fixes.py --check --mac AA:BB:CC:11:22:33 --pubkey <path>
-python3 apply_local_fixes.py --mac AA:BB:CC:11:22:33 --pubkey <path>
+bitbake-layers show-layers | grep portenta-x8-m7
+bitbake -e u-boot-fio | grep -E '^(UBOOT_MACHINE|UBOOT_CONFIG)='
+git -C layers/meta-partner-arduino status --short   # expect nothing
+git -C layers/meta-lmp status --short               # expect nothing
 ```
 
-It stops at the first step that reports a state it did not expect, says which
-step and how to resume (`--from N`), and refuses to start at all when the
-build configuration is absent or step 9 has neither an address nor a key - so
-a missing argument surfaces before eight steps have written rather than
-after.
+`UBOOT_MACHINE=" portenta-x8_config"` and `UBOOT_CONFIG="emmc"` mean the
+layer's bootloader change took.
 
-Order matters where noted, and every script is safe to re-run. **Ten of the
-twelve take `--check`; steps 1 and 2 do not have one** and write whenever they
-run, which is why the driver names them and does not call them in check mode -
-a dry run that called them would change the tree it was asked to leave alone.
+### Before 2026-12-09: twelve scripts
 
-| # | script | what it changes | reverted by `repo sync`? |
+Until the layer, twelve scripts edited `local.conf` and the fetched layers,
+run in order by `kernel/apply_local_fixes.py`, and a sync reverted six of
+them. The scripts are retired and in git history; this table maps each to
+where its change lives now.
+
+| # | script | what it did | where it lives now |
 |---|---|---|---|
-| 1 | `fix_parallelism.py --threads N --jobs N --clang-jobs N` | `local.conf`: build concurrency | no |
-| 2 | `enable_xeno4_feature.py` | `local.conf`: declares the `xeno4` machine feature | no |
-| 3 | `pin_uboot_version.py` | `local.conf`: pins the bootloader to the version the vendor patches target | no |
-| 4 | `fix_uboot_config_style.py` | **layer**: machine switches to the `UBOOT_CONFIG` style so the boot image is assembled | **yes** |
-| 5 | `add_combined_boot_container.py` | `local.conf` + class: also builds the combined container the flashing tool needs | no |
-| 6 | `fix_m7_firmware_toolchain.py` | **layer**: points the coprocessor firmware recipe at its staged toolchain | **yes** |
-| 7 | `fix_xenomai4_source.py` | **layer**: follows the real-time userspace to its current host | **yes** |
-| 8 | `add_image_packages.py` | `local.conf`: device trees, debug tooling, boot-environment tools, file utilities | no |
-| 9 | `pin_board_identity.py --mac AA:BB:CC:11:22:33 --pubkey <path>` | **layer** + class: fixed hardware address, and an authorized key inside the image | address **yes**, key no |
-| 10 | `hold_m7_firmware.py` | `local.conf` + class: stops the image reflashing the coprocessor on first boot | no |
-| 11 | `install_x8h7_host.py` | **layer**: replaces the vendor's bridge driver recipe with this project's MIT one, `kernel/x8h7_host/` | **yes** |
-| 12 | `install_kernel_extras.py` | **layer**: the kernel's direct memory access (DMA) burst patch, and the tracing, oops-log store and processor speed control fragments | **yes** |
+| 1 | `fix_parallelism.py` | build concurrency | unchanged: still a script, writing `local.conf` |
+| 2 | `enable_xeno4_feature.py` | the `xeno4` machine feature | `conf/portenta-x8-m7.inc` |
+| 3 | `pin_uboot_version.py` | the bootloader version the vendor patches target | `conf/portenta-x8-m7.inc` |
+| 4 | `fix_uboot_config_style.py` | edited the machine to the `UBOOT_CONFIG` style, so the boot image is assembled | `conf/portenta-x8-m7.inc` and `classes/px8m7-uboot-config.bbclass` |
+| 5 | `add_combined_boot_container.py` | the combined container the flashing tool needs | `conf/portenta-x8-m7.inc` |
+| 6 | `fix_m7_firmware_toolchain.py` | edited the coprocessor firmware recipe to find its compiler | `recipes-kernel/linux-firmware/` |
+| 7 | `fix_xenomai4_source.py` | edited the real-time userspace recipe to its current host | `recipes-kernel/xenomai4/` |
+| 8 | `add_image_packages.py` | device trees, debug tooling, boot-environment tools | `conf/portenta-x8-m7.inc` |
+| 9 | `pin_board_identity.py` | edited `uEnv.txt.in` for a fixed address; a class for the key | `PX8_ETHADDR`, `PX8_SSH_PUBKEY`; `recipes-bsp/u-boot/`, `classes/pin-ssh-key.bbclass` |
+| 10 | `hold_m7_firmware.py` | stops the image reflashing the coprocessor on first boot | `classes/hold-m7.bbclass` |
+| 11 | `install_x8h7_host.py` | copied the MIT bridge driver recipe over the vendor's | `kernel/x8h7_host/x8h7.bb`, built in place at a higher priority |
+| 12 | `install_kernel_extras.py` | the kernel's direct memory access (DMA) burst patch, tracing, oops-log store and speed control | `recipes-kernel/linux/` |
 
-**Step 3 must precede any work on the bootloader patch series.** Pinned to
-the older bootloader the vendor patches apply untouched; against the newer
-one they need six separate repairs, which is how that afternoon was spent.
-
-**Steps 11 and 12 are installers.** Their `--check` exits 1 while the layer
-does not yet match this repository, and the driver reports that as "would
-install". Until 2026-12-09 step 11 patched the vendor's driver by hand; that
-driver is no longer built.
-
-### Confirm the layer edits are present
-
-A re-sync reverts five files. This lists them:
-
-```
-git -C layers/meta-partner-arduino status --short
-git -C layers/meta-lmp status --short
-```
-
-Expect modifications to the machine configuration, `uEnv.txt.in`, the x8h7
-recipe, the coprocessor firmware recipe, and the real-time userspace recipe.
-If that list is empty after a sync, every layer-side fix is gone.
+Switching an existing build tree was proved on 2026-12-09: every variable
+the scripts set expanded identically through the layer, and of 5,826 task
+signatures the ones that changed were the kernel and what builds against it,
+the boot environment, the driver and the image (`docs/MEASURED.md`).
 
 ## 2. Build
 
 ```
 ./lmp_build.sh fetch     # every source, -k so one dead host does not hide others
 ./lmp_build.sh 2         # the kernel
-./lmp_build.sh 3         # the x8h7 driver, and whether the debug flag reached it
+./lmp_build.sh 3         # the x8h7 driver
 ./lmp_build.sh 4         # the image
 ```
 
@@ -246,21 +237,9 @@ board was flashed.
 
 - **Step 0 is unordered.** The first-session environment scripts are present
   and individually documented; their sequence is not recorded.
-- **The entry point does not report what was already applied.**
-  `kernel/apply_local_fixes.py` applies steps 1 through 12 in order and is
-  safe to re-run after a sync. What it does not do is classify steps 3 to 10
-  as already-applied, because their `--check` modes exit 0 whether the change
-  is present or absent and only each script's own wording separates the two.
-  Reading that wording would rest the answer on eight pieces of prose, and the
-  first reworded message would report a step applied that was not. So the
-  driver believes exit codes, and each script says for itself what it found.
-- **Five of the eleven have not been applied through the driver.** Steps 1,
-  2, 3, 5, 8 and 10 were run twice over a throwaway build tree and the second
-  run left it byte-identical. Steps 4, 6, 7, 9 and 11 reach layer files or
-  unpacked source that a throwaway tree does not have, so for those only
-  `--check` has been run through the driver - against a real build tree, with
-  two checksum sets afterwards confirming it wrote nothing. Each of the five
-  has been applied by hand; what is unexercised is the driver applying them.
+- **The layer has not configured a fresh build tree.** It was proved by
+  switching this bench's existing tree (section 1); `lmp_conf.sh` adding it
+  to a tree from a fresh `repo sync` has not been run.
 - **The handshake is not implemented.** The driver clocks the bus without
   consulting either handshake line, and the flow-control line's meaning is
   unknown - see `MEASURED_link.md`.
