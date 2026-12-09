@@ -20501,7 +20501,12 @@ idle per burst costs 8% of the wire time.
 
 - **One single-exchange loss** at 256 (244 bytes) and one at 512 (240
   bytes), each one break, across eight runs. Neither is explained, and 256
-  is the fallback, which 0024 does not change.
+  is the fallback, which 0024 does not change. (2026-12-08: the 244-byte
+  loss has the signature of a read thrown away by the capture tool's own
+  timer. See "the small-length return loss was the capture tool, not the
+  link". The 240-byte one is not a whole 512-byte exchange's payload unless
+  that run's fill was 240, which this entry does not record, so it is not
+  attributed.)
 - **Installing the modules oopsed the kernel.** Immediately after the new
   driver logged `exchange_bytes now 256` on load, the pre-crash logger
   recorded `Unable to handle kernel paging request at virtual address
@@ -20927,7 +20932,9 @@ Every loss was exactly one exchange of payload: 244 bytes at 256, 500 at 512.
 No leg that lost data had a check error. So the loss is not a 0.2.0
 regression: the release does it, and more often in this sample. The earlier
 "0.1.12 lost none" was one run. The cause is not found; the next reading is
-in the `return-edge-loss-small-lengths` entry of `tools/linkgaps.py`. Each run
+in the `return-edge-loss-small-lengths` entry of `tools/linkgaps.py`. (Found
+later the same day: the loss was in the capture tool. See "the small-length
+return loss was the capture tool, not the link" below.) Each run
 is also a row in `docs/measured/length_gate.csv`, failures included.
 
 Reverting the 0.1.12 trial afterwards marked `938cba92` as failed in
@@ -21273,3 +21280,66 @@ its two copies, and six bytes of the build stamp. Repeated on 0.2.1 itself:
 a single 20,000-byte write at 115200 came back whole at 11,521 bytes/s, a
 50,000-byte write at 921600 whole at 73,778 bytes/s, and an alarm 5 s ahead
 fired after 4.48 s.
+
+## 2026-12-08 - the small-length return loss was the capture tool, not the link
+
+The single lost exchange at 256 and 512 bytes, recorded above on 0.1.12,
+0.2.0 and 0.2.1, was lost on the host, inside the board half of
+`tools/linkfill.py`, after the driver had delivered it. The link carried
+every byte.
+
+**Mechanism.** `tools/linkfill_board.py` ended its capture window with a
+`SIGALRM` timer set to the time left, and the timer's handler raised an
+exception. If the signal arrived after `os.read` had returned bytes and
+before Python stored them, the exception unwound past the result: the bytes
+were already out of the driver's queue and were never counted. At 256
+bytes the reader is woken about 3,600 times a second and every read returns
+one exchange's payload, so whatever the timer threw away was exactly one
+exchange of it: 244 bytes, or 500 at 512. No check field covers the step
+from the driver's queue into Python, so nothing at either end recorded an
+error.
+
+**How it was shown.** Firmware 0.2.1 (`d893e87a`), 480 MHz core, 12.5 MHz
+link, 4 s windows with the coprocessor filling every exchange. A copy of the
+board script read into a buffer pre-filled with a sentinel byte, `0xEE`,
+through `os.readv`, so a read the exception discarded leaves its bytes in
+the buffer to be counted.
+
+| Window ended by | Length | Captures | With a loss | Discarded read found |
+|---|---|---|---|---|
+| the timer | 256 | 15 | 3, each 244 bytes | in exactly those 3, 244 bytes each |
+| the timer | 512 | 10 | 1, 500 bytes | in that one, 500 bytes |
+| the clock, checked after each read | 256 | 20 | 0 | - |
+| the clock, checked after each read | 512 | 20 | 0 | - |
+
+A first timer-ended batch of 10 at 512 also lost in 3; its per-capture
+lines were not kept, so it is not in the table. Every discarded read held
+one byte fewer than its length that differed from the sentinel. That is
+the counting pattern passing through `0xEE` once in every 256 bytes, not a
+short read. The coprocessor's `fill_total` was read over the debug port at
+`0x24060ce0` and matched the verb's report, `40361680`, so the generator's
+count was never in question.
+
+**The fix**, in `tools/linkfill_board.py`: the window now ends by checking
+the clock after each read. The timer is only a watchdog on a read that has
+blocked: the quiet period where one is asked for, 1 s otherwise. A watchdog
+can still fire as a record arrives after a silence, so every read goes
+through the sentinel buffer. The board script reports each discarded read,
+and `tools/linkfill.py` refuses such a capture rather than scoring it. A
+board script that does not report the count is refused too. The length
+gate and the ladder both fail closed on that refusal.
+
+**With the fix:** 20 captures at 512 and 20 at 256 through
+`tools/linkfill.py` itself, 0 bytes lost and 0 discarded reads in all 40.
+`tools/linklen.py` then passed 9 of 9 lengths in both directions, every
+return leg 0 lost with 0 bad checks at either end.
+
+**What this changes in the record above.** The losses at 256 and 512 in the
+ten-run tables for 0.2.0 and 0.1.12, and the 0.2.1 release notes' known
+defect, were all taken with this read loop, which was unchanged from
+2026-12-05 until this fix. They carry the same signature: one exchange's
+payload, no check error. They were not instrumented one by one, so they are
+attributed to the tool by that signature and not by a discarded read seen
+in each. Those rows stay as measured, because they are what the gate
+reported. `tools/adcstream_board.py` ends its window the same way
+and has not been changed or retested.

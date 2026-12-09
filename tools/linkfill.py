@@ -538,7 +538,8 @@ def capture(board, fill, seconds, cap, settle):
         else:
             bits = line.split()
             if len(bits) == 2 and bits[0] in ("drained", "body", "tail",
-                                              "bytes"):
+                                              "bytes", "discarded",
+                                              "discarded_bytes"):
                 try:
                     meta[bits[0]] = int(bits[1])
                 except ValueError:
@@ -560,6 +561,23 @@ def capture(board, fill, seconds, cap, settle):
     except ValueError:
         return (None, None, meta,
                 "the capture did not decode as hexadecimal")
+
+    # A READ THE CAPTURE ITSELF THREW AWAY IS NOT A LINK LOSS. The board
+    # script reports every read its watchdog's exception discarded - see the
+    # note above `read_until_quiet` there. Such a capture is refused rather
+    # than scored, because the bytes it lacks left the driver and were lost
+    # in this tool, and scoring them would record the tool's defect as the
+    # link's. A board script that does not report the count at all is
+    # refused for the same reason: its silence is not a zero.
+    if "discarded" not in meta:
+        return (None, None, meta,
+                "the board script did not report its discarded reads, so a "
+                "loss could not be told from one the capture caused")
+    if meta["discarded"]:
+        return (None, None, meta,
+                "the capture discarded %d read(s) of its own (last %d "
+                "bytes), so its loss count describes this tool; run it again"
+                % (meta["discarded"], meta.get("discarded_bytes", 0)))
 
     res = scan(blob)
     totals = fill_totals(res["frames"])

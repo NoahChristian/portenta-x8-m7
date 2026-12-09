@@ -141,24 +141,6 @@ GAPS = [
                     "not folded into one of ours",
     },
     {
-        "key": "return-edge-loss-small-lengths",
-        "claim": "linklen passes 9 of 9 lengths in both directions on "
-                 "firmware 0.2.0",
-        "why": "a pass is a draw, and the release does it too. Ten gate "
-               "runs at 256 and 512 on each image, 2026-12-08, the "
-               "coprocessor reset before each: 0.2.0 (dbca7886) lost a "
-               "return leg in 3 runs of 10, 3 legs of 20; the 0.1.12 "
-               "release (938cba92) in 6 of 10, 8 legs of 20. Every loss was "
-               "exactly one exchange of payload (244 or 500 bytes), with no "
-               "check errors, and all 40 forward legs were whole. So it is "
-               "not a 0.2.0 regression, and a single passing gate run says "
-               "little about these two lengths. Cause not found",
-        "exercise": "read the coprocessor's `fill_total` against the last "
-                    "exchange it armed, at the end of a failing return leg, "
-                    "to tell a fill that was never sent from one the host "
-                    "dropped",
-    },
-    {
         "key": "bcm4-reads-clear-at-boot",
         "claim": "the M7 starts the M4 only when the part has not",
         "why": "the boot record (periph 4, image a1763322 and 37199525, "

@@ -115,33 +115,79 @@ def _alarm(signum, frame):
     raise ReadTimeout()
 
 
-def read_until_quiet(fd, seconds, quiet, cap, chunks):
+# ======================================================================
+# THE TIMER MUST NOT END A WINDOW WHILE BYTES ARE ARRIVING, because the
+# exception it raises can throw away a read that already completed.
+# ======================================================================
+#
+# If SIGALRM lands after `read` has returned bytes but before Python has
+# stored them, the exception unwinds past the result, and those bytes are
+# already out of the driver's queue. This window used to end on a timer set
+# to the time left, so at a 256-byte exchange, where the reader is woken
+# about 3600 times a second and each read returns one exchange's subframe,
+# the timer nearly always fired into a read returning data. It lost exactly
+# one exchange of payload in about a fifth of captures at 256 and 512 bytes,
+# with no check error anywhere, and that was recorded for days as a defect
+# of the return path. Shown 2026-12-08 by reading into a sentinel-filled
+# buffer: each of the 4 losses in 25 timer-ended captures held a discarded
+# read of exactly that exchange's payload, 244 or 500 bytes, and no capture
+# without a loss held one. Ended by the clock instead, 40 captures at the
+# two lengths lost nothing.
+#
+# So the window ends by checking the clock after each read, and the timer is
+# only a watchdog on a read that is blocked: `quiet` where one is asked for,
+# WATCHDOG_S otherwise. A watchdog can still fire just as a record arrives
+# after a silence. That case is detected rather than ruled out: every read
+# goes into a buffer of SENTINEL bytes restored after each read, so a read
+# the exception discarded leaves bytes in it, and they are counted and
+# reported for the host to refuse the capture on.
+WATCHDOG_S = 1.0
+READ_BYTES = 65536
+SENTINEL = 0xEE
+_SENTINEL_BLOCK = bytes([SENTINEL]) * READ_BYTES
+
+
+def read_until_quiet(fd, seconds, quiet, cap, chunks, discarded):
     """Read into `chunks` until `seconds` elapse, `cap` bytes arrive, or the
     pipe stays silent for `quiet`.
 
     Returns the number of bytes added. A quiet period is how the end of a
-    reply is recognized without this script knowing the frame format.
+    reply is recognized without this script knowing the frame format. Each
+    read the watchdog's exception discarded is appended to `discarded` as
+    the number of bytes it left in the buffer, which can read one short when
+    its last byte happens to equal the sentinel.
     """
     got = 0
     deadline = time.monotonic() + seconds
+    buf = bytearray(_SENTINEL_BLOCK)
     while True:
         left = deadline - time.monotonic()
         if left <= 0.0:
             break
-        budget = min(quiet, left) if quiet > 0.0 else left
+        budget = quiet if quiet > 0.0 else WATCHDOG_S
         signal.setitimer(signal.ITIMER_REAL, budget)
         try:
-            data = os.read(fd, 65536)
+            n = os.readv(fd, [buf])
         except ReadTimeout:
-            break
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            if buf.count(SENTINEL) != READ_BYTES:
+                last = READ_BYTES
+                while last > 0 and buf[last - 1] == SENTINEL:
+                    last -= 1
+                discarded.append(last)
+                buf[:last] = _SENTINEL_BLOCK[:last]
+            if quiet > 0.0:
+                break
+            continue
         except OSError:
             break
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
-        if not data:
+        if n <= 0:
             break
-        chunks.append(data)
-        got += len(data)
+        chunks.append(bytes(buf[:n]))
+        buf[:n] = _SENTINEL_BLOCK[:n]
+        got += n
         if cap and got >= cap:
             break
     return got
@@ -181,24 +227,28 @@ def main():
         # would make the first real byte look like a discontinuity. Reported
         # so a large number is visible rather than silently absorbed.
         stale = []
-        drained = read_until_quiet(fd, settle, 0.2, 0, stale)
+        drained = read_until_quiet(fd, settle, 0.2, 0, stale, [])
 
         chunks = []
+        discarded = []
         os.write(fd, arm)
         # The arming reply and every pattern byte after it land in `chunks`.
         # QUIET IS NOT A STOP CONDITION HERE: a window with no traffic is a
         # result, not a finished reply, so the quiet budget is the whole
         # remaining window and only the deadline or the cap ends it.
         drv_before = drv_snapshot()
-        body = read_until_quiet(fd, seconds, 0.0, cap, chunks)
+        body = read_until_quiet(fd, seconds, 0.0, cap, chunks, discarded)
         drv_after = drv_snapshot()
 
         os.write(fd, disarm)
         # Now a quiet period is the right end: the generator has been told to
         # stop, so silence means the reply has arrived and nothing follows.
-        tail = read_until_quiet(fd, 5.0, 0.3, 0, chunks)
+        tail = read_until_quiet(fd, 5.0, 0.3, 0, chunks, discarded)
 
         blob = b"".join(chunks)
+        print("discarded %d" % len(discarded))
+        for n in discarded:
+            print("discarded_bytes %d" % n)
         print("drained %d" % drained)
         print("body %d" % body)
         print("tail %d" % tail)
