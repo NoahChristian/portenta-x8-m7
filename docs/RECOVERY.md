@@ -599,3 +599,59 @@ Two rules, and they are cheap:
 2. **When the bench can see something directly, that outranks an inference
    from a register.** "I can see it rebooting" is a measurement. A sampling
    artifact is not.
+
+## Whole-device backup and restore, through the SD card and the host
+
+Used on 2026-12-09 to put a stock image on the board and bring this
+project's system back afterwards, byte for byte. The result is in
+`docs/MEASURED.md`, "path 2 on a stock image".
+
+**1. Copy the embedded MultiMediaCard (eMMC) to the SD card, from the
+running system.** Give the card a raw partition at least as large as the
+eMMC's user area plus its two 4 MiB boot areas, and copy region by region.
+Freeze `/` and `/data` with `fsfreeze` while their own ranges are read, and
+read both devices with direct input and output for the comparison. Two
+things went wrong here first:
+
+- **This kernel restarts on a long freeze.** `hung_task_panic` is 1 and the
+  timeout 120 s, so a writer blocked for two minutes behind a frozen `/data`
+  panics the kernel, and it reboots 5 s later. The first copy did exactly
+  that. Set `hung_task_panic` to 0 for the copy and put it back after, on
+  every exit path.
+- **A freeze that ends early is not a consistent copy.** A safety timer that
+  thaws after N minutes must start at the freeze, not when the script
+  starts. Record per-chunk hashes taken while frozen, and re-copy any chunk
+  whose card copy differs; on 2026-12-09 that was 4 of 256 root chunks and
+  9 of 416 data chunks.
+
+**2. Pull the copy to the host and check it.** Linux read the card without
+error at 38.9 MB/s over secure shell (SSH). Write the user area, boot0 and
+boot1 to three files, and check each against the hashes recorded in step 1.
+
+**3. Restore from the host, not from the card.** The manufacturing loader's
+own SD card reads failed: one 256 MiB read worked, and then every
+multi-sector read failed within milliseconds, including at addresses that
+had just been read. The eMMC side was reliable throughout. So the restore
+uses the downloader's own write path:
+
+```
+  FB: flash -raw2sparse -no-bmap all <user-area image>
+```
+
+With no block map, the downloader sends every block as raw data, zeros
+included (`libuuu/sparse.cpp`), so nothing on the device is left behind as
+"don't care". It took 1,414 s for 15.6 GB.
+
+**4. The boot areas, through the loader's buffer.** This loader does not
+set `fastboot_buffer` after a download, so a script using
+`${fastboot_buffer}` writes from address 0 and fails. Its download buffer is
+`CONFIG_FASTBOOT_BUF_ADDR`, `0x42800000`; a random marker confirmed that,
+**within one downloader session**. Checks made from a separate session
+reported no match. So download, spot-check some of the file's words with
+`itest.l`, write, read back and `cmp.l`, all in one script, for each boot
+area. Then `mmc partconf 2 0 1 0` puts the boot setting back. Values the
+loader holds can be read back with `setenv fastboot.q ${name}` and
+`getvar q`, as above.
+
+**5. Check from the restored system.** Hash boot0, boot1 and the
+unmounted head region against the record before anything writes to them.

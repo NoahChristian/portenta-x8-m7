@@ -56,11 +56,13 @@ gh release download v0.2.1 -R NoahChristian/portenta-x8-m7 -p 'm7-0.2.1.signed.b
 
 Host: path 1's Python, plus the **paramiko** package (tested with 5.1.0).
 
-**The board can run the vendor's stock image or path 3's.** The stock Linux
-microPlatform (LmP) image cannot be published from here: it carries the chip
-vendor's binaries under a license that grants use and not redistribution
-(`kernel/README.md`). So the loader adapts to the image instead. `prepare`
-adds what a stock image lacks, once per board:
+**The board needs path 3's image for this firmware to answer.** On the
+vendor's stock image the loader's steps all work, but the firmware fails the
+gate and is reverted at the next boot; see the end of this section. The
+stock Linux microPlatform (LmP) image cannot be published from here: it
+carries the chip vendor's binaries under a license that grants use and not
+redistribution (`kernel/README.md`). So the loader adapts to the image
+instead. `prepare` adds what a stock image lacks, once per board:
 
 - **a hold on the vendor's boot-time reflash**, as a drop-in in `/etc` that
   empties only the flashing step of `stm32h7-program.service`, which still
@@ -110,16 +112,16 @@ with nothing on trial, it writes the vendor's bridge firmware,
 by itself on the next Linux boot. That needs Linux to boot; if it does not,
 `docs/RECOVERY.md` covers recovery over serial wire debug (SWD).
 
-**What is established about the stock image, and what is not.** The vendor's
-latest image, version 1007, was scanned on 2026-12-08: it carries OpenOCD,
-the reflash script, the byte-pipe module, a Python runtime, and coprocessor
-firmware `0.0.5-next-56f6eba-20251028`, the generation whose fixed-length
-driver this firmware answers. **No stock image has run this firmware yet.**
-Not exercised: the gate through a stock image's driver, and a reboot. Path 3's
-image resets a silent link at boot with `x8h7-resync`, and a stock image has
-no such unit, so if the link is silent after a reboot, `preflight` and
-`status` show it, and the vendor's `/usr/arduino/extra/reset.sh` resets the
-coprocessor.
+**On the vendor's stock image this firmware does not pass the gate.** Run on
+2026-12-09 on stock version 1007: `prepare`, `stage` and `flash` all
+succeed, and the firmware runs, but it never answers through the stock
+driver, so `gate` fails. The stock driver sends each request and then waits
+for the coprocessor's interrupt to collect the reply, and that interrupt
+never comes. Why is not yet established. The revert does its job: on the
+next boot the vendor firmware is written back and the failed image is
+recorded, so `stage` refuses it again. **Use path 3's image for this
+firmware.** The measurement is in `docs/MEASURED.md`, "path 2 on a stock
+image".
 
 ## 3. Full build: the Cortex-M7 image and the Linux image
 

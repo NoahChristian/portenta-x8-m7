@@ -21857,3 +21857,55 @@ image. Arming took 18 more cycles a time, 37 ns at 480 MHz, with
 `arm_or_park` the same size. The arming instrument depends on code layout,
 and its own source says not to compare it across images, so that figure
 belongs to the new layout and is not a regression in the arming code.
+
+## 2026-12-09 - path 2 on a stock image: the gate fails, and the revert works
+
+QUICKSTART's path 2 had never run on the vendor's image. It was run here
+on stock Linux microPlatform (LmP) 1007, written whole to the embedded
+MultiMediaCard (eMMC), with the release image `m7-0.2.1.signed.bin`
+(bare image `d893e87a`). The board's own system was saved first and put
+back afterwards; how is in `docs/RECOVERY.md`, "Whole-device backup and
+restore, through the SD card and the host".
+
+| step | result |
+|---|---|
+| `linkcheck`, `checksig` | pass; signature valid, bare image `d893e87a` |
+| `prepare` | pass; reflash hold and boot-time revert installed, every requirement row ok |
+| `stage`, `flash` | pass; written and read back equal |
+| `gate` | **fails**: no reply to verb 0x01 within 2.0 s |
+| reboot | `x8m7revert` wrote the vendor firmware back, `Verified OK`, recorded `d893e87a` as failed |
+
+**Why the gate fails, as far as it was measured:**
+
+- The firmware runs. With `DBGMCU_CR` at `0x0070003c` the core's debug
+  port read its processor identifier register as 0, because the debug-in-sleep bits were clear and
+  the idle core's debug clock was gated. With those bits set, the core
+  answered as a Cortex-M7, program counter `0x0800c0c8`, inside the image.
+  The register was put back with the sleep bits added, `0x0070003f`.
+- The stock driver sends. Its controller is `spi2`, with fixed 256-byte
+  transfers: 35 transfers, 8,960 bytes and 0 errors since boot. One read of
+  `/sys/kernel/x8h7_firmware/version` added exactly one transfer.
+- The coprocessor never asks for a second. The stock driver collects a
+  reply only on the request line's interrupt, `gpio-mxc 9 Edge x8h7`, and
+  that count stayed at 21 across the read. The vendor's `reset.sh` did not
+  change it.
+- Not established: why 0.2.1 never raised the line. One candidate is that
+  it discards the stock driver's frame, which carries no check word. That
+  has not been checked against the firmware.
+
+**After the revert** the link answered at once with the vendor firmware,
+`0.0.5-next-56f6eba-20251028`, and the interrupt count rose (6 at 29 s of
+uptime). So path 2's failure on a stock image is caught by its own revert,
+and the board is left with a working link.
+
+**Restored afterwards:** boot0, boot1 and the first 4,395,630,592 bytes
+(boot partition and inactive bank) hash equal to the record; 0.2.2
+`f6c0310b` was flashed, passed `gate`, and was confirmed; `tools/linklen.py`
+passed 9 of 9 lengths in both directions (row in `length_gate.csv`).
+
+**A defect found on the way:** `tools/sshtrust.py`'s help for a changed
+host key names the project's `tools/known_hosts`. Here the stale key was
+in the user's own known-hosts file, which the helper also reads, so the
+suggested `ssh-keygen -R` matched nothing. The new key was checked against
+the one the board printed over the Android Debug Bridge (ADB) on USB, and
+the board was reached by its stock hostname, which had no recorded key.
