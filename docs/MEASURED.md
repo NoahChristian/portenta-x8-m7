@@ -21889,9 +21889,41 @@ restore, through the SD card and the host".
   reply only on the request line's interrupt, `gpio-mxc 9 Edge x8h7`, and
   that count stayed at 21 across the read. The vendor's `reset.sh` did not
   change it.
-- Not established: why 0.2.1 never raised the line. One candidate is that
-  it discards the stock driver's frame, which carries no check word. That
-  has not been checked against the firmware.
+- Why 0.2.1 never raised the line, settled from source on both sides
+  (below). The firmware's dropped-exchange counter was not read on the
+  stock board, so the drop itself is inferred, not counted.
+
+**The cause: the stock frame is not one 0.2.1 can read.** The driver in
+image 1007 was taken out of the image (`updates/x8h7_drv.ko`) and matches
+the vendor's published `x8h7_drv.c`: `spi-fixed-length` and `flow-ctrl`
+read at probe, a falling-edge interrupt, and nothing about a check field.
+Every exchange is `FIXED_PACKET_LEN`, 256 bytes; the device-tree length is
+read and then not used. The transfer sets no `bits_per_word`, so it clocks
+8-bit words. The frame is a four-byte header (`size`, `size ^ 0x5555`) and
+subframes, and the rest of the 256 bytes is zero.
+
+0.2.1's fallback state differs from that in two ways, and either one alone
+stops every exchange:
+
+- **A 32-bit check field in the last four bytes.** The peripheral computes
+  it in hardware (`LL_SPI_EnableCRC`), with no build option to turn it off.
+  The stock driver puts zeros there, so every exchange fails the check and
+  is dropped before its header is read.
+- **32-bit words, most significant bit first** (`LL_SPI_DATAWIDTH_32BIT`).
+  The project's driver matches this with `bits_per_word = 32`. Clocked as
+  8-bit words, each group of four bytes lands in the coprocessor's memory
+  in reverse order, so the stock header would be unreadable even with no
+  check.
+
+With nothing parsed, nothing is queued for the host, and the firmware
+asserts the request line only when something is pending. The stock driver
+exchanges only on that line's falling edge. That is the one transfer and the
+unchanged interrupt count measured above. The line's polarity and edge
+agree on both sides.
+
+`shared/x8h7.h` still says the 256-byte fallback is "what the stock driver
+uses ... needing no driver change". The length is the stock one; the word
+width and the check field are not.
 
 **After the revert** the link answered at once with the vendor firmware,
 `0.0.5-next-56f6eba-20251028`, and the interrupt count rose (6 at 29 s of

@@ -115,9 +115,10 @@ by itself on the next Linux boot. That needs Linux to boot; if it does not,
 **On the vendor's stock image this firmware does not pass the gate.** Run on
 2026-12-09 on stock version 1007: `prepare`, `stage` and `flash` all
 succeed, and the firmware runs, but it never answers through the stock
-driver, so `gate` fails. The stock driver sends each request and then waits
-for the coprocessor's interrupt to collect the reply, and that interrupt
-never comes. Why is not yet established. The revert does its job: on the
+driver, so `gate` fails. The stock driver clocks 8-bit words with no check
+field; this firmware expects 32-bit words and a 32-bit check field in the
+last four bytes, so it drops every stock frame, queues no reply, and never
+raises the interrupt the stock driver waits for. The revert does its job: on the
 next boot the vendor firmware is written back and the failed image is
 recorded, so `stage` refuses it again. **Use path 3's image for this
 firmware.** The measurement is in `docs/MEASURED.md`, "path 2 on a stock
