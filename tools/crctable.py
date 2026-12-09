@@ -64,17 +64,30 @@ def as_c(table):
     return "\n".join(lines)
 
 
-def read_committed():
-    """The table as it stands in the C file, or None with a reason."""
-    text = SOURCE.read_text(encoding="utf-8")
-    m = re.search(r"linkf_crc_table\[256\]\s*=\s*\{(.*?)\};", text,
-                  re.DOTALL)
+# ANYTHING MAY SIT BETWEEN THE BRACKETS AND THE `=`. The declaration gained a
+# section-placement macro, `LINKF_HOT_RODATA`, in 256393c, and a pattern that
+# expected `[256] =` found no table from then on. Nothing ran `--check`, so the
+# tool reported a missing table for a table that was there, and the failure
+# was written into QUICKSTART as a known limitation. `--selftest` now runs the
+# check against the real file, which puts it in continuous integration.
+TABLE_RE = re.compile(r"linkf_crc_table\[256\][^=;{]*=\s*\{(.*?)\};",
+                      re.DOTALL)
+
+
+def parse_table(text):
+    """The table in C source `text`, or None with a reason."""
+    m = TABLE_RE.search(text)
     if not m:
         return None, "no linkf_crc_table[256] initializer in %s" % SOURCE.name
     values = re.findall(r"0x([0-9A-Fa-f]{1,4})u?", m.group(1))
     if len(values) != 256:
         return None, ("found %d entries, expected 256" % len(values))
     return [int(v, 16) for v in values], None
+
+
+def read_committed():
+    """The table as it stands in shared/linkframe.c, or None with a reason."""
+    return parse_table(SOURCE.read_text(encoding="utf-8"))
 
 
 def check():
@@ -131,6 +144,23 @@ def selftest():
     probe = bytes([0x5A ^ 0xFF, 0x00])
     cases[-1] = ("a planted wrong entry is caught",
                  via_hurt(0xFFFF, probe) != bitwise(0xFFFF, probe))
+
+    # The reader, on both declaration forms, so a placement macro added or
+    # removed later cannot make it miss the table again.
+    body = "{\n" + as_c(table) + "\n};\n"
+    plain, _ = parse_table("static const uint16_t linkf_crc_table[256] = "
+                           + body)
+    placed, _ = parse_table("static const uint16_t linkf_crc_table[256] "
+                            "LINKF_HOT_RODATA = " + body)
+    cases.append(("the reader finds a plain declaration", plain == table))
+    cases.append(("the reader finds one with a placement macro",
+                  placed == table))
+
+    # And the committed table itself, which is what --check exists for.
+    # Run here so continuous integration runs it.
+    got, why = read_committed()
+    cases.append(("shared/linkframe.c's table matches the polynomial (%s)"
+                  % (why or "256 entries read"), got == table))
 
     bad = 0
     for name, ok in cases:

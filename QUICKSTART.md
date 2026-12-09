@@ -13,7 +13,7 @@ library. Without it, `m7load.py rehearse` refuses to run, and
 
 ```sh
 pip install -r tools/requirements-ci.txt   # cryptography, at that version
-python tools/selftests.py                  # all of them: 29, one line each
+python tools/selftests.py                  # all of them: 31, one line each
 ```
 
 `tools/selftests.py` is what continuous integration runs. It finds every tool
@@ -30,11 +30,10 @@ python tools/linkpair.py              # both ends agree on fallback and boot def
 python tools/imgsign.py selftest      # image signing and checking
 python tools/m7load.py selftest       # loader logic
 python tools/m7load.py rehearse       # every loader refusal, rehearsed off-board
+python tools/crctable.py --selftest   # frame checksum table, including the committed one
 ```
 
 Each prints `RESULT pass` or its own pass line and exits 0.
-`tools/crctable.py --check` is **left out on purpose**: it fails against this
-tree, because it looks for a lookup table `shared/linkframe.c` no longer holds.
 
 ## 2. Flash a prebuilt signed Cortex-M7 image, and revert it
 

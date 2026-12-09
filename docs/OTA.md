@@ -1035,6 +1035,12 @@ with the measured cause named.
 
 ### The partition is carved; it has no filesystem, and nothing on the board can give it one
 
+**Closed 2026-12-07.** An ext4 image labeled `data` was made off the board,
+written to p4, verified by hash and grown with `resize2fs` to 6.1 GB. Both
+banks mount it at `/data` by label, and it holds the loader's state. See
+`docs/MEASURED.md`, "The data partition, and /data in both banks". What
+follows is the record from before that.
+
 Updated 2026-11-28. Partition 4 exists — 13602816 sectors at 16973824 — and
 is empty. The carve was done by booting a clone of the root from a card, so
 the "it cannot be done now" that stood here is resolved.

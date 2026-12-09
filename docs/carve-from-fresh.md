@@ -272,6 +272,11 @@ never read, which is measured and is why the chain goes in the environment.
 absent from the image and from any clone of it. Close it by adding them to a
 rebuilt image, by writing a filesystem image onto the partition from the
 host, or by formatting the card in a reader on another machine.
+(Closed 2026-12-07 the second way: an ext4 image labeled `data` was made off
+the board, written to p4, verified by hash and grown with `resize2fs`. Both
+banks mount it at `/data`. See `docs/MEASURED.md`, "The data partition, and
+/data in both banks". This procedure still ends with p4 empty until that
+step is repeated.)
 
 **And the coprocessor.** A recovery image carries no reflash hold, so the
 first boot of a fresh system reflashes that part to whatever the image
