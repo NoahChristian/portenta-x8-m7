@@ -49,6 +49,7 @@
 #include "linkstatus.h"
 #include "linkverb.h"
 #include "adcdual.h"
+#include "tenant.h"
 #include "m4link.h"
 #include "m4route.h"
 #include "periph.h"
@@ -3124,9 +3125,9 @@ size_t x8h7_build_outgoing(uint8_t *buf, size_t cap)
 		}
 	}
 
-	/* The dual-converter stream, after everything with a reader waiting
-	 * on a timeout. It takes whatever room is left; see adcdual_drain. */
-	adcdual_drain(&b);
+	/* The fast-path streams, after everything with a reader waiting on a
+	 * timeout. They take whatever room is left; see tenant.h. */
+	tenant_drain_all(&b);
 	k_spin_unlock(&g_out_lock, key);
 
 	if (x8h7_finish(&b, &total) != X8H7_OK) {
@@ -3177,10 +3178,10 @@ int x8h7_bus_pending(void)
 	k_spin_unlock(&g_out_lock, key);
 	/* And the peripherals' answers, which have their own lock. */
 	pending = pending || periph_out_pending();
-	/* And the dual-converter stream, which has pairs waiting whenever it
-	 * runs: asking for the wire is how it reaches the link's ceiling
+	/* And the fast-path streams, which have data waiting whenever they
+	 * run: asking for the wire is how they reach the link's ceiling
 	 * rather than the rate the host happens to clock at. */
-	pending = pending || adcdual_pending();
+	pending = pending || tenant_any_pending();
 	return pending;
 }
 

@@ -65,6 +65,8 @@ target_sources(app PRIVATE
 	src/m4link.c
 	# ADC1 and ADC2 together, streamed at the link's ceiling.
 	src/adcdual.c
+	# The fast-path table: streams drained into every exchange.
+	src/tenant.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/x8h7.c
 	# x8h7_xchg.c replaced x8h7_phase.c on 2026-11-29: one transfer per
 	# exchange rather than two. The reason given at the time - that the

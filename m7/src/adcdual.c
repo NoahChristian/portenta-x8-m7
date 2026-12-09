@@ -60,6 +60,11 @@
 #include <string.h>
 
 #include "adcdual.h"
+#include "tenant.h"
+
+/* This stream is the first fast-path tenant; its header is that path's. */
+BUILD_ASSERT(ADCDUAL_MAGIC == TENANT_CHUNK_MAGIC, "fast-path magic");
+BUILD_ASSERT(ADCDUAL_HDR_BYTES == TENANT_CHUNK_HDR, "fast-path header");
 
 /* ------------------------------------------------------------ the ring */
 

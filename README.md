@@ -31,7 +31,8 @@ refused.
 
 **It is a template taken to proof of concept.** The transport, identity,
 dispatch and coordinated-reflash layers are the product. Later projects clone
-this and drop a tenant into the acquisition seam.
+this and drop a tenant into the acquisition seam, or onto the fast path beside
+it; `docs/TENANT.md` is the one-page guide.
 
 The demonstration tenant is a high-resolution streaming acquisition platform: a
 24-bit simultaneous-sampling converter on the M7, streaming continuously, with
@@ -105,6 +106,7 @@ What it does cost:
 
 | File | What it holds |
 |---|---|
+| `docs/TENANT.md` | one page: adding a tenant, including the fast path |
 | `STATUS.md` | what is done and what is not, one row per claim |
 | `docs/README.md` | why Zephyr, how the pieces fit, changing the exchange length, and the index of every document and tool |
 | `docs/MEASURED.md` | every measurement, dated, with the command that produced it |

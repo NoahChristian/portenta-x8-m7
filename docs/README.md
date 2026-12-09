@@ -103,6 +103,7 @@ python tools/x8link.py <host> wire        # exchange_bytes, size_reverts, stalls
 
 | File | What belongs in it |
 |---|---|
+| `docs/TENANT.md` | one page: adding a tenant, through the acquisition seam or the fast path |
 | `STATUS.md` | what is done and what is not, one row per claim, each backed by `docs/MEASURED.md` |
 | `docs/PLAN.md` | the staging, and what the measurements changed about it |
 | `docs/MEASURED.md` | observed here, with the command that produced it |
@@ -126,6 +127,7 @@ about how much it has been trusted.
 |---|---|
 | `shared/acq.{h,c}` | the acquisition seam — blocks, provenance, the depth-one slot |
 | `shared/acq_synth.c` | a synthetic source, so the seam runs before a converter exists |
+| `m7/src/tenant.{h,c}` | the fast path: the table of streams drained into every exchange |
 | `shared/linkframe.{h,c}` | the frame library — one implementation, three targets |
 | `tools/linkframe.py` | host mirror of it, checked against the C byte for byte |
 | `tools/acq.py` | host block reader, checked against the firmware's own blocks |
