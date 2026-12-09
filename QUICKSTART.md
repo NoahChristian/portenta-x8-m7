@@ -49,17 +49,31 @@ signed yourself goes through the same commands.
 gh release download v0.2.1 -R NoahChristian/portenta-x8-m7 -p 'm7-0.2.1.signed.bin' -p SHA256SUMS
 ```
 
-Host: Python 3.14.6 with **paramiko 5.1.0**. The board must run an image that
-holds the vendor's boot-time coprocessor reflash
-(`systemctl cat stm32h7-program.service` lists `hold-m7.conf`), or that
-reflash overwrites this image at the next boot. It must also have `/data`
-mounted, where the loader keeps its state. Path 3's image meets both conditions.
+Host: Python 3.14.6 with **paramiko 5.1.0**.
+
+**The board can run the vendor's stock image or path 3's.** The stock Linux
+microPlatform (LmP) image cannot be published from here: it carries the chip
+vendor's binaries under a license that grants use and not redistribution
+(`kernel/README.md`). So the loader adapts to the image instead. `prepare`
+adds what a stock image lacks, once per board:
+
+- **a hold on the vendor's boot-time reflash**, as a drop-in in `/etc` that
+  empties only the flashing step of `stm32h7-program.service`, which still
+  loads the bridge modules. Without it the next boot writes the vendor's
+  image over this one. Path 3's image ships the hold, and nothing is written.
+- **the boot-time revert**, `x8m7confirm.service`.
+
+The loader keeps its record in `/data/x8m7` where `/data` is mounted (path
+3's image), and in `/var/lib/x8m7` otherwise. `preflight` reads the board and
+says what is missing; `flash` refuses until every row is ok. It also needs
+`python3`, OpenOCD and `/dev/x8h7_ui` on the board, which the gate and the
+writer use.
 
 ```powershell
 $env:X8_PASSWORD = '<board password>'          # account fio, over secure shell (SSH)
 python tools/linkcheck.py                      # mandatory before any flash
 python tools/imgsign.py checksig --pub tools/update_pubkey.h --core m7 --in m7-0.2.1.signed.bin
-python tools/m7load.py install-revert --host <host>     # once per board
+python tools/m7load.py prepare   --host <host> # once per board; read-only check: preflight
 python tools/m7load.py stage   --host <host> --image m7-0.2.1.signed.bin --pub tools/update_pubkey.h
 python tools/m7load.py flash   --host <host> --yes-flash
 python tools/m7load.py gate    --host <host>   # the firmware must answer for itself
@@ -78,6 +92,17 @@ with nothing on trial, it writes the vendor's bridge firmware,
 `/usr/arduino/extra/STM32H747AII6_CM7.bin`. An unconfirmed image also reverts
 by itself on the next Linux boot. That needs Linux to boot; if it does not,
 `docs/RECOVERY.md` covers recovery over serial wire debug (SWD).
+
+**What is established about the stock image, and what is not.** The vendor's
+latest image, version 1007, was scanned on 2026-12-08: it carries OpenOCD,
+the reflash script, the byte-pipe module, a Python runtime, and coprocessor
+firmware `0.0.5-next-56f6eba-20251028`, the generation whose fixed-length
+driver this firmware answers. **No stock image has run this firmware yet.**
+Not exercised: the gate through a stock image's driver, and a reboot. Path 3's
+image resets a silent link at boot with `x8h7-resync`, and a stock image has
+no such unit, so if the link is silent after a reboot, `preflight` and
+`status` show it, and the vendor's `/usr/arduino/extra/reset.sh` resets the
+coprocessor.
 
 ## 3. Full build: the Cortex-M7 image and the Linux image
 

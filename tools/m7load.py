@@ -3,15 +3,19 @@
 
 SPDX-License-Identifier: MIT
 
-    python tools/m7load.py status  --host H
+    python tools/m7load.py status    --host H
+    python tools/m7load.py preflight --host H      what a flash needs, read-only
+    python tools/m7load.py prepare   --host H      once per board: hold, revert
     python tools/m7load.py stage   --host H --image signed.bin --pub P
     python tools/m7load.py flash   --host H --yes-flash
     python tools/m7load.py gate    --host H
     python tools/m7load.py confirm --host H
     python tools/m7load.py revert  --host H --yes-flash
     python tools/m7load.py rehearse                 the refusals, no board
-    python tools/m7load.py install-revert --host H
     python tools/m7load.py selftest
+
+Works on this project's image and on the vendor's stock image; `prepare`
+adds to a stock image what this project's image already carries.
 
 WHAT THIS REPLACES. The vendor flashes this core from `program-h7.sh` at
 every boot, comparing a version string read over the inter-chip link against
@@ -85,21 +89,147 @@ M7_BASE = "0x8000000"
 # ours to go back to.
 VENDOR_IMAGE = "/usr/arduino/extra/STM32H747AII6_CM7.bin"
 
-# ON THE DATA PARTITION, NOT IN A ROOT FILESYSTEM. Until 2026-12-07 this was
-# /var/lib/x8m7, which belongs to one bank. The coprocessor's flash does not
-# change when the i.MX switches banks, so state about it kept in a bank went
-# stale on a switch and vanished on a fresh image: the new image never had
-# it, and the only copy was destroyed when the old bank was overwritten by a
-# clone. /data is mounted by both banks, so both read one record. A full
-# reflash of the eMMC still erases it - see docs/RECOVERY.md.
-STATE_DIR = "/data/x8m7"
-STATE_MOUNT = "/data"
-STAGED = posixpath.join(STATE_DIR, "staged.bin")
-STAGED_META = posixpath.join(STATE_DIR, "staged.json")
-PENDING = posixpath.join(STATE_DIR, "pending.json")
-CURRENT = posixpath.join(STATE_DIR, "current.json")
-PREVIOUS = posixpath.join(STATE_DIR, "previous.bin")
-FAILED = posixpath.join(STATE_DIR, "failed.json")
+# WHERE THE LOADER KEEPS ITS RECORD, chosen per board by `Board.layout()`.
+#
+# This project's two-bank image mounts /data in both banks, and the record
+# lives there so a bank switch cannot strand it (docs/MEASURED.md,
+# 2026-12-07). A stock image has no /data; its /var survives the vendor's
+# own updates, so the record goes in /var/lib/x8m7. A board whose fstab
+# names /data but has not mounted it is refused: writing a second record
+# elsewhere would split the history of one coprocessor across two places.
+DATA_STATE_DIR = "/data/x8m7"
+STOCK_STATE_DIR = "/var/lib/x8m7"
+
+
+class Layout(object):
+    """The loader's files under one state directory."""
+
+    def __init__(self, state_dir):
+        self.dir = state_dir
+        self.staged = posixpath.join(state_dir, "staged.bin")
+        self.staged_meta = posixpath.join(state_dir, "staged.json")
+        self.pending = posixpath.join(state_dir, "pending.json")
+        self.current = posixpath.join(state_dir, "current.json")
+        self.previous = posixpath.join(state_dir, "previous.bin")
+        self.failed = posixpath.join(state_dir, "failed.json")
+        self.journal = posixpath.join(state_dir, "journal")
+
+
+# The vendor's boot-time reflash. Its unit also loads the bridge modules, so
+# the hold empties ExecStart alone; masking the unit would unload Linux's
+# view of every bridged peripheral. Same text as kernel/hold_m7_firmware.py
+# writes into this project's image, so every tool that looks for the marker
+# finds either one.
+REFLASH_UNIT = "stm32h7-program.service"
+HOLD_SHIPPED = ("/usr/lib/systemd/system/stm32h7-program.service.d/"
+                "hold-m7.conf")
+HOLD_LOCAL = "/etc/systemd/system/stm32h7-program.service.d/hold-m7.conf"
+HOLD_MARK = "automatic reflash held"
+HOLD_TEXT = """\
+[Service]
+# Local policy: hold the M7 at the firmware it is already running,
+# so the kernel can be changed without also changing the M7.
+# Written by tools/m7load.py prepare; delete this file to restore
+# the vendor behavior of reflashing on a version mismatch.
+ExecStart=
+ExecStart=/bin/echo stm32h7: automatic reflash held by local policy
+"""
+
+REVERT_UNIT_PATH = "/etc/systemd/system/x8m7confirm.service"
+# Where the revert script goes: /usr/local/sbin where it can be written,
+# /etc/x8m7 on an image whose /usr is read-only.
+REVERT_SCRIPT_DIRS = ("/usr/local/sbin", "/etc/x8m7")
+
+# One read-only pass over the board, printed as key=value lines. Written for
+# busybox as well as coreutils, since a stock image may have only busybox.
+PROBE = r"""
+p() { printf '%s=%s\n' "$1" "$2"; }
+if grep -qs ' /data ' /proc/mounts; then p data_mounted 1; else p data_mounted 0; fi
+if grep -qsE '^[^#]*[[:space:]]/data[[:space:]]' /etc/fstab; then p data_in_fstab 1; else p data_in_fstab 0; fi
+if systemctl cat stm32h7-program.service >/dev/null 2>&1; then p reflash_unit 1; else p reflash_unit 0; fi
+p reflash_held "$(systemctl cat stm32h7-program.service 2>/dev/null | grep -c 'automatic reflash held')"
+p revert_unit "$(systemctl is-enabled x8m7confirm.service 2>/dev/null)"
+p python3 "$(command -v python3)"
+p openocd "$(command -v openocd)"
+if [ -f @CFG@ ]; then p openocd_cfg 1; else p openocd_cfg 0; fi
+if [ -f @VENDOR@ ]; then p vendor_image 1; else p vendor_image 0; fi
+if [ -c /dev/x8h7_ui ]; then p byte_pipe 1; else p byte_pipe 0; fi
+if [ -f @SHIPPED@ ]; then p hold_shipped 1; else p hold_shipped 0; fi
+""".replace("@CFG@", OPENOCD_CFG).replace("@VENDOR@", VENDOR_IMAGE) \
+   .replace("@SHIPPED@", HOLD_SHIPPED)
+
+
+def parse_probe(text):
+    out = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, _, v = line.partition("=")
+            out[k.strip()] = v.strip()
+    return out
+
+
+class Refused(Exception):
+    """The board cannot be used as it stands; the message says why."""
+
+
+def choose_layout(probe):
+    """Where the record lives on a board, or Refused. No board needed."""
+    if probe.get("data_mounted") == "1":
+        return Layout(DATA_STATE_DIR)
+    if probe.get("data_in_fstab") == "1":
+        raise Refused(
+            "/etc/fstab names /data and it is not mounted. This loader's "
+            "record of the coprocessor lives there on this image, and "
+            "writing a second record in %s would split it. Mount /data "
+            "(docs/RECOVERY.md) and run this again." % STOCK_STATE_DIR)
+    return Layout(STOCK_STATE_DIR)
+
+
+def preflight_rows(probe):
+    """What a flash needs from the board, as (ok, name, detail) rows.
+
+    Pure, so `selftest` checks every refusal without a board. A flash is
+    refused while any row is not ok, because each one is something the
+    trial-and-revert cycle depends on after the write has happened.
+    """
+    rows = []
+    try:
+        layout = choose_layout(probe)
+        rows.append((True, "state record", layout.dir))
+    except Refused as exc:
+        rows.append((False, "state record", str(exc)))
+    if probe.get("reflash_unit") != "1":
+        rows.append((True, "vendor reflash held",
+                     "no %s on this image, so nothing to hold"
+                     % REFLASH_UNIT))
+    elif probe.get("reflash_held", "0") not in ("", "0"):
+        rows.append((True, "vendor reflash held", "hold in force"))
+    else:
+        rows.append((False, "vendor reflash held",
+                     "NOT held: the next boot rewrites the vendor's image "
+                     "over this one. Run `prepare`."))
+    if probe.get("revert_unit") == "enabled":
+        rows.append((True, "revert at boot", "x8m7confirm.service enabled"))
+    else:
+        rows.append((False, "revert at boot",
+                     "x8m7confirm.service is %s, so an image that fails "
+                     "its gate is not undone at the next boot. Run "
+                     "`prepare`." % (probe.get("revert_unit") or "absent")))
+    rows.append((bool(probe.get("openocd")), "openocd",
+                 probe.get("openocd") or
+                 "absent: nothing on the board can write the coprocessor"))
+    rows.append((probe.get("openocd_cfg") == "1", "openocd config",
+                 OPENOCD_CFG if probe.get("openocd_cfg") == "1"
+                 else "%s is absent" % OPENOCD_CFG))
+    rows.append((bool(probe.get("python3")), "python3, for the gate",
+                 probe.get("python3") or
+                 "absent: `gate` runs a relay on the board in python3, so "
+                 "no image could be confirmed"))
+    rows.append((probe.get("byte_pipe") == "1", "byte pipe /dev/x8h7_ui",
+                 "present" if probe.get("byte_pipe") == "1" else
+                 "absent: the bridge modules are not loaded, and `gate` "
+                 "asks over this pipe"))
+    return rows
 
 # ======================================================================
 # THE JOURNAL: WHAT WAS DONE TO THIS BOARD, ON THIS BOARD
@@ -126,8 +256,7 @@ FAILED = posixpath.join(STATE_DIR, "failed.json")
 #
 # Append-only, and never read back by this tool to make a decision - a
 # record that something acts on becomes state, and then someone is tempted
-# to repair it.
-JOURNAL = posixpath.join(STATE_DIR, "journal")
+# to repair it. It is `Layout.journal`, beside the state it describes.
 
 
 def journal(board, action, detail=""):
@@ -144,8 +273,9 @@ def journal(board, action, detail=""):
     # so a hash or a label can never close the quoting and run something.
     safe = line.replace("'", "").replace("\n", " ")
     try:
+        lay = board.layout()
         out, rc = board.sudo("mkdir -p %s && printf '%%s\\n' '%s' >> %s"
-                             % (STATE_DIR, safe, JOURNAL))
+                             % (lay.dir, safe, lay.journal))
         if rc != 0:
             print("  (the journal could not be written: %s)" % out.strip())
     except Exception as exc:                            # noqa: BLE001
@@ -176,6 +306,18 @@ class Board(object):
             print(sshtrust.changed_key_help(host), file=sys.stderr)
             raise SystemExit(2)
         self.client = client
+        self._probe = None
+
+    def probe(self, fresh=False):
+        """The board's facts the loader depends on, read once and kept."""
+        if self._probe is None or fresh:
+            out, _ = self.sudo(PROBE, timeout=60)
+            self._probe = parse_probe(out)
+        return self._probe
+
+    def layout(self):
+        """Where this board keeps the loader's record. Raises Refused."""
+        return choose_layout(self.probe())
 
     def sudo(self, cmd, timeout=300):
         """Run a command as root and return what IT printed, nothing else.
@@ -218,7 +360,8 @@ class Board(object):
         sftp.putfo(io.BytesIO(blob.encode("utf-8")), tmp)
         sftp.close()
         return self.sudo("install -d -m 755 %s && install -m 644 %s %s && "
-                         "rm -f %s" % (STATE_DIR, tmp, path, tmp))
+                         "rm -f %s" % (posixpath.dirname(path), tmp, path,
+                                       tmp))
 
     def put(self, local_bytes, remote_path, mode=0o644):
         import io
@@ -227,7 +370,8 @@ class Board(object):
         sftp.putfo(io.BytesIO(local_bytes), tmp)
         sftp.close()
         return self.sudo("install -d -m 755 %s && install -m %o %s %s && "
-                         "rm -f %s" % (STATE_DIR, mode, tmp, remote_path, tmp))
+                         "rm -f %s" % (posixpath.dirname(remote_path), mode,
+                                       tmp, remote_path, tmp))
 
     def sha256(self, path):
         out, rc = self.sudo("sha256sum %s 2>/dev/null" % path)
@@ -275,12 +419,42 @@ def local_verify(image_path, pub_path, core="m7"):
 
 
 # ------------------------------------------------------------------ verbs
+def print_preflight(probe):
+    """Print the preflight rows; return True when every one is ok."""
+    rows = preflight_rows(probe)
+    for ok, name, detail in rows:
+        print("  %s %-24s %s" % ("ok  " if ok else "NO  ", name, detail))
+    return all(ok for ok, _, _ in rows)
+
+
+def cmd_preflight(args):
+    board = Board(args.host, need_password())
+    try:
+        print("what a flash needs from this board")
+        ok = print_preflight(board.probe())
+        print("")
+        print("ready to flash" if ok else
+              "NOT READY: `flash` refuses until every row is ok")
+        return 0 if ok else 1
+    finally:
+        board.close()
+
+
 def cmd_status(args):
     board = Board(args.host, need_password())
     try:
-        print("recorded state in %s" % STATE_DIR)
-        for name, path in (("current", CURRENT), ("pending", PENDING),
-                           ("staged", STAGED_META), ("failed", FAILED)):
+        print("what a flash needs from this board")
+        print_preflight(board.probe())
+        print("")
+        try:
+            lay = board.layout()
+        except Refused as exc:
+            print("REFUSED: %s" % exc, file=sys.stderr)
+            return 1
+        print("recorded state in %s" % lay.dir)
+        for name, path in (("current", lay.current), ("pending", lay.pending),
+                           ("staged", lay.staged_meta),
+                           ("failed", lay.failed)):
             obj = board.read_json(path)
             if obj is None:
                 print("  %-8s none" % name)
@@ -294,28 +468,21 @@ def cmd_status(args):
         # with no `flash-written` under it is a flash that was interrupted,
         # and that pair is the thing nobody could see when a session was
         # torn down mid-operation.
-        out, rc = board.sudo("tail -12 %s 2>/dev/null" % JOURNAL)
+        out, rc = board.sudo("tail -12 %s 2>/dev/null" % lay.journal)
         print("")
-        print("the last dozen things done to this board, from %s" % JOURNAL)
+        print("the last dozen things done to this board, from %s"
+              % lay.journal)
         if rc != 0 or not out.strip():
             print("  (no journal yet; it begins at the next stage or flash)")
         else:
             for line in out.strip().splitlines():
                 print("  %s" % line)
         out, _ = board.sudo("ls -la %s 2>/dev/null || echo '(no state "
-                            "directory yet)'" % STATE_DIR)
+                            "directory yet)'" % lay.dir)
         print("")
         print("files")
         for line in out.strip().splitlines():
             print("  %s" % line)
-
-        print("")
-        print("the vendor's automatic reflash")
-        out, _ = board.sudo("systemctl cat stm32h7-program.service 2>/dev/null"
-                            " | grep -c 'automatic reflash held' || true")
-        held = out.strip().splitlines()[-1] if out.strip() else "0"
-        print("  hold in force: %s" % ("yes" if held not in ("0", "")
-                                       else "NO - it would reflash this core"))
         print("")
         print("the link, which is what `gate` asks")
         out, rc = board.sudo("timeout 5 cat /sys/kernel/x8h7_firmware/version "
@@ -333,39 +500,40 @@ def cmd_stage(args):
 
     board = Board(args.host, need_password())
     try:
-        failed = board.read_json(FAILED) or {"digests": []}
+        lay = board.layout()
+        failed = board.read_json(lay.failed) or {"digests": []}
         if digest in failed.get("digests", []):
             print("REFUSED: this exact image has already been flashed and "
                   "failed its gate. Flashing it again would repeat a known "
                   "outcome at the cost of an erase cycle.", file=sys.stderr)
             return 1
-        pending = board.read_json(PENDING)
+        pending = board.read_json(lay.pending)
         if pending:
             print("REFUSED: %s is already on trial. Confirm it or revert it "
                   "first." % pending.get("sha256", "an image")[:16],
                   file=sys.stderr)
             return 1
-        out, rc = board.put(image, STAGED, 0o644)
+        out, rc = board.put(image, lay.staged, 0o644)
         if rc != 0:
             print("FAILED to copy: %s" % out.strip()[:200], file=sys.stderr)
             return 1
         # TRANSFER INTEGRITY, not authenticity: this catches a copy that
         # stopped early. The signature above is what decided the image may
         # run at all.
-        remote = board.sha256(STAGED)
+        remote = board.sha256(lay.staged)
         if remote != digest:
-            board.sudo("rm -f %s" % STAGED)
+            board.sudo("rm -f %s" % lay.staged)
             print("FAILED: the copy on the board hashes to %s and the image "
                   "hashes to %s, so the transfer was incomplete. The staged "
                   "file was removed." % (remote, digest), file=sys.stderr)
             return 1
-        board.write_json(STAGED_META, {
+        board.write_json(lay.staged_meta, {
             "sha256": digest, "bytes": len(image), "core": "m7",
             "source": os.path.basename(args.image),
             "label": args.label or "",
         })
         print("staged at %s, %d bytes, hash matches after the copy"
-              % (STAGED, len(image)))
+              % (lay.staged, len(image)))
         journal(board, "staged", "%s %d bytes %s"
                 % (digest[:16], len(image), args.label or ""))
         print("")
@@ -476,27 +644,40 @@ def cmd_flash(args):
         return 1
     board = Board(args.host, need_password())
     try:
-        meta = board.read_json(STAGED_META)
+        # THE BOARD HAS TO BE ABLE TO FINISH WHAT A FLASH STARTS: hold off
+        # the vendor's reflash, revert at boot, and run the gate. Checked
+        # before anything is written, because after the write a missing
+        # piece costs an erase cycle or strands an unconfirmed image.
+        print("=== what a flash needs from this board")
+        if not print_preflight(board.probe()):
+            print("", file=sys.stderr)
+            print("REFUSED: the board is not ready; see the rows marked NO. "
+                  "Nothing was written.", file=sys.stderr)
+            return 1
+        lay = board.layout()
+        meta = board.read_json(lay.staged_meta)
         if not meta:
             print("REFUSED: nothing is staged. Run `stage` first, which is "
                   "where the signature is checked.", file=sys.stderr)
             return 1
-        if board.sha256(STAGED) != meta.get("sha256"):
+        if board.sha256(lay.staged) != meta.get("sha256"):
             print("REFUSED: the staged file no longer matches what `stage` "
                   "recorded. Re-stage it.", file=sys.stderr)
             return 1
-        pending = board.read_json(PENDING)
+        pending = board.read_json(lay.pending)
         if pending:
             print("REFUSED: %s is already on trial."
                   % pending.get("sha256", "")[:16], file=sys.stderr)
             return 1
 
         # Choose what a revert would go back to, BEFORE writing anything.
-        current = board.read_json(CURRENT)
-        out, rc = board.sudo("test -f %s && echo yes || echo no" % PREVIOUS)
+        current = board.read_json(lay.current)
+        out, rc = board.sudo("test -f %s && echo yes || echo no"
+                             % lay.previous)
         have_previous = out.strip().endswith("yes")
         if current and have_previous:
-            fallback, fallback_note = PREVIOUS, "the image this tool last confirmed"
+            fallback, fallback_note = (lay.previous,
+                                       "the image this tool last confirmed")
         else:
             out, rc = board.sudo("test -f %s && echo yes || echo no"
                                  % VENDOR_IMAGE)
@@ -508,7 +689,7 @@ def cmd_flash(args):
             fallback, fallback_note = VENDOR_IMAGE, "the vendor image from the root filesystem"
 
         print("about to flash   %s  (%d bytes, sha256 %s)"
-              % (STAGED, meta["bytes"], meta["sha256"][:16]))
+              % (lay.staged, meta["bytes"], meta["sha256"][:16]))
         print("revert target    %s  (%s)" % (fallback, fallback_note))
         print("")
         print("EVERY INVOCATION OF THIS CONFIGURATION HALTS THE COPROCESSOR.")
@@ -524,7 +705,7 @@ def cmd_flash(args):
         # cut between the write and the record would otherwise leave an
         # unconfirmed image with nothing marking it unconfirmed, and the
         # boot-time revert would not know to act.
-        board.write_json(PENDING, {
+        board.write_json(lay.pending, {
             "sha256": meta["sha256"], "bytes": meta["bytes"],
             "label": meta.get("label", ""), "revert_to": fallback,
             "stage": "about to write",
@@ -538,7 +719,7 @@ def cmd_flash(args):
 
         out, rc = board.sudo(
             "openocd -f %s -c 'program %s verify reset exit %s'"
-            % (OPENOCD_CFG, STAGED, M7_BASE), timeout=900)
+            % (OPENOCD_CFG, lay.staged, M7_BASE), timeout=900)
         print("")
         print("--- OpenOCD ---")
         for line in out.strip().splitlines()[-25:]:
@@ -560,7 +741,8 @@ def cmd_flash(args):
         board.sudo("rm -f /tmp/x8m7-readback.bin")
         if back != meta["sha256"]:
             journal(board, "flash-readback-mismatch",
-                    "wrote=%s read=%s" % (meta["sha256"][:16], back[:16]))
+                    "wrote=%s read=%s" % (meta["sha256"][:16],
+                                          (back or "nothing")[:16]))
             print("FAILED: the flash reads back as %s and the image is %s."
                   % (back, meta["sha256"]), file=sys.stderr)
             print("This is a transfer-integrity failure, not an "
@@ -570,7 +752,7 @@ def cmd_flash(args):
         journal(board, "flash-written", meta["sha256"][:16])
         print("")
         print("written, and the flash reads back equal to the image")
-        board.write_json(PENDING, {
+        board.write_json(lay.pending, {
             "sha256": meta["sha256"], "bytes": meta["bytes"],
             "label": meta.get("label", ""), "revert_to": fallback,
             "stage": "written, awaiting the gate",
@@ -617,7 +799,7 @@ def gate_result(host, expect_appid, expect_version):
 def cmd_gate(args):
     board = Board(args.host, need_password())
     try:
-        pending = board.read_json(PENDING)
+        pending = board.read_json(board.layout().pending)
         if not pending:
             print("nothing is on trial, so there is nothing for the gate to "
                   "decide")
@@ -639,7 +821,8 @@ def cmd_gate(args):
 def cmd_confirm(args):
     board = Board(args.host, need_password())
     try:
-        pending = board.read_json(PENDING)
+        lay = board.layout()
+        pending = board.read_json(lay.pending)
         if not pending:
             print("nothing is on trial.")
             return 0
@@ -654,13 +837,13 @@ def cmd_confirm(args):
                   "the firmware.", file=sys.stderr)
             return 1
         # The image just confirmed becomes what a later revert goes back to.
-        board.sudo("cp -f %s %s" % (STAGED, PREVIOUS))
-        board.write_json(CURRENT, {
+        board.sudo("cp -f %s %s" % (lay.staged, lay.previous))
+        board.write_json(lay.current, {
             "sha256": pending["sha256"], "bytes": pending["bytes"],
             "label": pending.get("label", ""), "confirmed": True,
             "gate": note,
         })
-        board.sudo("rm -f %s" % PENDING)
+        board.sudo("rm -f %s" % lay.pending)
         journal(board, "confirmed", "%s %s"
                 % (pending["sha256"][:16], pending.get("label", "")))
         print("confirmed. %s" % note)
@@ -673,7 +856,8 @@ def cmd_confirm(args):
 def cmd_revert(args):
     board = Board(args.host, need_password())
     try:
-        pending = board.read_json(PENDING)
+        lay = board.layout()
+        pending = board.read_json(lay.pending)
         target = (pending or {}).get("revert_to") or VENDOR_IMAGE
         out, _ = board.sudo("test -f %s && echo yes || echo no" % target)
         if not out.strip().endswith("yes"):
@@ -694,12 +878,12 @@ def cmd_revert(args):
             print("FAILED: OpenOCD exited %d" % rc, file=sys.stderr)
             return 1
         if pending:
-            failed = board.read_json(FAILED) or {"digests": []}
+            failed = board.read_json(lay.failed) or {"digests": []}
             digests = failed.get("digests", [])
             if pending["sha256"] not in digests:
                 digests.append(pending["sha256"])
-            board.write_json(FAILED, {"digests": digests})
-            board.sudo("rm -f %s" % PENDING)
+            board.write_json(lay.failed, {"digests": digests})
+            board.sudo("rm -f %s" % lay.pending)
             print("")
             print("%s recorded as failed, so `stage` refuses it again."
                   % pending["sha256"][:16])
@@ -711,7 +895,7 @@ def cmd_revert(args):
         board.close()
 
 
-REVERT_UNIT = """\
+REVERT_UNIT_TEXT = """\
 [Unit]
 # Undo a coprocessor flash that was never confirmed.
 #
@@ -726,27 +910,36 @@ REVERT_UNIT = """\
 # manual. A second slot and a selector on the coprocessor would close that,
 # and the flash geometry allows one.
 #
-# THE PENDING RECORD IS ON THE DATA PARTITION, so this waits for it to mount.
-# If it never mounts there is no record to read, the condition below is
-# false and nothing runs - a revert with no record would have to guess its
-# target.
+# IT WAITS FOR THE FILESYSTEM HOLDING THE PENDING RECORD. If that never
+# mounts there is no record to read, the condition below is false and
+# nothing runs - a revert with no record would have to guess its target.
 Description=Revert an unconfirmed Cortex-M7 image
-RequiresMountsFor=@MOUNT@
+RequiresMountsFor=@STATE@
 After=local-fs.target
 ConditionPathExists=@STATE@/pending.json
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/sbin/x8m7revert
+ExecStart=@SCRIPT@
 
 [Install]
 WantedBy=multi-user.target
-""".replace("@STATE@", STATE_DIR).replace("@MOUNT@", STATE_MOUNT)
+"""
 
-REVERT_SCRIPT = """\
+
+def revert_unit(lay, script_path):
+    return (REVERT_UNIT_TEXT.replace("@STATE@", lay.dir)
+            .replace("@SCRIPT@", script_path))
+
+
+def revert_script(lay):
+    return REVERT_SCRIPT_TEXT.replace("@STATE@", lay.dir)
+
+
+REVERT_SCRIPT_TEXT = """\
 #!/bin/sh
-# Installed by tools/m7load.py install-revert. Reverts a coprocessor image
+# Installed by tools/m7load.py prepare. Reverts a coprocessor image
 # that was flashed and never confirmed.
 #
 # The pending record names what to go back to, because the decision about
@@ -769,36 +962,85 @@ mkdir -p @STATE@
 echo "{\\"digests\\": [\\"$SHA\\"]}" > @STATE@/failed.json
 rm -f "$P"
 echo "x8m7revert: reverted, and the image was recorded as failed"
-""".replace("@STATE@", STATE_DIR)
+"""
 
 
-def cmd_install_revert(args):
+def cmd_prepare(args):
+    """Make a board ready for the trial-and-revert cycle. Idempotent.
+
+    Two things, each only where it is missing: the hold on the vendor's
+    boot-time reflash, and the boot-time revert. On this project's image the
+    hold ships inside the image, so nothing is written for it; a stock image
+    gets it as an administrator drop-in in /etc.
+    """
+    import io
     board = Board(args.host, need_password())
     try:
-        import io
+        probe = board.probe()
+        lay = board.layout()
         sftp = board.client.open_sftp()
-        sftp.putfo(io.BytesIO(REVERT_SCRIPT.encode("utf-8")),
+
+        if probe.get("reflash_unit") != "1":
+            print("vendor reflash: no %s on this image, nothing to hold"
+                  % REFLASH_UNIT)
+        elif probe.get("reflash_held", "0") not in ("", "0"):
+            print("vendor reflash: already held")
+        else:
+            sftp.putfo(io.BytesIO(HOLD_TEXT.encode("utf-8")),
+                       "/tmp/x8m7-hold.conf")
+            out, rc = board.sudo(
+                "install -d -m 755 %s && install -m 644 /tmp/x8m7-hold.conf "
+                "%s && rm -f /tmp/x8m7-hold.conf && systemctl daemon-reload"
+                % (posixpath.dirname(HOLD_LOCAL), HOLD_LOCAL))
+            if rc != 0:
+                print("FAILED to write the hold: %s" % out.strip()[:300],
+                      file=sys.stderr)
+                return 1
+            print("vendor reflash: held by %s" % HOLD_LOCAL)
+            journal(board, "hold-installed", HOLD_LOCAL)
+
+        # The script goes where the image lets it be written.
+        script = None
+        for d in REVERT_SCRIPT_DIRS:
+            _, rc = board.sudo("install -d -m 755 %s && touch %s/.x8m7w && "
+                               "rm -f %s/.x8m7w" % (d, d, d))
+            if rc == 0:
+                script = posixpath.join(d, "x8m7revert")
+                break
+        if script is None:
+            print("FAILED: none of %s can be written, so the revert has "
+                  "nowhere to live." % ", ".join(REVERT_SCRIPT_DIRS),
+                  file=sys.stderr)
+            return 1
+        sftp.putfo(io.BytesIO(revert_script(lay).encode("utf-8")),
                    "/tmp/x8m7revert")
-        sftp.putfo(io.BytesIO(REVERT_UNIT.encode("utf-8")),
+        sftp.putfo(io.BytesIO(revert_unit(lay, script).encode("utf-8")),
                    "/tmp/x8m7confirm.service")
         sftp.close()
         out, rc = board.sudo(
-            "install -d -m 755 /usr/local/sbin %s && "
-            "install -m 755 /tmp/x8m7revert /usr/local/sbin/x8m7revert && "
-            "install -m 644 /tmp/x8m7confirm.service "
-            "/etc/systemd/system/x8m7confirm.service && "
+            "install -d -m 755 %s && "
+            "install -m 755 /tmp/x8m7revert %s && "
+            "install -m 644 /tmp/x8m7confirm.service %s && "
             "rm -f /tmp/x8m7revert /tmp/x8m7confirm.service && "
             "systemctl daemon-reload && "
-            "systemctl enable x8m7confirm.service" % STATE_DIR)
-        print(out.strip())
+            "systemctl enable x8m7confirm.service"
+            % (lay.dir, script, REVERT_UNIT_PATH))
+        if out.strip():
+            print(out.strip())
         if rc != 0:
             return 1
+        print("revert at boot: %s, enabled; it runs only when %s exists"
+              % (script, lay.pending))
+        journal(board, "revert-installed", script)
+
         print("")
-        print("installed and enabled. It runs only when a pending record")
-        print("exists, so it does nothing on an ordinary boot.")
-        print("")
-        print("Add it to tools/x8state.py so a reflash does not lose it.")
-        return 0
+        print("what a flash needs from this board, read again")
+        ok = print_preflight(board.probe(fresh=True))
+        if ok and lay.dir == DATA_STATE_DIR:
+            print("")
+            print("This image keeps its configuration with tools/x8state.py;")
+            print("capture it there so a reflash of the board keeps these.")
+        return 0 if ok else 1
     finally:
         board.close()
 
@@ -882,37 +1124,90 @@ def cmd_selftest(args):
     for p in ecdsa_p256.self_check():
         fails.append("ecdsa_p256: %s" % p)
 
-    # The revert script has to name the same state paths this tool writes, or
-    # a revert reads a file nobody is writing and does nothing while
-    # reporting success.
-    for needed in ("P=%s" % PENDING, "revert_to", "sha256",
-                   "> %s" % FAILED):
-        if needed not in REVERT_SCRIPT:
-            fails.append("the revert script does not mention %s" % needed)
-    if "ConditionPathExists=%s\n" % PENDING not in REVERT_UNIT:
-        fails.append("the unit's ConditionPathExists does not name the "
-                     "pending record, so it would run on every boot")
-    # Both generated texts substitute the path; a placeholder left in either
-    # is a path that exists nowhere, and the unit would then never run.
-    for name, text in (("script", REVERT_SCRIPT), ("unit", REVERT_UNIT)):
-        if "@STATE@" in text or "@MOUNT@" in text:
-            fails.append("the revert %s still holds a placeholder" % name)
-    # The state is on a partition that mounts after early boot, so the unit
-    # must wait for it, and the state must be under the mount it waits for.
-    if "RequiresMountsFor=%s\n" % STATE_MOUNT not in REVERT_UNIT:
-        fails.append("the unit does not wait for %s to mount" % STATE_MOUNT)
-    if not STATE_DIR.startswith(STATE_MOUNT.rstrip("/") + "/"):
-        fails.append("STATE_DIR %s is not under %s" % (STATE_DIR, STATE_MOUNT))
-    if "/var/lib/x8m7" in REVERT_SCRIPT + REVERT_UNIT:
-        fails.append("the revert still names the old per-bank directory")
+    # The revert texts, for both layouts. The script has to name the paths
+    # this tool writes, or a revert reads a file nobody writes and does
+    # nothing while reporting success.
+    for state_dir in (DATA_STATE_DIR, STOCK_STATE_DIR):
+        lay = Layout(state_dir)
+        for sdir in REVERT_SCRIPT_DIRS:
+            script_path = posixpath.join(sdir, "x8m7revert")
+            unit, script = revert_unit(lay, script_path), revert_script(lay)
+            tag = "%s, script in %s" % (state_dir, sdir)
+            for needed in ("P=%s" % lay.pending, "revert_to", "sha256",
+                           "> %s" % lay.failed):
+                if needed not in script:
+                    fails.append("%s: the revert script does not mention %s"
+                                 % (tag, needed))
+            if "ConditionPathExists=%s\n" % lay.pending not in unit:
+                fails.append("%s: the unit's condition does not name the "
+                             "pending record, so it would run every boot"
+                             % tag)
+            if "RequiresMountsFor=%s\n" % lay.dir not in unit:
+                fails.append("%s: the unit does not wait for the state's "
+                             "filesystem" % tag)
+            if "ExecStart=%s\n" % script_path not in unit:
+                fails.append("%s: the unit does not run the installed "
+                             "script" % tag)
+            if "@" in unit or "@" in script:
+                fails.append("%s: a placeholder survived" % tag)
+            if "0x8000000" not in script:
+                fails.append("%s: the revert script does not write bank 1"
+                             % tag)
     # The flashing address has to be bank 1, or this writes over the other
     # core's image.
     if M7_BASE not in ("0x8000000", "0x08000000"):
         fails.append("the flash base %s is not bank 1" % M7_BASE)
-    if M7_BASE in REVERT_SCRIPT.replace("0x8000000", "0x8000000"):
-        pass
-    if "0x8000000" not in REVERT_SCRIPT:
-        fails.append("the revert script does not write bank 1")
+
+    # The hold empties ExecStart only: the same unit loads the bridge
+    # modules in ExecStartPre and ExecStartPost.
+    if "\nExecStart=\n" not in HOLD_TEXT or HOLD_MARK not in HOLD_TEXT:
+        fails.append("the hold does not empty ExecStart with the marker")
+    if "ExecStartPre" in HOLD_TEXT or "ExecStartPost" in HOLD_TEXT:
+        fails.append("the hold touches the module-loading steps")
+
+    # The layout choice and the preflight, on each kind of board. Six of
+    # these exist to show a refusal.
+    ready = {"data_mounted": "1", "data_in_fstab": "1", "reflash_unit": "1",
+             "reflash_held": "1", "revert_unit": "enabled",
+             "python3": "/usr/bin/python3", "openocd": "/usr/bin/openocd",
+             "openocd_cfg": "1", "byte_pipe": "1"}
+    stock = dict(ready, data_mounted="0", data_in_fstab="0")
+    cases = [
+        ("this project's image, ready", ready, DATA_STATE_DIR, []),
+        ("a stock image, prepared", stock, STOCK_STATE_DIR, []),
+        ("an image with no reflash unit", dict(stock, reflash_unit="0",
+                                               reflash_held="0"),
+         STOCK_STATE_DIR, []),
+        ("/data in fstab, not mounted", dict(ready, data_mounted="0"),
+         None, ["state record"]),
+        ("a stock image, not prepared", dict(stock, reflash_held="0",
+                                             revert_unit="disabled"),
+         STOCK_STATE_DIR, ["vendor reflash held", "revert at boot"]),
+        ("no python3", dict(stock, python3=""), STOCK_STATE_DIR,
+         ["python3, for the gate"]),
+        ("no byte pipe", dict(stock, byte_pipe="0"), STOCK_STATE_DIR,
+         ["byte pipe /dev/x8h7_ui"]),
+        ("no openocd", dict(stock, openocd="", openocd_cfg="0"),
+         STOCK_STATE_DIR, ["openocd", "openocd config"]),
+        ("revert unit absent", dict(ready, revert_unit=""), DATA_STATE_DIR,
+         ["revert at boot"]),
+    ]
+    for name, probe, want_dir, want_bad in cases:
+        try:
+            got_dir = choose_layout(probe).dir
+        except Refused:
+            got_dir = None
+        bad = [n for ok, n, _ in preflight_rows(probe) if not ok]
+        if got_dir != want_dir or bad != want_bad:
+            fails.append("preflight, %s: state %s, refused %s; wanted %s, %s"
+                         % (name, got_dir, bad, want_dir, want_bad))
+    # The probe text is parsed by the same function that reads the board.
+    sample = parse_probe("data_mounted=1\npython3=/usr/bin/python3\nnoise\n")
+    if sample != {"data_mounted": "1", "python3": "/usr/bin/python3"}:
+        fails.append("parse_probe read %r" % sample)
+    for marker in ("@CFG@", "@VENDOR@", "@SHIPPED@"):
+        if marker in PROBE:
+            fails.append("the probe still holds %s" % marker)
     print("")
     print("# %d failure(s)" % len(fails))
     for f in fails:
@@ -924,8 +1219,8 @@ def cmd_selftest(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd")
-    for name in ("status", "flash", "gate", "confirm", "revert",
-                 "install-revert"):
+    for name in ("status", "preflight", "prepare", "flash", "gate",
+                 "confirm", "revert", "install-revert"):
         s = sub.add_parser(name)
         s.add_argument("--host", required=True)
         if name in ("flash", "revert"):
@@ -944,10 +1239,17 @@ def main():
     if args.cmd is None:
         ap.print_help()
         return 2
-    return {"status": cmd_status, "stage": cmd_stage, "flash": cmd_flash,
-            "gate": cmd_gate, "confirm": cmd_confirm, "revert": cmd_revert,
-            "install-revert": cmd_install_revert,
-            "rehearse": cmd_rehearse, "selftest": cmd_selftest}[args.cmd](args)
+    verbs = {"status": cmd_status, "preflight": cmd_preflight,
+             "prepare": cmd_prepare, "stage": cmd_stage, "flash": cmd_flash,
+             "gate": cmd_gate, "confirm": cmd_confirm, "revert": cmd_revert,
+             # The old name, kept so earlier instructions still work.
+             "install-revert": cmd_prepare,
+             "rehearse": cmd_rehearse, "selftest": cmd_selftest}
+    try:
+        return verbs[args.cmd](args)
+    except Refused as exc:
+        print("REFUSED: %s" % exc, file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

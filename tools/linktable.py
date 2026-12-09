@@ -1927,8 +1927,9 @@ def run_identity(board, client, m7load):
     # present: that is an image on trial, and an image on trial is the one
     # executing.
     try:
-        pending = board.read_json(m7load.PENDING) or {}
-        current = board.read_json(m7load.CURRENT) or {}
+        lay = board.layout()
+        pending = board.read_json(lay.pending) or {}
+        current = board.read_json(lay.current) or {}
         digest = pending.get("sha256") or current.get("sha256") or ""
         ident["image_sha256"] = digest
         # Left empty rather than padded when the journal said nothing, for

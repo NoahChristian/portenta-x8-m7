@@ -150,7 +150,7 @@ about how much it has been trusted.
 | `tools/x8state.py` | captures the board's configuration and restores it onto a fresh image; never captures a key, and `verify` re-reads a stored bundle against its own manifest |
 | `tools/imgsign.py` | signs a coprocessor image and checks one; the per-core magic is inside the signed hash |
 | `tools/ecdsa_p256.py` | verifies a P-256 signature with the standard library alone, because the board has no crypto package |
-| `tools/m7load.py` | the Cortex-M7 loader: stage, flash, health gate, confirm, revert, and a rehearsal of every refusal |
+| `tools/m7load.py` | the Cortex-M7 loader: preflight, prepare, stage, flash, health gate, confirm, revert, and a rehearsal of every refusal; works on the vendor's stock image as well as this project's |
 | `tools/x8bank.py` | the two-bank Linux update: layout, the 66 table bytes, the bank artifact, bank write with read-back, trial boot, confirm, revert |
 | `tools/uEnv.x8bank.txt` | the loader configuration that selects a bank and counts boots; defaults to today's boot. Installed via `x8bank.py uenv`, which strips what the loader may not tolerate |
 | `tools/statusd.py` | runs on the board: a read-only status page, and the same facts as a `whoami` report |
