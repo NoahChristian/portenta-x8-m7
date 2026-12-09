@@ -290,6 +290,17 @@ def need_password():
     return pw
 
 
+def _mkdir_if_absent(path):
+    """A shell step creating `path` only when it does not exist.
+
+    `install -d -m 755` also sets the mode of a directory that is already
+    there, so a file put into /tmp left /tmp at 755 and the next unprivileged
+    upload there was refused. Measured 2026-12-08: the length gate pushes its
+    board script into /tmp and then the relay's upload failed with EACCES.
+    """
+    return "{ [ -d %s ] || install -d -m 755 %s; }" % (path, path)
+
+
 class Board(object):
     def __init__(self, host, password):
         import paramiko
@@ -359,9 +370,9 @@ class Board(object):
         import io
         sftp.putfo(io.BytesIO(blob.encode("utf-8")), tmp)
         sftp.close()
-        return self.sudo("install -d -m 755 %s && install -m 644 %s %s && "
-                         "rm -f %s" % (posixpath.dirname(path), tmp, path,
-                                       tmp))
+        return self.sudo("%s && install -m 644 %s %s && "
+                         "rm -f %s" % (_mkdir_if_absent(posixpath.dirname(path)),
+                                       tmp, path, tmp))
 
     def put(self, local_bytes, remote_path, mode=0o644):
         import io
@@ -369,9 +380,10 @@ class Board(object):
         tmp = "/tmp/x8m7-put.bin"
         sftp.putfo(io.BytesIO(local_bytes), tmp)
         sftp.close()
-        return self.sudo("install -d -m 755 %s && install -m %o %s %s && "
-                         "rm -f %s" % (posixpath.dirname(remote_path), mode,
-                                       tmp, remote_path, tmp))
+        return self.sudo("%s && install -m %o %s %s && "
+                         "rm -f %s" % (_mkdir_if_absent(
+                             posixpath.dirname(remote_path)), mode,
+                             tmp, remote_path, tmp))
 
     def sha256(self, path):
         out, rc = self.sudo("sha256sum %s 2>/dev/null" % path)

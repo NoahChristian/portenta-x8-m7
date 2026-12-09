@@ -126,11 +126,52 @@ are not structurally alike in any case - one is a Linux platform driver, the
 other a register-level peripheral on the far end of the wire.
 
 **The modules themselves are not in this repository.** `tdir/` is ignored by
-`.gitignore` and holds no tracked file, and this project's own changes to
-those modules live in `kernel/x8h7/` under GPL-2.0 with their own
-`LICENSE`. The firmware links against none of it: the two run on different
-processors and communicate over a wire protocol, with no shared address space
-and no combined binary.
+`.gitignore` and holds no tracked file. This project's 30 patches to those
+modules were kept in `kernel/x8h7/` under GPL-2.0 until 2026-12-08, when the
+rewrite below replaced them; they survive in the history only.
+
+## The host modules, rewritten, added to this record 2026-12-08
+
+`kernel/x8h7_host/` is nine Linux modules under MIT, replacing Arduino's
+GPL-2.0 modules of the same names. **This is not a clean-room rewrite.** Every
+session that wrote it had read Arduino's modules and this project's patches to
+them, and that is stated here rather than left to be discovered.
+
+What each source was used for:
+
+| source | used for |
+|---|---|
+| the coprocessor's own handlers, `m7/src/p_*.c`, and `shared/x8h7.h` (MIT, this project's) | the wire: every opcode, payload layout, and which requests are answered |
+| this project's 30 patches, `kernel/x8h7/` as it was | behavior only: the fallback state, the check word, back pressure, the counters, and the fixes to stale replies and to remove |
+| Arduino's modules at `c0b3550` | interface facts only: compatible strings, driver and device names, device numbers, line and channel counts, sysfs and module parameter names, ioctl numbers, and the reported ADC scale |
+| the Linux 6.1 subsystem headers and documentation | every framework call and callback signature |
+
+Each module was written from that brief without Arduino's file open beside it
+as a template, and each records the interface facts it took. Arduino's
+function breakdown was not followed: the link module, for example, has an
+explicit reply-matching interface (`x8h7_reply`, `x8h7_call`) that the vendor
+modules do not.
+
+**Measured overlap, and what it is.** Comments removed, every source line of
+25 characters or more was compared against Arduino's nine `.c` files and
+headers. 124 lines match. All of them are one of:
+
+- a compatible string, a peripheral number or the ioctl magic;
+- a signature the kernel framework dictates, such as
+  `static int x8h7_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,`;
+- an operations-table entry `.op = x8h7_<module>_<op>`, whose name follows
+  from the module's name and the kernel's name for the operation, and the
+  `module_platform_driver` line.
+
+No line of logic matches. The RTC module shares none; the link module, at
+1,115 lines, shares five, all framework boilerplate. Against the patched tree
+the link module shares 129, because its 46 parameter names, its counters and
+its fallback constants are the patches' own, written by this project, and
+the parameter names are interface that tools depend on.
+
+**This is not legal advice**, and nobody on this project is a lawyer. What the
+record supports is the factual claim: written by this project, from this
+project's own protocol, keeping the old modules' interface.
 
 ## The honest caveat
 

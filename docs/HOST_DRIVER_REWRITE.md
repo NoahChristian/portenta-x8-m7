@@ -1,7 +1,12 @@
 # Scope: an MIT-licensed host driver in place of the patched vendor modules
 
-**Nothing here is built yet.** This is a scope written on 2026-12-08: the size
-of the work, the interface a new driver has to keep, and an order to do it in.
+**Done the same day, and kept as the record of the plan.** The scope below was
+written on 2026-12-08; the nine modules it describes are
+`kernel/x8h7_host/`, and the patch series it replaces has been removed. The
+phases were not taken in order: all nine were written together and proved
+together on the bench, against `tools/linkpair.py`, `tools/linkcheck.py` and
+`tools/linklen.py` (9 of 9 lengths, both directions). What changed for a user
+is listed per module in `docs/notes/kernel/x8h7_host.md`.
 
 ## Why this exists
 

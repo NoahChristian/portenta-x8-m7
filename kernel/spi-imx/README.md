@@ -20,16 +20,15 @@ on.
 
 **License: GPL-2.0-or-later, not this tree's MIT.** The patch is a diff
 against kernel source carrying that identifier, and `LICENSE` in this
-directory says so. `kernel/x8h7/` draws the same boundary for the same
-reason, and nothing outside these two directories is affected.
+directory says so, and nothing outside this directory is affected. It is the
+only GPL code in the tree: the bridge modules in `kernel/x8h7_host/` are this
+project's own and MIT.
 
-## Why this is a separate directory from `kernel/x8h7/`
+## Why this is separate from `kernel/x8h7_host/`
 
-That series patches the vendor's `x8h7` modules, which are out-of-tree and
-built by their own recipe. This patches the kernel itself. The two have
-different build paths, different rebuild costs and different review
-audiences, so mixing them would make the cheap series look as expensive as
-the expensive one.
+Those are out-of-tree modules built by their own recipe. This patches the
+kernel itself. The two have different build paths, different rebuild costs
+and different licenses.
 
 ## What is wrong
 

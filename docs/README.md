@@ -33,10 +33,11 @@ ordinary Linux devices. One of those modules exposes a generic byte pipe at
 `/dev/x8h7_ui`, and the application protocol rides that pipe.
 
 The plan was to need no kernel work at all, and that did not hold. The
-vendor's bridge driver now carries 30 patches from `kernel/x8h7/` - header
-validation, the check field, runtime length negotiation, flow control, timing
-counters and a clean unload among them - and the controller's driver two more
-from `kernel/spi-imx/`. The operating-system image is built from this tree;
+vendor's bridge driver grew 30 patches - header validation, the check field,
+runtime length negotiation, flow control, timing counters and a clean unload
+among them - and was then replaced by this project's own MIT modules in
+`kernel/x8h7_host/`, which keep its interface. The controller's driver carries
+two patches from `kernel/spi-imx/`. The operating-system image is built from this tree;
 `kernel/README.md` has how.
 
 The application protocol rides inside that byte pipe. The pipe gives no message

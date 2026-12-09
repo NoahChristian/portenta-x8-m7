@@ -2,30 +2,34 @@
 
 ## Where the boundary falls
 
-This tree is MIT except for two places, each with its own `LICENSE` saying so:
+This tree is MIT except for one place, with its own `LICENSE` saying so:
 
-- **`kernel/x8h7/`**, the patch series for the vendor's Linux kernel modules,
-  which is GPL-2.0 (GNU General Public License version 2) because those
-  modules are. Only `x8h7_drv.c` carries
-  `GPL-2.0-or-later`; the other files the patches touch carry no notice beyond
-  `MODULE_LICENSE("GPL v2")`, so "or later" is not established for them. The
-  recipe beside the patches, `x8h7.bb`, is the vendor layer's own metadata
-  and is MIT, as that layer states; its permission notice is reproduced in
-  `kernel/x8h7/LICENSE`. So the directory is GPL-2.0 except that one file.
-- **`kernel/spi-imx/`**, patches to the kernel's `drivers/spi/spi-imx.c`,
-  which is GPL-2.0-or-later.
+- **`kernel/spi-imx/`**, patches to the Linux kernel's
+  `drivers/spi/spi-imx.c`, which is GPL-2.0-or-later (GNU General Public
+  License version 2 or later). A patch to a copyleft work travels under it,
+  and there is no MIT form of a change to the kernel's own driver.
 
-Both are diffs applied during an image build; nothing in them is linked into
-or shipped with the MIT host tools.
+It is a diff applied during an image build; nothing in it is linked into or
+shipped with the MIT host tools.
+
+**The host's bridge modules are MIT since 2026-12-08.** Until then the
+application processor ran Arduino's GPL-2.0 x8h7 modules with this project's
+30 patches applied, kept in `kernel/x8h7/`. Those were replaced by
+`kernel/x8h7_host/`, this project's own nine modules, written for the
+purpose; the patch series was removed from the tree and survives only in its
+history, under the license it was published with. Each new module declares
+`MODULE_LICENSE("Dual MIT/GPL")`, which is how a module with a permissive
+license tells the kernel it may use the functions exported only to
+GPL-compatible code. How they were written, and what was read to write them,
+is in `docs/PROVENANCE.md`, "The host modules, rewritten".
 
 **The boundary is the binary**, and **this paragraph used to say the M7 image
 was the GPL side of it.** That was written while
 the M7 was going to be a fork of the vendor's GPL-3.0 firmware. It is not:
 since the Zephyr decision the M7 image is one statically linked bare-metal
 binary built from this tree's own MIT sources and Zephyr's permissive ones,
-with nothing copyleft compiled into it. The GPL side of the boundary is the
-two `kernel/` patch directories, which build into the Linux kernel and its
-modules on the other processor.
+with nothing copyleft compiled into it. The GPL side of the boundary is
+`kernel/spi-imx/`, which builds into the Linux kernel on the other processor.
 
 The host tools are separate programs in separate processes talking through a
 device node, and the M4 firmware is a separate binary in a separate flash bank
@@ -42,10 +46,9 @@ named.
 
 ## The short form
 
-MIT, except `kernel/x8h7/` (GPL-2.0), patches to the vendor's Linux kernel
-modules, and `kernel/spi-imx/` (GPL-2.0-or-later), patches to the kernel's
-serial peripheral controller driver — a patch to a copyleft work travels under
-it. See the section above, and the `LICENSE` file in each directory.
+MIT, except `kernel/spi-imx/` (GPL-2.0-or-later), patches to the kernel's
+serial peripheral interface controller driver — a patch to a copyleft work
+travels under it. See the section above, and the `LICENSE` in that directory.
 
 **There is no GPL-3.0 code here.** An earlier version of this line named an
 `m7-fw/` directory for a fork of the vendor's GPL-3.0 firmware. That fork was

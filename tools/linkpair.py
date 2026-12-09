@@ -4,8 +4,8 @@
 WHY THIS EXISTS. The negotiated exchange length is recoverable only because
 both ends, having lost each other, independently choose the SAME fallback and
 so meet again. That is the invariant the whole scheme rests on - and the two
-values live in different trees, under different licenses, with no shared
-header: one in the coprocessor firmware, one inside a kernel patch. Nothing
+values live in different trees with no shared header: one in the coprocessor
+firmware, one in the host's kernel module. Nothing
 compiled either of them together, so nothing would have noticed them drifting
 apart, and the symptom of drift is a link that cannot recover from the one
 failure the design exists to recover from.
@@ -45,35 +45,16 @@ FW_SLAVE = ROOT / "m7" / "src" / "x8h7_slave.c"
 # with no symptom until a reboot.
 DRV_PARAMS = ROOT / "tools" / "x8h7-params.conf"
 
-# The application processor's half, which lives inside the patch rather than
-# in a source file: the driver is the vendor's and we only carry the diff.
-DRV_PATCH = ROOT / "kernel" / "x8h7" / \
-    "0014-negotiate-the-exchange-length-at-runtime.patch"
-
-# THE WHOLE SERIES, NEWEST FIRST, because a constant can be introduced by one
-# patch and changed by a later one. Reading a single patch finds whatever that
-# patch happened to say, which is the value at that point in the series rather
-# than the value the built module carries: the boot length is added by 0014
-# and changed by 0021, so a reader of 0014 alone gets the superseded number
-# and calls it the truth. Searching from the end reproduces what applying the
-# series in order produces.
-DRV_DIR = ROOT / "kernel" / "x8h7"
-
-
-def drv_patches():
-    """Every driver patch, newest first."""
-    return sorted(DRV_DIR.glob("[0-9][0-9][0-9][0-9]-*.patch"), reverse=True)
+# The application processor's half: this project's own link module. Until
+# 2026-12-08 it was read out of the vendor driver's patch series, which is why
+# the parsers below still tolerate a leading `+` on a line.
+DRV_DIR = ROOT / "kernel" / "x8h7_host"
+DRV_SOURCES = (DRV_DIR / "x8h7_drv.c", DRV_DIR / "x8h7_core.h")
 
 
 def drv_text():
-    """Every driver patch as one text, newest first.
-
-    Concatenated in reverse series order so the FIRST match a parser finds is
-    the LAST value the series sets. Removed lines carry a `-` marker, which
-    none of the parsers below accept, so a constant a later patch deletes
-    does not come back from the patch that added it.
-    """
-    return "\n".join(p.read_text(encoding="utf-8") for p in drv_patches())
+    """The link module's source and its header, as one text."""
+    return "\n".join(p.read_text(encoding="utf-8") for p in DRV_SOURCES)
 
 
 def define(text, name):
@@ -655,14 +636,10 @@ def selftest():
                "#define X8H7_FALLBACK_HZ        25000000u", drv),
         slave))
 
-    # AIMED AT THE PATCH THAT CURRENTLY SETS IT, not the one that introduced
-    # it. The series is read newest-first, so damaging the superseded copy in
-    # an earlier patch changes nothing and the case reported "not caught" -
-    # which was the lookup working and the plant missing.
     check("a check-field width disagreement", (
         xchg, wire,
-        re.sub(r"#define X8H7_CRC_BYTES\s+\(4\)",
-               "#define X8H7_CRC_BYTES  (2)", drv),
+        re.sub(r"#define X8H7_CRC_BYTES\s+4u",
+               "#define X8H7_CRC_BYTES          2u", drv),
         slave))
 
     # PLANTED THE OTHER WAY ROUND NOW. This replaced 8BIT with 32BIT while
@@ -674,15 +651,10 @@ def selftest():
         xchg, wire, drv,
         slave.replace("LL_SPI_DATAWIDTH_32BIT", "LL_SPI_DATAWIDTH_8BIT")))
 
-    # A width the host sets explicitly against the coprocessor's 8. The
-    # planted line carries its own single `+` marker: a plant that produced
-    # `++` was refused by the parser for being malformed patch text rather
-    # than for the width, and read as nothing having been planted.
-    # The width the host really sets, which patch 0022 now states outright
-    # rather than leaving to the serial core's default of 8.
+    # A width the host sets explicitly against the coprocessor's 32.
     check("a host data width set against the coprocessor's", (
         xchg, wire,
-        drv.replace("+  t.bits_per_word = 32;", "+  t.bits_per_word = 16;"),
+        drv.replace("t.bits_per_word = 32;", "t.bits_per_word = 16;"),
         slave))
 
     # A value the parser cannot find must be a failure, never a pass.
@@ -781,9 +753,10 @@ def main():
             # "agreed". A false clean is the worst outcome here.
             print(f"linkpair: cannot read {path}")
             return 1
-    if not drv_patches():
-        print(f"linkpair: no driver patches under {DRV_DIR}")
-        return 1
+    for path in DRV_SOURCES:
+        if not path.exists():
+            print(f"linkpair: cannot read {path}")
+            return 1
 
     xchg = FW_XCHG.read_text(encoding="utf-8")
     wire = FW_WIRE.read_text(encoding="utf-8")

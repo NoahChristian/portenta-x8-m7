@@ -24,13 +24,12 @@ SOFTWARE.
 
 THIS LICENSE DOES NOT COVER THE WHOLE TREE, AND THE BOUNDARY IS DELIBERATE.
 
-Two directories hold patches to copyleft Linux kernel code and carry their
+One directory holds patches to copyleft Linux kernel code and carries its
 own LICENSE:
 
-- kernel/x8h7/    patches to Arduino's x8h7 kernel modules, GPL-2.0
 - kernel/spi-imx/ patches to the kernel's drivers/spi/spi-imx.c,
                   GPL-2.0-or-later
 
-Everything else, including both coprocessor firmware images and shared/, is
-MIT. The split is recorded in docs/LICENSING.md under "Where the boundary
+Everything else, including both coprocessor firmware images, shared/ and the
+host's bridge modules in kernel/x8h7_host/, is MIT. The split is recorded in docs/LICENSING.md under "Where the boundary
 falls".

@@ -83,7 +83,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 FW_WIRE = ROOT / "shared" / "x8h7.h"
 FW_XCHG = ROOT / "shared" / "x8h7_xchg.h"
-DRV_DIR = ROOT / "kernel" / "x8h7"
+DRV_DIR = ROOT / "kernel" / "x8h7_host"
 
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
@@ -92,16 +92,10 @@ if str(HERE) not in sys.path:
 # ----------------------------------------------------------------- the trees
 
 def drv_text():
-    """The driver patch series as one text, NEWEST FIRST.
+    """The link module's source, through `linkpair`'s own reader.
 
-    `linkpair`'s own reader is used rather than a second one here, and the
-    order is the reason it matters: the resolver takes the FIRST definition
-    it finds, so a constant changed by several patches reads as its final
-    value only if the newest patch comes first. This file originally
-    concatenated oldest-first and read `X8H7_BUF_SIZE` as 1024 - patch
-    0008's value, three patches out of date - and the check that caught it
-    was the one comparing the ceiling across the two trees. Which is the
-    gate working, on itself.
+    One reader for both gates, so the two cannot disagree about which text
+    the driver's constants come from.
     """
     import linkpair
     return linkpair.drv_text()
@@ -473,8 +467,8 @@ def selftest():
     cases.append((
         "a check field two bytes wide, as it was before it moved inside",
         wire, xchg,
-        drv.replace("#define X8H7_CRC_BYTES  (4)",
-                    "#define X8H7_CRC_BYTES  (2)")))
+        drv.replace("#define X8H7_CRC_BYTES          4u",
+                    "#define X8H7_CRC_BYTES          2u")))
     cases.append((
         "a driver fallback that is not the coprocessor's",
         wire, xchg,
@@ -558,8 +552,8 @@ def main(argv=None):
             print("linkcheck: cannot read %s. A check that cannot run is "
                   "not a pass." % path, file=sys.stderr)
             return 1
-    if not list(DRV_DIR.glob("[0-9][0-9][0-9][0-9]-*.patch")):
-        print("linkcheck: no driver patches under %s" % DRV_DIR,
+    if not (DRV_DIR / "x8h7_drv.c").exists():
+        print("linkcheck: no link module under %s" % DRV_DIR,
               file=sys.stderr)
         return 1
 

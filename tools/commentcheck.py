@@ -25,7 +25,7 @@ import subprocess
 import sys
 
 LIMIT = 20
-ROOTS = ("m7/", "m4/", "shared/")
+ROOTS = ("m7/", "m4/", "shared/", "kernel/x8h7_host/")
 EXEMPT = ("shared/whoami_core.c", "shared/whoami_core.h")
 POINTER_RE = re.compile(r'See (docs/[\w./-]+\.md), "([^"]+)"')
 HEAD_RE = re.compile(r"^#{1,6}\s+(.*?)\s*$", re.M)

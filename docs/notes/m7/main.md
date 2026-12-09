@@ -20,7 +20,7 @@ error, and the kernel modules stay loaded with nothing answering them.
   update path working.
 - 0x0A, the generic byte pipe. This is the one our own protocol rides, and it
   already exists as a character device on the Linux side. The plan of needing
-  no kernel work did not hold; kernel/x8h7/ has the driver patches.
+  no kernel work did not hold; kernel/x8h7_host/ is the host driver.
 
 **The layers below are all tested elsewhere.** tests/linkframe runs five selftests
 on a simulated Cortex-M: the superframe protocol, the inner frames, the verb

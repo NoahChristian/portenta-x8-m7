@@ -117,7 +117,6 @@ What it does cost:
 
 ## License
 
-MIT, except two directories of patches to copyleft Linux kernel code:
-`kernel/x8h7/` (GPL-2.0), patches to the vendor's kernel modules, and
-`kernel/spi-imx/` (GPL-2.0-or-later), patches to the kernel's serial
-peripheral controller driver. See `docs/LICENSING.md`.
+MIT, except `kernel/spi-imx/` (GPL-2.0-or-later), patches to the Linux
+kernel's serial peripheral controller driver. The host's bridge modules in
+`kernel/x8h7_host/` are this project's own and MIT. See `docs/LICENSING.md`.

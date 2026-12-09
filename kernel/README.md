@@ -1,5 +1,13 @@
 # Rebuilding the Linux image, and why there is no shortcut
 
+**The bridge driver described below is the vendor's, and it has been
+replaced.** Since 2026-12-08 the host runs this project's own MIT modules,
+`kernel/x8h7_host/`, built by `kernel/build_x8h7_host.sh` or by the recipe
+that `kernel/install_x8h7_host.py` puts in the layer, and installed with
+`kernel/deploy_x8h7_modules.py`. Their packet dump is always compiled in
+(`pkt_debug`). The image build below is unchanged; where it names the
+vendor's module or its recipe, read it as the history of how this started.
+
 The goal is two things that happen to need the same build: the x8h7 driver's
 own **packet dump**, which is the only instrument that can show what the
 application processor actually samples off the link, and a **real-time
