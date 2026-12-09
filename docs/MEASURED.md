@@ -21407,4 +21407,24 @@ writing and exits with `os._exit` while the reader is still blocked.
 `tools/linkfill_board.py` still has a timer, as a watchdog on a read that
 has blocked through a silence. That race remains possible there, and a
 capture it touches is refused, not scored: see "the small-length return loss
-was the capture tool, not the link".
+was the capture tool, not the link". (Removed the same day: see the next
+section.)
+
+## 2026-12-08 - the return capture drops its watchdog timer
+
+`tools/linkfill_board.py` now reads the same way as the other three board
+scripts: a thread blocks in `read` and is never interrupted, and the drain,
+the window and the tail are waits on that thread. The window ends on the
+clock or the cap, and the drain and tail end on a quiet period. Those are the
+same deadlines as before. With no signal, no read can be thrown away, so the
+sentinel buffer, the discard report and `tools/linkfill.py`'s refusal of a
+capture that discarded a read are all removed. A failed read or write on the
+board now ends the capture with an error, where the old script stopped
+reading and scored what it had.
+
+No board script in `tools/` ends a read on the byte pipe with a timer now.
+
+**Measured** on 0.2.1 (`d893e87a`), 480 MHz core, 12.5 MHz link, 4 s
+windows: 20 captures at 256 bytes and 20 at 512 through `tools/linkfill.py`,
+every one 0 bytes lost. Then `tools/linklen.py` passed 9 of 9 lengths in both
+directions, all 9 return legs 0 lost.

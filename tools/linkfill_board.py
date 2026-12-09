@@ -39,23 +39,25 @@ the tested one in tools/linkframe.py. This script does not know what a frame
 is - it writes the bytes it was handed and prints the bytes it read.
 
 ==========================================================================
-THE READ NEEDS A DEADLINE DELIVERED BY A SIGNAL.
+THE READ NEEDS A DEADLINE, AND IT IS NEVER PUT ON THE READ ITSELF.
 ==========================================================================
 
 The byte pipe ignores O_NONBLOCK and has no poll handler, so select returns at
 once and the read then blocks forever. An earlier relay hung on exactly this,
 producing no output and no error until it was killed by hand - recorded in
-tools/linktable_board.py. Every read here is bounded by setitimer.
+tools/linktable_board.py. A thread does the blocking reads here, and the
+deadlines are on waiting for it; see the note above `Reader`.
 
 THE STANDARD LIBRARY HERE IS TRIMMED. The board's Python does not ship
 `statistics`, measured by another tool in this directory failing on it, so
-this one imports nothing beyond `os`, `signal`, `sys` and `time`. The output
-is hexadecimal from `bytes.hex()` rather than base64 for the same reason: it
-costs twice the bytes over the wire and needs no import at all.
+this one imports nothing beyond `os`, `sys`, `threading` and `time`, each of
+which the board was seen to have. The output is hexadecimal from
+`bytes.hex()` rather than base64 for the same reason: it costs twice the
+bytes over the wire and needs no import at all.
 """
 import os
-import signal
 import sys
+import threading
 import time
 
 PIPE = "/dev/x8h7_ui"
@@ -106,91 +108,105 @@ def drv_snapshot():
 LINE_HEX = 4096
 
 
-class ReadTimeout(Exception):
-    pass
-
-
-def _alarm(signum, frame):
-    del signum, frame
-    raise ReadTimeout()
-
-
 # ======================================================================
-# THE TIMER MUST NOT END A WINDOW WHILE BYTES ARE ARRIVING, because the
-# exception it raises can throw away a read that already completed.
+# THE PIPE IS READ BY A THREAD THAT NOTHING INTERRUPTS.
 # ======================================================================
 #
-# If SIGALRM lands after `read` has returned bytes but before Python has
-# stored them, the exception unwinds past the result, and those bytes are
-# already out of the driver's queue. This window used to end on a timer set
-# to the time left, so at a 256-byte exchange, where the reader is woken
-# about 3600 times a second and each read returns one exchange's subframe,
-# the timer nearly always fired into a read returning data. It lost exactly
-# one exchange of payload in about a fifth of captures at 256 and 512 bytes,
-# with no check error anywhere, and that was recorded for days as a defect
-# of the return path. Shown 2026-12-08 by reading into a sentinel-filled
-# buffer: each of the 4 losses in 25 timer-ended captures held a discarded
-# read of exactly that exchange's payload, 244 or 500 bytes, and no capture
-# without a loss held one. Ended by the clock instead, 40 captures at the
-# two lengths lost nothing.
+# Every read here used to be bounded by a timer signal whose handler raised.
+# If the signal landed after `read` had returned bytes but before Python had
+# stored them, the exception unwound past the result, and those bytes were
+# already out of the driver's queue. While the window ended on that timer,
+# at a 256-byte exchange, where the reader is woken about 3600 times a
+# second and each read returns one exchange's subframe, it lost exactly one
+# exchange of payload in about a fifth of captures at 256 and 512 bytes,
+# with no check error anywhere. That was recorded for days as a defect of
+# the return path. docs/MEASURED.md has the evidence, 2026-12-08.
 #
-# So the window ends by checking the clock after each read, and the timer is
-# only a watchdog on a read that is blocked: `quiet` where one is asked for,
-# WATCHDOG_S otherwise. A watchdog can still fire just as a record arrives
-# after a silence. That case is detected rather than ruled out: every read
-# goes into a buffer of SENTINEL bytes restored after each read, so a read
-# the exception discarded leaves bytes in it, and they are counted and
-# reported for the host to refuse the capture on.
-WATCHDOG_S = 1.0
-READ_BYTES = 65536
-SENTINEL = 0xEE
-_SENTINEL_BLOCK = bytes([SENTINEL]) * READ_BYTES
+# The first repair ended the window on the clock and kept the timer as a
+# watchdog on a read blocked through a silence, with a sentinel-filled
+# buffer to detect the race it left. This removes the timer instead: a
+# thread blocks in `read` and is never interrupted, every read that returns
+# is stored, and each deadline below is on waiting for that thread. No read
+# can be thrown away, so there is nothing left to detect.
+#
+# THE PROCESS LEAVES WITH THE THREAD STILL BLOCKED, because a blocked read
+# cannot be woken. `main` exits through `os._exit` for that reason, without
+# closing the descriptor under it.
 
 
-def read_until_quiet(fd, seconds, quiet, cap, chunks, discarded):
-    """Read into `chunks` until `seconds` elapse, `cap` bytes arrive, or the
-    pipe stays silent for `quiet`.
+class Reader(threading.Thread):
+    """Store every read from `fd`; let the caller take what has arrived."""
 
-    Returns the number of bytes added. A quiet period is how the end of a
-    reply is recognized without this script knowing the frame format. Each
-    read the watchdog's exception discarded is appended to `discarded` as
-    the number of bytes it left in the buffer, which can read one short when
-    its last byte happens to equal the sentinel.
-    """
-    got = 0
-    deadline = time.monotonic() + seconds
-    buf = bytearray(_SENTINEL_BLOCK)
-    while True:
-        left = deadline - time.monotonic()
-        if left <= 0.0:
-            break
-        budget = quiet if quiet > 0.0 else WATCHDOG_S
-        signal.setitimer(signal.ITIMER_REAL, budget)
-        try:
-            n = os.readv(fd, [buf])
-        except ReadTimeout:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            if buf.count(SENTINEL) != READ_BYTES:
-                last = READ_BYTES
-                while last > 0 and buf[last - 1] == SENTINEL:
-                    last -= 1
-                discarded.append(last)
-                buf[:last] = _SENTINEL_BLOCK[:last]
-            if quiet > 0.0:
-                break
-            continue
-        except OSError:
-            break
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-        if n <= 0:
-            break
-        chunks.append(bytes(buf[:n]))
-        buf[:n] = _SENTINEL_BLOCK[:n]
-        got += n
-        if cap and got >= cap:
-            break
-    return got
+    def __init__(self, fd):
+        super().__init__(daemon=True)
+        self.fd = fd
+        self.cond = threading.Condition()
+        self.buf = bytearray()
+        self.error = None
+
+    def run(self):
+        while True:
+            try:
+                data = os.read(self.fd, 65536)
+            except OSError as exc:
+                with self.cond:
+                    self.error = exc
+                    self.cond.notify_all()
+                return
+            if not data:
+                with self.cond:
+                    self.error = EOFError("the pipe returned end of file")
+                    self.cond.notify_all()
+                return
+            with self.cond:
+                self.buf += data
+                self.cond.notify_all()
+
+    def until_quiet(self, seconds, quiet):
+        """Take what arrives until the pipe has been silent for `quiet`, or
+        `seconds` pass. The silence is timed from the call and from each new
+        arrival, so an empty pipe ends this after `quiet`. A quiet period is
+        how the end of a reply is recognized without this script knowing the
+        frame format."""
+        now = time.monotonic()
+        deadline = now + seconds
+        with self.cond:
+            last_len = len(self.buf)
+            last_t = now
+            while self.error is None:
+                now = time.monotonic()
+                if now >= deadline or now - last_t >= quiet:
+                    break
+                self.cond.wait(min(quiet - (now - last_t), deadline - now))
+                if len(self.buf) != last_len:
+                    last_len = len(self.buf)
+                    last_t = time.monotonic()
+            return self._take()
+
+    def for_window(self, seconds, cap):
+        """Take what arrives in `seconds`, or as soon as `cap` bytes are in
+        hand when `cap` is nonzero. Silence does not end this: a window with
+        no traffic is a result, not a finished reply."""
+        deadline = time.monotonic() + seconds
+        with self.cond:
+            while self.error is None and not (cap and len(self.buf) >= cap):
+                left = deadline - time.monotonic()
+                if left <= 0.0:
+                    break
+                self.cond.wait(left)
+            return self._take()
+
+    def _take(self):
+        out = bytes(self.buf)
+        self.buf = bytearray()
+        return out
+
+
+def leave(code):
+    """Exit without waiting for the reader, which is blocked in `read`."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
 
 
 def main():
@@ -214,58 +230,55 @@ def main():
         sys.stderr.write("linkfill_board: cannot open %s: %s\n" % (PIPE, exc))
         return 1
 
-    old = signal.signal(signal.SIGALRM, _alarm)
-    try:
-        # ==============================================================
-        # DRAIN FIRST, AND DISCARD WHAT COMES OUT.
-        # ==============================================================
-        #
-        # Anything already queued was produced before this capture and
-        # belongs to no known point in the counter. Counting it would put an
-        # arbitrary byte at the head of the stream, and the scanner
-        # synchronizes on the first byte it sees - so a stale byte there
-        # would make the first real byte look like a discontinuity. Reported
-        # so a large number is visible rather than silently absorbed.
-        stale = []
-        drained = read_until_quiet(fd, settle, 0.2, 0, stale, [])
+    reader = Reader(fd)
+    reader.start()
 
-        chunks = []
-        discarded = []
+    # ==================================================================
+    # DRAIN FIRST, AND DISCARD WHAT COMES OUT.
+    # ==================================================================
+    #
+    # Anything already queued was produced before this capture and belongs
+    # to no known point in the counter. Counting it would put an arbitrary
+    # byte at the head of the stream, and the scanner synchronizes on the
+    # first byte it sees - so a stale byte there would make the first real
+    # byte look like a discontinuity. Reported so a large number is visible
+    # rather than silently absorbed.
+    drained = len(reader.until_quiet(settle, 0.2))
+
+    try:
         os.write(fd, arm)
-        # The arming reply and every pattern byte after it land in `chunks`.
-        # QUIET IS NOT A STOP CONDITION HERE: a window with no traffic is a
-        # result, not a finished reply, so the quiet budget is the whole
-        # remaining window and only the deadline or the cap ends it.
+        # The arming reply and every pattern byte after it are the body.
         drv_before = drv_snapshot()
-        body = read_until_quiet(fd, seconds, 0.0, cap, chunks, discarded)
+        body_bytes = reader.for_window(seconds, cap)
         drv_after = drv_snapshot()
 
         os.write(fd, disarm)
-        # Now a quiet period is the right end: the generator has been told to
-        # stop, so silence means the reply has arrived and nothing follows.
-        tail = read_until_quiet(fd, 5.0, 0.3, 0, chunks, discarded)
+    except OSError as exc:
+        sys.stderr.write("linkfill_board: write failed: %s\n" % exc)
+        leave(1)
+    # Now a quiet period is the right end: the generator has been told to
+    # stop, so silence means the reply has arrived and nothing follows.
+    tail_bytes = reader.until_quiet(5.0, 0.3)
 
-        blob = b"".join(chunks)
-        print("discarded %d" % len(discarded))
-        for n in discarded:
-            print("discarded_bytes %d" % n)
-        print("drained %d" % drained)
-        print("body %d" % body)
-        print("tail %d" % tail)
-        print("bytes %d" % len(blob))
-        for name in DRV_WANT:
-            if name in drv_before:
-                print("drv_before %s %d" % (name, drv_before[name]))
-            if name in drv_after:
-                print("drv_after %s %d" % (name, drv_after[name]))
-        text = blob.hex()
-        for i in range(0, len(text), LINE_HEX):
-            print("hex %s" % text[i:i + LINE_HEX])
-        print("end")
-        return 0
-    finally:
-        signal.signal(signal.SIGALRM, old)
-        os.close(fd)
+    if reader.error is not None:
+        sys.stderr.write("linkfill_board: read failed: %s\n" % reader.error)
+        leave(1)
+
+    blob = body_bytes + tail_bytes
+    print("drained %d" % drained)
+    print("body %d" % len(body_bytes))
+    print("tail %d" % len(tail_bytes))
+    print("bytes %d" % len(blob))
+    for name in DRV_WANT:
+        if name in drv_before:
+            print("drv_before %s %d" % (name, drv_before[name]))
+        if name in drv_after:
+            print("drv_after %s %d" % (name, drv_after[name]))
+    text = blob.hex()
+    for i in range(0, len(text), LINE_HEX):
+        print("hex %s" % text[i:i + LINE_HEX])
+    print("end")
+    leave(0)
 
 
 if __name__ == "__main__":

@@ -538,8 +538,7 @@ def capture(board, fill, seconds, cap, settle):
         else:
             bits = line.split()
             if len(bits) == 2 and bits[0] in ("drained", "body", "tail",
-                                              "bytes", "discarded",
-                                              "discarded_bytes"):
+                                              "bytes"):
                 try:
                     meta[bits[0]] = int(bits[1])
                 except ValueError:
@@ -562,23 +561,12 @@ def capture(board, fill, seconds, cap, settle):
         return (None, None, meta,
                 "the capture did not decode as hexadecimal")
 
-    # A READ THE CAPTURE ITSELF THREW AWAY IS NOT A LINK LOSS. The board
-    # script reports every read its watchdog's exception discarded - see the
-    # note above `read_until_quiet` there. Such a capture is refused rather
-    # than scored, because the bytes it lacks left the driver and were lost
-    # in this tool, and scoring them would record the tool's defect as the
-    # link's. A board script that does not report the count at all is
-    # refused for the same reason: its silence is not a zero.
-    if "discarded" not in meta:
-        return (None, None, meta,
-                "the board script did not report its discarded reads, so a "
-                "loss could not be told from one the capture caused")
-    if meta["discarded"]:
-        return (None, None, meta,
-                "the capture discarded %d read(s) of its own (last %d "
-                "bytes), so its loss count describes this tool; run it again"
-                % (meta["discarded"], meta.get("discarded_bytes", 0)))
-
+    # NO READ ON THE BOARD CAN BE THROWN AWAY NOW, so there is no discard
+    # count to check. The board script reads from a thread that no signal
+    # interrupts - see the note above `Reader` there. A timer that once ended
+    # its reads lost one exchange of payload in about a fifth of captures at
+    # 256 and 512 bytes, and that was recorded as a link loss until
+    # 2026-12-08.
     res = scan(blob)
     totals = fill_totals(res["frames"])
     prod = produced(totals[0], totals[-1]) if len(totals) >= 2 else None
