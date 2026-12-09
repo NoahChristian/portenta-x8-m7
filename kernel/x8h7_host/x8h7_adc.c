@@ -24,6 +24,16 @@
 #define X8H7_ADC_NAME       "x8h7_adc"
 #define X8H7_ADC_INPUTS     8
 #define X8H7_ADC_REPLY_SIZE 2       /* bytes: one uint16, little-endian */
+#define X8H7_ADC_FULL_SCALE 65535   /* counts */
+/*
+ * The span 65535 counts covers, in millivolts. Measured on 2026-12-08 by
+ * sweeping A5 (converter 3) and A0 (converter 1) from 0 to 3.0 V: 21131.6
+ * and 21152.6 counts per volt, so 3.10 V on both. A reference of 3.10 V and
+ * one of 3.3 V with a 6.4% gain error read the same, so this is the
+ * measured span, not a reference voltage.
+ * See docs/notes/kernel/x8h7_host.md, "The ADC module".
+ */
+#define X8H7_ADC_SPAN_MV    3100
 
 struct x8h7_adc {
 	struct mutex      call_lock;    /* one conversion request at a time */
@@ -76,10 +86,10 @@ static int x8h7_adc_read_raw(struct iio_dev *indio_dev,
 	int ret;
 
 	if (mask == IIO_CHAN_INFO_SCALE) {
-		/* 2^-10, as the replaced module reported it. */
-		*val = 1;
-		*val2 = 10;
-		return IIO_VAL_FRACTIONAL_LOG2;
+		/* Millivolts per count: the measured 3.10 V span over 65535. */
+		*val = X8H7_ADC_SPAN_MV;
+		*val2 = X8H7_ADC_FULL_SCALE;
+		return IIO_VAL_FRACTIONAL;
 	}
 	if (mask != IIO_CHAN_INFO_RAW)
 		return -EINVAL;

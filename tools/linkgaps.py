@@ -194,8 +194,8 @@ GAPS = [
                "21152.6, so 65535 counts is 3.10 V on both, and each reads "
                "on its own host number and no other. Converter 2 and the "
                "mapping of the other six numbers to pins are unchecked. The "
-               "host module's `in_voltage_scale` (0.000976562) matches none "
-               "of it",
+               "host module's `in_voltage_scale` is that measured span, "
+               "3100/65535 mV a count, since 2026-12-09",
         "exercise": "the same sweep on A1 (converter 2), then 1.000 V on "
                     "each remaining input in turn through `in_voltageN_raw` "
                     "and the `block` verb",

@@ -21428,3 +21428,38 @@ No board script in `tools/` ends a read on the byte pipe with a timer now.
 windows: 20 captures at 256 bytes and 20 at 512 through `tools/linkfill.py`,
 every one 0 bytes lost. Then `tools/linklen.py` passed 9 of 9 lengths in both
 directions, all 9 return legs 0 lost.
+
+## 2026-12-09 - the MIT host modules, every peripheral on the bench
+
+The nine modules in `kernel/x8h7_host/`, replacing the patched vendor set,
+on firmware 0.2.1 (`d893e87a`), 480 MHz core, link at 256 bytes and
+12.5 MHz. Every check below went through the new modules; nothing was
+flashed. Wiring as recorded above: PWM3 (PB10) to PWM5 (PD15) through about
+1 kOhm, and `can1` on a bus with a second node.
+
+| Check | Method | Result |
+|---|---|---|
+| Analog scale | `in_voltage_scale`, then all eight `in_voltageN_raw` | 0.047302967 mV a count (65535 = 3100 mV); A0 read 2003.9 mV |
+| PWM output and capture | PWM3 set to three signals, `pwm5/capture` read three times each | 9 of 9 exactly as set: 1000000/250000, 100000/70000, 20000000/1500000 ns |
+| PWM polarity | PWM3 1000000/250000, `polarity` inversed | captured 1000000 750000 |
+| PWM export | `pwm3` and `pwm5` exported | both `enable` 0, nothing driven |
+| GPIO levels | PWM5 held high, then low; line 26 (PB10) as an input | read 1, then 0 |
+| GPIO interrupts, both edges | PWM5 at 50 Hz for 3.00 s into line 26, `edge both` | 302 interrupts, `gpio_events_dropped` 0 |
+| GPIO interrupts, rising | 2 s at 50 Hz, `edge rising` | 101 interrupts |
+| Line 28 (PD15) | `edge both` | refused, `EACCES` |
+| RTC alarm | `RTC_WKALM_SET` 15 s ahead on `/dev/rtc1`, then `select` | fired after 14.4 s, event word 0x1a0 |
+| RTC alarm range | the same, 30 days ahead | refused, `ERANGE` |
+| CAN, receive | CANopen SDO read of 0x1018 sub 2, probing node numbers from 1 | node 5 answered, product code 0x504d4345 |
+| CAN, transmit | 5 probe requests and 20 frames on 0x123 at 500 kbit/s, sample point 0.875 | `tx packets` 25, no errors, error-active throughout |
+| Unload and reload | `rmmod` of all nine, then the boot path's `insmod` and `modprobe` | all return 0, nothing in the kernel log, request interrupt restored to Level |
+| Reboot | `systemctl reboot` | all nine loaded by `stm32h7-program.service` with the boot arguments; coprocessor epoch 377 to 378 |
+| Length gate after the reboot | `tools/linklen.py` | 9 of 9 lengths, both directions, 0 bad checks |
+| Recipe | `bitbake x8h7` from `kernel/x8h7_host/x8h7.bb` | `LICENSE = MIT`, nine modules and `blacklist.conf` packaged, package checks passed |
+
+A CAN frame counts in `tx packets` only once the bus has acknowledged it, so
+25 there means the second node acknowledged every one. The RTC alarm was
+measured from a reader that started partway through a second, which is why
+it is under 15.
+
+Not covered here: hardware flow control on the serial port, `can0` (no
+transceiver on this carrier), and analog converter 2.

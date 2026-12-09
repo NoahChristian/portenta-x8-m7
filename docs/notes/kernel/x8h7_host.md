@@ -130,11 +130,13 @@ pipe, so nothing unsolicited arrives on `0x01`.
 Removal is devres unwinding in reverse: the IIO device is unregistered before
 the receiver detaches (patch 0027).
 
-**`in_voltage_scale` is kept at 2^-10, and it is not a calibration.** It is
-what the replaced module reported, so a reader of the old interface sees the
-same value. The counts are 16-bit: 1.000 V on A5 read 21145 counts, which
-this scale would call about 20.6. A true scale is an interface change, and a
-separate decision.
+**`in_voltage_scale` is 3100/65535 millivolts per count (0.047303).** The
+replaced module reported 2^-10, which called 1.000 V on A5 about 20.6 mV.
+The value is the measured span: sweeps of A5 and A0 from 0 to 3.0 V on
+2026-12-08 fit 21131.6 and 21152.6 counts per volt, 3.10 V full scale on
+both converters measured (`docs/MEASURED.md`). Converter 2 is not yet
+measured. A program that multiplied by the old scale now reads millivolts
+that are right.
 
 ## The PWM module
 
