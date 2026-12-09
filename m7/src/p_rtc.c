@@ -5,7 +5,6 @@
  *
  * THE WIRE, from the host's module as this project patched it (interface
  * fact; docs/PROVENANCE.md and kernel/x8h7/0004):
- *
  *   0x01 set date    7 bytes: sec, min, hour, day of month, month 0..11,
  *                    years since 2000, weekday 1 Monday .. 7 Sunday
  *   0x02 get date    nothing; reply 0x02 with the same 7 bytes
@@ -14,23 +13,9 @@
  *   0x13 alarm irq   1 byte: Linux's alarm flag (0x20) to enable, anything
  *                    else to disable
  *   0x14 alarm       1 byte, sent unasked when the alarm fires
- *
- * The host's module checks for exactly 7 bytes and converts the weekday both
- * ways, so the chip's own weekday numbering is what crosses.
- *
- * WHY THIS IS REGISTERS AND NOT ZEPHYR'S RTC DRIVER. The clock lives in the
- * backup domain, and so does this firmware's restart count
- * (m7/src/bootepoch.c, the top three backup registers). Selecting a clock
- * source for the RTC is only possible after a backup-domain reset once one
- * has been chosen, and a driver that resets the domain to get the source it
- * wants takes the restart count with it - the one record that says how many
- * times this part has restarted and why. So this file NEVER resets the
- * backup domain. If the clock already runs from the low-speed external
- * crystal (LSE) it is used as it is; if no source was ever chosen, the
- * crystal is selected, which needs no reset; if some other source is in
- * force it is left alone and reported as `rtc_source`.
- *
- * Register meanings are ST's reference manual for this part.
+ * The chip's own weekday numbering crosses. REGISTERS, NOT ZEPHYR'S DRIVER:
+ * this file NEVER resets the backup domain, where the restart count lives.
+ * See docs/notes/m7/p_rtc.md, "Why registers and not Zephyr's driver".
  */
 
 #include <zephyr/kernel.h>

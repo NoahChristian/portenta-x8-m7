@@ -11,23 +11,13 @@
 /* ---------------------------------------------------------------- checksum */
 
 /*
- * ==========================================================================
  * THE DEFINITION, BIT BY BIT, KEPT AND NOT USED ON THE HOT PATH.
- * ==========================================================================
  *
- * This is what the checksum IS: polynomial 0x1021, taken a bit at a time.
- * The table below is an optimization of exactly this function and nothing
- * else, and `linkf_selftest` rebuilds the table from here and compares every
- * entry - so the table cannot drift from the polynomial without a selftest
- * failure. That is why this stays rather than being replaced.
- *
- * MEASURED 2026-12-01, which is why the table exists. Taken a bit at a time
- * this runs eight iterations and a branch per byte, and on the coprocessor
- * the received-frame path was costing 934 microseconds against a
- * 934-microsecond exchange - so it was dropping four received superframes in
- * five. The application processor's driver had already made the same move for
- * the exchange check field, and the two sides had opposite implementations of
- * the same arithmetic.
+ * `linkf_crc16_bitwise` below is what the checksum IS: polynomial 0x1021,
+ * taken a bit at a time. The table is an optimization of exactly this, and
+ * `linkf_selftest` rebuilds the table from it and compares every entry, so
+ * the table cannot drift from the polynomial without a selftest failure.
+ * See docs/notes/shared/linkframe.md, "Why the checksum is a table".
  */
 /* ------------------------------------------------- check-field policy */
 
@@ -108,30 +98,12 @@ uint16_t linkf_crc16_bitwise(uint16_t crc, const uint8_t *data, size_t len)
  * outside the build.
  */
 /*
- * ======================================================================
- * PLACING THE HOT PATH IN THE TIGHTLY-COUPLED MEMORIES
- * ======================================================================
+ * PLACING THE HOT PATH IN THE TIGHTLY-COUPLED MEMORIES: the table and the
+ * code below go where a fetch cannot miss a cache and wait on flash.
  *
- * Measured 2026-12-01: moving the framer's DATA to the data tightly-coupled
- * memory changed nothing at any ordinary clock, which was taken as evidence
- * that the cost is execution rather than waiting. That test left two of the
- * three paths in flash, reached through the caches:
- *
- *   the bytes being framed   data memory, zero wait state, no cache at all
- *   this table               read-only data in FLASH, through the data cache
- *   the code below           flash, through the instruction cache
- *
- * A cache serves a small working set well and these are small - sixteen
- * lines for the table, a few hundred bytes of loop - so the expectation is
- * that both are resident after the first pass and neither costs anything.
- * That is an expectation about a hit rate nothing here measures, though, and
- * a miss costs a flash access. Putting both in memory that cannot miss
- * removes the question rather than reasoning about it.
- *
- * KEPT PORTABLE, because this file is also compiled by the host compiler
- * for the frame tests, where these sections do not exist. An attribute
- * naming a section the host linker has never heard of does not warn, it
- * fails the link - and the host tests are what prove the framer.
+ * KEPT PORTABLE: the host compiler builds this file for the frame tests,
+ * where these sections do not exist, and an unknown section fails the link.
+ * See docs/notes/shared/linkframe.md, "Hot path in tightly-coupled memory".
  */
 #if defined(__ZEPHYR__)
 #include <zephyr/linker/section_tags.h>
@@ -303,26 +275,12 @@ int linkf_rx_init(struct linkf_rx *rx, uint8_t *buf, size_t cap,
 /* Drop the first n bytes, keeping the rest. Used for both the one-byte
  * resynchronization shift and for consuming a delivered frame. */
 /*
- * ==========================================================================
- * A READ OFFSET RATHER THAN A MOVE. Why this is not a ring buffer.
- * ==========================================================================
- *
- * This used to `memmove` the remainder down on every consume - once per
- * resynchronization shift and once per frame delivered. With a payload
- * holding 33 frames that is 33 moves averaging half the buffer, measured as
- * roughly a sixth of the whole receive path.
- *
- * A ring buffer is the usual answer and was NOT taken, for one reason: a
- * frame that wraps is not contiguous, and `parse_front` hands the callback a
- * plain pointer into the payload. Every caller relies on that, so wrapping
- * would mean either copying each payload out or changing the callback to
- * take two segments. One reintroduces the copy; the other breaks every user.
- *
- * A read offset removes the same moves and keeps frames contiguous. `head`
- * is where the unparsed bytes begin and `len` is where they end, so
- * consuming is arithmetic. The buffer is squeezed down only when it fills,
- * which is once per bufferful rather than once per frame, and `compactions`
- * counts those so the saving is visible rather than asserted.
+ * A READ OFFSET RATHER THAN A MOVE. `head` is where the unparsed bytes begin
+ * and `len` where they end, so consuming is arithmetic; the buffer is
+ * squeezed down only when it fills, once per bufferful. NOT A RING BUFFER:
+ * `parse_front` hands the callback one contiguous pointer into the payload,
+ * and a frame that wrapped would not be contiguous.
+ * See docs/notes/shared/linkframe.md, "A read offset, not a ring buffer".
  */
 static void LINKF_HOT_TEXT compact(struct linkf_rx *rx)
 {
@@ -436,13 +394,10 @@ static size_t LINKF_HOT_TEXT parse_front(struct linkf_rx *rx)
 	total = hdr + payload_len + 2u;
 	if (avail < total) {
 		/*
-		 * THE ONE THAT MATTERS. This is the return taken for every
-		 * byte of a frame's body, and before `need` existed the feed
-		 * loop asked again after each of them: 990 calls to deliver
-		 * 33 frames, measured 2026-12-01, and about 40 cycles of
-		 * preamble and length re-reading each time. The length is
-		 * known here, so the next attempt can be deferred until the
-		 * frame could actually be complete.
+		 * THE ONE THAT MATTERS: taken for every byte of a frame's
+		 * body. The length is known here, so the next attempt is
+		 * deferred until the frame could actually be complete.
+		 * See docs/notes/shared/linkframe.md, "Deferring until the frame is complete".
 		 */
 		rx->need = total;
 		return 0;  /* the rest has not arrived yet */
@@ -507,35 +462,12 @@ void LINKF_HOT_TEXT linkf_rx_feed(struct linkf_rx *rx, const uint8_t *data,
 
 	/*
 	 * COPIED IN BLOCKS, NOT A BYTE AT A TIME, and `need` is what makes
-	 * that safe rather than a guess.
-	 *
-	 * This was a byte loop because the parser had to be asked after each
-	 * byte. It no longer does: `need` holds how many held bytes the last
-	 * refusal was waiting for, and below that figure the parser is
-	 * guaranteed to reach the same refusal. So the bytes up to it can be
-	 * moved in one go and the parser asked once, which is the same
-	 * decisions in the same order with the questions it cannot answer
-	 * left unasked.
-	 *
-	 * WHY IT IS WORTH DOING, measured on 2026-12-02: the one buffer that
-	 * cannot leave the bus-side memory is the exchange buffer, because
-	 * the engine addresses it, and this loop read it one byte at a time
-	 * while that engine was streaming the next exchange into the same
-	 * memory. The frame layer's cost per byte varied three to eight fold
-	 * with the combination of exchange length and link clock, while the
-	 * parser was entered exactly 4.00 times per frame in every cell - the
-	 * same instructions taking different times, which is contention and
-	 * not control flow. A block copy makes a thirty-byte frame about
-	 * seven wide accesses instead of thirty narrow ones.
-	 *
-	 * `memcpy` rather than a word loop by hand: the source is the
-	 * exchange buffer offset by a four-byte header and the destination is
-	 * wherever the previous frame left off, so the two are not reliably
-	 * aligned to each other. An open-coded word loop would have to split
-	 * every unaligned block into a head, a body and a tail, and getting
-	 * that wrong reads or writes one byte outside the block - which the
-	 * tests here would not catch, because both buffers have room after
-	 * them.
+	 * that safe rather than a guess. Below `need` held bytes the parser
+	 * is guaranteed to reach the same refusal, so the bytes up to it are
+	 * moved in one go and the parser asked once: the same decisions in
+	 * the same order. `memcpy` rather than a word loop by hand, because
+	 * source and destination are not reliably aligned to each other.
+	 * See docs/notes/shared/linkframe.md, "Copying in blocks".
 	 */
 	while (i < len) {
 		size_t avail;
@@ -563,28 +495,11 @@ void LINKF_HOT_TEXT linkf_rx_feed(struct linkf_rx *rx, const uint8_t *data,
 
 			/*
 			 * AND FORGET WHAT WE WERE WAITING FOR. The front just
-			 * moved, so the length `need` was read from is no
-			 * longer at the front and the figure describes a
-			 * header that is no longer there.
-			 *
-			 * THIS CANNOT CURRENTLY CHANGE THE OUTCOME, and the
-			 * honest version of this comment says so. `linkf_rx_init`
-			 * refuses a buffer below LINKF_MAX_FRAME, and a declared
-			 * length above LINKF_MAX_PAYLOAD is rejected before
-			 * `need` is ever set from it - so `need` is always at
-			 * most the capacity, and this path runs only when the
-			 * buffer is full, where the guard below would admit the
-			 * attempt anyway. An earlier version of this comment
-			 * claimed the line prevented a wedged stream; the test
-			 * written to show that could not even be built, because
-			 * the small buffer it needed is one the library will not
-			 * accept.
-			 *
-			 * It is kept because it makes the invariant local. The
-			 * reasoning above holds only by reading two checks in
-			 * other functions, and a later change to either would
-			 * reach this line as a silent deferral rather than as a
-			 * refused init.
+			 * moved, so `need` describes a header that is no
+			 * longer there. This cannot currently change the
+			 * outcome; it is kept so the invariant is local rather
+			 * than resting on checks in two other functions.
+			 * See docs/notes/shared/linkframe.md, "Forgetting need after a squeeze".
 			 */
 			rx->need = 2u;
 		}

@@ -3,10 +3,8 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * THE DESIGN IS docs/coreclock-runtime.md AND IT IS NOT REPEATED HERE. What
- * this file carries is the part a reader of the code needs and a reader of
- * the design does not: the bounds on every wait, what happens when one of
- * them is exceeded, and which register is left in which state by each way out.
+ * THE DESIGN IS docs/coreclock-runtime.md. This file carries the bounds on
+ * every wait, what exceeding one does, and what each way out leaves behind.
  *
  * Abbreviations, expanded once here and then used short, per acronyms.md:
  * the reset and clock control block (RCC), the phase-locked loop (PLL) whose
@@ -15,51 +13,10 @@
  * the system clock parks on while the loop is reconfigured, and the voltage
  * scale (VOS) the core regulator is set to.
  *
- * ===========================================================================
- * WHAT MAKES THIS SAFE TO FLASH ONTO A PART THAT NEEDS THE DEBUG PORT TO
- * RECOVER
- * ===========================================================================
- *
- * Three properties, each of which is checkable by reading this file:
- *
- *   NO UNBOUNDED WAIT. Every poll of a ready flag has an iteration budget and
- *   a defined outcome when it runs out. A `while (!ready) {}` here would be
- *   reached with interrupts masked and the loop disabled, so the part would
- *   stop answering the link, stop answering its own timers, and leave no
- *   counter behind saying which of the three waits it was sitting in.
- *
- *   A FAILED RE-LOCK LANDS SOMEWHERE THE PART CAN RUN. If the loop does not
- *   come back, the system clock is already parked on the oscillator and stays
- *   there: 64 MHz SYSCLK, 32 MHz HCLK, every thread still scheduled, the verb
- *   that commanded the change still able to reply. The kernel's own rate is
- *   updated to the park rate on that path, so the reply's microseconds are
- *   true even though the requested rate was never reached.
- *
- *   EVERY REFUSAL HAPPENS BEFORE THE FIRST WRITE. The divider arithmetic, the
- *   ceiling check and the wait-state change are all done while the part is
- *   still running at the old rate from the old loop, so a refused command
- *   leaves every register as it was and the caller may report the old rate
- *   without reading anything back.
- *
- * ===========================================================================
- * THE ONE THING THIS CANNOT DO, STATED PLAINLY
- * ===========================================================================
- *
- * IT CANNOT STOP THE CONTROLLER CLOCKING AN EXCHANGE THROUGH THE CHANGE. Back
- * pressure is asserted across the whole sequence, which is the mechanism the
- * design names - but the controller's driver does not read that line today
- * (see `x8h7_flow_holdoff`, whose `flow_waits` counter at the other end has
- * stayed at zero because the pin has never been found asserted). So an
- * exchange in flight when the bus clock drops by a factor of eight is
- * expected to fail, and a core-clock change is not a length change, so the
- * settling window does not open for it and those failures count.
- *
- * THAT IS REPORTED RATHER THAN HIDDEN. The exchange and error counters the
- * `wire` and `stats` verbs already publish are what the cost shows up in; a
- * caller comparing them either side of a change is reading the real number.
- * Suppressing them here would make the first interesting measurement - what a
- * runtime rung costs the link - unobtainable from the instrument that has to
- * take it.
+ * MUST HOLD: no unbounded wait, a failed re-lock stays on the oscillator, and
+ * every refusal happens before the first write. Link errors across a change
+ * are expected and counted: the controller does not read the back pressure.
+ * See docs/notes/m7/coreclock.md, "What makes this safe to flash".
  */
 
 #include <zephyr/kernel.h>
@@ -198,25 +155,16 @@ static uint32_t boot_vos;
 static uint8_t captured;
 
 /*
- * ONE CHANGE AT A TIME, AND THIS IS WHY THERE IS A LOCK AT ALL.
+ * ONE CHANGE AT A TIME. The verb thread and the system work queue (a trial's
+ * deadline) both run the sequence. The hardware semaphore serializes against
+ * the OTHER PROCESSOR only, not two threads on this one.
  *
- * There are now two callers: the verb thread, and the system work queue when
- * a trial's deadline expires. Both write the trace, both move the counters and
- * both drive the same registers. The hardware semaphore inside the sequence
- * serializes the registers against the OTHER PROCESSOR; it does nothing about
- * two threads on this one.
+ * `K_FOREVER` IS SAFE ONLY WHILE nothing inside the locked region sleeps,
+ * waits on another thread or takes a second lock.
  *
- * `K_FOREVER` IS SAFE HERE AND THAT IS A PROPERTY OF THE SEQUENCE RATHER THAN
- * AN ASSUMPTION. Nothing inside the locked region sleeps, waits on another
- * thread or takes a second lock: every poll has an iteration budget, the back
- * pressure hold starts a timer rather than waiting on one, and the longest
- * path is the loop re-lock at a few thousand cycles. So the holder always
- * returns and a waiter is delayed by microseconds, not blocked.
- *
- * These two are file-scope without `static` because the defining macros place
- * them in iterable sections the kernel walks, and prefixing storage class onto
- * that expansion is not something to rely on. The names carry the file's
- * prefix instead, which is what keeps them out of anyone else's way.
+ * File-scope without `static` because the defining macros place these in
+ * iterable sections; the file's prefix keeps the names out of the way.
+ * See docs/notes/m7/coreclock.md, "One change at a time".
  */
 K_MUTEX_DEFINE(x8h7_clk_lock);
 
@@ -225,37 +173,16 @@ K_WORK_DELAYABLE_DEFINE(x8h7_clk_trial_work, x8h7_clk_trial_expired);
 
 /*
  * IN A SECTION THE STARTUP CODE DOES NOT CLEAR, so a fault or a restart
- * leaves the record behind. The reasoning is on `X8H7_CLK_TRACE_MAGIC` in the
- * header; the short form is that `.bss` reads the same after a restart as it
- * does before the first attempt, so the counters alone cannot say which
- * happened. **The accumulating counters live here too, for the same reason** -
- * `changes` is worth having across the restart that a bad change causes.
+ * leaves the record behind; see `X8H7_CLK_TRACE_MAGIC` in the header. The
+ * accumulating counters live here too, so `changes` survives the restart a
+ * bad change causes.
  *
- * IN THE NON-CACHEABLE REGION, because the bus-side memory is otherwise
- * cached and written back only on eviction. A warm reset discards whatever
- * lines are still dirty, so a record kept in cached memory survives a
- * restart only in the lines that happened to be evicted first. Read over the
- * debug port on 2026-12-07, at 0x24044f84 on image 6c5df77d: the startup
- * zeroing had reached RAM in three of the four cache lines `counters` spans
- * and not in the fourth - seven of its eight counters held values no write
- * in this image explains, the eighth correct only because it was written
- * again later. The magic word's line had reached RAM, so every later boot
- * believed the block and never zeroed it again; the identical values were
- * read on the previous image a day earlier. One line of the trace showed the
- * same pattern: the fields the last clock change wrote were right and the
- * rest were not. A dirty line discarded at a warm reset fits all of it; an
- * invalidate over these lines would too, and was not ruled out. `sram_clk` in
- * the board device tree is the last 4K of the same bus-side memory, behind a
- * memory protection unit (MPU) region marked non-cacheable, in a section the
- * startup code never zeroes - so either way every store here lands in memory
- * that survives a warm reset. The board file says why it is a region of its
- * own and not Zephyr's `__nocache` section.
- *
- * NOT IN DATA TIGHTLY COUPLED MEMORY (DTCM), which is uncached too and was
- * tried first: Zephyr's `soc_reset_hook` for this part writes zero over all
- * of DTCM on every reset, to initialize its error-correcting code. Measured
- * on image ea556aa7 on 2026-12-07: `changes` read 1 after a clock change and
- * 0 after the warm reset that followed.
+ * `sram_clk` is the last 4K of the bus-side memory, behind a memory
+ * protection unit (MPU) region marked non-cacheable, so every store lands in
+ * memory that survives a warm reset. NOT cached memory: a warm reset discards
+ * dirty lines. NOT data tightly coupled memory (DTCM): Zephyr's
+ * `soc_reset_hook` writes zero over all of it on every reset.
+ * See docs/notes/m7/coreclock.md, "Where the record lives".
  */
 #define CLK_RECORD_SECTION \
 	Z_GENERIC_SECTION(LINKER_DT_NODE_REGION_NAME(DT_NODELABEL(sram_clk)))
@@ -445,31 +372,16 @@ void x8h7_coreclock_init(void)
 	}
 
 	/*
-	 * =================================================================
 	 * RELEASE THE RCC SEMAPHORE, BECAUSE A FAULT CAN LEAVE IT TAKEN AND
-	 * THE HARDWARE DOES NOT CLEAR IT ON A RESTART.
-	 * =================================================================
+	 * THE HARDWARE DOES NOT CLEAR IT ON A RESTART. It sits in a domain a
+	 * processor reset does not reach, so a fault between lock and unlock
+	 * leaves every later boot waiting on a holder that no longer exists.
 	 *
-	 * MEASURED 2026-12-06. The first commanded change faulted between
-	 * taking the semaphore and releasing it, and `HSEM_R3` then read
-	 * `0x80000300` - locked, owner field 3, which is this core. The
-	 * semaphore sits in a domain a processor reset does not reach, so it
-	 * stays taken across a restart, and the next attempt to take it waits
-	 * on a holder that no longer exists. Every later boot inherits that.
-	 *
-	 * Releasing it here is safe and is not papering over the fault:
-	 *
-	 * - By the time this runs - the first statement of `main()` - the
-	 *   clock subsystem's own initialization has long finished and
-	 *   released it. Nothing of ours holds it legitimately at this point,
-	 *   so there is no owner to rob.
-	 * - A release names the owner field. The hardware ignores one from a
-	 *   core that does not hold the semaphore, so this is a no-op on a
-	 *   clean boot rather than a hole punched in the locking.
-	 *
-	 * It cures the inherited lock. It does NOT stop the fault, and a run
-	 * where this mattered is identifiable: `trace.faults` is non-zero with
-	 * a `trace.step` naming where it died.
+	 * Safe on a clean boot: the clock subsystem released it long before
+	 * `main()`, and the hardware ignores a release from a core that does
+	 * not hold it. It cures the inherited lock, not the fault; a run where
+	 * it mattered shows `trace.faults` non-zero.
+	 * See docs/notes/m7/coreclock.md, "Releasing an inherited semaphore".
 	 */
 	z_stm32_hsem_unlock(CFG_HW_RCC_SEMID);
 
@@ -812,56 +724,18 @@ static int coreclock_apply(uint32_t target_hz)
 	/*
 	 * ======================================================================
 	 * STOP THE LOOP, WRITE THE DIVIDER, START IT AGAIN AND WAIT FOR THE
-	 * LOCK. THIS IS WHAT THE PART REQUIRES, MEASURED TWICE BEFORE IT WAS
-	 * BELIEVED.
+	 * LOCK.
 	 * ======================================================================
 	 *
-	 * `DIVP` is an output divider sitting AFTER the loop, so on the face of
-	 * it writing it changes a ratio applied to an output that is still being
-	 * generated, and the loop never needs to lose lock. That reasoning is
-	 * correct about what the loop does and WRONG about what the register
-	 * accepts, and the two are different claims:
+	 * `PLL1DIVR` IS GATED BY `PLL1ON`, NOT BY THE OUTPUT ENABLES: written
+	 * while the loop runs, the dividers are dropped with no error. So the
+	 * loop is stopped, and the multiplier, which sits in the same register,
+	 * is written in the same window. The reference and band do not change,
+	 * so the input range and wide-range selection Zephyr set are not written.
 	 *
-	 *   MEASURED 2026-12-06, FIRST ATTEMPT: with PLL1 enabled and locked and
-	 *   the outputs live, `SetP`, `SetQ` and `SetR` all executed and
-	 *   `PLL1DIVR` still read its booted P=Q=R=2. No error, no status bit.
-	 *
-	 *   MEASURED 2026-12-06, SECOND ATTEMPT: with `DIVP1EN`, `DIVQ1EN` and
-	 *   `DIVR1EN` cleared across the same three writes - the loop still
-	 *   running, only its outputs gated - the register again held P=Q=R=2.
-	 *   So the field is gated by `PLL1ON`, not by the output enables.
-	 *
-	 * The vendor's header says "this API shall be called only when PLL1 is
-	 * disabled" beside the setter, and it is right. It was discounted here
-	 * because the identical sentence sits beside `SetM` and `SetN`, which
-	 * feed the loop and plainly do require it, so it read as one sentence
-	 * copied across five setters.
-	 *
-	 * ======================================================================
-	 * STOPPING THE LOOP IS A PROPERTY OF THIS REGISTER, NOT A RULE ABOUT THE
-	 * DESIGN, AND IT OPENS A DOOR RATHER THAN CLOSING ONE.
-	 * ======================================================================
-	 *
-	 * Every rung this image reaches shares one loop operating point - 8 MHz
-	 * reference, multiplier 120, 960 MHz out - so the only thing that
-	 * differs between 480 MHz and 8 MHz is the output divider, and the
-	 * re-lock below buys those rungs nothing in itself.
-	 *
-	 * **WHAT IT DOES BUY IS THE RUNGS THAT NEED A DIFFERENT OPERATING
-	 * POINT.** 64 MHz and 4 MHz come from multiplier 32, because 64 would
-	 * need an odd output divider of 15 from this loop and 4 would need 240,
-	 * past the 128 the output allows. Reaching either means writing the
-	 * multiplier, which sits in the same register as the dividers and is
-	 * gated the same way, so it is written here in the same stopped window.
-	 * `x8h7_clk_plan_loop` chooses it; the reference and the band are
-	 * unchanged by it, so the input range and wide-range selection that
-	 * Zephyr set at boot stay correct and are not written.
-	 *
-	 * WHAT THE SOURCE PARK ABOVE IS FOR: the core is taken off this output
-	 * before the loop stops, so it is never clocked by a loop being stopped
-	 * or a divider being rewritten underneath it. The park is confirmed by
-	 * status rather than assumed, which is what makes stopping the loop here
-	 * safe at all.
+	 * The core is parked on the oscillator, confirmed by status, before the
+	 * loop stops; that is what makes stopping it safe.
+	 * See docs/notes/m7/coreclock.md, "Stopping the loop for the divider".
 	 */
 	step(X8H7_CLK_STEP_PLL_OFF);
 	LL_RCC_PLL1_Disable();
@@ -1072,25 +946,17 @@ static int coreclock_apply(uint32_t target_hz)
 	 * VOLTAGE DOWN LAST, ONCE THE CLOCK IS ALREADY AT THE TARGET.
 	 * ======================================================================
 	 *
-	 * At a lower voltage the flash needs MORE wait states for the same bus
-	 * clock, so the latency has to cover the new scale before the scale
-	 * moves. The vendor's routine cannot say what the new scale needs until
-	 * the new scale is in force, because it reads the register.
+	 * A lower voltage needs MORE wait states for the same bus clock, and the
+	 * vendor's routine reads the scale register, so it cannot choose for the
+	 * new scale in advance. So the latency goes to seven, enough at every
+	 * scale, and is read back - lowering the voltage under a latency that
+	 * did not take is unsafe - then the scale moves, then the vendor's
+	 * routine sets the real latency against the scale register.
 	 *
-	 * So the latency goes to its maximum, seven, which is enough at every
-	 * scale and every bus clock this part runs. Extra wait states only cost
-	 * speed. It is read back before the voltage moves, because a latency
-	 * that did not take is the one condition under which lowering the
-	 * voltage is unsafe. Then the scale moves, and the vendor's routine sets
-	 * the real latency against the scale register.
-	 *
-	 * IF THE SCALE DOES NOT REPORT READY, the routine reads the scale field
-	 * as the failed step left it. Every value it can hold then is the scale
-	 * being left or one below it, and in this vendor revision's tables a
-	 * lower scale's latency band edges sit at or below the higher scale's,
-	 * so the latency chosen covers whichever way the regulator settles.
-	 * Scale 0 reads as scale 1 there, and that routine uses one table for
-	 * both. The rate was reached, so this is counted, not returned.
+	 * If the scale does not report ready, the latency the routine chooses
+	 * still covers whichever way the regulator settles. Counted, not
+	 * returned, because the rate was reached.
+	 * See docs/notes/m7/coreclock.md, "Lowering the voltage last".
 	 */
 	step(X8H7_CLK_STEP_VOS_DOWN);
 	if (plan.vos_lower_last) {

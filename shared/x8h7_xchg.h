@@ -3,78 +3,20 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * WHY THIS REPLACES x8h7_phase. That module implements the protocol
- * document's two-phase exchange - four header bytes clocked under one
- * slave-select assertion, then the payload under a second - and re-arms the
- * peripheral in the window between them. This one implements what the Linux
- * driver on this board actually does: ONE transfer per exchange, of a length
- * both ends agree on and can renegotiate.
- *
- * WHY ONE PHASE, AND THE REASON IS NOT THE ONE THIS COMMENT USED TO GIVE.
- *
- * It said the application processor's bus controller costs about 216 us per
- * transfer "charged per TRANSFER regardless of its length", so two phases
- * would charge it twice per exchange. That premise was measured at a 256-byte
- * exchange and read as a fixed cost. Fitting three later points says it is
- * not: the cost is about 0.93 us per BYTE at 25 MHz with an intercept near
- * zero, and the fixed part was never 216 - it is around 62. See
- * docs/MEASURED.md, 2026-12-01.
- *
- * One phase is still right, and the surviving reason is the paragraph below
- * rather than the arithmetic above: it retires the most delicate code in the
- * tree. The residual per-transfer cost of ~62 us does still make two phases
- * dearer, by that much per exchange rather than by 216.
- *
- * Two phases need the
- * peripheral re-armed inside the gap the document describes as "before the
- * 2nd CS falling edge", and getting that wrong is what caught three of four
- * header bytes on hardware - TSIZE 4, CTSIZE 1 - and then waited forever.
- * One phase needs one arming per exchange, with a whole slave-select
- * assertion of margin.
- *
- * x8h7_phase.{c,h} and its selftest are KEPT IN THE TREE, unreferenced. The
- * two-phase shape is what the published document specifies, so a future
- * driver revision could require it, and the cost of rebuilding that machinery
- * is higher than the cost of carrying it.
- *
- * WHAT IT MODELS
+ * Models one transfer per exchange, as the Linux driver on this board does:
  *
  *     CS falls -> N bytes, full duplex -> CS rises
  *
- * with N agreed by both sides in advance - NEGOTIABLE AT RUNTIME, not fixed
- * at build time, which is what the length-in-force machinery below is for.
- * This side must have the peripheral armed before each falling edge, which it
- * cannot predict, so the arming happens as soon as the previous exchange
- * finishes.
+ * with N agreed by both sides and NEGOTIABLE AT RUNTIME. The peripheral must
+ * be armed before each falling edge, so it is re-armed as soon as the
+ * previous exchange finishes - on the peripheral's END-OF-TRANSFER interrupt,
+ * NEVER the slave-select edge, which fires while the next exchange may
+ * already be running. The set being clocked is never the set being built.
  *
- * WHAT TELLS IT AN EXCHANGE FINISHED: the peripheral's own end-of-transfer
- * interrupt, raised once it has moved the frames it was armed for. NOT the
- * slave-select edge. The edge was used for this and it was the defect -
- * measured 2026-11-29, the controller had already begun the next exchange
- * before the edge handler reached its first register read two times in three,
- * so re-arming there tore down a transfer that was still running. End of
- * transfer cannot fire part way through one, because it is the end of one.
+ * NO HARDWARE IN HERE: register writes live in m7/src, so every decision can
+ * be tested on a host. x8h7_phase.{c,h} is kept, unreferenced.
  *
- * TWO BUFFER SETS, AND WHY. The set being clocked cannot be the set being
- * built into, because the controller may begin the next exchange immediately
- * and does not wait for a thread to be scheduled. So one set is armed while
- * the protocol layer fills the other, and they swap only when the fill is
- * declared complete.
- *
- * NO HARDWARE IN HERE. The register writes live in m7/src and do as little
- * thinking as possible; the decisions live here where they can be tested on
- * a host. That split is what let the two-phase bugs be found in a selftest
- * rather than on a board.
- *
- * ONE QUESTION DELIBERATELY LEFT AS IT WAS. When an exchange completes and
- * the protocol layer has not yet finished building the next superframe, this
- * arms THE SAME BUFFER AGAIN - identical behavior to x8h7_phase, so that
- * moving to one phase changes one thing only. That means the previous
- * superframe is clocked a second time, and a receiver that does not
- * de-duplicate would act on it twice. The alternative is to arm a
- * permanently-empty superframe, which the protocol allows: a side with
- * nothing to say still clocks the other side's bytes. Worth doing, and worth
- * doing as its own change with its own measurement.
+ * See docs/notes/shared/x8h7_xchg.md, "The single-phase exchange".
  */
 
 #ifndef X8H7_XCHG_H
@@ -104,24 +46,15 @@ extern "C" {
  * That failure has already cost this project a day.
  */
 /*
- * COUNTED IN WORDS, NOT BYTES, AND THE COMPILER IS WHAT SETTLED IT.
- *
- * These were byte counts in a `uint16_t`. Raising the ceiling to 65536 - a
- * power of two for the first time, because moving the check field inside the
- * transfer made it reachable - put the largest legal length one past what
- * that type holds, and the build said so: "conversion from unsigned int to
- * uint16_t changes value from 65536 to 0". A length field that silently
- * reads zero at the maximum is the worst available failure.
- *
- * So the unit is a word. 65536 bytes is 16384 words, which fits with room to
- * spare, and the transferred length is a multiple of 32 words anyway - see
- * X8H7_BURST_WORDS - so nothing expressible is lost.
+ * COUNTED IN WORDS, NOT BYTES: the 65536-byte ceiling does not fit a
+ * `uint16_t` as bytes and reads zero, where 16384 words fits.
  *
  * WHICH OF THE THREE LENGTHS THIS IS: the transferred one, what both
  * memory-access engines are programmed with and what is clocked on the wire.
- * The armed count is one word less, because the check occupies the last
- * word; the payload region is one less again, for the header. See "THE THREE
- * LENGTHS" in x8h7.h, which is where they are derived from one another.
+ * The armed count is one word less (the check); the payload region one less
+ * again (the header). x8h7.h derives the three from one another.
+ *
+ * See docs/notes/shared/x8h7_xchg.md, "Exchange length counted in words".
  */
 #define X8H7X_EXCHANGE_WORDS (X8H7_DEFAULT_SUPERFRAME / X8H7_WORD_BYTES)
 
@@ -132,58 +65,26 @@ extern "C" {
  *
  * Taken from the wire format's own ceiling rather than restated here, so the
  * buffers cannot be sized for one bound while the parser enforces another.
+ * The incoming side is a ring carved at the length in force instead - see
+ * X8H7X_RX_DEPTH_WANT below.
  *
- * THE INCOMING SIDE NO LONGER WORKS THIS WAY. It used to reserve two more of
- * these, which is where the "four, two each direction" this comment described
- * came from. The receive side is now a ring whose slots are carved at the
- * length in force rather than at this ceiling, so its memory is a fixed arena
- * and its DEPTH is what varies - see X8H7X_RX_DEPTH_WANT below. Lowering this
- * constant now costs only the top of the negotiable range and the outgoing
- * pair; the bound check in `x8h7x_set_exchange` becomes REACHABLE when it
- * does. At the present value that check is compiled, because 65532 is below
- * what a 16-bit argument can hold, but it can never fire: the only larger
- * values are 65533, 65534 and 65535, and each fails the multiple-of-four test
- * before the bound is reached.
+ * See docs/notes/shared/x8h7_xchg.md, "The largest exchange".
  */
 #define X8H7X_EXCHANGE_MAX_WORDS   (X8H7_MAX_SUPERFRAME / X8H7_WORD_BYTES)
 
 /*
- * ==========================================================================
- * THE RECEIVE RING, which is here because two buffers were not depth.
- * ==========================================================================
+ * THE RECEIVE RING DEPTHS. The flow-control line cannot retract an exchange
+ * already begun, so it is asserted while there is no free slot for the NEXT
+ * completion; depth is what gives the next completion somewhere to go. NO
+ * PACKET IS DROPPED AT ANY CLOCK RATE, because a completion always has a
+ * free slot.
  *
- * WHAT TWO BUFFERS COULD NOT DO. One set is being filled by the engine while
- * the other holds a completed exchange, and the handoff to the thread was one
- * deep - so the thread could be at most ONE exchange behind. A second
- * completion before the thread took the first overwrote it, and up to a whole
- * exchange of payload, holding any number of subframes for any peripherals,
- * was never parsed.
+ * The WANT is not the depth: slots are carved from one fixed arena at the
+ * length in force, so the depth achieved is reported, not derived from this.
+ * TWO IS A REAL FLOOR: at depth one the engine would be re-armed into the
+ * slot the thread is parsing.
  *
- * AND BACK PRESSURE ALONE CANNOT CLOSE IT. The flow-control line stops the
- * controller STARTING an exchange; it cannot retract one already begun. This
- * side learns a slot is occupied at the completion that occupies it, which is
- * the earliest it can know, and by then the controller may already be
- * clocking the next. So the line has to be asserted while there is no free
- * slot for the NEXT completion rather than when the current one arrives, and
- * that needs somewhere for the next completion to go - which is depth.
- *
- * DEPTH IS NOT A SPEED FIX. A faster consumer moves the rate at which this
- * starts losing; it does not remove the loss. NO PACKET IS DROPPED AT ANY
- * CLOCK RATE, and what makes that true is structural: a completion always has
- * a free slot, because the controller is held off before the last one is
- * taken. Depth is what buys the lead that the hold-off needs.
- *
- * WHY THE WANTED DEPTH IS A WANT RATHER THAN THE DEPTH. The slots are carved
- * out of one fixed arena at the length in force, so the number that fits
- * depends on that length: at 1024 bytes there is room for far more than this,
- * and at the 65536-byte ceiling there is room for exactly two, which is where
- * this transport started. The depth achieved is reported rather than assumed,
- * because a reader who derives it from this constant would be wrong at every
- * length where the arena binds first.
- *
- * TWO IS THE FLOOR AND IT IS A REAL BOUND, not a formality: at depth one the
- * engine would be re-armed into the slot the thread is parsing, so there is
- * no length this side can serve with less than two.
+ * See docs/notes/shared/x8h7_xchg.md, "The receive ring".
  */
 #define X8H7X_RX_DEPTH_WANT 4u
 #define X8H7X_RX_DEPTH_MAX  8u
@@ -231,30 +132,12 @@ extern "C" {
  * would last a few exchanges and then be abandoned, and the counters would
  * report a working link that never changes size.
  *
- * WHAT THIS COUNTER CANNOT SEE, and why a second mechanism exists beside it.
+ * NEGOTIATION IS SAFE ONLY WITH THE CHECK FIELD ON: under software
+ * slave-select management a length mismatch can still frame a genuine
+ * header. And the counter sees only exchanges that COMPLETE, so a stopped
+ * link needs the separate timeout on the thread.
  *
- * This peripheral is configured for SOFTWARE slave-select management, so it
- * does not gate shifting on its slave-select input: it shifts on the clock
- * and the exchange ends when the armed frame count has moved. It is a clock
- * counter, not a framer, and it does not resynchronize on a chip-select edge.
- *
- * Two consequences follow, and both were got wrong before they were traced:
- *
- *   A LENGTH MISMATCH DOES NOT NECESSARILY BREAK FRAMING. Armed at four times
- *   what the controller clocks per transfer, this side simply accumulates
- *   four of the controller's transfers into one exchange and completes. Byte
- *   zero of the buffer is then the controller's genuine header, every cycle,
- *   so a header check passes and this counter is reset by a link that is
- *   mis-framed. Only the check field spans the whole exchange and therefore
- *   notices. NEGOTIATION IS SAFE ONLY WITH THE CHECK FIELD ON.
- *
- *   AND THE COUNTER ONLY COUNTS EXCHANGES THAT COMPLETE. When the armed count
- *   is never reached - because the controller stopped clocking - no
- *   completion arrives, the thread is never woken, and nothing here is
- *   called at all. A run of zero is not a healthy link; it can equally be a
- *   link that has stopped. Distinguishing those needs a timeout on the
- *   thread, sampling the peripheral's own remaining-frame count, which is a
- *   separate mechanism and not redundant with this one.
+ * See docs/notes/shared/x8h7_xchg.md, "What the idle counter cannot see".
  */
 #define X8H7X_IDLE_LIMIT 8u
 
@@ -263,51 +146,16 @@ extern "C" {
  * HOW MANY INVALID EXCHANGES ARE FORGIVEN IMMEDIATELY AFTER A LENGTH CHANGE.
  * ==========================================================================
  *
- * THE PROBLEM THIS SOLVES, measured on hardware 2026-12-04.
+ * The two ends switch length at different instants, and the mismatched
+ * exchanges between must not retreat either end to the fallback. For this
+ * many invalid exchanges after a length comes into force a failure does not
+ * count; the first VALID exchange closes the window early, and if it runs out
+ * the ordinary count resumes, so a hopeless length still recovers. NOT a
+ * flow-control hold, which deadlocks: what is awaited is an exchange FROM the
+ * controller. Counted in exchanges because this layer has no clock. Nothing
+ * invalid is delivered during the window.
  *
- * A length change is two writes to two processors and there is no instant at
- * which both are true. This end is commanded over the link and applies the
- * new length at the next arming; the controller is moved by writing its
- * module parameter. Between the two the link is mismatched, every exchange in
- * the window fails its check, and `x8h7x_note_invalid` is what a failed check
- * calls - so each end reaches `X8H7X_IDLE_LIMIT` and retreats to the
- * fallback, correctly, and because the other has not moved yet. Both ends
- * then sit at the fallback and the commanded length is never established.
- *
- * WHY IT WAS NOT SEEN UNTIL THAT DAY. The flag a failed check sets was read
- * inside a conditional compiled for the 16-bit check field while the 32-bit
- * one was selected, so `note_invalid` was never called for a bad check at
- * all. This end applied a commanded length and sat there indefinitely while
- * the controller caught up, and the negotiation worked for weeks on the
- * strength of a detector that could not fire. Repairing the detector is right
- * and it is what made the window visible.
- *
- * WHY NOT HOLD THE FLOW-CONTROL LINE INSTEAD. That was the first design and
- * it deadlocks: the line tells the controller not to send, and what this end
- * is waiting for is an exchange FROM the controller at the new length. Hold
- * the line until one arrives and none can. `shared/x8h7_xchg.c` records that
- * same deadlock from an earlier attempt to park while waiting for the rings
- * to drain.
- *
- * SO THE WINDOW IS FORGIVEN RATHER THAN PREVENTED. For this many invalid
- * exchanges after a length comes into force, a failure does not count toward
- * the fallback. The first VALID exchange ends the window early, because a
- * valid exchange is proof the controller has followed. If the window runs out
- * with no valid exchange, the ordinary count resumes and the fallback still
- * happens - so a length that genuinely cannot be carried still recovers,
- * which is the property the detector exists for.
- *
- * COUNTED IN EXCHANGES, NOT TIME, because this layer is platform-free
- * standard C with a host selftest and has no clock. The quantity being waited
- * for is the controller's own switch, which `tools/linktable_board.py` makes
- * microseconds by issuing both writes from one process on the board - so
- * anything above a handful is margin. 256 is about thirteen milliseconds of
- * mismatched exchanges at the fallback, which is room for the whole procedure
- * and still a twentieth of a second before a hopeless length gives up.
- *
- * NOTHING INVALID IS DELIVERED DURING THE WINDOW. A failed check already
- * discards its superframe before this is reached; forgiving it changes only
- * whether it counts toward retreating.
+ * See docs/notes/shared/x8h7_xchg.md, "The settling window".
  */
 #define X8H7X_SETTLE_LIMIT 256u
 
@@ -315,18 +163,12 @@ extern "C" {
  * THERE IS NO PAYLOAD-REGION CONSTANT, deliberately, and this note is here so
  * one does not come back.
  *
- * `X8H7X_PAYLOAD_BYTES` used to live here as the exchange less its four-byte
- * header, with a comment saying "THE DECLARED LENGTH IS ALWAYS THIS, never
- * the number of bytes actually built". Both halves stopped being true: the
- * firmware now declares what it built rather than the whole region, and the
- * region itself follows the length in force rather than a constant. It had no
- * users left when it was removed.
- *
- * The region is `x8h7x_exchange_words(x) * 4 - 8`, computed where it
- * is needed - and, in the receive path, from the length the completed exchange
+ * The region is `x8h7x_exchange_words(x) * 4 - 8`, computed where it is
+ * needed - and, in the receive path, from the length the completed exchange
  * was ARMED at rather than the length now in force. Those differ on every
- * size increase, which is precisely the bug a convenient constant would have
- * hidden.
+ * size increase.
+ *
+ * See docs/notes/shared/x8h7_xchg.md, "The removed payload-region constant".
  */
 
 /* What the transport should arm next. The offset is into the active buffers
@@ -348,25 +190,12 @@ extern "C" {
  */
 struct x8h7x_arm {
 	/*
-	 * BOTH FIELDS CARRY THEIR UNIT IN THEIR NAME, and the second one is
-	 * why.
+	 * BOTH FIELDS CARRY THEIR UNIT IN THEIR NAME. `len_words` feeds the
+	 * transfer-size register, which counts WORDS at a 32-bit width; the
+	 * memory-access engine's reload takes BYTES, so a caller must convert.
+	 * The name is the guard: it makes the compiler walk the uses.
 	 *
-	 * `len_words` was `len`, and the transport used it for two things that
-	 * are counted differently: the peripheral's transfer-size register,
-	 * which counts data frames and so counts WORDS at a 32-bit width, and
-	 * the memory-access engine's reload, whose size argument is in BYTES.
-	 * Both took the same 63 at the fallback. The register was right; the
-	 * engines moved a quarter of the data, underran at once, and the
-	 * exchange never completed - so the coprocessor clocked nothing, the
-	 * controller received 252 zero bytes, and the only sign was a check
-	 * field of 00000000 against a value that turned out to be exactly the
-	 * check of an all-zero buffer.
-	 *
-	 * The rename is the guard. Four earlier sites of this same class were
-	 * found by renaming an accessor so the linker had to name every
-	 * caller; this one is a STRUCT FIELD, so no link step could name it
-	 * and it survived that pass. Renaming the field is what makes the
-	 * compiler walk the uses.
+	 * See docs/notes/shared/x8h7_xchg.md, "Units in the arm fields".
 	 */
 	uint16_t offset;	/* bytes into the slot */
 	uint16_t len_words;	/* data frames, which are words at 32 bits */
@@ -406,24 +235,12 @@ struct x8h7x_stats {
 	uint32_t short_exchanges;
 	/*
 	 * Exchanges that went out carrying an EMPTY superframe, because the
-	 * producer had nothing built when the exchange was armed.
+	 * producer had nothing built when the exchange was armed. A freed slot
+	 * declares zero payload, so this is the wire time spent sending
+	 * nothing rather than repeating a superframe. Captures from before
+	 * 2026-12-02 counted repeats under another name.
 	 *
-	 * IT USED TO COUNT SOMETHING ELSE AND CALL IT HARMLESS. As `overruns`
-	 * it counted exchanges where the previous superframe was clocked a
-	 * second time, and its own comment said that was "harmless and
-	 * expected on an idle link". It was not harmless: the far end cannot
-	 * tell a repeat from a fresh superframe, so every subframe in it was
-	 * delivered twice. Now a freed slot declares zero payload, so the
-	 * same situation sends nothing instead of sending it again, and this
-	 * is the count of the wire time that cost.
-	 *
-	 * Captures from before 2026-12-02 read against the old meaning:
-	 * 58140 of 92135 on the morning of 2026-12-01, when the coprocessor
-	 * ran at 64 MHz and the thread could not keep up, every one of which
-	 * was also a duplicate delivery. After the core went to 480 MHz it
-	 * fell to 1 in 5785 - which is the measurement that made it look
-	 * harmless, because a fast enough processor hides it rather than
-	 * fixing it.
+	 * See docs/notes/shared/x8h7_xchg.md, "The empty-superframe count".
 	 */
 	uint32_t tx_empty;
 	/*
@@ -438,19 +255,12 @@ struct x8h7x_stats {
 	uint32_t reverts;          /* times the idle run drove us to the fallback */
 	/*
 	 * THE LONGEST RUN OF CONSECUTIVE INVALID EXCHANGES THIS LENGTH HAS
-	 * SEEN, which is the number `reverts` cannot give on its own.
+	 * SEEN, which is the number `reverts` cannot give on its own: it says
+	 * how close the detector came to X8H7X_IDLE_LIMIT. Reset with the run
+	 * itself when the fallback is taken, so it describes the length
+	 * currently in force rather than the worst run since boot.
 	 *
-	 * A revert needs X8H7X_IDLE_LIMIT consecutive failures, so a length
-	 * that fails constantly and a length that fails in bursts of one both
-	 * read as zero reverts - and on 2026-12-05 the second was mistaken
-	 * for the first. This says how close the detector came: a maximum of
-	 * one says the failures are isolated and the length is working
-	 * between them, and a maximum just under the limit says the detector
-	 * is being missed rather than not triggered.
-	 *
-	 * Reset with the run itself when the fallback is taken, so it
-	 * describes the length currently in force rather than the worst run
-	 * since boot.
+	 * See docs/notes/shared/x8h7_xchg.md, "The longest invalid run".
 	 */
 	uint32_t idle_run_max;
 	/*
@@ -487,53 +297,20 @@ struct x8h7x_stats {
 
 struct x8h7x {
 	/*
-	 * ------------------------------------------------------------------
-	 * THE OUTGOING RING, and it is a ring for the same reason the
-	 * incoming one is - plus one the incoming one does not have.
-	 * ------------------------------------------------------------------
-	 *
-	 * WHAT TWO BUFFERS AND A FLAG DID. One set was armed and the other
-	 * was built into, swapping when the build was declared complete. If a
-	 * completion arrived before the producer had finished, there was
-	 * nothing new to arm, so THE SAME BUFFER WAS ARMED AGAIN - and its
-	 * bytes went out a second time. The far end has no way to tell a
-	 * repeat from a fresh superframe: it parses the subframes and hands
-	 * them to the peripherals again. On a byte pipe that is duplicated
-	 * bytes in the stream. The count for it was called `overruns` and was
-	 * documented as "harmless and expected on an idle link".
-	 *
-	 * SO A FREED SLOT NOW DECLARES ZERO PAYLOAD, which the protocol
-	 * allows - a side with nothing to say still clocks the other side's
-	 * bytes. Arming it sends an empty superframe instead of a repeat, and
-	 * `tx_empty` counts that rather than pretending a duplicate is
-	 * nothing.
-	 *
-	 * THE FOUR FIELDS ARE THE MIRROR OF THE INCOMING RING'S, with the two
-	 * parties swapped: there the hardware fills and software consumes,
-	 * here software fills and the hardware consumes.
+	 * THE OUTGOING RING, the mirror of the incoming one with the parties
+	 * swapped: software fills and the hardware consumes.
 	 *
 	 *   tx_fill   the next slot the producer will build into
 	 *   tx_send   the oldest built slot not yet armed
 	 *   tx_full   how many are built and waiting to be armed
 	 *   tx_slot   what is armed NOW, which the engine is reading
 	 *
-	 * THE ARMED SLOT IS NEVER AVAILABLE TO THE PRODUCER, which is why the
-	 * free count is `depth - tx_full - 1` and not `depth - tx_full`. The
-	 * engine is reading it, so building into it is the same mistake as
-	 * receiving into a slot being parsed - and on this side it would clock
-	 * out half a superframe whose header describes the other half.
+	 * THE ARMED SLOT IS NEVER AVAILABLE TO THE PRODUCER, so the free count
+	 * is `depth - tx_full - 1`. A freed slot declares zero payload, so a
+	 * completion with nothing built sends an empty superframe, never a
+	 * repeat.
 	 *
-	 * The depth is the arena divided at the length in force, exactly as on
-	 * the incoming side, and the two are independent numbers because the
-	 * two arenas are.
-	 *
-	 * WHY DEPTH HELPS HERE AT ALL, since something can always be armed:
-	 * it is the producer that gains. With one spare slot the producer can
-	 * only ever be one superframe ahead, so every exchange it is late for
-	 * goes out empty and the payload waits a whole exchange. With depth it
-	 * builds ahead, and an exchange finds something to carry even when the
-	 * producer was busy. That is the whole of what fills the return
-	 * direction.
+	 * See docs/notes/shared/x8h7_xchg.md, "The outgoing ring".
 	 */
 	uint8_t tx_slot;
 	uint8_t tx_send;
@@ -541,36 +318,20 @@ struct x8h7x {
 	uint8_t tx_full;
 	uint8_t tx_depth;
 	/*
-	 * ------------------------------------------------------------------
-	 * THE INCOMING RING. Four fields, and each one is a different party's
-	 * view of the same slots.
-	 * ------------------------------------------------------------------
+	 * THE INCOMING RING. Four fields, each a different party's view:
 	 *
-	 * `rx_slot` is what the receive engine is armed into, so it is the
-	 * slot the NEXT completion will have filled. It advances by one per
-	 * exchange handed up, whatever the outgoing side does - which is why
-	 * it is a field of its own and not the outgoing index. While one index
-	 * served both engines, an exchange with nothing new to send left both
-	 * alone and the engine was re-armed into the slot just handed to the
-	 * consumer: the hardware writing one end of a buffer while the parser
-	 * read the other.
+	 *   rx_slot     what the receive engine is armed into, so the slot
+	 *               the NEXT completion fills; one per exchange handed up,
+	 *               independent of the outgoing index
+	 *   rx_take     the oldest slot the consumer has not taken yet
+	 *   rx_filled   completed and unclaimed
+	 *   rx_parsing  1 while the consumer holds one, parsing it in place
 	 *
-	 * `rx_take` is the oldest slot the consumer has not taken yet, so the
-	 * ring delivers exchanges in the order they arrived.
+	 * THE SUM rx_filled + rx_parsing IS WHAT THE ENGINE MUST NOT REACH:
+	 * slots in use are contiguous and end just before `rx_slot`, so
+	 * `rx_slot` is free exactly while that sum is below the depth.
 	 *
-	 * `rx_filled` is how many are completed and unclaimed. `rx_parsing` is
-	 * 1 while the consumer holds one. THE SUM IS WHAT THE ENGINE MUST NOT
-	 * REACH: slots in use are contiguous and end just before `rx_slot`, so
-	 * `rx_slot` is free exactly while that sum is below the depth. That
-	 * one sentence is the whole safety argument, and every function below
-	 * is written to keep it true.
-	 *
-	 * WHY `rx_parsing` IS COUNTED AS IN USE EVEN THOUGH THE SLOT IS NO
-	 * LONGER FILLED. The consumer parses in place rather than copying out,
-	 * so the slot is still being read. Dropping it from the count would
-	 * make the engine free to be armed into the slot being parsed, which
-	 * is the exact hazard depth exists to remove, and the corruption would
-	 * arrive after the check field was computed and so be invisible.
+	 * See docs/notes/shared/x8h7_xchg.md, "The incoming ring's four fields".
 	 */
 	uint8_t rx_slot;
 	uint8_t rx_take;
@@ -656,21 +417,12 @@ void x8h7x_init(struct x8h7x *x, struct x8h7x_arm *arm);
  * short. In every case `*arm` is filled with what to arm before the next
  * falling edge, so the transport always has something to do.
  *
- * THE SLOT JUST FILLED IS THE CALLER'S `rx_slot` AS IT WAS BEFORE THIS CALL,
- * which is why the transport reads it first. On X8H7X_TAKEN this call has
- * advanced it, so reading it afterwards names the slot the next exchange will
- * fill instead - a one-exchange-late descriptor, which is the kind of mistake
- * that delivers one exchange's length with another's bytes.
+ * THE SLOT JUST FILLED IS `rx_slot` AS IT WAS BEFORE THIS CALL; read it first.
+ * A short exchange is recovered by re-arming, and `moved` must come from the
+ * peripheral's remaining-frame register, not the armed length. SAFE TO CALL
+ * FROM AN INTERRUPT: no lock, no allocation, no look at the received bytes.
  *
- * A SHORT EXCHANGE IS RECOVERED, NOT FATAL. The same buffer is re-armed at
- * offset zero and full length, and the count is what says it happened. The
- * length is taken from the peripheral's own remaining-frame register rather
- * than from what was armed: a transport that trusts the armed length hands
- * truncated data up as a complete superframe, and the protocol layer parses
- * it and acts on it.
- *
- * SAFE TO CALL FROM AN INTERRUPT. It touches only this struct, takes no lock,
- * allocates nothing, and does not look at the received bytes.
+ * See docs/notes/shared/x8h7_xchg.md, "Completing an exchange".
  */
 int x8h7x_exchange_done(struct x8h7x *x, uint16_t moved, struct x8h7x_arm *arm);
 
@@ -793,41 +545,27 @@ int x8h7x_set_exchange(struct x8h7x *x, uint16_t n);
 
 /* The length in force now, which is what the other side has to be clocking. */
 /*
- * The transferred length in WORDS, and the name says so.
+ * The transferred length in WORDS, and the name says so: a caller that wants
+ * bytes has to say so, and one written for the old byte-counting name does
+ * not compile at all.
  *
- * IT WAS `x8h7x_exchange_size` AND THAT NEARLY SHIPPED A BROKEN LINK. When
- * the unit changed from bytes to words the fields were renamed but this
- * accessor was not, so not one of its callers had to be re-read - and four
- * of them went on treating the result as bytes. Every one was valid
- * arithmetic, so the firmware compiled and linked clean: the arena was
- * carved a quarter of the size it needed, and the builder was told it had 60
- * bytes of region where it had 248.
- *
- * Renaming it is the guard. A caller that wants bytes now has to say so, and
- * one that was never re-read does not compile at all.
+ * See docs/notes/shared/x8h7_xchg.md, "The accessor rename to words".
  */
 uint16_t x8h7x_exchange_words(const struct x8h7x *x);
 
 /*
  * Told by the layer above whether an exchange that COMPLETED carried
- * something this side could act on.
+ * something this side could act on: a header that checks out and, with the
+ * check field on, a check that passes - neither visible to this file.
  *
- * IT SEES ONLY COMPLETED EXCHANGES, which is the limit worth stating here
- * rather than leaving to be discovered. An earlier version of this comment
- * called it "the only thing that can distinguish a working link from a
- * stalled one"; that is false, because a stalled link produces no completion
- * and so never calls either of these. See the note beside X8H7X_IDLE_LIMIT
- * for what covers that case.
- *
- * WHY VALIDITY IS NOT DECIDED HERE. It means a header that checks out and,
- * when the check field is on, a check that passes - neither visible to this
- * file, which sees only how many bytes moved. Under software slave-select
- * management a mismatched length still moves exactly the armed count, so
- * `moved` is always the armed length and can never report a mismatch.
+ * IT SEES ONLY COMPLETED EXCHANGES. A stalled link produces no completion and
+ * never calls either of these; see X8H7X_IDLE_LIMIT for what covers that.
  *
  * `x8h7x_note_invalid` returns 1 if this was the exchange that drove the
  * length back to the fallback, so the caller can record it once rather than
  * polling for a change.
+ *
+ * See docs/notes/shared/x8h7_xchg.md, "Valid and invalid exchanges".
  */
 void x8h7x_note_valid(struct x8h7x *x);
 int x8h7x_note_invalid(struct x8h7x *x);
@@ -837,23 +575,13 @@ int x8h7x_note_invalid(struct x8h7x *x);
  * disagree about the length: the peripheral was armed for one count and the
  * controller clocked another, so the transfer never finished.
  *
- * It used to go straight to the fallback with no run and no tolerance, on the
- * reasoning that a stopped exchange can mean nothing else. During a length
- * change it means something else: the other end has not followed yet. The two
- * are the same observation with different causes, and the first cannot be
- * distinguished from the second except by knowing a change is in progress.
- *
- * So this forgives a stop while the settling window is open, spending one of
- * it, and retreats to the fallback once the window is closed or spent. A
- * length nothing ever answers at still ends up at the fallback - it just
- * takes the window first.
- *
- * MEASURED 2026-12-04: this path, not the check field, is what reverted every
- * commanded length. 119 stalls in 140 exchanges across one switch, each one
- * retreating immediately, while the window sat open and forgave the 101
- * failures that went through `x8h7x_note_invalid`.
+ * During a length change it means only that the other end has not followed
+ * yet, so this forgives a stop while the settling window is open, spending
+ * one of it, and retreats to the fallback once the window is closed or spent.
  *
  * Returns 1 if this was the stop that drove the length back to the fallback.
+ *
+ * See docs/notes/shared/x8h7_xchg.md, "A stopped exchange".
  */
 int x8h7x_note_stopped(struct x8h7x *x);
 

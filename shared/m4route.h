@@ -9,16 +9,11 @@
  * passed, whole, across the inter-core channel, and the M4's reply comes back
  * the same way and leaves on the pipe like any other.
  *
- * A RANGE RATHER THAN A FLAG, so that routing needs nothing beyond the verb
- * byte the request already carries, and an old host that never asks for
- * these numbers sees no change at all. The M7's own verbs stay below 0x80;
- * the range is wide enough that neither side has to renumber to grow.
- *
- * The M4's verbs are numbered from the base, so its identity is 0x80 - the
- * same verb as the M7's 0x01, offset into this range.
- *
- * Included by both cores' firmware and by nothing else, so the two cannot
+ * A RANGE RATHER THAN A FLAG: routing reads only the verb byte. The M7's
+ * own verbs stay below 0x80; the M4's are numbered from the base, so its
+ * identity is 0x80. Included by both cores' firmware, so the two cannot
  * disagree about where the line is.
+ * See docs/notes/shared/m4route.md, "Why a verb range".
  */
 
 #ifndef M4ROUTE_H

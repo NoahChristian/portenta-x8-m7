@@ -3,31 +3,19 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * A TABLE, NOT A CHAIN OF COMPARISONS, and the authorization requirement is
- * declared IN THE SAME PLACE as the verb. That is the structural answer to a
- * defect this bench has shipped twice: when registration is written
- * individually, per call site, the one that forgets the check is the one
- * written individually. Here a verb cannot be added without its requirement
- * being stated, because they are fields of the same row.
- *
- * WHAT RIDES ON WHAT. Frames come from linkframe, which has already proved
- * the bytes are intact and the boundaries are right. This layer only decides
- * what a verified frame MEANS. Keeping those apart is why the framing could
- * be tested to destruction without knowing a single verb.
- *
- * THE REQUEST AND REPLY SHAPE
+ * A TABLE, NOT A CHAIN OF COMPARISONS, and each row declares its
+ * authorization requirement beside the verb, so a verb cannot be added
+ * without stating it. Frames arrive already verified by linkframe; this
+ * layer only decides what one MEANS.
  *
  *   request   frame type LINKV_T_REQUEST
  *             payload: verb(1) seq(1) args...
  *   reply     frame type LINKV_T_REPLY
  *             payload: verb(1) seq(1) status(1) data...
  *
- * The sequence byte is echoed, not interpreted. A caller that wants to match
- * replies to requests can; one that does not can ignore it. It is one byte
- * and it costs nothing, whereas adding it later would be a format change.
- *
- * STATUS IS A SENTENCE WHERE IT CAN BE. A refusal carries a reason in its
- * data, because "refused" alone sends the next reader to the source code.
+ * The sequence byte is echoed, not interpreted. A refusal carries a reason
+ * string in its data.
+ * See docs/notes/shared/linkverb.md, "Why verbs are a table".
  */
 
 #ifndef LINKVERB_H

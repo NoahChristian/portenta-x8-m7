@@ -3,24 +3,13 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * WHY A SYNTHETIC SOURCE IS NOT A STOPGAP. It exists so everything above the
- * seam can be exercised before a converter is built, which is why it is here
- * now. But it keeps earning its place afterwards, for two reasons a real
- * converter cannot provide:
+ * A KNOWN ANSWER: the signal is a triangle with an exact closed form - no
+ * floating point, no table - so a consumer's arithmetic can be checked
+ * against what the result must be.
  *
- *   A KNOWN ANSWER. The signal is a triangle with an exact closed form, so a
- *   consumer's arithmetic can be checked against what the result must be
- *   rather than against what it produced last time. A real front end gives
- *   you numbers nobody can independently confirm.
- *
- *   THE AWKWARD PATH, BY DEFAULT. It injects a reconstructed sample set at a
- *   configurable rate, so the represented-not-skipped path is traveled on
- *   every run. A real converter produces gaps only when something is wrong,
- *   which means the code handling them is never exercised until the day it
- *   matters.
- *
- * A triangle rather than a sine on purpose: no floating point, no table, and
- * the value at any index can be checked by hand.
+ * THE AWKWARD PATH, BY DEFAULT: a reconstructed sample set is injected at a
+ * configurable rate, so the represented-not-skipped path runs on every pass.
+ * See docs/notes/shared/acq_synth.md, "Not a stopgap".
  */
 
 #include "acq.h"

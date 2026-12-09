@@ -3,78 +3,18 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * THE WIRE, from the host's module (interface fact; docs/PROVENANCE.md):
+ * THE WIRE (host's module; docs/PROVENANCE.md), words little-endian:
+ *   request  opcode = output (0..9), 8 bytes: word 0 bit 0 enable, bit 1
+ *            polarity, bits 31..2 duty in ns; word 1 period in ns. No reply.
+ *   capture  opcode = 0x60 | output; reply, same opcode and layout, carries
+ *            the measured high time as the duty and the measured period.
  *
- *   request   opcode = output number (0..9), payload 8 bytes:
- *               word 0, little-endian: bit 0 enable, bit 1 polarity,
- *                                      bits 31..2 duty in nanoseconds
- *               word 1, little-endian: period in nanoseconds
- *   capture   opcode = 0x60 | output, payload ignored. Reply with the same
- *             opcode and the same 8-byte layout, carrying the measured high
- *             time as the duty and the measured period
- *
- * No reply to a setting; the module does not wait for one.
- *
- * WHY THE TIMERS ARE DRIVEN DIRECTLY rather than through Zephyr's PWM
- * driver. That driver fixes each timer's prescaler in the device tree, so a
- * 16-bit timer at this part's 240 MHz timer clock tops out at a period of
- * 65536 / 240 MHz = 273 us. The host asks in nanoseconds for anything from
- * about one microsecond to a 20 ms servo frame, so the prescaler has to be
- * chosen per request, which the driver does not do. Register meanings are
- * ST's (reference manual, general-purpose and advanced timers).
- *
- * OUTPUTS SHARE TIMERS, AND THEREFORE PERIODS. Four outputs are on one
- * timer and four on another, and a timer has one period. Setting a period on
- * one output re-times its siblings: each keeps the duty it was given in
- * nanoseconds, against the new period. The count `pwm_period_shared` says how
- * often a request moved a sibling's period. The stock arrangement has the
- * same hardware and therefore the same limit.
- *
- * A PIN IS TAKEN ONLY BY AN OUTPUT THAT HAS BEEN GIVEN A PERIOD. Six of the
- * ten pins are also expander pins the host may be using as such. The host's
- * module enables an output the moment it is exported in sysfs, with whatever
- * period and duty it last sent for ANY output - it keeps one packet for all
- * ten. So "enabled, period 0" arrives for an output nobody configured, and
- * an export can arrive carrying another output's settings. An output that
- * has never had a period leaves its pin alone; once it has run, off means
- * held at the inactive level, because an undriven pin reads as whatever the
- * load pulls it to, which is not "off" for a gate driver with no pull
- * resistor.
- *
- * THE FREQUENCY HOLDS ACROSS A CORE CLOCK CHANGE. The timers count a clock
- * derived from the core clock, so the dividers an output was given are only
- * right for the clock they were worked out at. `p_pwm_clock_changed()` runs
- * after every change and re-times each running timer from the period and
- * duty the host asked for. The new dividers are written to the timer's
- * preload registers, so they take effect at the end of the period in
- * progress: no period is cut short, and the one period that straddles the
- * change runs at the old dividers and the new clock. Between the clock
- * moving and this call - the change itself, while the core is parked - the
- * outputs run at whatever clock the timers have. Counted as `pwm_retimed`.
- *
- * CAPTURE MEASURES A SIGNAL APPLIED TO THE OUTPUT'S PIN. The timer channel
- * behind the pin is switched to input capture on both edges and the pin to
- * the timer's input, so while it measures, that output does not drive. The
- * measurement waits for a falling edge, then takes three - rising, falling,
- * rising - timestamped at the full timer clock with overflows counted, so a
- * period of any length up to the deadline resolves to one timer tick (4.2 ns
- * at 240 MHz). Waiting costs up to one period, so with the deadline below a
- * signal is measured whole up to a period of about 300 ms. The timer and
- * the pin are restored afterwards, exactly as they were.
- *
- * Refused, with no reply, so the host's module reports a timeout and not a
- * reading nobody took:
- *   - another output on the same timer is running: the capture would stop
- *     it and change its period (`pwm_capture_shared`);
- *   - a capture is already in progress (`pwm_capture_busy`);
- *   - three edges did not arrive within CAPTURE_DEADLINE_MS: no signal, or
- *     one too slow (`pwm_capture_no_signal`);
- *   - the core clock moved during the measurement, so its ticks no longer
- *     convert to nanoseconds (`pwm_capture_clock_moved`).
- * An edge that cannot be classified - the next one arrived before the
- * interrupt read the pin - restarts the sequence (`pwm_capture_restarts`),
- * so a signal whose high or low time is shorter than the interrupt's
- * latency never completes and times out rather than reporting a guess.
+ * Timers are driven directly so the prescaler is chosen per request. Outputs
+ * on one timer SHARE ITS PERIOD. A pin is taken only by an output that has
+ * been given a period; once taken, off means held inactive. Running timers
+ * are re-timed after every core clock change. A capture turns the output's
+ * pin into an input, and is refused with no reply when it cannot measure.
+ * See docs/notes/m7/p_pwm.md, "Timers, shared periods, pins and capture".
  */
 
 #include <zephyr/kernel.h>
@@ -603,9 +543,8 @@ static int capture_start(uint8_t i)
 	 * THE PIN IS CONNECTED BEFORE THE CHANNEL IS ENABLED. Connecting it
 	 * moves the timer's input from the level an unrouted pin gives it to the
 	 * pin's real level, and with the channel already listening that step is
-	 * captured as an edge. Measured 2026-12-08: with the pin high at that
-	 * moment, the capture began mid-pulse and the period came back short by
-	 * the time already spent high, the low time exact every time.
+	 * captured as an edge.
+	 * See docs/notes/m7/p_pwm.md, "Pin before channel".
 	 */
 	route_pin(o);
 	t->SR = 0u;

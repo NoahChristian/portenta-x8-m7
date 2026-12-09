@@ -13,7 +13,7 @@ library. Without it, `m7load.py rehearse` refuses to run, and
 
 ```sh
 pip install -r tools/requirements-ci.txt   # cryptography, at that version
-python tools/selftests.py                  # all of them: 31, one line each
+python tools/selftests.py                  # all of them: 32, one line each
 ```
 
 `tools/selftests.py` is what continuous integration runs. It finds every tool

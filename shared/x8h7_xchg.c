@@ -66,40 +66,13 @@ static void arm_active(struct x8h7x *x, struct x8h7x_arm *arm)
 			x->pending_delay--;
 		} else {
 			/*
-			 * ==========================================
-			 * NOTHING GATES THE LENGTH HERE, and three
-			 * attempts to gate it cost two rungs of a
-			 * sweep.
-			 * ==========================================
+			 * NOTHING GATES THE LENGTH HERE. It applies at this
+			 * arming, two after the command. The division of the
+			 * arena must not depend on the length in force: it is
+			 * divided once, for the largest length the build
+			 * allows - see `x8h7x_rx_depth`.
 			 *
-			 * The length applies at this arming, two after the
-			 * command, exactly as it did before the rings existed.
-			 * It was briefly held back until both rings were idle,
-			 * so that the arena could be re-divided for the new
-			 * length - and every version of that was wrong:
-			 *
-			 *   waiting on the incoming ring alone let the length
-			 *   rise while the division did not, so the engines
-			 *   were armed for more bytes than a slot holds;
-			 *
-			 *   parking while it waited deadlocked, because the
-			 *   wait needed the outgoing ring to drain and draining
-			 *   needs exchanges to complete;
-			 *
-			 *   refusing the producer to force the drain still took
-			 *   several exchanges, and MEASURED AT 120 MHz the
-			 *   coprocessor's own idle run reached eight invalid
-			 *   exchanges first and replaced the staged rise with
-			 *   the fallback - so no length above 256 could ever be
-			 *   established. At 480 MHz the same code worked,
-			 *   because the apply beat the controller's switch.
-			 *
-			 * THE LESSON, AND IT IS ABOUT WHAT MAY DEPEND ON WHAT:
-			 * the division of the arena cannot depend on the length
-			 * in force, because the length is being negotiated with
-			 * another processor on a deadline neither end controls.
-			 * The arena is divided once, for the largest length the
-			 * build allows, and never again - see `x8h7x_rx_depth`.
+			 * See docs/notes/shared/x8h7_xchg.md, "Nothing gates the length".
 			 */
 			x->exchange_words = x->pending_words;
 			x->pending_words = 0u;
@@ -240,21 +213,11 @@ int x8h7x_set_exchange(struct x8h7x *x, uint16_t n)
 	 * increase, and the two sides would be negotiating upward from a
 	 * state they entered by failing.
 	 *
-	 * A WHOLE NUMBER OF MAXIMUM BURSTS, which replaces the old
-	 * multiple-of-four rule. That rule was the header's - four bytes, and
-	 * the region is what remains - and it was a convention: two `if`
-	 * statements, with a data width of 8 bits and a byte-wide engine
-	 * underneath that did not care. Lengths of 1500, 1300 and 260 were
-	 * accepted on hardware.
+	 * A WHOLE NUMBER OF MAXIMUM BURSTS: the controller takes the largest
+	 * burst up to 32 that divides the length, so any other length clocks
+	 * in smaller, slower bursts.
 	 *
-	 * This is not a convention. The controller picks its burst size by
-	 * factorizing the length it is given, taking the largest count up to
-	 * 32 that divides it exactly; a length that is a multiple of 32 words
-	 * gets the maximum burst and any other length gets less. Measured
-	 * three separate ways, a transfer cut into more bursts costs more time
-	 * even when it is shorter. And at a 32-bit data width the part cannot
-	 * clock a partial word at all, so the word alignment the old rule only
-	 * asked for is now a property of the silicon.
+	 * See docs/notes/shared/x8h7_xchg.md, "Why lengths are whole bursts".
 	 */
 	if (n < (uint16_t)X8H7X_EXCHANGE_FALLBACK ||
 	    (n % (uint16_t)X8H7_BURST_WORDS) != 0u) {
@@ -541,22 +504,13 @@ int x8h7x_exchange_done(struct x8h7x *x, uint16_t moved, struct x8h7x_arm *arm)
 	 * UNREACHABLE BY CONSTRUCTION, and kept as the trap that says so.
 	 * ==================================================================
 	 *
-	 * Bytes can only arrive in a slot the engine was armed into, and the
-	 * engine is never armed with no slot free: `arm->park` above leaves it
-	 * idle instead. So a completion always finds somewhere to put what it
-	 * received, and the exchange that would have been dropped never
-	 * happens on the wire at all.
+	 * The engine is never armed with no slot free (`arm->park` leaves it
+	 * idle instead), so reaching here would mean the peripheral completed
+	 * a transfer this side never armed. NOTHING IS PUBLISHED AND NO INDEX
+	 * MOVES, so a slot the consumer owns is never overwritten. The
+	 * transport's count of this return is to read zero forever.
 	 *
-	 * Reaching here would mean the peripheral completed a transfer this
-	 * side never armed. NOTHING IS PUBLISHED AND NO INDEX MOVES, so the
-	 * queue keeps what it holds, in order - the alternative, publishing
-	 * over a slot the consumer owns, is the defect this ring was built to
-	 * remove, and the corruption would arrive after the check field had
-	 * already passed over it.
-	 *
-	 * The transport counts this return, and that count is to read zero
-	 * forever rather than small: it is a claim about the design, not a
-	 * measurement of it.
+	 * See docs/notes/shared/x8h7_xchg.md, "The unreachable no-slot return".
 	 */
 	if (rx_in_use(x) >= x->rx_depth) {
 		arm_active(x, arm);

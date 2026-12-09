@@ -33,7 +33,7 @@ ordinary Linux devices. One of those modules exposes a generic byte pipe at
 `/dev/x8h7_ui`, and the application protocol rides that pipe.
 
 The plan was to need no kernel work at all, and that did not hold. The
-vendor's bridge driver now carries 27 patches from `kernel/x8h7/` - header
+vendor's bridge driver now carries 30 patches from `kernel/x8h7/` - header
 validation, the check field, runtime length negotiation, flow control, timing
 counters and a clean unload among them - and the controller's driver two more
 from `kernel/spi-imx/`. The operating-system image is built from this tree;
@@ -103,7 +103,9 @@ python tools/x8link.py <host> wire        # exchange_bytes, size_reverts, stalls
 
 | File | What belongs in it |
 |---|---|
+| `docs/ARCHITECTURE.md` | one page: what runs where, the layers on the link, how each part is updated |
 | `docs/TENANT.md` | one page: adding a tenant, through the acquisition seam or the fast path |
+| `docs/notes/` | the reasoning and history moved out of the firmware's comments, one file per source, each heading cited by a comment in that source |
 | `STATUS.md` | what is done and what is not, one row per claim, each backed by `docs/MEASURED.md` |
 | `docs/PLAN.md` | the staging, and what the measurements changed about it |
 | `docs/MEASURED.md` | observed here, with the command that produced it |

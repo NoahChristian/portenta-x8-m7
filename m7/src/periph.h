@@ -4,29 +4,17 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * WHAT THIS RESTORES. On the stock board the Cortex-M7 answers the inter-chip
- * link for seven peripheral identifiers and Linux sees ordinary devices: an
- * industrial input/output (IIO) converter, a pulse-width modulation (PWM)
- * chip, two controller area network (CAN) interfaces, a serial port, a
- * real-time clock (RTC) and a general-purpose input/output (GPIO) chip. This
- * firmware answered none of them until 2026-12-08. These files answer all
- * seven again, written here against the wire format the host's modules speak
- * and against ST's reference manual for the part - not ported from the
- * vendor's firmware, whose license would then govern this image.
- * docs/PROVENANCE.md records which facts came from where.
+ * Seven peripheral identifiers: an industrial input/output (IIO) converter, a
+ * pulse-width modulation (PWM) chip, two controller area network (CAN)
+ * interfaces, a serial port, a real-time clock (RTC) and a general-purpose
+ * input/output (GPIO) chip. Written against the host modules' wire format and
+ * ST's reference manual, not ported from the vendor's firmware.
  *
- * TWO QUEUES AND ONE THREAD, and the reason is the bus thread's deadline.
- * The subframe walk runs in the window between one exchange completing and
- * the next being armed. A converter read takes microseconds, a serial write at
- * 9600 baud takes a millisecond a byte, and a CAN send can wait on a bus that
- * is not there. None of that may happen in that window, so a request is
- * COPIED onto a queue there and served by a thread of its own, and every
- * answer - including the unsolicited ones from interrupt handlers - goes onto
- * a second queue that the exchange builder drains.
- *
- * NOTHING HERE TIMES OUT AGAINST THE HOST. A reply is queued and the request
- * line is raised; when the host clocks it is the host's business. See the
- * memory note on back pressure: the link promises no deadline.
+ * TWO QUEUES AND ONE THREAD. Nothing slow may run in the bus thread's
+ * subframe walk, so a request is COPIED onto a queue and served by a thread
+ * of its own, and every answer goes onto a second queue the exchange builder
+ * drains. NOTHING HERE TIMES OUT AGAINST THE HOST.
+ * See docs/notes/m7/periph.md, "What this restores, and why two queues".
  */
 
 #ifndef PERIPH_H

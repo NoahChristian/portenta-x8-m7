@@ -26,14 +26,9 @@ static char s_cpu[24];
  * mid-line would be parsed by position and silently misread, so the sink
  * stops cleanly and the caller can tell.
  *
- * THE BUFFER IS ALWAYS TERMINATED, AND ONE BYTE IS RESERVED FOR IT. The first
- * version of this returned a length and left the buffer unterminated, which
- * is defensible on paper and wrong in practice: anything handed a char buffer
- * gets printed with %s eventually. It was found by doing exactly that - a
- * short refusal printed the previous, longer report's leftover bytes, and
- * looked like the device leaking a body it had refused to send. The selftest
- * did not catch it because the selftest cleared the buffer first, which real
- * callers do not.
+ * THE BUFFER IS ALWAYS TERMINATED, AND ONE BYTE IS RESERVED FOR IT: anything
+ * handed a char buffer gets printed with %s eventually.
+ * See docs/notes/shared/whoami_app.md, "The unterminated buffer".
  */
 struct sink {
 	char *buf;
@@ -142,21 +137,12 @@ void whoami_app_init(const struct whoami_app_cfg *cfg)
 	s_info.board = (s_cfg.board != NULL) ? s_cfg.board : "unknown";
 
 	/*
-	 * When THIS translation unit was compiled. Deliberately not a
-	 * timestamp of the core or the toolchain: reporting the second as the
-	 * first is how a November image claims September.
-	 *
-	 * AND NOT THE IMAGE'S BUILD TIME EITHER, which is the reading it
-	 * invites. An incremental build that recompiles only the files that
-	 * changed leaves this file alone, so the field keeps the stamp of the
-	 * last build that happened to touch it: observed 2026-11-29, where a
-	 * freshly flashed image reported a time an hour and ten minutes
-	 * earlier and briefly looked like the previous image still running.
-	 *
-	 * What identifies an image is its content hash, which the flashing
-	 * tool records before the write and verifies by reading flash back
-	 * afterwards. Nothing in this report can substitute for that, and this
+	 * When THIS translation unit was compiled: not the core, not the
+	 * toolchain, and not the image, since an incremental build that skips
+	 * this file keeps the older stamp. What identifies an image is its
+	 * content hash, which the flashing tool records and verifies; this
 	 * field should not be read as trying to.
+	 * See docs/notes/shared/whoami_app.md, "What the built field means".
 	 */
 	s_info.built = __DATE__ " " __TIME__;
 
@@ -250,28 +236,18 @@ size_t whoami_app_render(char *buf, size_t cap, int requested_major)
 	}
 
 	/*
-	 * THE CORE CLOCK, in the identity report rather than only in the
-	 * statistics verb. Every microsecond this image reports was converted
-	 * with this rate, so two captures taken at different core clocks are
-	 * measurements of different machines; a reader holding one capture
-	 * had no way to tell which, and the number was reachable only by
-	 * asking a second verb that a reader of a saved report cannot ask.
+	 * THE CORE CLOCK, in the identity report: every microsecond this image
+	 * reports was converted with this rate, and a saved capture must say
+	 * which.
 	 *
-	 * `core clock` IS ALWAYS THE RATE IN FORCE, which is what a reader of
-	 * a saved capture needs, and `boot clock` appears beside it only on a
-	 * platform that can re-clock itself. On one that cannot, the hook is
-	 * NULL and this emits exactly the one line it always did - a part with
-	 * one rate has one rate to report, and a second line saying the same
-	 * number twice would be noise in every report it appeared in.
+	 * `core clock` IS ALWAYS THE RATE IN FORCE. `boot clock` appears beside
+	 * it only on a platform that can re-clock itself; on one that cannot,
+	 * the hook is NULL and this emits exactly the one line it always did.
 	 *
-	 * BOTH LABELS ARE TEN CHARACTERS, which is the limit, and the value
-	 * column is fixed at 12 regardless. The grammar is columns, not
-	 * whitespace - which is what permits a label with a space in it - so
-	 * `core clock` is one label and does not collide with the
-	 * specification's own `core`. A reader that splits on whitespace
-	 * instead would read this as `core`; that reader is the non-conformant
-	 * party, settled by schema 1.0001 over a two-word label a shipping
-	 * board emitted.
+	 * BOTH LABELS ARE TEN CHARACTERS, which is the limit. The grammar is
+	 * columns, not whitespace, so `core clock` is one label and does not
+	 * collide with the specification's own `core`.
+	 * See docs/notes/shared/whoami_app.md, "Core clock in the report".
 	 */
 	if (s_cfg.cpu_hz_now != NULL) {
 		char live[24];

@@ -4,67 +4,19 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * WHY THIS EXISTS. The channel to the application processor is a character
- * device: bytes in, bytes out, no record boundaries. Everything above it needs
- * messages. So the messages carry their own boundaries.
- *
- * PLATFORM-FREE, AND THAT IS A RULE RATHER THAN A DESCRIPTION. Standard C
- * only. No real-time operating system, no vendor library, no allocation, no
- * input or output of its own, and no clock. It cannot read a timer, which is
- * why the inter-frame timeout is something the CALLER reports by calling
- * linkf_rx_idle() - see the note on that function.
- *
- * ONE IMPLEMENTATION, THREE PLACES, AND THAT IS THE POINT. This same file
- * compiles unchanged for all of:
- *
- *   the Cortex-M7   acquisition and signal processing
- *   the Cortex-M4   hard real time
- *   the application processor's Linux side, as an ordinary object file
- *
- * A wire format implemented once cannot disagree with itself. Implemented
- * three times it eventually does, in a way that appears as a corrupt frame
- * from whichever end is not being debugged. So the Linux side links this
- * object rather than reimplementing the format - and the reason the rule
- * above is absolute is that the moment this file needs a vendor header, the
- * side that cannot supply it has to fork.
- *
- * There is a Python mirror in the host tooling, for test scripts and bench
- * work where linking C is a nuisance. It is deliberately NOT the reference:
- * its test suite cross-checks it against vectors produced by THIS code, so a
- * divergence is a test failure rather than a field mystery.
- *
- * THE WIRE FORMAT
+ * PLATFORM-FREE: standard C only - no operating system, vendor library,
+ * allocation, input or output, or clock. The same file builds for the
+ * Cortex-M7, the Cortex-M4 and the Linux side; a vendor header forks it.
  *
  *   short form      A5 5A | type | len        | payload | crc16
  *   extended form   A5 5A | type | FF | lo hi | payload | crc16
  *
- *   len is the payload length in bytes, and counts ONLY the payload - not the
- *   header and not the check field. A short length of 0xFF is not a length;
- *   it escapes to a 16-bit little-endian length in the two bytes that follow.
- *
- *   The check field is CRC-16/CCITT-FALSE, little-endian on the wire. It
- *   covers the type byte, the length field exactly as transmitted (one byte
- *   or three), and the payload. It does NOT cover the two synchronization
- *   bytes, which are fixed and therefore carry no information to protect.
- *
- * FOUR PROPERTIES, AND THEY ONLY WORK TOGETHER
- *
- *   1. The length is explicit, so a receiver can SKIP a frame type it does
- *      not know instead of being derailed by it. This is what lets a new
- *      message type be added without a flag day.
- *   2. Resynchronization advances exactly ONE byte. Never flush the buffer:
- *      a real frame can begin inside the bytes you just rejected, and
- *      throwing them away turns one corrupt frame into two lost ones.
- *   3. An inter-frame idle period bounds a partial frame, so a truncated
- *      transmission cannot wedge the parser until the next reboot.
- *   4. Unknown types are COUNTED. "We are ignoring something" has to be
- *      visible, or a version mismatch looks like silence.
- *
- * ON LENGTHS. The transport caps a single exchange at 1024 bytes, so the
- * largest frame is 1024 and the largest payload is that minus the extended
- * form's eight bytes of overhead. Both caps are checked on encode AND on
- * decode; a length that cannot fit is a protocol error, not something to
- * clamp into range.
+ * len counts only the payload; 0xFF escapes to a 16-bit little-endian
+ * length. The check is CRC-16/CCITT-FALSE, little-endian, over the type, the
+ * length field as sent and the payload - not the sync bytes. Resync advances
+ * ONE byte, never a flush; unknown types are counted. Frames cap at 1024
+ * bytes, checked on encode and decode.
+ * See docs/notes/shared/linkframe.md, "Why the format looks like this".
  */
 
 #ifndef LINKFRAME_H
@@ -148,33 +100,16 @@ typedef int (*linkf_frame_fn)(void *ctx, uint8_t type,
                               const uint8_t *payload, uint16_t payload_len);
 
 /*
- * ==========================================================================
  * WHAT EACH END DOES ABOUT THE CHECK FIELD, chosen per processor.
- * ==========================================================================
  *
- * The field is ALWAYS present on the wire and ALWAYS computed when sending,
- * whatever this says. Only the receiving end's policy is settable, and that
- * is deliberate: the cost worth saving is on receive, and a sender that
- * skipped the field would make every strict receiver reject everything while
- * saving almost nothing. With the sender fixed, all nine combinations of the
- * two ends' policies interoperate, and there is no pairing to get wrong.
+ * The field is ALWAYS sent and ALWAYS computed by the sender; only the
+ * receiver's policy is settable, so all nine pairings interoperate.
+ * MANDATORY IS ZERO, so a zeroed structure is strict.
  *
- * MANDATORY IS ZERO so a zeroed structure is the strict behavior. A field
- * someone forgets to initialize then checks rather than trusts.
- *
- * WHAT THIS COSTS AT `IGNORED`, AND IT IS NOT ONLY INTEGRITY. The check field
- * is also what rejects a false preamble: `A5 5A` followed by a legal length
- * can occur inside payload data, and under MANDATORY the mismatching check
- * is what makes the framer shift one byte instead of consuming a frame that
- * was never sent. With no check, the framer trusts any preamble with a legal
- * length, delivers a frame assembled from the middle of real data, and
- * consumes those bytes - so the stream loses synchronization rather than
- * merely losing its integrity guarantee.
- *
- * That makes IGNORED reasonable on a transport that delivers whole frames and
- * unsafe on a byte stream. On this board the byte pipe carries one subframe
- * per write and hands it over as a unit, so a reader starts aligned; on a
- * serial port it would not.
+ * IGNORED gives up resynchronization as well as integrity: the check is what
+ * rejects a false `A5 5A` preamble inside payload data. Safe on a transport
+ * that delivers whole frames, unsafe on a byte stream.
+ * See docs/notes/shared/linkframe.md, "The check-field policy".
  */
 enum linkf_crc_policy {
 	/* Verify, and refuse a frame whose field disagrees. */
@@ -192,16 +127,9 @@ enum linkf_crc_policy {
 };
 
 struct linkf_stats {
-	/* Frames DELIVERED to the callback.
-	 *
-	 * The comment here read "complete frames with a good check field"
-	 * until the policy above existed, and under MANDATORY - the default,
-	 * and the only policy anything used before 2026-12-01 - the two
-	 * readings are the same number. They part company at OPTIONAL, where
-	 * a frame with a disagreeing field is delivered and counted here as
-	 * well as in `crc_accepted_bad`. Said rather than left to be noticed,
-	 * because a counter that quietly changes meaning is how a capture
-	 * stops being comparable with the ones before it.
+	/* Frames DELIVERED to the callback. Under OPTIONAL that includes the
+	 * ones also counted in `crc_accepted_bad`.
+	 * See docs/notes/shared/linkframe.md, "What the frames counter counts".
 	 */
 	uint32_t frames;
 	uint32_t unknown_type;  /* of those, ones the callback did not claim */
@@ -220,28 +148,16 @@ struct linkf_stats {
 	 * look" and "we looked and accepted it anyway" are different numbers.
 	 */
 	uint32_t crc_unchecked;
-	/* Times the held bytes were squeezed down to make room at the back.
-	 * Before 2026-12-01 the remainder was moved on every consume - once
-	 * per frame delivered and once per resynchronization shift - and a
-	 * read offset replaced that with this, which happens once per
-	 * bufferful. Counted so the difference is visible in a capture rather
-	 * than only in the commit that made it.
+	/* Times the held bytes were squeezed down to make room at the back,
+	 * about once per bufferful.
+	 * See docs/notes/shared/linkframe.md, "Why compactions are counted".
 	 */
 	uint32_t compactions;
 
 	/*
-	 * How many times the parser was actually entered.
-	 *
-	 * Expected is about two per frame: one attempt that defers because
-	 * the frame is incomplete, and one that completes it. Anything far
-	 * above that means the deferral is not holding and the loop is
-	 * re-examining bytes it has already seen.
-	 *
-	 * It exists to settle one fork: at a (length, clock) cell where the
-	 * frame layer costs five times what it costs a clock step away, for
-	 * the same bytes and the same frames, either the loop is executing
-	 * more iterations or the same iterations are taking longer. Those
-	 * need different fixes and nothing measured so far tells them apart.
+	 * How many times the parser was actually entered. Expected is about
+	 * two per frame; far above that means the deferral is not holding.
+	 * See docs/notes/shared/linkframe.md, "What parse_calls settles".
 	 */
 	uint32_t parse_calls;
 };
@@ -259,14 +175,9 @@ struct linkf_rx {
 	/*
 	 * How many held bytes the parser is waiting for before another
 	 * attempt could do anything. Held bytes, not an index, so it is
-	 * unaffected by the squeeze that moves them down.
-	 *
-	 * It exists because the feed loop used to attempt a parse after
-	 * every byte: 990 bytes to deliver 33 frames was 990 attempts, 957
-	 * of which re-read a preamble and a length to reach the same "not
-	 * yet". Zero is as safe as two - the parser resets this on every
-	 * entry - so a structure zeroed by a caller that predates the field
-	 * behaves correctly rather than skipping its first parse.
+	 * unaffected by the squeeze that moves them down. Zero is as safe as
+	 * two: the parser resets this on every entry.
+	 * See docs/notes/shared/linkframe.md, "Why the parser records need".
 	 */
 	size_t need;
 	linkf_frame_fn cb;

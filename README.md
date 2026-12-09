@@ -106,6 +106,8 @@ What it does cost:
 
 | File | What it holds |
 |---|---|
+| `QUICKSTART.md` | host tests, flashing a released image, and the full build |
+| `docs/ARCHITECTURE.md` | one page: what runs where, and the layers data crosses |
 | `docs/TENANT.md` | one page: adding a tenant, including the fast path |
 | `STATUS.md` | what is done and what is not, one row per claim |
 | `docs/README.md` | why Zephyr, how the pieces fit, changing the exchange length, and the index of every document and tool |

@@ -3,33 +3,16 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * WHAT THIS FILE IS. Wiring, and almost nothing else. Every layer it touches
- * is already tested on its own and proved to refuse the things it should:
+ * WHAT THIS FILE IS. Wiring of the shared acquisition, frame, verb and
+ * identity layers, each tested on its own; what matters here is the order.
  *
- *   shared/acq.{c,h}        blocks, provenance, the depth-one slot
- *   shared/acq_synth.c      a source, until a converter exists
- *   shared/linkframe.{c,h}  self-delimiting frames
- *   shared/linkverb.{c,h}   the verb table, authorization failing closed
- *   shared/whoami_app.{c,h} identity, and the refusal when asked for a major
- *                           this build does not speak
+ * TIME COMES FROM ONE PLACE. Every timestamp and interval in a block is
+ * k_uptime_ticks() converted to microseconds; never mix two clocks.
  *
- * So the useful question about this file is not whether the pieces work - that
- * is settled by tests/linkframe under emulation - but whether they are
- * connected in the right order. The two places that could go wrong are both
- * marked below: where time comes from, and which side of the slot the stateful
- * work happens on.
- *
- * TIME COMES FROM ONE PLACE. Every timestamp and every interval in a block is
- * read from k_uptime_ticks() converted to microseconds. Mixing two clocks -
- * one for the block start and another for its end - would produce an interval
- * that is the difference of two unrelated counters, which is a wrong number
- * that looks reasonable.
- *
- * STATEFUL WORK HAPPENS BEFORE THE SLOT, NEVER AFTER IT. The slot overwrites,
- * so anything downstream of it sees an irregular subset of blocks. A filter or
- * an integrator placed there would change its own time constant whenever a
- * block was dropped and report a confident wrong answer. Results cross; state
- * does not.
+ * STATEFUL WORK HAPPENS BEFORE THE SLOT, NEVER AFTER IT. The slot
+ * overwrites, so anything downstream sees an irregular subset of blocks.
+ * Results cross; state does not.
+ * See docs/notes/m4/main.md, "What this file is".
  */
 
 #include <zephyr/kernel.h>

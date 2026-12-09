@@ -4,7 +4,7 @@ A tenant is the code that produces this platform's data: a converter driver,
 a filter, a detector. Everything around it is finished. The link, identity,
 verb dispatch and coordinated reflash already work and do not need to know
 what a sample is. A tenant runs on the Cortex-M7 and reaches the host by one
-of two paths.
+of two paths. `docs/ARCHITECTURE.md` shows where they sit.
 
 ## Pick the path
 

@@ -8,12 +8,9 @@
  * toolchain the firmware is built with - the word size and alignment rules
  * the code will actually meet.
  *
- * WHAT THESE ARE EVIDENCE ABOUT, stated because a passing selftest has been
- * mistaken for a working transport in this tree before. They test the
- * arithmetic: which divider reaches a rate, which rates are refused, and
- * which bus clock the flash wait states have to cover. They say nothing about
- * whether the loop re-locks, whether the part survives the transition, or
- * whether the link keeps running across it. Those need the board.
+ * THESE TEST THE ARITHMETIC ONLY - not the re-lock, the transition or the
+ * link across it, which need the board.
+ * See docs/notes/m7/coreclock_plan_selftest.md, "What these cases are evidence about".
  *
  * Numbers below are this board's: a 960 MHz loop from the 64 MHz internal
  * oscillator divided by eight and multiplied by 120, a bus prescaler of two,

@@ -1,11 +1,9 @@
 /*
- * p_gpio - the 34-pin general-purpose input/output (GPIO) expander,
- * identifier 0x07.
+ * p_gpio - the 34-pin general-purpose input/output (GPIO) expander, id 0x07.
  *
  * SPDX-License-Identifier: MIT
  *
  * THE WIRE, from the host's module (interface fact; docs/PROVENANCE.md):
- *
  *   0x10 direction   [pin, mode]  mode 0x00 input, 0x01 push-pull output,
  *                                 0x11 open-drain output
  *   0x11 irq type    [pin, type]  bit 0 rising edge, bit 1 falling edge
@@ -15,18 +13,10 @@
  *   0x50 interrupt   [pin]        sent unasked when an enabled edge occurs
  *   0x60 irq ack     [pin]        accepted and counted; nothing waits on it
  *
- * WHICH PIN IS WHICH NUMBER. The board's order, from its pinout: seven plain
- * pins, then the eight analog inputs, the two CAN pairs, the four serial
- * pins and the PWM pins. So most of these pins are ALSO a peripheral's pin,
- * and the host may take one as a plain pin at any time; this side obeys,
- * which takes it from the peripheral until that peripheral is set up again.
- * That is the stock behavior and the hardware's, not a choice made here.
- *
- * ONE PIN IS REFUSED AN INTERRUPT. The part has one external interrupt line
- * per pin NUMBER, shared by every port, and line 15 is the inter-chip link's
- * slave-select edge on PA15. Expander pin 28 is PD15; enabling its interrupt
- * would move line 15 to port D and the link would stop seeing its own
- * exchanges begin. The pin still works as an input and an output.
+ * Pin numbers follow the board's pinout; most are ALSO a peripheral's pin,
+ * and a host request takes the pin from that peripheral. Expander pin 28
+ * (PD15) is REFUSED AN INTERRUPT: line 15 is the link's slave-select edge.
+ * See docs/notes/m7/p_gpio.md, "Pin numbering and the refused interrupt".
  */
 
 #include <zephyr/kernel.h>

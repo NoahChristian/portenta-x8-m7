@@ -8,22 +8,13 @@
  * the M4's range (shared/m4route.h) are passed across and its replies come
  * back to the byte pipe.
  *
- * WHEN THE OTHER CORE RUNS. The part starts the M4 by itself only when its
- * BCM4 option byte is set, and then Zephyr releases it during initialization
- * regardless of configuration - see x8h7_m4_state(). With the option byte
- * clear nothing starts it, and this file does, through the boot request bit
- * ST documents for exactly this: the M7 starting the M4 after its own
- * initialization. This board's option byte is SET (2026-12-08, read by both
- * cores at run time), so the request should be the fallback for a board
- * whose option bytes differ - but the read at boot comes back clear; see
- * bcm4_set().
+ * WHEN THE OTHER CORE RUNS. With the BCM4 option byte set the part starts
+ * the M4 itself; with it clear, this file sets the boot request bit.
  *
- * ONLY AN IMAGE THAT WILL RUN. The first word of an Arm vector table is the
- * initial stack pointer, and the M4's stack lives in the domain-2 memory seen
- * at 0x10000000. An erased bank reads 0xFFFFFFFF; anything else outside that
- * memory is not an image built for this core. Either way the core is left
- * halted and the reason is reported, because a core started on erased flash
- * takes a fault at its first instruction with nothing to say so.
+ * ONLY AN IMAGE THAT WILL RUN. The first word of bank 2 must be a stack
+ * pointer in the domain-2 memory at 0x10000000; otherwise the core is left
+ * halted and the reason is reported.
+ * See docs/notes/m7/m4link.md, "Starting the other core".
  */
 
 #include <zephyr/kernel.h>
@@ -94,16 +85,9 @@ static int bcm4_set(void)
 {
 	/*
 	 * CLOCK FIRST. The option-byte mirror reads 0 while the SYSCFG clock
-	 * is off: on 2026-12-08 the status report's read gave 0 without this
-	 * line and 1 with it, matching the M4's own read.
-	 *
-	 * THE BOOT-TIME READ IS NOT EXPLAINED BY THIS. The record kept in
-	 * m4link_init() shows the SYSCFG clock was already on at boot, and UR1
-	 * reading 0x00010000 there - BCM4 clear - twice, 1 ms apart, between a
-	 * Zephyr start-up read that came back set and a run-time read of
-	 * 0x00010001. A 0 here sends the boot request to a core that is
-	 * already running, which does nothing. See `bcm4-reads-clear-at-boot`
-	 * in tools/linkgaps.py.
+	 * is off. The boot-time read still comes back clear on a part whose
+	 * byte is set, which this does not explain.
+	 * See docs/notes/m7/m4link.md, "BCM4 reads clear at boot".
 	 */
 	uint32_t ur1;
 

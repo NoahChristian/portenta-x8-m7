@@ -3,19 +3,11 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * WHY THIS IS A SEPARATE FILE WITH NO HARDWARE INCLUDES. The rule it carries
- * - which divider reaches a rate, and which bus clock the flash wait states
- * have to cover on the way there - is the part of a clock change that is
- * wrong silently. A wrong divider still programs, and the part then runs at a
- * rate nobody computed; wait states too low for a frequency the sequence
- * passes through corrupt instruction fetches at the one moment there is no
- * way to observe them.
- *
- * In `coreclock.c` that arithmetic sat between a semaphore and an interrupt
- * mask, where no test on a host could reach it and the only way to exercise a
- * case was to flash the part and ask for that rate. Here every case is a
- * function call, and `coreclock_plan_selftest.c` runs them on the simulated
- * core with the toolchain the firmware is built with.
+ * NO HARDWARE INCLUDES, so every case is a function call that
+ * `coreclock_plan_selftest.c` runs on the simulated core. This is the part
+ * of a clock change that is wrong silently: a wrong divider still programs,
+ * and wait states too low for a passing frequency corrupt fetches.
+ * See docs/notes/m7/coreclock_plan.md, "Why the planner is a separate file".
  *
  * Abbreviations per acronyms.md: the phase-locked loop (PLL) whose output
  * divider (DIVP) sets the system clock (SYSCLK), which the bus prescaler
@@ -57,17 +49,10 @@ struct x8h7_clk_plan {
  * STM32H742/743/745/747/750/753/755/757, scale 0 to 3. Scale 0 is the
  * overdrive scale and the highest voltage; scale 3 is the lowest.
  *
- * The vendor's own copy, `UTILS_MAX_FREQUENCY_SCALE*` in
- * `stm32h7xx_ll_utils.c`, is private to that file, and for this line it has
- * no scale 0 entry at all: the scale 0 and scale 1 field values are the same,
- * with overdrive in a separate bit. So it cannot be called, and could not
- * answer for 480 MHz if it could.
- *
- * These are the same figures Zephyr's driver carries upstream for this
- * family as `VOS_CPU_FREQ_LIMITS_MHZ` and `VOS_AHB_FREQ_LIMITS_MHZ` (commit
- * 848d6bb115, 2026-11-20). Scale 2 and 3 also match the vendor's 300 and
- * 200 MHz. `coreclock_plan_selftest.c` restates them as cases, so an edit
+ * Typed here because the vendor's own table is private and has no scale 0
+ * entry. `coreclock_plan_selftest.c` restates them as cases, so an edit
  * here fails a test instead of retuning one.
+ * See docs/notes/m7/coreclock_plan.md, "Where the voltage scale limits come from".
  */
 #define X8H7_VOS0_SYSCLK_MAX_HZ  480000000u
 #define X8H7_VOS1_SYSCLK_MAX_HZ  400000000u
@@ -102,11 +87,9 @@ int x8h7_clk_scale_for(uint32_t sysclk_hz, uint32_t hclk_hz);
  * cannot use, including an unknown scale reading. `out` is untouched unless
  * it returns X8H7_CLK_OK.
  *
- * A RISE IN VOLTAGE GOES FIRST AND A FALL GOES LAST. Every clock the
- * sequence passes through - the rate in force, the oscillator park and the
- * target - has to be inside the scale in force at that moment. Raising the
- * voltage first covers all three, because a higher scale permits more.
- * Lowering it last means it only ever has to cover the target.
+ * A RISE IN VOLTAGE GOES FIRST AND A FALL GOES LAST, so every clock the
+ * sequence passes through stays inside the scale in force.
+ * See docs/notes/m7/coreclock_plan.md, "Which side of the clock change the voltage moves on".
  */
 int x8h7_clk_plan_scale(uint32_t target_hz, uint32_t hpre, uint32_t now_scale,
 			uint32_t boot_scale, struct x8h7_clk_plan *out);
@@ -175,17 +158,16 @@ uint32_t x8h7_clk_divp_for(uint32_t loop_hz, uint32_t target_hz);
  *             nothing is reachable through this function
  * `boot_muln` the multiplier the image booted with
  *
- * THE ORDER IS FIXED AND DEPENDS ONLY ON THE TARGET, never on the rate in
- * force, so a rung lands on one operating point whichever rung it was
- * commanded from:
+ * THE ORDER DEPENDS ONLY ON THE TARGET, never on the rate in force, so a
+ * rung lands on one operating point whichever rung it was commanded from:
  *
- *   1. the booted multiplier - every rung the production loop reaches keeps
- *      the loop it has always had, so the existing tables stay comparable
+ *   1. the booted multiplier
  *   2. X8H7_SLOW_MULN - the build-time slow loop, see above
  *   3. any other multiplier in the band, highest loop first
  *
  * `freq_table.md` lists the choice for every whole-megahertz rate, and
  * `tools/freqtable.py` generates it from the same rule.
+ * See docs/notes/m7/coreclock_plan.md, "Multiplier search order".
  */
 int x8h7_clk_plan_loop(uint32_t target_hz, uint32_t ref_hz, uint32_t boot_muln,
 		       uint32_t *muln_out);

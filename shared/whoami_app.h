@@ -3,36 +3,19 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * WHAT THIS IS NOT. It is not an implementation of the report format. That is
- * shared/whoami_core.{c,h}, which is vendored byte-identical from its
- * specification and must never be edited here - tools/whoami_vendor_check.py
- * enforces that, and the commit gate runs it. This file is only the glue: it
- * assembles the facts THIS project knows and hands them to the core.
+ * GLUE ONLY. The report format is shared/whoami_core.{c,h}, vendored
+ * byte-identical and never edited here (tools/whoami_vendor_check.py). This
+ * file assembles the facts THIS project knows and hands them to the core.
  *
- * READY VALUES, ASSEMBLED ONCE. struct whoami_info is filled at init and not
- * recomputed per request, and that is a correctness rule rather than an
- * optimization. The format was hand-written three times on three boards
- * before the shared core existed, and all three independently put input or
- * output on the request path - one of them a 31 kilobyte flash checksum, on
- * an endpoint anybody could call. The core's own header says so. Anything
- * expensive belongs in init.
+ * READY VALUES, ASSEMBLED ONCE: struct whoami_info is filled at init, and
+ * nothing on the request path does input or output. Only the uptime is
+ * formatted per request, as arithmetic on a counter.
  *
- * Formatting the uptime per request is fine: it is integer arithmetic on a
- * counter the platform already keeps, not a read of anything.
+ * PLATFORM-FREE: the platform passes in milliseconds since boot.
  *
- * PLATFORM-FREE, LIKE EVERYTHING ELSE IN THIS DIRECTORY. The platform passes
- * in a function that returns milliseconds since boot. This file does not call
- * a clock, so it compiles for the Cortex-M7, the Cortex-M4 and the
- * application processor's Linux side alike.
- *
- * THE TOKEN IS REGISTERED, NOT INVENTED. The registry's job is uniqueness,
- * and nothing at runtime can do it: no device can see the others, so a
- * collision only becomes visible in a file where every token is written down.
- * Two images answering to one token means a host matching on it takes
- * whichever replied first and attributes that board's identity to the other.
- *
- * So a build for a target with no token refuses to compile. Inventing one
- * here would skip the only step that checks for a clash.
+ * THE TOKEN IS REGISTERED, NOT INVENTED: a target with no token refuses to
+ * compile.
+ * See docs/notes/shared/whoami_app.md, "Glue, ready values and the token".
  */
 
 #ifndef WHOAMI_APP_H
@@ -88,26 +71,13 @@ struct whoami_app_cfg {
 	/*
 	 * Why this image restarted, as a sentence, or NULL.
 	 *
-	 * WHY THIS IS IN THE IDENTITY REPORT AND NOT A STATISTICS VERB, which
-	 * is where a counter would normally go.
-	 *
-	 * The fault it exists to explain is this side being unable to send.
-	 * The application processor owns the clock here, so this side gets a
-	 * word out only by raising a request line and then being clocked; if
-	 * it ends up with a reply waiting and no way to announce it, it is
-	 * mute. From the other side the link reads as healthy - the exchanges
-	 * that side starts still complete and still pass their check - and
-	 * every question times out. Nothing this side knows can be read,
-	 * because every counter that would explain it is published by a verb
-	 * and answering a verb needs the channel that is broken.
-	 *
-	 * So the explanation has to arrive out of the far side of a restart,
-	 * and it has to arrive in the FIRST thing the other side asks for,
-	 * before anybody has reason to go looking. That is the identity
-	 * report.
+	 * IN THE IDENTITY REPORT, NOT A STATISTICS VERB: the fault it explains
+	 * is this side going mute, when no verb can be answered, so the
+	 * explanation arrives after a restart in the first thing asked for.
 	 *
 	 * A NULL hook reports nothing and is legal: a target with no store
 	 * that survives a reset has no honest answer to give.
+	 * See docs/notes/shared/whoami_app.md, "Restart reason placement".
 	 */
 	const char *(*restart_reason)(void);
 
@@ -128,30 +98,18 @@ struct whoami_app_cfg {
 	uint32_t cpu_hz;
 
 	/*
-	 * ===================================================================
-	 * THE RATE THE PART IS RUNNING RIGHT NOW, AND WHY IT IS A SECOND FIELD
-	 * ===================================================================
+	 * THE RATE THE PART IS RUNNING RIGHT NOW, AND WHY IT IS A SECOND FIELD.
 	 *
-	 * NULL on every target that cannot re-clock itself, and then nothing
-	 * changes: `core clock` carries `cpu_hz` and no `boot clock` line is
-	 * emitted, which is byte-for-byte what this layer produced before this
-	 * hook existed. A target with one rate has one rate to report.
+	 * NULL on every target that cannot re-clock itself: `core clock`
+	 * carries `cpu_hz` and no `boot clock` line is emitted, byte-for-byte
+	 * what this layer produced before this hook existed.
 	 *
-	 * SUPPLIED WHERE THE RATE MOVES AT RUN TIME, and then `core clock`
-	 * carries this and `boot clock` carries `cpu_hz`. **The announcement
-	 * had to be the thing that changed, because the announcement is what
-	 * labels a capture.** Measured 2026-12-06: the coprocessor served a
-	 * runtime change to 240 MHz and went on announcing 480, because the
-	 * text was formatted once at init behind a comment asserting the rate
-	 * could not move. Every microsecond in that report was converted at
-	 * 240 and every reader of it would have divided by 480.
-	 *
-	 * BOTH, RATHER THAN ONE CORRECTED FIELD, because neither derives from
-	 * the other and a reader needs both: the live rate is what produced
-	 * the microseconds, and the booted rate is the ceiling a change is
-	 * refused above. This is the same shape as the specification's own
-	 * `built` against `core` and `reset` against `previous` - two fields
-	 * because they answer two questions.
+	 * SUPPLIED WHERE THE RATE MOVES AT RUN TIME: `core clock` carries this
+	 * and `boot clock` carries `cpu_hz`. The announcement labels a capture,
+	 * so it must follow the rate. Both, because the live rate produced the
+	 * microseconds and the booted rate is the ceiling a change is refused
+	 * above.
+	 * See docs/notes/shared/whoami_app.md, "The live clock field".
 	 */
 	uint32_t (*cpu_hz_now)(void);
 

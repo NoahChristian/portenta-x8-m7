@@ -1,88 +1,22 @@
 /*
  * The slave-select edge driven transport.
  *
- * SUPERSEDED, 2026-12-01: THE EXCHANGE LENGTH IS NEGOTIATED AT RUNTIME, so
- * the paragraph below is history rather than instruction. It has run on
- * hardware at 256, at 1024 and at 4096; driver patch 0008 is applied; and
- * this side no longer arms X8H7X_EXCHANGE_BYTES - it arms the length in
- * force, which either end can change without a flash. The requirement that
- * the two sides move "in the same change" is exactly what patch 0014 and the
- * `exch` verb remove. What has NOT changed is that they must agree at every
- * instant; what changed is that recovering from a disagreement no longer
- * needs a reflash. Kept because the measurement it records is still the
- * provenance for this transport working at all.
- *
- * RUN ON HARDWARE AT 256 BYTES, and the header used to say it never had. On
- * 2026-11-29 the health gate passed on it, `whoami` crossed the byte pipe and
- * returned, and the transport carried every exchange. **It has NOT run at the
- * 1024 bytes it is now built for**: that needs driver patch 0008 on the other
- * side in the same change, because this side arms its transfer for exactly
- * X8H7X_EXCHANGE_BYTES and whichever side is left behind leaves the other
- * mid-transfer with nothing crossing afterwards and no error at either end.
- *
  * SPDX-License-Identifier: MIT
  *
- * This replaces a transport built on Zephyr's serial peripheral interface API,
- * which cannot express this protocol. The reasons are recorded in
- * docs/MEASURED.md and are worth restating because they decide the shape of
- * everything below:
+ * Drives SPI3 and its direct memory access channels directly, because Zephyr's
+ * serial peripheral interface API cannot express this protocol. The exchange
+ * length is negotiated at runtime, and both ends must agree on it at every
+ * instant.
  *
- *   - Arming through that API costs a mutex and a peripheral reconfiguration,
- *     which does not complete before the controller's next falling edge, so
- *     the exchange after it opens with an unarmed engine. Measured while this
- *     transport still followed the document's two-phase exchange: the
- *     peripheral armed too late and caught three of four header bytes -
- *     TSIZE 4, CTSIZE 1 - then waited forever. ONE PHASE WIDENS THAT WINDOW
- *     from the gap between two phases to a whole slave-select assertion, and
- *     the cost of missing it is unchanged.
- *   - `spi.h` has no slave-select callback of any kind for peripheral mode,
- *     and `spi_stm32.c` exposes no slave-select edge. There is no hook to
- *     re-arm at, and the peripheral path waits `K_FOREVER` by design.
- *   - Direct memory access is refused outright in peripheral mode by that
- *     driver: "SPI DMA is only supported for full-duplex controller mode".
+ * PA15 is slave-select for the peripheral AND an interrupt source here.
+ * `gpio_pin_configure_dt()` MUST NEVER BE CALLED ON THIS PIN: it re-muxes the
+ * pin to a plain input and silently takes slave-select away.
  *
- * So the peripheral is driven directly here, and the exchange boundary is an
- * interrupt rather than something inferred from a completion.
+ * The peripheral's end-of-transfer interrupt drives the cycle and only arms
+ * and wakes; parsing and building happen on the thread, against the buffer set
+ * not being clocked. The slave-select edge only counts.
  *
- * HOW THE EDGE IS AVAILABLE AT ALL. PA15 is the hardware slave-select input,
- * muxed to the serial peripheral by pin control. The external interrupt
- * controller watches a port and pin independently of that mux, and Zephyr's
- * `gpio_pin_interrupt_configure` only programs the interrupt controller - it
- * does NOT change the pin's mode, which was checked in `gpio_stm32.c` rather
- * than assumed. So the pin stays slave-select for the peripheral AND delivers
- * edges here.
- *
- *   `gpio_pin_configure_dt()` MUST NEVER BE CALLED ON THIS PIN. That is the
- *   call that would re-mux it to a plain input and silently take slave-select
- *   away from the peripheral.
- *
- * TWO INTERRUPTS, AND ONLY ONE OF THEM ACTS.
- *
- *   The PERIPHERAL's end-of-transfer interrupt drives the cycle: it asks the
- *   exchange state machine in shared/x8h7_xchg.c what to arm next, arms it,
- *   and wakes the thread. It does not parse, does not build, does not take a
- *   lock and does not touch the protocol layers. All of that happens on the
- *   thread, against the buffer set that is not being clocked - which is why
- *   there are two of each.
- *
- *   The SLAVE-SELECT edge only counts. It writes nothing to the peripheral.
- *   It is kept for the one case completion cannot see: the controller
- *   releasing chip select before the agreed length, which raises no
- *   end-of-transfer at all.
- *
- * THE EDGE USED TO DRIVE THE CYCLE, AND THAT WAS THE DEFECT. Measured
- * 2026-11-29: 217 of 336 times the handler ran, the controller had already
- * asserted chip select for the next exchange before the handler reached its
- * first register read - so aborting there destroyed a transfer in flight,
- * every time. Proved by arming once and touching nothing afterwards, which
- * delivered a complete 256-byte exchange with a valid header.
- *
- * THE BUFFERS ARE UNCACHED. This core has a data cache and the direct memory
- * access engine does not see through it, so a cached buffer gives the far end
- * stale bytes and gives this side bytes the engine already replaced. They are
- * placed in the uncached section rather than flushed and invalidated by hand,
- * because a flush in the arming path is exactly the work this design exists to
- * remove.
+ * See docs/notes/m7/x8h7_slave.md, "Transport design and history".
  */
 
 #include <zephyr/kernel.h>
@@ -142,30 +76,14 @@ static const struct gpio_dt_spec req_line =
 	GPIO_DT_SPEC_GET(USER_NODE, x8h7_req_gpios);
 
 /*
- * The back-pressure line. Asserted while the receive ring has no free slot
- * for the completion AFTER the one the engine is armed for, so the controller
- * stops starting exchanges before one arrives that could not be parsed.
+ * The back-pressure line. Asserted while the receive ring has no free slot for
+ * the completion AFTER the one the engine is armed for, so the controller
+ * stops starting exchanges before one arrives that could not be parsed. It
+ * leads by one exchange because it cannot retract one already begun. If the
+ * ring fills anyway, `arm_or_park` leaves the engine unarmed, so bytes are
+ * never taken in and then discarded.
  *
- * IT LEADS BY ONE EXCHANGE RATHER THAN BY ZERO, which is what the ring is
- * for. Asserting it when a finished exchange is waiting for the thread, which
- * is what this did while the handoff was one deep, is as early as a two-buffer
- * transport can manage and still too late: the line cannot retract an exchange
- * the controller has already begun, so the slot that exchange will fill has to
- * be spare already.
- *
- * AND IT IS NOT THE LAST DEFENSE. If the consumer falls far enough behind
- * that the ring fills anyway, the engine is left unarmed - see `arm_or_park` -
- * so there is no case in which bytes are taken in and then discarded. The
- * line asks the controller to wait; the park makes waiting the only thing it
- * can do.
- *
- * IT IS ONLY HALF THE MECHANISM, AND THE HALF THAT IS SAFE ALONE. Driving
- * this line costs nothing if the controller ignores it, which the running
- * driver does today: the bridge claims the pin at probe and never reads it.
- * So this firmware can ship before the driver patch, and the driver patch can
- * ship before this firmware, and neither order breaks the link - unlike the
- * exchange length, where both ends must change together or the peripheral
- * stalls mid-transfer.
+ * See docs/notes/m7/x8h7_slave.md, "The back-pressure line".
  */
 static const struct gpio_dt_spec flow_line =
 	GPIO_DT_SPEC_GET(USER_NODE, x8h7_flow_gpios);
@@ -213,51 +131,22 @@ static void program_peripheral(SPI_TypeDef *spi);
 /* ------------------------------------------------------------- buffers */
 
 /*
- * Two sets, so the thread never writes the bytes being clocked. Uncached for
- * the reason in the file header.
+ * Two sets, so the thread never writes the bytes being clocked. Which of
+ * them is cached is decided below.
  */
 /*
- * SIZED FOR THE MAXIMUM, NOT FOR THE LENGTH IN FORCE, because the length is
- * negotiated at runtime and a buffer cannot be resized while the controller
- * may begin an exchange at any moment. Four of them at the maximum is the
- * standing cost of being able to change the length at all.
+ * Buffers are sized for the maximum exchange, because the length is negotiated
+ * at runtime and cannot be resized under a live controller.
  *
- * Non-cached because the memory-access engine and this core's data cache
- * would otherwise disagree about what is in them: a write sitting in the
- * cache is clocked out as whatever the memory underneath still held. The
- * controller at the other end does its own cache maintenance per transfer
- * instead, which is a per-byte cost it pays and this side does not.
- */
-/*
- * CACHED, WITH MAINTENANCE BY HAND - changed 2026-12-01, and measured
- * rather than assumed.
+ * A CACHED incoming buffer must be INVALIDATED after the engine fills it and
+ * before this core reads it; a cached outgoing buffer must be FLUSHED before
+ * the engine reads it. Either mistake is silent, and the check field is what
+ * makes it loud.
  *
- * Uncached was the safe choice and it was expensive: with the work brackets
- * added, parsing one 1024-byte exchange cost 1472 of 1505 microseconds at a
- * 120 MHz core, which is 178 core cycles for every payload byte, against a
- * table lookup and a copy that should need about ten. Building showed the
- * same shape at long lengths - 3113 microseconds of a 3800 microsecond pass
- * at 16384 bytes, nearly all of it zeroing padding. Both figures are reads
- * and writes crossing the bus one access at a time with no line fill, which
- * is what uncached memory means on this part.
+ * Buffers are aligned and padded to a 32-byte cache line, so maintenance on
+ * one can never discard another's bytes.
  *
- * So the maintenance is done here instead, once per exchange over the
- * length that was actually clocked, rather than per byte by the hardware:
- *
- *   - the incoming buffer is INVALIDATED after the engine has filled it and
- *     before this core reads it, or a stale line shadows what arrived
- *   - the outgoing buffer is FLUSHED after this core fills it and before
- *     the engine reads it, or the engine clocks what memory held before
- *
- * GET EITHER ORDER WRONG AND THE FAILURE IS SILENT, which is why the
- * previous choice was uncached. The check field is what makes it loud: a
- * flush that did not happen clocks stale bytes, and the controller counts
- * them as a check error rather than delivering them.
- *
- * ALIGNED AND PADDED TO A CACHE LINE. A line is 32 bytes on this core and
- * invalidating a range discards whole lines, so two buffers sharing a line
- * would let maintenance on one throw away the other's bytes. The stride
- * rounds the exchange maximum up to a line so buffer 1 starts on its own.
+ * See docs/notes/m7/x8h7_slave.md, "Buffer sizing and cache maintenance".
  */
 #define XCHG_LINE    32u
 
@@ -276,67 +165,34 @@ static void program_peripheral(SPI_TypeDef *spi);
 #define XCHG_BURST_BYTES  (1u * X8H7_WORD_BYTES)
 /*
  * IN BYTES, AND THE MULTIPLICATION IS THE WHOLE POINT.
- * `X8H7X_EXCHANGE_MAX_WORDS` counts WORDS, so this was carving the arena for
- * 16384 bytes where a maximum exchange needs 65536 - a quarter of the room,
- * with a long exchange writing past the end of it. The expression was valid
- * arithmetic and the firmware compiled and linked clean.
+ * `X8H7X_EXCHANGE_MAX_WORDS` counts WORDS and the arena is carved in bytes.
+ * The constant carries its unit in its name so a mix-up cannot be written
+ * without the compiler naming it.
  *
- * THAT MAKES THREE SITES OF THIS ONE CONFUSION, found one at a time: here,
- * the `wire` verb's two reported figures, and the status announcement in
- * m7/src/main.c, which was still sending words under a key the driver sends
- * bytes in until 2026-12-05. The constant carries its unit in its name now,
- * so a fourth site cannot be written without the compiler naming it.
+ * See docs/notes/m7/x8h7_slave.md, "The stride is in bytes".
  */
 #define XCHG_STRIDE \
 	ROUND_UP(X8H7X_EXCHANGE_MAX_WORDS * X8H7_WORD_BYTES, XCHG_LINE)
 
 /*
- * SPLIT, AND THE SPLIT IS MEASURED. Caching both directions was tried at a
- * 120 MHz core on 2026-12-01 and only one direction gained:
+ * SPLIT, AND THE SPLIT IS MEASURED. The outgoing buffer stays uncached and
+ * needs no maintenance; the incoming one is cached and is invalidated before
+ * each read. Caching the outgoing side measured slower, because this core
+ * writes every byte of it.
  *
- *   parse, 16384 bytes   665 -> 325 us   cached wins, a clear halving
- *   build, 16384 bytes  3113 -> 3463 us  cached LOSES
- *
- * Caching the outgoing buffer cannot win, which is obvious once measured:
- * this core writes every byte of it, so the flush writes every line back
- * and the bus carries exactly what the uncached writes carried, with the
- * maintenance walk added on top. The incoming buffer is read, where a line
- * fill serves 32 bytes for one bus access.
- *
- * So the outgoing buffer stays uncached and needs no maintenance, and the
- * incoming one is cached and is invalidated before each read.
+ * See docs/notes/m7/x8h7_slave.md, "Split caching, measured".
  */
 /*
- * ==========================================================================
- * THE RECEIVE ARENA, carved into slots at the length in force.
- * ==========================================================================
- *
- * WHAT THIS REPLACES: `rx_buf[2][XCHG_STRIDE]`, two buffers sized for the
- * ceiling whatever length was running. That gave the consumer exactly one
- * exchange of slack, and one was not enough - see the ring's own reasoning in
- * x8h7_xchg.h.
- *
- * IT IS THE SAME MEMORY. The arena is two ceiling-sized slots, which is what
- * the pair it replaces cost, so depth is bought with arithmetic rather than
- * with RAM: at the 65536-byte ceiling it still divides into exactly two, and
- * at the shorter lengths the link actually negotiates it divides into as many
- * as the ring will use.
- *
- * STATIC AND CARVED BY HAND, NOT TAKEN FROM A HEAP, and that is a decision
- * rather than an omission. There is exactly one allocation in the life of
- * this firmware and it changes only when the exchange length does, so an
- * allocator would add a failure path, a fragmentation question and a
- * footprint that cannot be read off the link map - and it would buy nothing,
- * because nothing else on this core wants the memory back. The controller end
- * does allocate at runtime, because there the memory really is shared with
- * the rest of a system.
+ * THE RECEIVE ARENA, carved into slots at the length in force. Static and
+ * carved by hand, not taken from a heap: two ceiling-sized slots per arena,
+ * divided into as many as the ring will use at shorter lengths.
  *
  * THE INVARIANT THE CARVE RESTS ON: A SLOT MAY BE LARGER THAN THE LENGTH IN
- * FORCE, NEVER SMALLER. So a carve that enlarges slots must happen BEFORE the
- * length rises, and one that shrinks them only AFTER it falls. Every
- * uncommanded length change is a fall - the fallback and the idle-run revert
- * both go down - so the only rise is a commanded one, which is why
- * `x8h7_command_exchange` is where the enlargement is arranged and refused.
+ * FORCE, NEVER SMALLER. A carve that enlarges slots must happen BEFORE the
+ * length rises, and one that shrinks them only AFTER it falls. The only rise
+ * is a commanded one, so `x8h7_command_exchange` arranges and refuses it.
+ *
+ * See docs/notes/m7/x8h7_slave.md, "The receive arena".
  */
 #define RX_ARENA_BYTES (X8H7X_RX_DEPTH_MIN * XCHG_STRIDE)
 #define TX_ARENA_BYTES (X8H7X_RX_DEPTH_MIN * XCHG_STRIDE)
@@ -462,79 +318,20 @@ static struct x8h7_stats bus_stats;
 static uint32_t arm_failures;
 
 /*
- * ==========================================================================
  * RE-DIVIDE BOTH ARENAS FOR THE LENGTH IN FORCE, WHEN BOTH RINGS ARE IDLE.
- * ==========================================================================
  *
- * THIS WAS REMOVED ONCE AND IS BACK DELIBERATELY. `5effd78` on 2026-12-02
- * took it out, and the reason it gave was sound at the time: "every way of
- * making the division safe needed the rings idle, every way of waiting for
- * that took exchanges, and the far end gave up first."
+ * Both rings are ASKED, and each refuses while anything is outstanding; that
+ * refusal is the whole safety argument. A refusal is counted and retried at
+ * the next arming, never waited for.
  *
- * TWO THINGS CHANGED AFTER THAT COMMIT AND BOTH ARE WHY THIS IS WORTH
- * RETRYING. `8f17e2e` on 2026-12-04 added X8H7X_SETTLE_LIMIT - 256 forgiven
- * exchanges after a length comes into force - which is precisely a budget for
- * the wait that defeated this. And the far end's give-up was measured on
- * 2026-12-06 to be EIGHT CONSECUTIVE invalid exchanges with a valid one
- * clearing the run, not eight cumulative, so a wait interrupted by any
- * working exchange does not accumulate toward it.
+ * THE DEPTHS MOVE TOGETHER OR NOT AT ALL: if the receive ring accepts and the
+ * transmit ring refuses, the receive depth is put back before returning.
  *
- * WHY IT IS WORTH THE RISK AT ALL. The division is made once at boot for the
- * ceiling, which yields 131072 / 65536 = TWO slots - and `x8h7x_rx_hold`
- * holds the controller off while fewer than two slots are free, so with a
- * depth of two the hold-off is asserted on every exchange for ever. Measured
- * 2026-12-06: `flow_holdoff` and `exchanges` were both 173920, exactly equal.
- * The controller pauses mid-transfer as a matter of course, and those paused
- * transfers are what this tree had been reading as short exchanges. At the
- * fallback the same arena divides into `X8H7X_RX_DEPTH_WANT` slots using one
- * kilobyte of its 128, so the depth is there for nothing.
+ * Only rises are taken here. From a completion the ring always holds the slot
+ * just filled, so a fall is taken by `recarve_fall` on the thread, right after
+ * its own release, when the ring is empty.
  *
- * NOTHING IS FORCED. Both rings are ASKED, and each refuses while anything is
- * outstanding - that refusal is the whole safety argument, and it is theirs
- * rather than a condition tested here. A refusal is counted and retried at
- * the next arming; it is never waited for, which is what the removed version
- * did wrong.
- *
- * THE DEPTHS MOVE TOGETHER OR NOT AT ALL. If the receive ring accepts and the
- * transmit ring refuses, the receive depth is put back before returning -
- * safe because the accept proved nothing was outstanding, so the restore
- * cannot be refused. Leaving the two at different depths would leave slot
- * addresses that no arming computes.
- *
- * A FALL IS THE UNARRANGED CASE and the one this exists for: the fallback and
- * the idle-run revert both go down, and a slot LARGER than the length in
- * force is safe, so a fall can be taken whenever a quiet arming turns up. A
- * RISE is arranged by `x8h7_command_exchange`, which refuses a length the
- * arena cannot serve at all, and the park below is the backstop that stops
- * the link rather than arming a slot too small for the length.
- *
- * ==========================================================================
- * MEASURED 2026-12-06: A FALL IS NEVER TAKEN FROM HERE, AND HERE IS WHY.
- * ==========================================================================
- *
- * `recarve_applied` 4 against `recarve_deferred` 33834 after one ladder.
- * Every rise was applied and no fall was, so after one visit to the ceiling
- * the arena stays divided for 65536 - depth two, back pressure asserted again
- * - and never comes back down.
- *
- * "A QUIET ARMING" DOES NOT EXIST ON A RUNNING LINK, which is the mistake in
- * the paragraph above. `x8h7x_rx_depth` refuses while anything is
- * outstanding, and at every arming the ring holds the slot just filled, which
- * the thread has not taken yet, plus the slot allocated for the arming about
- * to happen. So `rx_in_use` is at least one whenever this is reached from a
- * completion. Boot works because nothing is armed yet; a rise works because
- * the state machine holds it until the ring is empty.
- *
- * SO THE FALL BELONGS TO THE THREAD, NOT HERE, and it now lives there:
- * `recarve_fall` runs on the thread's pass immediately after its own release,
- * which is the one moment the ring is empty, because the thread is what
- * empties it. Attempting it from a completion handler cannot work however the
- * condition is written, and that - rather than the deadline the 2026-12-02
- * commit named - is what defeats it here.
- *
- * This path keeps the rises, which it takes without trouble, and keeps
- * counting a refusal so the pair of numbers still says which half is
- * working.
+ * See docs/notes/m7/x8h7_slave.md, "Re-dividing the arenas".
  */
 static void recarve_for_length(int take_falls)
 {
@@ -597,43 +394,17 @@ static void recarve_for_length(int take_falls)
 }
 
 /*
- * ==========================================================================
- * THE FALL, FROM THE THREAD, WHICH IS THE ONLY PLACE IT CAN BE TAKEN.
- * ==========================================================================
+ * THE FALL, FROM THE THREAD, WHICH IS THE ONLY PLACE IT CAN BE TAKEN. The
+ * thread is what empties the ring, so it can observe it empty: immediately
+ * after its own release, before it claims a slot to build into.
  *
- * `recarve_for_length` above runs from the completion handler and takes every
- * RISE, because the state machine holds a rise until the ring is empty. It
- * can never take a FALL: measured 2026-12-06 at 4 applied against 33834
- * deferred, because at every arming the ring holds the slot just filled,
- * which the thread has not taken yet. `rx_in_use` is `rx_filled +
- * rx_parsing`, so it is at least one there, always.
+ * BOTH INDICES MUST ALREADY BE ZERO. Slot 0 is the one slot a carve does not
+ * move, so an exchange in flight into slot 0 is untouched; in flight into any
+ * other slot it would land at an address the ring no longer uses. The test and
+ * the carve are under one lock. A pass that finds the indices elsewhere just
+ * tries again and is not counted as deferred.
  *
- * THE THREAD IS WHAT EMPTIES THE RING, so it is the one caller that can
- * observe it empty - immediately after its own release, before it claims a
- * slot to build into.
- *
- * WHY BOTH INDICES MUST ALREADY BE ZERO, which is the whole safety argument
- * and is stricter than what the rings themselves check. `x8h7x_rx_depth` and
- * `x8h7x_tx_depth` reset their indices to zero, and the engines are armed
- * into whatever slot those indices named a moment ago. Slot 0 is the base of
- * the arena at every division, so it is the ONE slot whose address a carve
- * does not move - and an exchange in flight into slot 0 is therefore
- * untouched by one. In flight into slot 1 it would keep writing to the old
- * slot 1 address while the ring expected the next fill at the new slot 0, and
- * the bytes would be read from a slot nothing had written.
- *
- * Both indices come round to zero every `depth` exchanges and advance
- * together - one receive and one transmit per exchange - so a pass that
- * finds them elsewhere simply tries again. At the fallback that is about
- * every 600 microseconds, against a fall that happens once per revert.
- *
- * UNDER ONE LOCK WITH THE CARVE, because a completion landing between the
- * test and the division would fill slot 0 and advance the index out from
- * under it.
- *
- * A PASS THAT FINDS THE INDICES ELSEWHERE IS NOT COUNTED AS DEFERRED. This
- * is called on every thread pass, so counting those would bury the number
- * that matters - a ring REFUSING, which is what `recarve_deferred` is for.
+ * See docs/notes/m7/x8h7_slave.md, "Falls taken from the thread".
  */
 static void recarve_fall(void)
 {
@@ -658,31 +429,16 @@ static void recarve_fall(void)
 /*
  * The completion-driven cycle's own counters.
  *
- * `eot_n` is exchanges the peripheral reported finished, and is the number
- * that says this transport is running at all. `nss_edges_n` is chip-select
- * releases seen. `spi_spurious_n` is this peripheral's interrupt firing for
- * something other than completion, which is where an overrun or underrun
- * shows up instead of being silent.
+ * `eot_n` is exchanges the peripheral reported finished, the number that says
+ * this transport is running at all. `nss_edges_n` is chip-select releases
+ * seen. `spi_spurious_n` is this peripheral's interrupt firing for something
+ * other than completion.
  *
- * eot_n climbing with nss_edges_n is a working link. nss_edges_n climbing
- * while eot_n stays put means exchanges are being started and not finished.
+ * `nss_edges_n` IS NOT COUNTED BY DEFAULT. The controller releases chip-select
+ * once per 32-bit WORD, not once per exchange, so it never moves with `eot_n`
+ * and their difference means nothing. See X8H7_NSS_COUNT.
  *
- * ==========================================================================
- * THAT LAST SENTENCE IS WITHDRAWN, AND `nss_edges_n` IS NOT COUNTED BY
- * DEFAULT ANY MORE.
- * ==========================================================================
- *
- * It describes a line that is released once an exchange. This controller
- * releases it once per 32-bit WORD - about 17,200 times inside one
- * 65536-byte exchange - so the two counters never move together and the
- * difference says nothing about exchanges being started and not finished.
- * Reading it that way cost a wrong diagnosis on 2026-12-05, where a normal
- * 54-millisecond exchange was read as a chip-select storm.
- *
- * The edge is also the most expensive event in this firmware. See
- * X8H7_NSS_COUNT below for the count, the cost and what turning it off
- * predicts; it is 0, so `nss_edges_n` stays at 0 and `x8h7_nss_counted`
- * exists so a reader of the verb is told that rather than shown a zero.
+ * See docs/notes/m7/x8h7_slave.md, "The completion-cycle counters".
  */
 static uint32_t eot_n;
 static uint32_t nss_edges_n;
@@ -690,24 +446,14 @@ static uint32_t spi_spurious_n;
 
 /*
  * THE FOUR FAULTS SPI_SPURIOUS_N USED TO LUMP TOGETHER, counted apart and
- * published, added 2026-12-04.
+ * published. Four numbers, four different repairs:
  *
- * Every exchange above the 256-byte fallback fails its check field at the
- * controller while the coprocessor reports the exchange SHORT - its engine
- * moved a different number of frames than were armed. Those two facts
- * together say the peripheral stopped before the armed count, and the next
- * question is which fault stopped it. `spi_spurious_n` was incremented for
- * all four and PUBLISHED NOWHERE, so the one counter that distinguishes an
- * engine underrun from an overrun from a frame error could not be read at
- * all. Four numbers, four different repairs:
- *
- *   ovr   the receive engine did not take a word before the next arrived -
- *         this side was too slow to drain
- *   udr   the transmit engine did not supply a word in time - this side was
- *         too slow to fill, which is what a mid-transfer gap in the
- *         controller's queue refill would produce
+ *   ovr   the receive engine did not take a word before the next arrived
+ *   udr   the transmit engine did not supply a word in time
  *   fre   the frame the controller clocked did not match what was expected
  *   modf  the chip-select line moved when this side did not expect it
+ *
+ * See docs/notes/m7/x8h7_slave.md, "The four peripheral faults".
  */
 static uint32_t spi_ovr_n;
 static uint32_t spi_udr_n;
@@ -718,24 +464,14 @@ static uint32_t spi_modf_n;
  * AN OVERRUN SINCE THE LAST ARMING, AND HOW MANY TIMES THE PERIPHERAL WAS
  * RESET FOR ONE.
  *
- * MEASURED 2026-12-07 at a 4 MHz core and a 6.3 MHz link: after the first
- * overruns the peripheral holds its receive engine request asserted with
- * nothing to read, `RXP` clear. Every arming of the receive engine is then
- * drained by that request before the controller clocks, so the next
- * exchange finds the engine finished, overruns again and is read as all
- * zeros - and the link stays dead after the core returns to 480 MHz. Five of
- * six trials at that rung did this.
- *
- * Clearing `SPE`, with or without toggling `RXDMAEN`, does not clear the
- * held request: it drops while the peripheral is off and is back the moment
- * it is enabled. `arm_exchange` already did both on every exchange, which is
- * why the link never recovered by itself. A reset of the block through the
- * clock controller does clear it, and the link resumed on the same run of
- * the firmware after one, done by hand over the debug port. See
- * docs/MEASURED.md, 2026-12-07.
+ * After an overrun the peripheral can hold its receive engine request asserted
+ * with nothing to read, and clearing `SPE` or `RXDMAEN` does not release it.
+ * Only a reset of the block through the clock controller does.
  *
  * Set by the error branch of the interrupt handler, read and cleared by
  * `arm_exchange`, which runs with interrupts off.
+ *
+ * See docs/notes/m7/x8h7_slave.md, "Overrun and the held receive request".
  */
 static bool spi_ovr_since_arm;
 static uint32_t spi_resets_n;
@@ -776,32 +512,14 @@ static uint16_t first_short_in_force_words;
 static uint8_t first_short_seen;
 
 /*
- * ===========================================================================
- * THE FIRST FOUR BYTES OF A HEADER THAT WOULD NOT PARSE
- * ===========================================================================
+ * THE FIRST FOUR BYTES OF A HEADER THAT WOULD NOT PARSE, first and last.
  *
- * The one thing no counter in this file can say, and the evidence the open
- * question in `docs/returnpath.md` needs. Lengths 512 through 4096 establish
- * with zero short exchanges and zero transmit underruns, then revert under
- * load - so what fails them arrives on exchanges that completed at the armed
- * length and carried four bytes that are not a header.
+ * The header is `size` as a 16-bit value then its check, the size
+ * exclusive-ored with 0x5555, so the first two bytes against the second two
+ * tell a corrupt size from a corrupt check. The first failure after a length
+ * change explains the change; the last is whatever the link settled into.
  *
- * WHAT THE FOUR BYTES DECIDE, and they want different repairs:
- *
- *   - a recognizable header shifted along by a byte or two is a framing
- *     offset, and the repair is in the resynchronization
- *   - all zeros is a transmit side that was never fed for this exchange
- *   - a plausible size whose check field disagrees is corruption on the wire
- *   - uniformly changing garbage is a clock or a setup-time problem
- *
- * The header is `size` as a 16-bit value then its check, which is the size
- * exclusive-ored with 0x5555 - so the first two bytes against the second two
- * is enough to tell a corrupt size from a corrupt check.
- *
- * THE FIRST IS KEPT AS WELL AS THE LAST because they answer different
- * questions: the first failure after a length change is the one that explains
- * the change, and the last is whatever the link settled into. By the time a
- * reader asks, those are rarely the same exchange.
+ * See docs/notes/m7/x8h7_slave.md, "Bytes of a header that would not parse".
  */
 static uint8_t bad_hdr_first[4];
 static uint8_t bad_hdr_last[4];
@@ -842,36 +560,14 @@ static uint16_t stall_last_armed;
 static uint8_t stall_last_valid;
 
 /*
- * ==========================================================================
  * CONSECUTIVE DECLARED STOPS SINCE THE LAST VALID EXCHANGE.
- * ==========================================================================
  *
- * This counted POLLS and it restarted an idle link every few minutes.
+ * Counted in declared stops, NOT in polls: a stop needs the outstanding count
+ * BELOW the armed count and frozen across polls, which an idle link never
+ * shows. Only STALL_STOPPED counts, never STALL_UNARMED, because an arming
+ * that did not finish says nothing about the length.
  *
- * MEASURED 2026-12-05, 0.1.11 at a 32 MHz core, parked at the fallback with
- * nothing driving it: boot epoch 148 to 151 in ten minutes, every restart
- * reason "exchanges stopped completing and no length restored them", and
- * `stall_frozen` reading 0 - so no stop had ever been declared and the
- * backstop fired anyway.
- *
- * WHY. The poll count was cleared only by a valid exchange, while
- * `stall_frozen_passes` is also cleared by the three early returns in
- * `stall_reason` that mean "nothing is frozen": parked, nothing armed, and
- * nothing clocked into this exchange yet. An idle link sits in the third of
- * those. So the frozen run kept resetting while the poll count kept its
- * value, nothing valid arrived to clear it, and it crept to the limit on a
- * link with no fault at all.
- *
- * COUNTED IN DECLARED STOPS INSTEAD, which cannot happen on an idle link
- * because declaring one requires the outstanding count to be BELOW the armed
- * count and frozen across consecutive polls. An idle link reads
- * `remaining == armed` and returns early.
- *
- * AND ONLY STALL_STOPPED COUNTS, never STALL_UNARMED. An arming that did not
- * finish says nothing about the length - the recovery for it is to re-arm and
- * leave the length alone - and at 32 MHz it fires on nearly every exchange:
- * 430 of 444 on the image that measured this. Escalating on those would
- * restart the part for the ordinary cost of running slowly.
+ * See docs/notes/m7/x8h7_slave.md, "Counting declared stops".
  */
 static uint32_t stall_stops;
 
@@ -924,25 +620,17 @@ static uint32_t check_dropped_n;
 static K_SEM_DEFINE(exchange_done, 0, 1);
 
 /*
- * PER SLOT, because the slot is what the thread is handed.
+ * PER SLOT, because the slot is what the thread is handed. `rx_len_of` is how
+ * many bytes that slot was armed for, read from the peripheral's own
+ * transfer-size register; `rx_bad_of` is whether its check field disagreed.
  *
- * `rx_len_of` is how many bytes that slot was armed for, and `rx_bad_of`
- * whether its check field disagreed. Both travel with the slot so the thread
- * never reads a figure belonging to a later transfer.
+ * THE LENGTH IN FORCE IS NOT THIS LENGTH once a size change is staged, so the
+ * thread must bound a buffer by these, never by `x8h7x_exchange_words`.
  *
- * THE LENGTH IN FORCE IS NOT THIS LENGTH once a size change is staged. The
- * completion handler applies a staged length and then wakes the thread, so by
- * the time the thread looks, `x8h7x_exchange_words` reports the length the NEXT
- * exchange will use. A thread that bounds the buffer it is holding by that
- * number bounds it by the wrong one, in the unsafe direction on every
- * increase. It is read from the peripheral's own transfer-size register, so it
- * is what the hardware was told to move.
+ * Written in the interrupt, read on the thread with interrupts locked; the
+ * thread cannot preempt the completion interrupt, so no barrier is needed.
  *
- * WRITTEN IN THE INTERRUPT, READ ON THE THREAD, and the ordering needs no
- * barrier: this core takes the completion interrupt at a priority the thread
- * cannot preempt, so the thread does not run between the ring accepting a
- * slot and these two stores. The thread's own reads are taken with interrupts
- * locked, which is what the wrappers below are for.
+ * See docs/notes/m7/x8h7_slave.md, "Per-slot length and check".
  */
 static volatile uint16_t rx_len_of[X8H7X_RX_DEPTH_MAX];
 static volatile uint8_t rx_bad_of[X8H7X_RX_DEPTH_MAX];
@@ -1005,48 +693,25 @@ static uint32_t rx_oversize_n;
 /*
  * How much of this core's time the link costs: cycles inside the completion
  * interrupt, and cycles the thread spends servicing a completed exchange.
+ * Measured here rather than with Zephyr's thread statistics so the cost is
+ * attributed to the link whatever else runs, and needs no build option.
  *
- * WHY THIS IS MEASURED HERE AND NOT WITH ZEPHYR'S THREAD STATISTICS. The
- * runtime-statistics option reports per-thread usage against the idle thread,
- * which answers "how busy is this core" - and almost all of that is this
- * link, so the two would read the same today and diverge silently the moment
- * anything else runs on the core. These two accumulators attribute the cost
- * to the link whatever else is added later, and they need no build option, so
- * a reader cannot turn the measurement off without noticing.
+ * 64-BIT ACCUMULATORS FED BY 32-BIT DIFFERENCES: `k_cycle_get_32` wraps about
+ * every nine seconds, so only the per-section difference is 32-bit.
  *
- * BOTH HALVES ARE NEEDED AND NEITHER IS THE ANSWER ALONE. The interrupt does
- * the arming and the check field; the thread does the parsing and the
- * building. Reporting only the thread would miss the half that runs at
- * interrupt priority, and that half is what competes with everything else on
- * the core.
- *
- * 64-BIT ACCUMULATORS FED BY 32-BIT DIFFERENCES. `k_cycle_get_32` wraps about
- * every nine seconds at this core's rate, so the difference across one
- * section is correct while a running total in 32 bits would not be.
+ * See docs/notes/m7/x8h7_slave.md, "Interrupt and thread load".
  */
 static uint64_t isr_cycles;
 static uint64_t thread_cycles;
 
 /*
- * WHAT THE THREAD'S FIGURE CANNOT SAY ON ITS OWN, and why these exist.
+ * Loop iterations, and the cycles spent in the two places the thread's work
+ * actually happens. `thread_cycles / exchanges` is NOT the cost of one
+ * exchange: it tracks the exchange period whenever the thread runs more or
+ * less than one iteration per exchange. Iterations against exchanges, and the
+ * two brackets, attribute the cost instead.
  *
- * `thread_cycles / exchanges` was read as the cost of servicing one
- * exchange. It is not: it accumulates elapsed time per LOOP ITERATION and is
- * divided by exchanges, so a thread that runs two iterations per exchange is
- * reported at twice its per-iteration cost, and a thread that never catches
- * up is reported at the exchange period whatever its work costs. At 120 MHz
- * it read 1469 microseconds against a 1476 microsecond period, which is
- * consistent with one exchange costing that much AND with the thread simply
- * running all the time - two different findings the counter cannot separate.
- *
- * The same figure also moved with the LINK clock, 1469 microseconds at
- * 12.5 MHz against 940 at 25 MHz for the same payload on the same core. A
- * cost per exchange cannot depend on the wire rate, so the figure was
- * tracking the period rather than the work.
- *
- * So: count the iterations, and bracket the two places the work actually
- * happens. Iterations against exchanges settles which claim is true, and the
- * two brackets attribute the cost instead of leaving it to be guessed at.
+ * See docs/notes/m7/x8h7_slave.md, "What the thread figure cannot say".
  */
 static uint32_t thread_iters;
 static uint64_t consume_cycles;
@@ -1122,56 +787,20 @@ void x8h7_work_us(uint32_t *iters, uint32_t *consume_us, uint32_t *build_us)
 static volatile uint16_t tx_payload[X8H7X_RX_DEPTH_MAX];
 
 /*
- * ==========================================================================
  * X8H7_DWT_LSU - THE CORE'S OWN LOAD-STORE STALL COUNTER, over the arming.
- * ==========================================================================
+ * `DWT_LSUCNT` counts cycles the core waits on a load or a store, measured
+ * across `arm_exchange`, which primes the transmit queue.
  *
- * WHAT IT IS FOR. 512 bytes at a 32 MHz core loses between 0.02% and 1.2% of
- * its checks to transmit underruns, and which of those two it is depends on
- * CODE LAYOUT: two images differing only in whether a diagnostic counter
- * increments every poll or once on a crossing measured thirty times apart,
- * each reproducible. A margin that thin is decided by cycles spent stalled on
- * memory, and `DWT_LSUCNT` counts exactly that - cycles the core spends
- * waiting on a load or a store, which no counter in this firmware could see.
+ * IT PERTURBS WHAT IT MEASURES. A figure from this build may be compared only
+ * with other lengths on the SAME image, never with another build.
  *
- * WHY THE ARMING IS WHERE IT IS MEASURED. The failure is a transmit FIFO that
- * was not primed when the controller started clocking, and the arming is what
- * primes it - the function's own comment says a reconfiguration that does not
- * finish before the controller's next falling edge opens the next exchange
- * with an unarmed engine. So the quantity wanted is how long an arming takes
- * and how much of that is memory stall.
+ * Inside the window it makes two debug-block register accesses and touches no
+ * cached memory; every accumulator store happens after the enable and the
+ * fence. `LSUCNT` is eight bits and wraps at 256, so a saturated arming is
+ * counted in `lsu_sat` and its total is a floor. Set to 0 for the
+ * uninstrumented layout.
  *
- * ==========================================================================
- * IT PERTURBS WHAT IT MEASURES, AND THAT GOVERNS HOW IT MAY BE READ.
- * ==========================================================================
- *
- * Adding anything to this path changes its layout, and layout is the variable
- * under suspicion. So:
- *
- *   A FIGURE FROM THIS BUILD MAY NOT BE COMPARED WITH A FIGURE FROM ANOTHER
- *   BUILD. Two images are two layouts and the difference between them is the
- *   effect, not the measurement.
- *
- *   WHAT IS VALID IS A COMPARISON ACROSS LENGTHS WITHIN ONE IMAGE. The layout
- *   is fixed once the image is built, so 256 against 512 against 1024 on this
- *   image isolates the length, which is the axis the defect lives on.
- *
- * The reads themselves are two debug-block register accesses inside the
- * window - one cycle counter read and one write clearing the stall counter -
- * and no cached memory is touched there. Every accumulator store happens
- * AFTER the peripheral is enabled and the fence has run, which is outside the
- * window that must not be widened. That placement is the whole reason this
- * can be in the arming path at all.
- *
- * `LSUCNT` IS EIGHT BITS AND WRAPS AT 256 STALL CYCLES. An arming that reads
- * 255 is counted in `lsu_sat` and its total is a floor rather than a figure,
- * which is why that count is published beside the others instead of being
- * left for a reader to wonder about.
- *
- * LEFT AT 1 WHILE 512 BYTES IS UNSORTED, which is also why the firmware
- * version is parked. Set it to 0 to get the uninstrumented layout back; it is
- * kept either way, like X8H7_ARM_ONCE above, because the question returns
- * whenever this transport is changed.
+ * See docs/notes/m7/x8h7_slave.md, "The load-store stall instrument".
  */
 #define X8H7_DWT_LSU 1
 
@@ -1238,57 +867,17 @@ static struct dma_config rx_cfg;
  * engines, declare the length, then enable the peripheral and let the engines
  * fill the queue before any clock arrives.
  *
- * CALLED FROM THE INTERRUPT. Everything here is register writes and
- * `dma_reload`, which exists so a configured channel can be given a new
- * address and length without reconfiguration. `dma_config` is not on this
- * path; it runs once at init.
+ * CALLED FROM THE INTERRUPT. Only register writes and `dma_reload`;
+ * `dma_config` runs once at init.
  *
- * ==========================================================================
- * THE ORDER IS THE WHOLE POINT, AND IT IS NOW THE VENDOR'S ORDER.
- * ==========================================================================
+ * THE ORDER IS THE WHOLE POINT, AND IT IS THE VENDOR'S ORDER, from
+ * `HAL_SPI_TransmitReceive_DMA`: receive engine, transmit engine, transfer
+ * size, then the peripheral enabled LAST. Enabling it releases the first
+ * transmit request before the controller's first edge, so the queue is full
+ * with nothing written by hand. `CSTART` is a controller-only bit and is not
+ * set here at all.
  *
- * Taken from `HAL_SPI_TransmitReceive_DMA` in the vendor's own driver for this
- * part, which does: start the receive engine, start the transmit engine, set
- * the transfer size, then enable the peripheral LAST - and sets `CSTART` only
- * inside `if (hspi->Init.Mode == SPI_MODE_MASTER)`.
- *
- * WHY THIS ORDER WORKS. A peripheral-mode transmit engine cannot move a byte
- * until the peripheral is enabled, because the request that moves each byte
- * comes from the peripheral. So with both engines already started and their
- * requests already enabled in CFG1, enabling the peripheral is what releases
- * the first request - and it is served immediately, while the controller has
- * not yet asserted slave-select, let alone produced a clock edge. The queue
- * is therefore full before the first edge without anything being written by
- * hand.
- *
- * ==========================================================================
- * WHAT WAS HERE BEFORE, AND WHY IT WENT
- * ==========================================================================
- *
- * This function used to enable the peripheral FIRST, write the exchange's
- * first byte straight into the transmit register, and give the engine
- * `len - 1` bytes starting at the second. That existed to fix a real measured
- * failure: an even earlier version started the engines and then enabled the
- * peripheral and immediately set `CSTART`, which left the queue empty at the
- * first clock - thirty-five exchanges, under the document's two-phase
- * exchange, every header arriving complete and every payload short.
- *
- * MEASURED 2026-11-29, first hardware run: the primed version moved NOTHING.
- * Both engines sat at their full remaining counts with their enable bits set,
- * the receive buffer was all zeros, and 24 slave-select edges were counted.
- * See docs/MEASURED.md.
- *
- * The prime was a patch for a window that the old ordering created. Enabling
- * the peripheral before the engines are running is what leaves the queue
- * empty; arming first removes the window, so the hand-written byte has
- * nothing left to fix and the engine gets the whole buffer.
- *
- * `CSTART` IS NOT SET HERE AT ALL. The vendor's driver sets it only for a
- * controller, and the reference header describes it as "Start effective
- * transfer on wire for Master configuration". A previous comment in this file
- * asserted the opposite - that in peripheral mode it is a gate the hardware
- * needs before it will look at the clock - and that claim had no support in
- * the vendor's code, which never sets it for a peripheral.
+ * See docs/notes/m7/x8h7_slave.md, "Arming order".
  */
 static void arm_exchange(const struct x8h7x_arm *a)
 {
@@ -1296,17 +885,12 @@ static void arm_exchange(const struct x8h7x_arm *a)
 	const uint8_t *src = tx_slot_at[a->tx_buf] + a->offset;
 	int rc;
 	/*
-	 * ==================================================================
-	 * THE INSTRUMENT MUST BE DECIDED, NOT ASSUMED ABSENT.
-	 * ==================================================================
+	 * THE INSTRUMENT MUST BE DECIDED, NOT ASSUMED ABSENT. `#if` on an
+	 * undefined identifier is 0 in C, silently, so both brackets would
+	 * compile out and the counters would read zero. The condition is
+	 * asserted rather than trusted.
 	 *
-	 * `#if X8H7_DWT_LSU` on an UNDEFINED identifier is 0 in C, silently -
-	 * and the first version of this put the define 400 lines below here,
-	 * beside X8H7_ARM_ONCE where it read naturally. Both brackets compiled
-	 * out, the build was clean, the link ran normally, and the verb
-	 * reported `arm_n 0` as though nothing ever stalled. An instrument that
-	 * reports zero because it is not there is the false clean this tree
-	 * keeps paying for, so the condition is asserted rather than trusted.
+	 * See docs/notes/m7/x8h7_slave.md, "The instrument must be defined".
 	 */
 #if !defined(X8H7_DWT_LSU)
 #error "X8H7_DWT_LSU must be defined above arm_exchange, or its brackets \
@@ -1325,50 +909,16 @@ compile out silently and the stall counters read zero forever."
 #endif
 
 	/*
-	 * ------------------------------------------------------------------
-	 * ABORT. Not just clearing the enable bit.
-	 * ------------------------------------------------------------------
+	 * ABORT. Not just clearing the enable bit: like the silicon vendor's
+	 * `SPI_AbortTransfer`, clear the enable bit, GATE BOTH ENGINE REQUESTS
+	 * and clear every status flag.
 	 *
-	 * `SPI_AbortTransfer` in the silicon vendor's driver clears the enable
-	 * bit, GATES BOTH ENGINE REQUESTS, and clears every status flag. This
-	 * path used to do only the first of those, and left the request lines
-	 * enabled permanently from initialization - so the peripheral could be
-	 * asserting a stale request while the engines were being reloaded
-	 * underneath it, and a flag latched by the previous attempt was never
-	 * cleared by anything.
-	 */
-	/*
-	 * ONE ACCESS PER REGISTER, NOT ONE PER BIT.
+	 * ONE ACCESS PER REGISTER, NOT ONE PER BIT. IFCR is write-to-clear, so
+	 * one plain WRITE of all the masks is exact, and order among them does
+	 * not matter. IER and CFG1 hold live state this path does not own, so
+	 * each keeps one read-modify-write.
 	 *
-	 * Every LL_SPI_* helper above was `SET_BIT`/`CLEAR_BIT`, which is a
-	 * read, a mask and a write. Twelve of them touched three registers,
-	 * so eleven of the twelve reads were re-reading a register the line
-	 * before had already had. Read off the disassembly of
-	 * m7-32-28073af.elf: twenty read-modify-writes on this peripheral per
-	 * exchange, of which thirteen reads and twelve writes were redundant.
-	 * The whole arming path measures 1392 core cycles, which is 14.3% of
-	 * a 32 MHz core at the 3295 exchanges a second this link runs at.
-	 *
-	 * THE THREE REGISTERS ARE NOT THE SAME KIND, so they collapse
-	 * differently and the difference is the correctness argument:
-	 *
-	 *   IFCR is write-to-clear - every bit is write-only and a read
-	 *   returns zero (reference manual, SPI/I2S interrupt and status
-	 *   flag clear register). So the seven clears were each reading zero
-	 *   and OR-ing one bit into it, and one WRITE of all seven masks is
-	 *   exactly equivalent. There is no bit in it whose previous value
-	 *   matters, which is what makes a plain write safe here and unsafe
-	 *   for the other two.
-	 *
-	 *   IER and CFG1 hold live state - CFG1 carries the data size, the
-	 *   queue threshold and the check width, and IER carries interrupt
-	 *   enables this path does not own. Both keep a read-modify-write,
-	 *   one each instead of three and two.
-	 *
-	 * ORDER DOES NOT MATTER AMONG THE FLAG CLEARS, although the comment
-	 * this replaces said they followed the silicon vendor's abort "in the
-	 * same order": they are independent write-to-clear bits and one store
-	 * clears them in the same cycle.
+	 * See docs/notes/m7/x8h7_slave.md, "Aborting the peripheral".
 	 */
 	/*
 	 * READ BEFORE THE ABORT, which clears the flag. An overrun that
@@ -1387,28 +937,18 @@ compile out silently and the stall counters read zero forever."
 	          SPI_IFCR_SUSPC);
 
 	/*
-	 * ------------------------------------------------------------------
-	 * AFTER AN OVERRUN, RESET THE PERIPHERAL BEFORE ARMING IT.
-	 * ------------------------------------------------------------------
+	 * AFTER AN OVERRUN, RESET THE PERIPHERAL BEFORE ARMING IT. The abort
+	 * above does not release a receive request held after an overrun; only
+	 * a reset of the block does. See `spi_ovr_since_arm`.
 	 *
-	 * The abort above clears `SPE` and both request enables, and that is
-	 * not enough after an overrun: the receive request can stay held with
-	 * nothing to read, and every arming below is then drained before the
-	 * controller clocks. Only a reset of the block clears it. See
-	 * `spi_ovr_since_arm`.
+	 * The reset returns every register of the block to its reset value, so
+	 * `program_peripheral` writes back what `configure_peripheral` set;
+	 * the enables and transfer size are written below on every arming
+	 * anyway. Clocks and pins live outside the block and are untouched. It
+	 * widens this arming, accepted because the exchange that overran is
+	 * already lost.
 	 *
-	 * The reset returns every register of the block to its reset value,
-	 * so `program_peripheral` writes back what `configure_peripheral` set
-	 * at start; the request enables, interrupt enables and transfer size
-	 * are written below, by this function, on every arming anyway. The
-	 * block's bus and kernel clocks, and its pins, live outside it and
-	 * are not touched by its reset.
-	 *
-	 * IT WIDENS THIS ARMING, which the comments below say must not be
-	 * widened, and it is done anyway because the exchange that overran is
-	 * already lost. Whether the wider arming costs the exchange after it
-	 * as well is not measured; `spi_resets` and the check-error count
-	 * beside each other will say.
+	 * See docs/notes/m7/x8h7_slave.md, "Reset after an overrun".
 	 */
 	if (overran) {
 		LL_APB1_GRP1_ForceReset(LL_APB1_GRP1_PERIPH_SPI3);
@@ -1429,16 +969,11 @@ compile out silently and the stall counters read zero forever."
 	 */
 
 	/*
-	 * THE TWO UNITS, CONVERTED ONCE AND NAMED.
+	 * THE TWO UNITS, CONVERTED ONCE AND NAMED. `dma_reload`'s size is in
+	 * BYTES; the peripheral's transfer-size register counts data frames,
+	 * which are words at a 32-bit width.
 	 *
-	 * `dma_reload`'s size argument is in BYTES - Zephyr's own
-	 * documentation says so - while the peripheral's transfer-size
-	 * register counts data frames, which are words at a 32-bit width.
-	 * Both were given `a->len` and both took 63 at the fallback: the
-	 * register was right and the engines moved 63 bytes of the 252 they
-	 * had to. The transmit engine then underran within the first burst,
-	 * the exchange never completed, and the controller read 252 zero
-	 * bytes with a check field of zero.
+	 * See docs/notes/m7/x8h7_slave.md, "The engines count bytes".
 	 */
 	const uint32_t len_bytes = (uint32_t)a->len_words * X8H7_WORD_BYTES;
 
@@ -1505,37 +1040,14 @@ compile out silently and the stall counters read zero forever."
 	LL_SPI_SetTransferSize(spi, a->len_words);
 
 	/*
-	 * ==================================================================
 	 * NOTHING OF THE STALL PATH'S IS TOUCHED HERE, AND THAT IS DELIBERATE.
-	 * ==================================================================
+	 * Any store between the transfer size and the enable widens the window
+	 * this function says must not be widened, and has measurably cost
+	 * checks. A new arming reloads the outstanding count, so
+	 * `stall_reason` clears its own counters on the thread, and
+	 * `stall_last_armed` covers the rest.
 	 *
-	 * 0.1.10 cleared `stall_frozen_passes` and `stall_last_valid` at this
-	 * point, between the transfer size and the enable below, on the
-	 * grounds that a fresh exchange has no frozen history. It cost 512
-	 * bytes its data.
-	 *
-	 * MEASURED 2026-12-05 at a 32 MHz core and a 12.5 MHz bus, five runs
-	 * each in the same 1.5-second window: 0.1.8 took 0 bad checks of 1454,
-	 * and 0.1.10 took 4 to 47 of about 1400 - between 0.28% and 3.29%,
-	 * with the stall path's own counters FLAT, so the verdict never fired
-	 * and the cost was in the arming rather than in the recovery.
-	 *
-	 * WHY TWO STORES COULD DO THAT. Both are to statics that nothing else
-	 * touches between polls of the idle thread, 50 milliseconds apart, so
-	 * their cache lines are cold on every arrival here - two line fills
-	 * from a 32 MHz bus inside the one window this function says must not
-	 * be widened: "a full reconfiguration between exchanges does not
-	 * finish before the controller's next falling edge, so the exchange
-	 * after it opens with an unarmed engine."
-	 *
-	 * AND THE INVALIDATION WAS NOT NEEDED ANYWAY. A new arming reloads the
-	 * outstanding count to the armed value, so the next poll takes the
-	 * `first >= armed` branch in `stall_reason` and clears both counters
-	 * there - on the thread's own time, where a cache miss costs nothing.
-	 * The only case the stores covered is a fresh exchange that has already
-	 * clocked down to exactly the remaining value the previous poll saw,
-	 * and `stall_last_armed` below covers that without spending anything
-	 * per exchange.
+	 * See docs/notes/m7/x8h7_slave.md, "No stall stores in the arming".
 	 */
 
 	/*
@@ -1597,89 +1109,34 @@ compile out silently and the stall counters read zero forever."
 }
 
 /*
- * ==========================================================================
  * ARM, OR LEAVE THE ENGINE IDLE BECAUSE THERE IS NOWHERE TO PUT AN EXCHANGE.
- * ==========================================================================
+ * Every arming goes through here, so the two things that must happen at an
+ * arming boundary happen in one place.
  *
- * EVERY ARMING GOES THROUGH HERE, from the completion handler, from the
- * consumer when it frees a slot, and from the stall recovery - so the two
- * things that must happen at an arming boundary and nowhere else both happen
- * in one place.
+ * THE PARK: armed with no slot free, the bytes would have to be thrown away,
+ * so nothing is armed and the controller, already held off, waits.
  *
- * THE FIRST IS THE PARK, and it is what makes "no packet is dropped" a
- * property of the code rather than a hope. An exchange can only arrive in a
- * slot the engine was armed into; armed with no slot free, the bytes would
- * have to be thrown away on arrival. So nothing is armed: the controller is
- * already being held off, it waits without a bound, and the transfer does not
- * happen until this side has room for it.
+ * THE CARVE: the arena is divided for the length in force before anything is
+ * armed at it. Only a fall arrives here unarranged, and a slot larger than the
+ * length is safe, so a refused division is retried next arming.
  *
- * THE SECOND IS THE CARVE. The length in force may have changed in the arming
- * just computed, and the arena has to be divided for it before anything is
- * armed at it. Only a FALL can arrive here unarranged - the fallback and the
- * idle-run revert both go down, and a slot larger than the length in force is
- * safe, so a division that cannot be made now is simply retried at the next
- * arming. A RISE is arranged in `x8h7_command_exchange`, which refuses a
- * length the arena cannot serve, and the state machine holds the rise back
- * until the ring is empty - so when one arrives here the division is free to
- * move every slot.
+ * CALLED WITH INTERRUPTS OFF, always. Two armings of one peripheral at once
+ * tear down a transfer that is still running.
  *
- * CALLED WITH INTERRUPTS OFF, always: from the completion handler, which has
- * them off by being it, and from the consumer under its own lock. Two armings
- * of one peripheral at once tear down a transfer that is still running, which
- * leaves the engines reloaded under a live exchange and nothing crossing
- * afterwards in either direction.
+ * See docs/notes/m7/x8h7_slave.md, "Arm or park".
  */
 static void arm_or_park(struct x8h7x_arm *a)
 {
 	/*
-	 * ==================================================================
-	 * THE ARENA IS RE-DIVIDED HERE, AGAIN, AND THE HISTORY IS THE POINT.
-	 * ==================================================================
+	 * THE ARENA IS RE-DIVIDED HERE: rises only, never waiting. Both rings
+	 * are asked, and a refusal is counted and taken as an answer. A fall
+	 * cannot succeed in a completion handler, so it is not asked for here.
 	 *
-	 * This comment used to read "THE ARENA IS NOT RE-DIVIDED HERE, AND
-	 * THAT IS THE WHOLE POINT", while the header above this function went
-	 * on listing the carve as one of the two things that happen at an
-	 * arming. The header was the remnant and the body was current: the
-	 * re-division was taken out by `5effd78` on 2026-12-02 after it cost
-	 * two rungs of a sweep and three wrong explanations, because every
-	 * way of making the division safe needed the rings idle, every way of
-	 * waiting for that took exchanges, and the far end gave up first.
+	 * A CARVE MOVES THE RING TO SLOT 0, AND THE ARMING HAS TO FOLLOW. `a`
+	 * holds slot indices from before the carve, which can name a slot the
+	 * new division does not have, so they are re-read after one.
 	 *
-	 * IT IS BACK, AND NOT BECAUSE THAT REASONING WAS WRONG. It was right
-	 * about the version it describes, which WAITED. This one never waits:
-	 * it asks both rings, takes a refusal as an answer, counts it and
-	 * moves on. What makes the retry worth having is that the boot-time
-	 * division for the ceiling yields a depth of two, and `x8h7x_rx_hold`
-	 * holds the controller off below two free slots - so that depth
-	 * asserts back pressure on every exchange, for ever, at every length.
-	 * `flow_holdoff` and `exchanges` were measured EQUAL on 2026-12-06.
-	 *
-	 * See `recarve_for_length` for the two things that changed after
-	 * 2026-12-02 and make the retry defensible rather than hopeful.
-	 *
-	 * RISES ONLY FROM HERE, which is the argument above read back: a fall
-	 * cannot succeed in a completion handler, so asking for one is a carve
-	 * plan and two refused calls per arming. 22193 of those were counted
-	 * in one ladder before the zero below was passed.
-	 *
-	 * ==================================================================
-	 * A CARVE MOVES THE RING TO SLOT 0, AND THE ARMING HAS TO FOLLOW.
-	 * ==================================================================
-	 *
-	 * `a` was filled by the ring before this call, with the slot indices
-	 * in force then. A carve resets both rings to slot 0 and places only
-	 * the slots of the new depth, so an index the arming still holds can
-	 * name a slot the new division does not have, whose address is left
-	 * over from the old one.
-	 *
-	 * Measured 2026-12-07, rising from 32768 to 65536 bytes: the arming
-	 * kept index 3, `rx_slot_at[3]` still held its 32768-byte place at
-	 * 96 KB into the arena, so a 65536-byte receive armed there ends
-	 * 32 KB past the arena, over the thread objects and kernel timeouts
-	 * that follow it. The system work queue was found halted on an
-	 * unaligned-access fault. A rise from 256 hid it, because every slot
-	 * of that division starts low enough for 65536 bytes to end inside
-	 * the arena.
+	 * See docs/notes/m7/x8h7_slave.md, "Re-dividing at an arming".
 	 */
 	{
 		uint32_t carves_before = recarve_n;
@@ -1735,29 +1192,13 @@ static void arm_or_park(struct x8h7x_arm *a)
 			rx_parks_n++;
 		}
 		/*
-		 * ==========================================================
-		 * AND THE CONTROLLER IS TOLD, which the park did not do and
-		 * which cost a sweep to find.
-		 * ==========================================================
+		 * AND THE CONTROLLER IS TOLD. A park leaves nothing armed, so
+		 * a controller not held off would clock an exchange into a
+		 * peripheral with no engine behind it and count a bad
+		 * exchange; enough of those drive it to the fallback length.
+		 * The controller honors the line without a bound.
 		 *
-		 * A park leaves nothing armed. A controller that has not been
-		 * held off clocks an exchange into a peripheral with no engine
-		 * behind it, gets nothing back, and counts a bad exchange -
-		 * eight of those and its own idle run drives it to the
-		 * fallback length, which is the one state neither end can
-		 * recover from by itself.
-		 *
-		 * MEASURED 2026-12-02 at the 120 MHz rung: every length above
-		 * 256 was refused with "this end reads 256 after being set to
-		 * 512", because the park taken to re-divide the arena for a
-		 * longer exchange made this side deaf for exactly the window
-		 * in which the controller was switching to it. At 480 MHz the
-		 * same window existed and was short enough to survive, which
-		 * is how a nine-length sweep passed over it.
-		 *
-		 * The line is honored without a bound since driver patch
-		 * 0019, so a controller told to wait does wait, and the window
-		 * stops being visible to it at all.
+		 * See docs/notes/m7/x8h7_slave.md, "Holding off on a park".
 		 */
 		if (!flow_held) {
 			flow_held = 1u;
@@ -1774,153 +1215,55 @@ static void arm_or_park(struct x8h7x_arm *a)
 /* ------------------------------------------------ the exchange boundary */
 
 /*
- * Slave-select went high: an exchange ended.
- *
- * HOW MANY BYTES MOVED IS READ FROM THE PERIPHERAL, not assumed from what was
- * armed. The remaining-count register is what told us, on hardware, that a
- * previous design had caught three of four header bytes - and a transport that
- * assumed four would have reported a clean exchange of garbage.
- */
-/*
- * ==========================================================================
  * COMPLETION DRIVES THE CYCLE. THE PIN EDGE ONLY REPORTS.
- * ==========================================================================
  *
  * The peripheral raises end-of-transfer when it has moved the frames it was
  * armed for, and THAT is what hands the buffer up and arms the next exchange.
- * It cannot fire part way through a transfer, because it is the end of one.
+ * It cannot fire part way through a transfer.
  *
- * WHY IT IS NOT THE PIN EDGE ANY MORE. It used to be, and that was the
- * defect. Measured 2026-11-29: the handler ran on chip-select release and its
- * first act was to abort - and 217 of 336 times the controller had ALREADY
- * asserted chip select for the next transfer before the handler reached its
- * first register read. So each exchange was torn down while the following one
- * was running, forever. Proved by arming once and touching nothing
- * afterwards: a full 256-byte exchange completed both directions with a valid
- * header and end-of-transfer set. See docs/MEASURED.md.
+ * How many bytes moved is read from the peripheral, never assumed from what
+ * was armed. A stall is detected by sampling the peripheral's outstanding
+ * frame count twice; see THE STALL PATH below.
  *
- * WHAT THE PIN EDGE IS STILL FOR. A SHORT exchange - the controller releasing
- * chip select before the agreed length - never raises end-of-transfer, so
- * completion alone cannot see it. The edge handler counts those. It does not
- * abort and does not re-arm, because that is exactly what destroyed the link.
- *
- * THAT GAP IS NOW CLOSED, and the note it replaces was right about where the
- * fix belonged and wrong about what would trigger it. It said recovery
- * "belongs on the thread with a timeout, where it can act on a stall it has
- * confirmed rather than on an edge it has misread" - correct, and the edge
- * count turned out to be unusable for a second reason: in a genuine stall no
- * edges arrive either, because nothing is clocking, so the count reads the
- * same as for a quiet link. What discriminates is the peripheral's own
- * outstanding-frame count sampled twice. See THE STALL PATH below.
+ * See docs/notes/m7/x8h7_slave.md, "Completion drives the cycle".
  */
 
 /*
- * ==========================================================================
  * X8H7_ARM_ONCE - A MEASUREMENT, NOT A MODE. Leave it 0 for normal operation.
- * ==========================================================================
  *
- * Set to 1 and this handler only counts: it does not read the counters, does
- * not abort, does not re-arm, and does not touch the peripheral at all. One
- * exchange is armed at startup and then left completely alone.
+ * Set to 1 and this handler only counts: one exchange is armed at startup and
+ * then nothing touches the peripheral. A real header in the receive buffer
+ * then clears the peripheral and blames the arming path; zeros blame the
+ * configuration. Kept because it is the only way to ask that question.
  *
- * WHAT IT SEPARATES. After four images the receive path had never captured a
- * frame - `RXP` clear, `RXPLVL` zero, `OVR` clear, receive buffer all zeros -
- * while the application processor's controller was clocking 256 bytes per
- * transfer, thousands of times, with no errors of its own. Two explanations
- * remained and no register could tell them apart:
- *
- *   the peripheral cannot receive in this configuration at all
- *   the peripheral can, and this handler destroys each transfer
- *
- * With this set to 1, nothing of ours runs during or after a transfer. If the
- * receive buffer then holds a real superframe header, the peripheral was
- * always fine and the arming path is the fault. If it stays zero, the fault
- * is in the configuration and the arming path was never the problem.
- *
- * It is kept rather than deleted because it is the only way to ask that
- * question, and the question will come back whenever this transport is
- * changed.
+ * See docs/notes/m7/x8h7_slave.md, "The arm-once measurement".
  */
 #define X8H7_ARM_ONCE 0
 
 /*
- * ==========================================================================
  * COUNTING SLAVE-SELECT EDGES COSTS 196,500 INTERRUPTS A SECOND, SO IT IS OFF.
- * ==========================================================================
  *
- * The controller negates chip select once per 32-bit word. That is its
- * configuration, read out of its own registers on 2026-12-05 - `CONREG` holds
- * a burst length of 31, so one burst is one word, and `CONFIGREG` has
- * `SS_CTL` set, which negates the line between bursts. Counted at both ends
- * of a 256-fold span of length to be sure of what the bit does: 63.99 rising
- * edges an exchange at 256 bytes against 64 words, and about 17,200 at 65536
- * against 16,384.
+ * The controller negates chip select once per 32-bit word, so a release says
+ * nothing about an exchange ending early, and each edge enters the EXTI15_10
+ * group routine, which takes a hardware semaphore per line. The peripheral is
+ * in software slave-select mode and ignores the pin.
  *
- * `nss_edges_n` is incremented in exactly one place, inside the handler, so
- * its delta is a count of handler ENTRIES rather than an estimate from the
- * wire. Measured with the generator armed at the fallback length: 373,385
- * entries in 1.9 seconds, which is 196,500 a second, and about 318,000 at the
- * ceiling against a bus-imposed limit of 12.5e6/32 = 390,625.
+ * A SWITCH AND NOT A DELETION: set it to 1 to get the counter back for a
+ * diagnosis. `X8H7_ARM_ONCE` needs the edge too and turns it on by itself.
  *
- * WHAT ONE ENTRY COSTS, from the disassembly of the image that was running.
- * The handler itself is five instructions and cheap. The path is not: the
- * slave select is PA15, so the group service routine is EXTI15_10, which
- * LOOPS over all six lines in the group - and line 15 is the last of them, so
- * every entry walks the whole group. Each iteration calls
- * `stm32_exti_is_pending`, which takes and releases a HARDWARE SEMAPHORE
- * shared with this part's second core before touching the pending register.
- * Thirteen blocking peripheral reads and eight writes per edge, so hundreds
- * of cycles, against this file's own measured 1360 cycles for `arm_exchange`
- * and its twenty-odd accesses.
- *
- * AND IT CANNOT DO THE JOB IT WAS WRITTEN FOR. The handler exists for "the
- * controller releasing chip select before the agreed length, which raises no
- * completion at all" - but the controller releases after every word
- * unconditionally, so a release carries no information about an exchange
- * ending early. The peripheral is in software slave-select mode and ignores
- * the pin, which is why a 65536-byte transfer survives 16,384 negations and
- * why `short_exchanges` stays 0 through all of them.
- *
- * SO IT IS A SWITCH AND NOT A DELETION, for the reason this project has
- * written down about configuration: the off form keeps the reasoning where a
- * reader will meet it. Set it to 1 to get the counter back for a diagnosis;
- * `X8H7_ARM_ONCE` needs the edge too and turns it on by itself.
- *
- * WHAT TURNING IT OFF PREDICTS. The edge rate does not fall with the core
- * clock, because the bus clock sets it - so a slow rung pays the same
- * interrupt load out of fewer cycles. At 400 cycles an entry this wants more
- * than a 64 MHz core can supply.
- *
- * THAT PREDICTION HAD NOTHING LEFT TO PREDICT, corrected 2026-12-05. It was
- * written as "480, 240, 120 and 64 MHz are swept while 32 MHz answers nothing
- * with its wire healthy", and that was the state on fw 0.1.7. The envelope
- * sweeps of 2026-12-04 put 480, 240, 120, 64 AND 32 MHz at 54 points each,
- * every one of them carrying all nine lengths at all six bus clocks - on
- * fw 0.1.8, which configured this interrupt. So the rung this switch was
- * aimed at was already working with the handler present, and the arithmetic
- * above over-predicts what an edge costs by an amount nothing here has
- * measured. The envelope's edge is 24 MHz.
- *
- * WHAT WAS MEASURED AFTER THE REMOVAL, at 480 MHz: the exchange rate moved
- * 0.4% and the return path collapsed to the same size and shape. The switch
- * is kept at 0 for the idle time it returns, not because it fixed a rung.
- * docs/MEASURED.md, 2026-12-05, carries both cells.
+ * See docs/notes/m7/x8h7_slave.md, "Counting slave-select edges".
  */
 #define X8H7_NSS_COUNT 0
 
 /*
  * THE EDGE IS WANTED BY TWO THINGS, so the brackets test this rather than
- * either switch alone: the counter above, and `X8H7_ARM_ONCE`, whose
- * measurement mode counts the edge instead of counting completions.
+ * either switch alone: the counter above, and `X8H7_ARM_ONCE`.
  *
  * DEFINED HERE, BELOW BOTH SWITCHES AND ABOVE EVERY BRACKET THAT TESTS IT.
- * The first version had the define at this point and a bracket on it four
- * hundred lines earlier, which compiled out silently - `#if` on an undefined
- * identifier is 0 in C. The off form built and ran correctly anyway, because
- * the accidental answer and the right one were both 0; setting
- * `X8H7_NSS_COUNT` to 1 failed the build in one go and is how it was found.
- * There is an `#error` on it beside the handler for the same reason
- * `X8H7_DWT_LSU` has one.
+ * `#if` on an undefined identifier is 0 in C, so there is an `#error` on it
+ * beside the handler.
+ *
+ * See docs/notes/m7/x8h7_slave.md, "Where the edge switch is defined".
  */
 #define X8H7_NSS_IRQ (X8H7_NSS_COUNT || X8H7_ARM_ONCE)
 
@@ -2010,21 +1353,11 @@ static void x8h7_spi_isr_body(const void *arg)
 	eot_n++;
 
 /*
- * ANY CHECK FIELD, for the same reason as the setup in
- * `configure_peripheral`: this read `== X8H7_CHECK_FIELD_CRC16` while the
- * 32-bit field was selected, so the counting compiled out.
+ * ANY CHECK FIELD, for the same reason as the setup in `configure_peripheral`:
+ * a test for one width compiles the counting out for the others, and
+ * `check_errors` then reads zero for ever.
  *
- * THE TWO SITES FAILED DIFFERENTLY AND THAT IS WHY BOTH SURVIVED. With the
- * setup compiled out the unit was off and the controller saw a check word of
- * zero, which was loud. With the counting compiled out the unit is on and
- * correct - the registers show a 32-bit check, the right polynomial and both
- * all-ones init patterns - and the only consequence is that `check_errors`
- * can never leave zero. The error count is the quality figure printed beside
- * every rate in the sweep, so a counter stuck at zero has a reader conclude
- * the wire was clean at every length and every clock in the table.
- *
- * Found by deliberately mismatching the two ends' lengths and watching the
- * controller count errors while this end counted none.
+ * See docs/notes/m7/x8h7_slave.md, "Counting check errors for any field".
  */
 #if X8H7_CHECK_FIELD != X8H7_CHECK_FIELD_NONE
 	/*
@@ -2223,26 +1556,16 @@ static void request_assert(void)
 #define SLAVE_PRIORITY 3
 
 /*
- * THE STACK GOES IN THE TIGHTLY-COUPLED MEMORY TOO, because every local in
- * the framer's loop and every call frame on the way into it lives here. A
- * path placed in that memory for its data and its instructions, running on
- * a stack in the bus-side memory, would still take a cached access per
- * local - which is most of what the inner loop touches.
+ * THE STACK GOES IN THE TIGHTLY-COUPLED MEMORY TOO, because every local in the
+ * framer's loop lives here.
  *
- * Z_KERNEL_STACK_DEFINE_IN rather than K_THREAD_STACK_DEFINE, which takes
- * no section argument, and rather than Z_THREAD_STACK_DEFINE_IN, which
- * looks like the obvious choice and is declared only when CONFIG_USERSPACE
- * is set. Without userspace a thread stack and a kernel stack are the same
- * object, and this is the variant that exists in that configuration.
+ * Z_KERNEL_STACK_DEFINE_IN, because K_THREAD_STACK_DEFINE takes no section and
+ * Z_THREAD_STACK_DEFINE_IN exists only with CONFIG_USERSPACE. Without
+ * userspace a thread stack and a kernel stack are the same object.
  *
- * It being absent did not read as absent: the compiler parsed
- * `Z_THREAD_STACK_DEFINE_IN(slave_stack, SLAVE_STACK, ...)` as a function
- * declarator and complained about a numeric constant where it wanted a
- * parenthesis, forty-five columns into a line whose real problem was a
- * missing definition.
+ * NOINIT, not bss: a stack has nothing to initialize.
  *
- * NOINIT, not bss: a stack has nothing to initialize, and zeroing it at
- * boot would be work for no reason.
+ * See docs/notes/m7/x8h7_slave.md, "The thread stack".
  */
 static Z_KERNEL_STACK_DEFINE_IN(slave_stack, SLAVE_STACK,
 				__attribute__((section(".dtcm_noinit"))));
@@ -2262,55 +1585,31 @@ static uint16_t build_into(uint8_t which)
 	uint16_t payload;
 	/*
 	 * THREE LENGTHS, AND THIS FUNCTION NEEDS TWO OF THEM IN BYTES.
+	 * `x8h7x_exchange_words` reports the transferred length in WORDS. The
+	 * builder writes bytes and must not write into the last word, which is
+	 * the check field the peripheral fills from its own register.
 	 *
-	 * `x8h7x_exchange_words` reports the TRANSFERRED length in words. The
-	 * builder writes bytes, and it must not write into the last word -
-	 * that is the check field, which the peripheral fills from its own
-	 * register after the engine has read everything else.
+	 * 32 BITS, because at the 16384-word ceiling the length is 65536
+	 * bytes, which is 0 in 16 bits.
 	 *
-	 * Both of these were wrong at once before the accessor was renamed:
-	 * the word count was used as a byte count, and the region subtracted
-	 * only the header. So the builder was handed a capacity of 64 where
-	 * it had 256, and whatever it did write would have run over the check
-	 * word. Either alone fails every exchange.
-	 */
-	/*
-	 * 32 BITS, AND IN 16 THIS WAS RIGHT BY ACCIDENT AT THE CEILING.
-	 *
-	 * At 16384 words the length is 65536 bytes, which is 0 in 16 bits, and
-	 * 0 - 4 - 4 wraps to 65528 - which is exactly the right region for a
-	 * 65536-byte exchange. So the builder produced correct superframes at
-	 * the ceiling through two canceling overflows. Widened so the number
-	 * comes from the arithmetic rather than from the wrap, because the
-	 * next length added to this ladder has no reason to be so lucky.
+	 * See docs/notes/m7/x8h7_slave.md, "Lengths in the builder".
 	 */
 	uint32_t in_force = (uint32_t)x8h7x_exchange_words(&xchg)
 			    * X8H7_WORD_BYTES;
 	uint32_t region;
 
 	/*
-	 * ==================================================================
-	 * A LENGTH THAT CANNOT HOLD A HEADER AND A CHECK WORD IS NOT A
-	 * LENGTH, AND THIS IS REACHED AT EVERY STARTUP.
-	 * ==================================================================
+	 * A LENGTH THAT CANNOT HOLD A HEADER AND A CHECK WORD IS NOT A LENGTH,
+	 * AND THIS IS REACHED AT EVERY STARTUP.
 	 *
-	 * `build_into(0)` is called ONE LINE BEFORE `x8h7x_init`, because the
-	 * controller may clock an exchange the moment the peripheral is armed
-	 * and init is what arms it - so slot 0 has to carry a superframe
-	 * before then. At that point the transport still reports 0 words, so
-	 * `in_force` is 0 and the region below underflows.
+	 * `build_into(0)` runs one line before `x8h7x_init`, because init arms
+	 * the peripheral and slot 0 must already carry a superframe. The
+	 * transport then reports 0 words, so the region below would underflow.
+	 * The guard is explicit: the buffers are zeroed bss, so a header
+	 * declaring no payload is a complete empty superframe for this one
+	 * call.
 	 *
-	 * In 16 bits that underflow wrapped to 65528, which is a plausible
-	 * region and - because a slot is exactly 65536 bytes - a memset of it
-	 * stayed inside the arena. The fault was therefore invisible for as
-	 * long as these two were narrow. Widening them for the ceiling turned
-	 * it into a memset of 4294967288 bytes before the link had started:
-	 * the part came up idle, clocked 252 zero bytes with a zero check
-	 * field, and answered no verb. Measured 2026-12-04, twice.
-	 *
-	 * So the guard is explicit rather than left to a type's width. The
-	 * buffers are zeroed bss, so a header declaring no payload is a
-	 * complete and correct empty superframe for this one call.
+	 * See docs/notes/m7/x8h7_slave.md, "The startup build".
 	 */
 	if (in_force < (uint32_t)(X8H7_HDR_BYTES + X8H7_CHECK_BYTES)) {
 		build_unsized_n++;
@@ -2350,18 +1649,11 @@ static uint16_t build_into(uint8_t which)
 	 */
 	/*
 	 * THIS ONE CALL IS THE MEASURED PER-BYTE COST OF A BUILD, and the
-	 * reason m7/prj.conf asks for speed over size. Under `-Os` picolibc
-	 * compiles its `__OPTIMIZE_SIZE__` branch - four instructions and one
-	 * byte an iteration - and the `bld us/x` column of
-	 * docs/returnpath.md gives the marginal cost as 8.33 ns a byte at two
-	 * independent length steps, which at 480 MHz is 4.00 cycles a byte.
-	 * At the ceiling the region is about 65280 bytes and that is 262144
-	 * cycles an exchange.
+	 * reason m7/prj.conf asks for speed over size. A hand-written
+	 * word-wide fill does not help: the compiler recognizes it and turns
+	 * it back into `memset`.
 	 *
-	 * A HAND-WRITTEN WORD-WIDE FILL HERE DOES NOT WORK, and was tried:
-	 * the compiler recognizes a zero-fill loop and turns it back into a
-	 * call to `memset` - into TWO calls, in fact, once it splits the
-	 * aligned middle from the ends. The fix has to be in `memset`.
+	 * See docs/notes/m7/x8h7_slave.md, "The cost of clearing the region".
 	 */
 	if (payload < region) {
 		memset(tx_slot_at[which] + X8H7_HDR_BYTES + payload, 0,
@@ -2369,30 +1661,14 @@ static uint16_t build_into(uint8_t which)
 	}
 
 	/*
-	 * DECLARE WHAT WAS BUILT, NOT THE MAXIMUM.
+	 * DECLARE WHAT WAS BUILT, NOT THE MAXIMUM. The arming uses the
+	 * peripheral's transfer size, which is constant regardless; the
+	 * declared length only tells the other end how many payload bytes to
+	 * parse. The driver at the other end also bounds the declared size
+	 * below the full region, so declaring the maximum makes every frame
+	 * illegal there.
 	 *
-	 * This used to always declare the full region, on the reasoning that a
-	 * constant declared length keeps the arming free of any dependence on
-	 * the bytes just received. That reasoning does not apply: the arming
-	 * uses the peripheral's transfer size, which is constant regardless,
-	 * and the declared length only tells the other end how many payload
-	 * bytes to parse.
-	 *
-	 * And always declaring the maximum made every frame illegal. The
-	 * application processor's driver bounds the declared size at
-	 * `X8H7_PKT_SIZE`, which is the exchange less EIGHT - 248 at this
-	 * size - while the full region is the exchange less the four-byte
-	 * header, 252. So every frame this side built declared 252 and was
-	 * discarded by the driver's own header check:
-	 *
-	 *     x8h7: header claims 252 bytes, buffer holds 248, discarded
-	 *
-	 * Found 2026-11-29, by the header validation this project added to
-	 * that driver, which counted 177 discards before anything else noticed
-	 * - see docs/MEASURED.md.
-	 *
-	 * Declaring the real length also means the other end parses only the
-	 * subframes that exist instead of walking the whole region.
+	 * See docs/notes/m7/x8h7_slave.md, "Declaring what was built".
 	 */
 	x8h7_write_header(tx_slot_at[which], payload);
 
@@ -2428,24 +1704,13 @@ static inline int tx_waiting(void)
 
 /*
  * The thread's way into the exchange state machine, with interrupts held off.
+ * `x8h7x_exchange_done` takes no lock, but the thread touches the same struct:
+ * `pending_bytes` and `pending_delay` are written here and cleared in the
+ * completion handler, and `idle_run` is a read-modify-write here. Unlocked, a
+ * completion can drop a staged fallback while the revert stays counted. The
+ * sections are a handful of stores, so the lock is cheap.
  *
- * WHY A LOCK IS NEEDED WHERE THE HEADER SAYS NONE IS. `x8h7x_exchange_done`
- * is documented as interrupt-safe because it takes no lock and touches only
- * its own struct. That is true and it is not sufficient: the THREAD touches
- * the same struct, and the fields overlap exactly. `pending_bytes` and
- * `pending_delay` are written here and cleared in the completion handler;
- * `idle_run` is a read-modify-write here and a plain store there.
- *
- * WHAT GOES WRONG WITHOUT IT is not corruption, it is a dropped recovery. A
- * completion landing in the middle of `note_invalid` can clear the fallback
- * this side just staged while the revert stays counted - so the counter
- * reports a return to the fallback that never happened, which is the one
- * mechanism the whole scheme depends on and the one number that would say it
- * failed. An increment of `idle_run` can be lost the same way, delaying the
- * recovery instead of dropping it.
- *
- * These are short - a handful of stores - so holding interrupts off across
- * them costs less than one byte's wire time at any clock this link runs.
+ * See docs/notes/m7/x8h7_slave.md, "Locking the thread's calls".
  */
 static void xchg_note_valid(void)
 {
@@ -2564,144 +1829,64 @@ static void xchg_rx_release(void)
 }
 
 /*
- * ==========================================================================
- * THE STALL PATH, which is the only thing that can recover a link whose
- * exchanges have stopped rather than gone wrong.
- * ==========================================================================
+ * THE STALL PATH, the only thing that can recover a link whose exchanges have
+ * stopped rather than gone wrong. Armed for more frames than the controller
+ * clocks, the peripheral waits with no end-of-transfer, so nothing that counts
+ * completions sees it, and it cannot ask for clocks.
  *
- * WHAT STALLS, AND WHY NOTHING ELSE SEES IT. This peripheral is configured
- * for software slave-select management, so it shifts on the clock and the
- * exchange ends when the armed frame count has moved - it does not
- * resynchronize on a chip-select edge. Armed for more frames than the
- * controller goes on to clock, it simply waits, with frames outstanding and
- * no end-of-transfer. The completion handler never runs, so the thread is
- * never woken, so every detector that counts completed exchanges counts
- * nothing. A run of zero invalid exchanges is not a healthy link here; it is
- * equally a link that has stopped.
+ * The slave-select edge count cannot tell a stall from a quiet link. The
+ * outstanding-frame count, sampled twice, can:
  *
- * AND THE WAIT IS CIRCULAR, which is why it cannot clear itself. The
- * controller clocks an exchange when this side asks for one, and this side
- * asks from the thread - which is blocked. So a stalled peripheral needs
- * clocks it has no way to request.
+ *   remaining == armed, twice      a quiet link. Leave it alone.
+ *   remaining falling              frames are moving. Never touch this.
+ *   remaining < armed, unchanged   the clock stopped. Confirmed stall.
  *
- * WHY THE SLAVE-SELECT EDGE COUNT IS NOT THE TRIGGER. It was the obvious
- * one and it cannot work. Edges advancing says the controller finished some
- * transfer; it says nothing about whether one is running right now, and the
- * edge handler's own note records that the next transfer is usually already
- * under way by the time it runs - 217 of 336, measured. Re-arming on that
- * would tear down live transfers, which is the defect this file was
- * restructured to remove. Worse, in the genuine stall NO edges arrive
- * either, because nothing is clocking - so the edge count reads identically
- * for a stall and for a quiet link, which are the two states that must be
- * told apart.
- *
- * WHAT DOES DISCRIMINATE: the peripheral's own outstanding-frame count,
- * sampled twice. It is the same register the completion handler reads.
- *
- *   remaining == armed, twice      nothing has been clocked into this
- *                                  exchange. A quiet link. Leave it alone.
- *   remaining falling              frames are moving. Leave it alone; this
- *                                  is the case that must never be touched.
- *   remaining < armed, unchanged   part of an exchange arrived and then the
- *                                  clock stopped. Confirmed stall.
+ * See docs/notes/m7/x8h7_slave.md, "The stall path".
  */
 #define X8H7_STALL_MS      50
 #define X8H7_STALL_SETTLE_US 200
 
 /*
- * ==========================================================================
  * HOW LONG A FROZEN OUTSTANDING COUNT IS GIVEN BEFORE IT IS CALLED A STOP.
- * ==========================================================================
  *
- * THE FAULT THIS CLOSES, measured 2026-12-04 and recovered only by a reflash.
- * Returning from 65536 bytes to the fallback, the coprocessor was left armed
- * for 16383 words while the controller clocked 64. Nothing completed, so no
- * completion arrived to arm the next exchange; neither end's idle run could
- * advance, because advancing one needs an exchange to finish. The controller's
- * `transfers` showed no delta at all over two seconds and the link never came
- * back.
+ * THE BOUND IS PROGRESS, NOT TIME. A refill pause ends by itself, so the
+ * question is whether the count has moved since the last poll. Polls are 50
+ * milliseconds apart, so eight with no movement is far beyond any queue refill
+ * at any clock this link runs.
  *
- * WHAT HELD IT THERE was the chip-select test below, which returned "paused,
- * leave it alone" with NO BOUND. That verdict is right for the case it was
- * written for and there is no bound at which it stops being right, because a
- * pause the controller will end is a pause this side must wait out however
- * long it lasts - so the bound cannot be a time.
+ * Recovery here is decoupled from the settling window: a frozen count re-arms
+ * and asks for a clock, and the length is abandoned only after a run of
+ * recoveries with no valid exchange. See X8H7_STALL_GIVEUP.
  *
- * THE BOUND IS PROGRESS, NOT TIME, and that is what this gets right where the
- * withdrawn attempt did not. A refill pause ends by itself: the count resumes
- * falling. So the question is not "how long has it been paused" but "has it
- * moved since the last time anybody looked" - and these polls are 50
- * milliseconds apart, which is four orders of magnitude longer than a queue
- * refill. Eight consecutive polls with no movement is four hundred
- * milliseconds in which an engine that was going to resume has not, at any
- * core clock and any bus clock this link runs.
- *
- * WHY THE FIRST ATTEMPT AT A BOUND REGRESSED, since it used this same eight.
- * It bounded the chip-select branch and then called `x8h7x_note_stopped` on
- * every firing, and that function spends a credit from the settling window.
- * During a legitimate change to 65536 bytes the frozen condition genuinely
- * obtains, repeatedly, for as long as the controller has not followed - so the
- * window's 256 credits were spent (261 were counted), the length reverted
- * before the controller could follow, and 65536 bytes stopped establishing
- * three times out of three. The bound was not the error; spending the
- * settling window on a condition that recurs every poll was.
- *
- * So recovery here is decoupled from the window: a frozen count re-arms and
- * asks for a clock, and the length is only abandoned once a RUN of recoveries
- * has produced no valid exchange. See X8H7_STALL_GIVEUP.
+ * See docs/notes/m7/x8h7_slave.md, "The frozen-count limit".
  */
 #ifndef X8H7_STALL_FROZEN_LIMIT
 #define X8H7_STALL_FROZEN_LIMIT 8u
 #endif
 
 /*
- * THE SAME TEST WHILE THE CONTROLLER STILL HOLDS THE TRANSFER, and it waits
+ * THE SAME TEST WHILE THE CONTROLLER STILL HOLDS THE TRANSFER, waiting
  * twenty-five times as long because being wrong here destroys an exchange.
+ * Chip select asserted means the exchange is LIVE, and re-arming would stop
+ * the transmit engine while the controller is still clocking. Two hundred
+ * polls is about ten seconds.
  *
- * Chip select asserted means the exchange is LIVE: re-arming calls
- * dma_reload, which disables the stream, so the transmit engine stops
- * supplying words while the controller is still clocking. The controller then
- * receives a tail this side never sent and a check field computed over a
- * different extent.
- *
- * MEASURED, 0.1.9's first form, 32 MHz: ignoring the level entirely produced
- * 533 short exchanges, 544 transmit underruns and 535 check errors in one
- * sweep - one event counted three ways. 512 bytes took it worst at 1.4% of
- * checks bad, against 0.000% on 0.1.8 over enough traffic to have seen it.
- * 512 bytes is two controller queue loads, so it has exactly one refill pause
- * and that pause sits in the middle of a short exchange.
- *
- * Two hundred polls is about ten seconds. A queue refill is microseconds and
- * the pauses that broke the first form were inside 400 milliseconds, so this
- * is three orders of magnitude clear of both - and the fault it still catches
- * needed a human with a flashing cable, so ten seconds is not a cost worth
- * trading data integrity against.
+ * See docs/notes/m7/x8h7_slave.md, "The stranded limit".
  */
 #ifndef X8H7_STALL_STRANDED_LIMIT
 #define X8H7_STALL_STRANDED_LIMIT 200u
 #endif
 
 /*
- * HOW MANY DECLARED STOPS BEFORE THE LENGTH ITSELF IS ABANDONED.
- *
- * Counted in STOPS - see `stall_stops` - and not in polls. Polls were tried
- * and restarted an idle link every few minutes, because the poll count
- * survived the early returns that mean "nothing is frozen" while the frozen
- * run did not.
- *
- * Each stop already costs the bound above it - eight polls with the line
- * released, two hundred with it asserted - so eight stops is between three
- * and eighty seconds of a link that re-arms, asks for a clock and gets
- * nothing valid back. That span is wide and it does not matter: what the
- * limit has to separate is a length change, which produces one or two stops
- * before a valid exchange resets the count, from a length the other end never
+ * HOW MANY DECLARED STOPS BEFORE THE LENGTH ITSELF IS ABANDONED. Counted in
+ * STOPS, see `stall_stops`, never in polls. The limit separates a length
+ * change, which produces one or two stops, from a length the other end never
  * follows to, which produces them without end.
  *
- * `x8h7x_note_stopped` IS CALLED EXACTLY ONCE PER RUN, here, which is what
- * keeps the settling window intact. The window exists to forgive the
- * mismatched exchanges of a switch in progress; one verdict per run of
- * recoveries is a judgment about the length, which is what the window is meant
- * to be spent on.
+ * `x8h7x_note_stopped` IS CALLED EXACTLY ONCE PER RUN, which is what keeps the
+ * settling window intact.
+ *
+ * See docs/notes/m7/x8h7_slave.md, "The give-up limit".
  */
 #ifndef X8H7_STALL_GIVEUP
 #define X8H7_STALL_GIVEUP 8u
@@ -2709,78 +1894,28 @@ static void xchg_rx_release(void)
 
 /*
  * AND THE LAST RESORT, because the fallback is not guaranteed to reach the
- * other end either.
- *
- * The fault above left both ends armed at different lengths with no exchange
- * able to complete. Going to the fallback is this side's half of the repair
- * and it is the right first move - but if the controller is itself stuck
- * clocking something else, no length this side chooses will produce a valid
- * exchange, and before this bound the only cure was a person reflashing the
- * part.
- *
- * So after this many unproductive recoveries the part restarts, leaving a note
- * saying why in a register the reset does not clear. The boot epoch already
- * makes a restart visible to the far end, and `whoami` reports the reason - so
- * the fault explains itself after the fact instead of being rediscovered as a
- * dead link. This is the same mechanism and the same reasoning as the mute
- * limit above; only the fault being escaped differs.
- *
- * Twenty-four DECLARED STOPS, which is three times the fallback limit above,
- * so every cheaper repair runs first and the fallback gets a long run of
- * exchanges to work before this is reached.
- *
- * COUNTED IN STOPS BECAUSE POLLS RESTARTED AN IDLE LINK. The first form of
- * this counted polls spent frozen and cleared them only on a valid exchange,
- * which on an idle link never comes - so the count crept to its limit with no
- * stop ever declared and restarted a part that had nothing wrong with it,
- * three times in ten minutes. A stop cannot be declared on an idle link at
- * all, because declaring one needs the outstanding count BELOW the armed
- * count and frozen across consecutive polls, and an idle link reads them
- * equal.
- *
- * A commanded hold is exempt below, exactly as it is for the mute limit,
+ * other end either. After this many unproductive recoveries the part may
+ * restart, leaving the reason in a register the reset does not clear (see
+ * X8H7_WEDGE_RESTART). Twenty-four declared stops, three times the fallback
+ * limit, so every cheaper repair runs first. A commanded hold is exempt,
  * because back pressure has no deadline.
+ *
+ * See docs/notes/m7/x8h7_slave.md, "The wedge limit".
  */
 #ifndef X8H7_WEDGE_LIMIT
 #define X8H7_WEDGE_LIMIT 24u
 #endif
 
 /*
- * ==========================================================================
- * X8H7_WEDGE_RESTART - WITHDRAWN, 2026-12-05, AND LEFT AS A SWITCH.
- * ==========================================================================
+ * X8H7_WEDGE_RESTART - WITHDRAWN, AND LEFT AS A SWITCH.
  *
  * THE RESTART IS OFF. The counters above still count, so the condition stays
- * visible; nothing reboots the part.
+ * visible; nothing reboots the part. It restarted idle links, and it stays off
+ * until it is understood why a frozen count below the armed count is declared
+ * on an idle link at all. It is a switch rather than a deletion because the
+ * fault it was built for is real.
  *
- * WHY IT WAS WITHDRAWN. It fired on an IDLE link at a 32 MHz core, parked at
- * the fallback with nothing driving it, and it did so repeatedly: boot epoch
- * 148 to 151 in ten minutes on the first form, then within twelve seconds of
- * boot on the second. Every restart reason read "exchanges stopped completing
- * and no length restored them". The part had nothing wrong with it that a
- * restart could help, and a backstop that restarts a working link takes the
- * link down on a schedule.
- *
- * TWO FORMS WERE TRIED AND BOTH WERE WRONG IN THE SAME WAY. The first counted
- * POLLS spent frozen and cleared them only on a valid exchange, which an idle
- * link never produces - so the count crept up while the frozen run itself
- * kept resetting. The second counted DECLARED STOPS, which looked like the
- * fix and is not: every poll at or above the frozen limit returns
- * STALL_STOPPED, so stops and polls are the same thing once the limit is
- * crossed, and a limit of 24 is 1.2 seconds rather than the minutes intended.
- *
- * WHAT HAS TO BE UNDERSTOOD BEFORE IT COMES BACK: why a frozen outstanding
- * count below the armed count is being declared on an idle link at all. That
- * is the condition the stall classifier exists to detect, and on an idle link
- * it should not be reachable - `remaining == armed` returns early. Until that
- * is answered, any limit is a guess about a condition nobody has explained.
- *
- * THE FAULT IT WAS BUILT FOR IS STILL REAL: the 65536-to-fallback return
- * could leave the part armed against a controller clocking a different
- * length, and before 0.1.10 that needed a reflash. The measurement is in
- * docs/MEASURED.md under the sixteenth pass. It fired correctly for that
- * once, which is why it is a switch
- * rather than a deletion.
+ * See docs/notes/m7/x8h7_slave.md, "Withdrawing the wedge restart".
  */
 #ifndef X8H7_WEDGE_RESTART
 #define X8H7_WEDGE_RESTART 0
@@ -2789,32 +1924,15 @@ static void xchg_rx_release(void)
 static uint32_t stalls_n;
 
 /*
- * A BOUND ON HOW LONG THIS SIDE MAY HAVE SOMETHING TO SAY AND BE UNABLE TO
- * SAY IT.
+ * A BOUND ON HOW LONG THIS SIDE MAY HAVE SOMETHING TO SAY AND BE UNABLE TO SAY
+ * IT. The other side owns the clock, so a request line that is down while a
+ * reply waits leaves this side mute while the link looks perfect.
  *
- * In plain terms: the other side owns the clock, so this side gets a word in
- * only by raising its request line and being clocked. If something goes wrong
- * such that the line is down while a reply is waiting, this side is mute -
- * and from the other side the link looks perfect, because the exchanges it
- * starts still complete and still pass their check. It just gets no answers.
- * Before this bound the only cure was a person resetting the part by hand.
+ * Counted in X8H7_STALL_MS wake-ups: 200 is about ten seconds. Past it the
+ * part restarts, because being mute cannot be inspected from inside. The
+ * reason is stored where a reset cannot reach it; see bootepoch.h.
  *
- * The idle timer above fires every X8H7_STALL_MS, so the limit is a count of
- * those wake-ups: 200 of them is about ten seconds of having a reply ready
- * and no way to announce it. Ten seconds is far longer than any legitimate
- * wait - a reply is built and announced inside one pass - and short enough
- * that a bench session does not lose an afternoon to it.
- *
- * WHY RESTARTING IS THE RIGHT ANSWER AND NOT A RETRY. Being mute is not a
- * state this side can inspect from inside: every counter that would say which
- * queue is stuck is published by a verb, and a verb needs the channel that is
- * broken. A restart costs a second of traffic, returns the part to a state
- * that is known, and is counted - the boot epoch already makes restarts
- * visible to the other side, which is how this will be noticed next time
- * rather than found by hand.
- *
- * The reason is stored where a reset cannot reach it, so the part can say why
- * it restarted once it is talking again. See bootepoch.h.
+ * See docs/notes/m7/x8h7_slave.md, "The mute limit".
  */
 #ifndef X8H7_MUTE_LIMIT
 #define X8H7_MUTE_LIMIT    200u
@@ -2902,42 +2020,16 @@ static enum stall_reason stall_reason(void)
 	first = (uint16_t)LL_SPI_GetRemainingDataFrames(spi);
 
 	/*
-	 * ==================================================================
 	 * ONE, NOT ZERO, IS THE FLOOR THIS COUNT REACHES WHEN IT FINISHES.
-	 * ==================================================================
+	 * With the check field enabled the outstanding count stops at one,
+	 * because the last frame is the check unit's. `SR.CTSIZE` describes
+	 * the current transfer only, and no in-progress signal is available to
+	 * a peripheral.
 	 *
-	 * This test was `first == 0u`, and it is why an idle link declared a
-	 * stopped exchange on every poll for ever.
+	 * ACCEPTED COST: a genuine stall with exactly one frame outstanding is
+	 * read as finished and will not be recovered.
 	 *
-	 * MEASURED IN TWO CONFIGURATIONS, YEARS APART IN THIS PROJECT'S OWN
-	 * RECORD, AND THE FLOOR IS 1 IN BOTH:
-	 *
-	 *   8-bit frames, TSIZE 256   CTSIZE read 1 - docs/MEASURED.md:1188
-	 *   32-bit words, TSIZE 63    CTSIZE reads 1 - the twenty-first pass
-	 *
-	 * So with the check field enabled the outstanding count stops at one
-	 * rather than at zero, and the last frame is the check unit's, which
-	 * never passes the memory-access engine - which is what this file
-	 * already says about the armed length being one less than the
-	 * transferred length.
-	 *
-	 * AND THE MANUAL SAYS WHY IT CANNOT BE READ BETWEEN TRANSFERS AT ALL.
-	 * `SR.CTSIZE` is "Number of data frames remaining in TSIZE" and
-	 * `CR2.TSIZE` is "Number of data at current transfer": both describe
-	 * the CURRENT transfer, and nothing reloads CTSIZE when TSIZE is
-	 * written. The vendor's own driver never reads it - zero occurrences
-	 * in 2600 lines of stm32h7xx_hal_spi.c - and decides "in progress"
-	 * from `CR1.CSTART`, which is a controller-mode bit this peripheral
-	 * never sets. There is therefore no in-progress signal available here,
-	 * and chip-select edges are not one either: a healthy 512-byte
-	 * exchange was measured at 22.7 releases.
-	 *
-	 * WHAT THIS COSTS, STATED: a genuine stall with exactly one frame
-	 * outstanding is read as a finished exchange here and will not be
-	 * recovered. That is accepted on measurement rather than on taste - the
-	 * test it replaces declared a stop on every poll of every idle link,
-	 * which restarted the part every few minutes until the restart was
-	 * withdrawn.
+	 * See docs/notes/m7/x8h7_slave.md, "The outstanding count's floor".
 	 */
 	if (first <= 1u || first >= armed) {
 		/*
@@ -2969,107 +2061,20 @@ static enum stall_reason stall_reason(void)
 	}
 
 	/*
-	 * ==================================================================
 	 * AN UNCHANGED COUNT IS NOT ENOUGH, AND CHIP SELECT IS WHAT DECIDES.
-	 * ==================================================================
 	 *
-	 * A count that has stopped falling has two causes and they want
-	 * opposite treatment:
+	 * Released partway: the controller ABANDONED the exchange and the
+	 * peripheral is stranded, so re-arming is the recovery. Still
+	 * asserted: the controller PAUSED to refill its queue, and re-arming
+	 * would call dma_reload under a live transfer and destroy it.
 	 *
-	 *   the controller ABANDONED the exchange - chip select released
-	 *     partway - and the peripheral is stranded armed for frames that
-	 *     will never arrive. Re-arming is the recovery.
+	 * THE LEVEL CHOOSES THE BOUND, NOT WHETHER TO ACT: released, 8 frozen
+	 * polls (400 ms); asserted, 200 polls (10 s).
 	 *
-	 *   the controller PAUSED mid-exchange - chip select still asserted -
-	 *     because it has clocked everything its queue held and is
-	 *     refilling. Re-arming here calls dma_reload, which DISABLES the
-	 *     stream, so the transmit engine stops supplying words while the
-	 *     controller is still clocking: the peripheral underruns, the
-	 *     exchange is destroyed, and the controller receives a tail this
-	 *     side never sent and a check field computed over a different
-	 *     extent.
+	 * READ RAW, AND LOW IS ASSERTED. This pin never goes through
+	 * `gpio_pin_configure`, so Zephyr does not apply its active-low flag.
 	 *
-	 * ONLY THE SECOND IS REACHABLE ABOVE THE FALLBACK, AND THAT IS WHY
-	 * 256 BYTES WAS THE ONLY LENGTH THAT WORKED. The controller's queue
-	 * is 64 words - `fifo_size` for this part in spi-imx.c - so a 256-byte
-	 * exchange is exactly one load and is clocked end to end with no
-	 * pause. There is no instant at which a partial count can sit still,
-	 * so this path could never see one. Every longer length is two or more
-	 * loads and has a refill pause in the middle of every exchange, which
-	 * this read as a stop.
-	 *
-	 * Measured 2026-12-04: commanding 512 bytes produced nine transmit
-	 * underruns - `spi_udr` - and nine short exchanges, the first of them
-	 * armed for 63 words with ONE word moved while the length in force was
-	 * still the fallback. One word moved is a stream disabled from
-	 * underneath a live transfer, not an engine that could not keep up.
-	 *
-	 * ======================================================================
-	 * SO THE LEVEL CHOOSES THE BOUND, AND IT DOES NOT CHOOSE WHETHER.
-	 * ======================================================================
-	 *
-	 * Two attempts got this wrong in opposite directions and both were
-	 * measured on hardware.
-	 *
-	 * 0.1.8 returned "paused, leave it alone" for as long as the line was
-	 * asserted, with NO BOUND. Returning from 65536 bytes that left the part
-	 * armed for 16383 words against a controller clocking 64, nothing able
-	 * to complete at either end, and a person reflashing it.
-	 *
-	 * 0.1.9's first form read the level and let it decide NOTHING, treating
-	 * a count frozen across consecutive polls as stopped either way. That
-	 * fixed the wedge and broke the data: at 32 MHz it produced 533 short
-	 * exchanges, 544 transmit underruns and 535 check errors, which are one
-	 * event counted three ways - this side re-arming under a live transfer,
-	 * exactly as the paragraph above describes. 512 bytes carried it worst,
-	 * at 1.4% of checks bad against 0.000% on 0.1.8 over enough traffic to
-	 * have seen it.
-	 *
-	 * WHAT THE LEVEL IS ACTUALLY EVIDENCE OF: whether cutting the exchange
-	 * now would cut a LIVE one. Asserted means the controller still holds
-	 * the transfer, so re-arming destroys it. Released means nothing is in
-	 * flight and re-arming costs nothing.
-	 *
-	 * So the level sets how long to wait, not whether to act:
-	 *
-	 *   RELEASED, frozen 8 polls (400 ms)   nothing is live, so recovery is
-	 *                                       free. A refill pause cannot be
-	 *                                       here at all - it holds the line.
-	 *   ASSERTED, frozen 200 polls (10 s)   cutting this costs an exchange,
-	 *                                       so the bound is three orders of
-	 *                                       magnitude past any refill, which
-	 *                                       is microseconds. Ten seconds of
-	 *                                       a frozen count under an asserted
-	 *                                       line is the wedge and nothing
-	 *                                       else.
-	 *
-	 * Both ends of that are measured rather than chosen: 400 ms is where the
-	 * refill pauses of a 512-byte exchange live, and the wedge needed human
-	 * intervention, so anything under a minute is an improvement on it.
-	 *
-	 * ==================================================================
-	 * READ RAW, AND LOW IS ASSERTED. Fixed 2026-12-07.
-	 * ==================================================================
-	 *
-	 * This read `gpio_pin_get_dt(&nss) == 1`, on the belief that the
-	 * device tree's active-low flag would invert it. It does not: Zephyr
-	 * applies that flag only to a pin that went through
-	 * `gpio_pin_configure`, which is what records it in the port's
-	 * `invert` mask, and this pin never does - see the note in
-	 * `x8h7_bus_start`. So the call returned the PHYSICAL level, and a
-	 * released line read as asserted.
-	 *
-	 * Measured on 0.1.12 at a 64 MHz core, returning from 65536 bytes to
-	 * the fallback: the peripheral was armed for 63 words with 50 still
-	 * outstanding, PA15 read high in GPIOA_IDR, and `stall_paused` rose on
-	 * every frozen poll. The strand took the 200-poll bound, ten seconds,
-	 * where a released line's eight polls apply, and the verb sent after
-	 * the return gave up after its two seconds.
-	 *
-	 * EVERY RESULT THAT CREDITS THIS LEVEL WAS TAKEN THROUGH THE INVERTED
-	 * READ, from the ninth pass onward, so each of those bounds was in fact
-	 * applied to the opposite level. docs/MEASURED.md, 2026-12-07, says
-	 * which results that touches.
+	 * See docs/notes/m7/x8h7_slave.md, "Chip select decides the bound".
 	 */
 	paused = (gpio_pin_get_raw(nss.port, nss.pin) == 0);
 	if (paused) {
@@ -3206,63 +2211,19 @@ static void slave_loop(void *a, void *b, void *c)
 				 * or still moving, and both are fine.
 				 *
 				 * BUT ASK WHETHER THIS SIDE HAS ANYTHING TO
-				 * SAY BEFORE GOING BACK TO SLEEP, because
-				 * going straight back is a deadlock and it
-				 * cost this bench a day.
+				 * SAY BEFORE GOING BACK TO SLEEP. The other
+				 * side owns the clock, and a pass begins only
+				 * when an exchange completes, so on a quiet
+				 * link a ready reply could otherwise never be
+				 * announced. The mute limit bounds it too.
 				 *
-				 * The application processor owns the clock.
-				 * This side cannot send whenever it likes; it
-				 * raises a request line, and the other side
-				 * then clocks an exchange in which both
-				 * directions cross at once. So there are only
-				 * two ways a reply gets out: raise the line
-				 * and wait to be clocked, or ride an exchange
-				 * the other side started anyway.
+				 * NOT WHILE AN EXCHANGE IS BEING CLOCKED: one
+				 * exchange can outlast this 50 ms wait, and an
+				 * edge raised inside it has the controller
+				 * clock one exchange more at the old length.
+				 * Nothing is lost by waiting.
 				 *
-				 * Raising that line used to happen only at the
-				 * BOTTOM of a pass, and a pass only begins when
-				 * an exchange completes. Put those together on
-				 * a link that has gone quiet with the line
-				 * down, and a reply that becomes ready can
-				 * never be announced: asking for the wire is
-				 * the last step of work that only starts after
-				 * something has already been sent. A hand that
-				 * goes up only when called on, and is called on
-				 * only when it is up.
-				 *
-				 * Measured at a 32 MHz core and a 25 MHz bus:
-				 * exchanges the other side started completed
-				 * and passed their check, so from there the
-				 * link read as healthy, and every question
-				 * timed out because this side put nothing in
-				 * them. Only a reset cleared it.
-				 *
-				 * One line of defense is not enough here, so
-				 * the watchdog below bounds how long this may
-				 * last even if some other path reaches it.
-				 *
-				 * NOT WHILE AN EXCHANGE IS BEING CLOCKED. This
-				 * wait is 50 ms, and one exchange can outlast
-				 * it: 65536 bytes at 6.3 MHz is 83 ms. Then
-				 * the timeout lands inside the exchange that
-				 * carries the reply, `tx_waiting()` still
-				 * counts that reply because a slot is waiting
-				 * until its exchange completes, and the edge
-				 * raised here makes the controller clock one
-				 * exchange more as soon as this one ends.
-				 * During a return from a long length that
-				 * extra exchange runs at the old length into a
-				 * part already armed for the new one: about
-				 * 240 short exchanges, each failing its check,
-				 * and a stranded remainder for the stall path.
-				 * Measured 2026-12-07, docs/MEASURED.md.
-				 *
-				 * Nothing is lost by waiting. A reply armed
-				 * into the running exchange goes out in it,
-				 * and one queued behind it is announced at the
-				 * bottom of the pass that exchange's completion
-				 * starts. The mute count is left where it is,
-				 * because a link being clocked is not mute.
+				 * See docs/notes/m7/x8h7_slave.md, "Announcing a reply when idle".
 				 */
 				if (exchange_in_progress()) {
 					continue;
@@ -3271,31 +2232,15 @@ static void slave_loop(void *a, void *b, void *c)
 					request_assert();
 
 					/*
-					 * A DELIBERATE HOLD IS NOT BEING
-					 * MUTE, and the two look identical
-					 * from here.
+					 * A DELIBERATE HOLD IS NOT BEING MUTE,
+					 * and the two look identical from
+					 * here. The other side waits on a hold
+					 * with no deadline, so nothing here
+					 * may time out against one. The hold
+					 * verb's cap sitting under this limit
+					 * is a coincidence, not a reason.
 					 *
-					 * While this side is holding its own
-					 * flow-control line down, the other
-					 * side is supposed to wait, and it is
-					 * supposed to wait with no deadline -
-					 * the handshake says "not now" and
-					 * promises nothing about when.
-					 * Releasing may be a second or an hour
-					 * away. So nothing in this transport
-					 * may time out against a hold, and a
-					 * watchdog that restarted the part
-					 * during one would break the very
-					 * property the hold exists to test.
-					 *
-					 * Today the verb that takes a hold
-					 * caps it at 5 seconds and this limit
-					 * is about ten, so a hold cannot reach
-					 * it. That is two unrelated constants
-					 * happening not to collide, which is
-					 * not a reason - it is a coincidence
-					 * waiting for somebody to raise the
-					 * cap. Stated here instead.
+					 * See docs/notes/m7/x8h7_slave.md, "A hold is not being mute".
 					 */
 					if (flow_hold_active) {
 						mute_passes = 0u;
@@ -3335,54 +2280,20 @@ static void slave_loop(void *a, void *b, void *c)
 			 */
 			key = irq_lock();
 			/*
-			 * A STOPPED EXCHANGE MEANS THE LENGTH IS WRONG, so go
-			 * to the fallback. A peripheral that was never armed
-			 * says nothing about the length - the arming itself
-			 * failed - so re-arm at the length in force and leave
-			 * it alone. Falling back there would abandon a length
-			 * that may be perfectly correct for a fault that was
-			 * on this side.
-			 */
-			/*
-			 * THROUGH THE POLICY LAYER, NOT STRAIGHT TO THE
-			 * FALLBACK. This read `x8h7x_fallback(&xchg)` and was
-			 * the path that reverted every commanded length:
-			 * during a switch the peripheral is armed for the new
-			 * count while the controller is still clocking the
-			 * old one, so the exchange stops - and an immediate
-			 * fallback here beat the settling window that every
-			 * other failure path respects. Measured at 119 stalls
-			 * in the 140 exchanges of one switch.
-			 */
-			/*
-			 * ==================================================
-			 * ONE VERDICT PER RUN, NOT ONE PER POLL.
-			 * ==================================================
+			 * A STOPPED EXCHANGE MAY MEAN THE LENGTH IS WRONG; a
+			 * peripheral never armed says nothing about the
+			 * length, so it is re-armed at the length in force.
+			 * Either way the verdict goes THROUGH THE POLICY
+			 * LAYER, never straight to the fallback, so the
+			 * settling window holds.
 			 *
-			 * `x8h7x_note_stopped` spends a credit from the
-			 * settling window, and the frozen condition recurs on
-			 * every poll for as long as the controller has not
-			 * followed a length change. Calling it each time spent
-			 * all 256 credits during a legitimate change to 65536
-			 * bytes - 261 were counted - and the length reverted
-			 * before the controller could follow, so the ceiling
-			 * stopped establishing three attempts out of three.
-			 * That is the withdrawn attempt at bounding this, and
-			 * the bound was not what was wrong with it.
+			 * ONE VERDICT PER RUN, NOT ONE PER POLL. A stop
+			 * re-arms and asks for a clock; the length is judged
+			 * only once a RUN of recoveries has produced no valid
+			 * exchange. Only a declared stop is counted, never
+			 * STALL_UNARMED.
 			 *
-			 * So a stop re-arms and asks for a clock, which is free
-			 * and is what a switch in progress needs, and the
-			 * length is only judged once a RUN of recoveries has
-			 * produced no valid exchange. The run is reset by the
-			 * first valid one. See X8H7_STALL_GIVEUP.
-			 */
-			/*
-			 * COUNTED HERE, AND ONLY FOR A DECLARED STOP. An
-			 * arming that did not finish is STALL_UNARMED and
-			 * fires on nearly every exchange at 32 MHz - 430 of
-			 * 444 on the image that measured it - so counting
-			 * those would escalate on a link whose only fault is
-			 * running slowly.
+			 * See docs/notes/m7/x8h7_slave.md, "Recovering from a stop".
 			 */
 			if (why == STALL_STOPPED) {
 				stall_stops++;
@@ -3506,28 +2417,12 @@ static void slave_loop(void *a, void *b, void *c)
 		if (done_len > 0u) {
 			/*
 			 * `done_len` IS IN WORDS AND THIS CALL TAKES BYTES.
+			 * Invalidating too short a range leaves the rest of
+			 * the exchange read from whatever the cache still
+			 * held, and nothing on this core reads an exchange end
+			 * to end to notice.
 			 *
-			 * It read `ROUND_UP(done_len, XCHG_LINE)`, which at
-			 * the 256-byte fallback invalidated 64 bytes of 256 -
-			 * a quarter - so everything past the first 64 bytes
-			 * was read from whatever the cache still held.
-			 *
-			 * WHY NOTHING NOTICED. The bus peripheral computes the
-			 * check field over the wire, so no code on this core
-			 * reads a received exchange end to end; and every
-			 * payload exercised so far is a verb request of eight
-			 * bytes, which lives inside the first 64. It was found
-			 * on the branch that computes the field here instead,
-			 * where the check covers all 252 bytes of the body:
-			 * failures went from 4 in 958 exchanges on an idle
-			 * link to 367 in 726 once real requests were driven,
-			 * because an unchanged buffer reads the same stale as
-			 * fresh and only NEW content exposes it.
-			 *
-			 * So this is latent on this branch rather than
-			 * harmless: the first payload longer than 64 bytes
-			 * that something on this core reads would get stale
-			 * bytes.
+			 * See docs/notes/m7/x8h7_slave.md, "Invalidating in bytes".
 			 */
 			sys_cache_data_invd_range(
 				rx_slot_at[done],
@@ -3536,20 +2431,12 @@ static void slave_loop(void *a, void *b, void *c)
 		}
 
 		/*
-		 * THE SLOT IS NOT FREED UNTIL THE PARSE IS DONE, which is at
-		 * the bottom of this pass, and that is a change from what this
-		 * transport used to do.
+		 * THE SLOT IS NOT FREED UNTIL THE PARSE IS DONE, at the bottom
+		 * of this pass. A slot is in use while it is being parsed, and
+		 * the controller is held off only when the ring is actually
+		 * short of one.
 		 *
-		 * With two buffers the line was dropped HERE, before the
-		 * parse, because holding it through the parse would have idled
-		 * the link for the whole of this thread's work. That was safe
-		 * only through an ordering nobody had written down: the release
-		 * happened as a pass STARTED, so it also meant the previous
-		 * pass had finished reading the buffer the engine was by then
-		 * armed into. Depth makes the rule sayable instead - a slot is
-		 * in use while it is being parsed, and the controller is held
-		 * off only when the ring is actually short of one - so at any
-		 * depth above the minimum the link is not idled at all.
+		 * See docs/notes/m7/x8h7_slave.md, "Freeing the slot after the parse".
 		 */
 		request_release();
 
@@ -3581,34 +2468,16 @@ static void slave_loop(void *a, void *b, void *c)
 				      &bus_stats) == X8H7_OK) {
 			/*
 			 * THE LENGTH THIS EXCHANGE WAS ARMED AT, handed over
-			 * with the buffer, NOT the length now in force.
+			 * with the buffer, NOT the length now in force: the
+			 * thread wakes with a staged length already applied
+			 * while holding a buffer clocked at the old one.
 			 *
-			 * They differ, and on every size increase. The
-			 * interrupt applies a staged length and then releases
-			 * the semaphore, so this thread always wakes with the
-			 * NEW length in force while holding a buffer clocked
-			 * at the OLD one. Asking for the current length here
-			 * computed a region of 1020 for a buffer that carried
-			 * 256 bytes, and the parser then walked 768 bytes that
-			 * were never clocked in this exchange - stale content
-			 * of a buffer sized for the maximum - and handed
-			 * whatever they decoded to a peripheral as subframes.
+			 * `carried` IS IN WORDS, from the transfer-size
+			 * register; the region is bytes, four times that less
+			 * the header. The check word needs no subtraction,
+			 * because the engine never moved it.
 			 *
-			 * It is read off the peripheral's own transfer-size
-			 * register in the completion handler, so it is what
-			 * the hardware was told to move rather than what any
-			 * software copy believes.
-			 */
-			/*
-			 * `carried` IS IN WORDS, because it comes off the
-			 * peripheral's transfer-size register and that counts
-			 * DATA FRAMES - which are words at a 32-bit width.
-			 * The region is bytes, so it is four times that less
-			 * the header.
-			 *
-			 * The check word needs no subtraction here, unlike on
-			 * the build side: the engine never moved it, so the
-			 * count the register reports already excludes it.
+			 * See docs/notes/m7/x8h7_slave.md, "The length a slot was armed at".
 			 */
 			uint16_t carried = done_len;
 			uint16_t region = (uint16_t)
@@ -3660,37 +2529,13 @@ static void slave_loop(void *a, void *b, void *c)
 			}
 		} else {
 			/*
-			 * ==========================================
-			 * KEEP THE BYTES OF A HEADER THAT WOULD NOT
-			 * PARSE, BECAUSE NO COUNTER CAN SUBSTITUTE
-			 * FOR THEM
-			 * ==========================================
+			 * KEEP THE BYTES OF A HEADER THAT WOULD NOT PARSE.
+			 * Four bytes separate a framing offset, an unfed
+			 * transmit side, corruption on the wire and a clock
+			 * problem, where no counter can. The first is kept as
+			 * well as the last.
 			 *
-			 * This is the branch that reverts 512 through
-			 * 4096 under load, and `docs/returnpath.md`
-			 * records the mechanism as unexplained: those
-			 * lengths establish with zero shorts and zero
-			 * underruns, so whatever fails them is here,
-			 * on exchanges that COMPLETED at the armed
-			 * length and then carried four bytes that are
-			 * not a header.
-			 *
-			 * A count cannot say which of those it is,
-			 * and the candidates need different fixes: a
-			 * header shifted by a byte or two is a
-			 * framing offset, all zeros is a transmit
-			 * side that was never fed, a plausible size
-			 * with a wrong check is corruption on the
-			 * wire, and uniform garbage is a clock
-			 * problem. Four bytes of evidence separates
-			 * them; four more counters would not.
-			 *
-			 * THE FIRST IS KEPT AS WELL AS THE LAST. The
-			 * first failure after a length change is the
-			 * one that explains the change; the last is
-			 * whatever the link settled into, and by the
-			 * time anybody reads a counter the two are
-			 * usually not the same exchange.
+			 * See docs/notes/m7/x8h7_slave.md, "Keeping a bad header's bytes".
 			 */
 			const uint8_t *h = rx_slot_at[done];
 
@@ -3771,34 +2616,13 @@ parsed:
 				/*
 				 * Declared only when there is payload, because
 				 * an empty frame is not an item of traffic.
+				 * The armed slot already holds an empty frame,
+				 * since the completion handler zeroes the
+				 * header of every slot it finishes. Declaring
+				 * an empty one occupies a slot `tx_waiting`
+				 * cannot see, and can stop the link.
 				 *
-				 * This end having nothing to say is ordinary:
-				 * the exchange is full duplex and the far end
-				 * may be streaming into a side that has no
-				 * reply to make. The right content for this
-				 * side is then an empty frame - a header
-				 * declaring no payload, which the far end reads
-				 * as nothing to take - and that is already what
-				 * the armed slot holds, because the completion
-				 * handler zeroes the header of every slot it
-				 * finishes clocking. So leaving it undeclared
-				 * loses nothing: the next exchange still clocks
-				 * a well-formed empty frame, and the slot stays
-				 * available to the producer.
-				 *
-				 * Declaring it cost the link instead. At the
-				 * minimum depth the ring has one spare slot, so
-				 * one undeclared-payload frame counted as
-				 * occupancy filled it; `tx_waiting` asks
-				 * whether any slot holds PAYLOAD, so it then
-				 * reported nothing waiting and no request for a
-				 * clock went out. With nothing clocked, no
-				 * completion freed the slot and no exchange
-				 * published a receive slot, so this thread ran
-				 * no further pass - measured on the board at a
-				 * 32 MHz core clock and a 25 MHz bus, where the
-				 * link stopped with both rings idle, the flow
-				 * line clear and the request interrupt frozen.
+				 * See docs/notes/m7/x8h7_slave.md, "Declaring only real payload".
 				 */
 				if (built > 0u) {
 					key = irq_lock();
@@ -3910,18 +2734,11 @@ static void program_peripheral(SPI_TypeDef *spi)
 	LL_SPI_SetTransferDirection(spi, LL_SPI_FULL_DUPLEX);
 
 /*
- * ANY CHECK FIELD AT ALL, not only the 16-bit one.
+ * ANY CHECK FIELD AT ALL, not only the 16-bit one. The width is chosen inside,
+ * from the selected field, so adding a third field cannot silently turn the
+ * unit off again.
  *
- * This read `== X8H7_CHECK_FIELD_CRC16` while the selection below it had
- * already moved to `X8H7_CHECK_FIELD_CRC32`, so the whole block compiled out
- * and `LL_SPI_DisableCRC` ran in its place. The peripheral then appended no
- * check word while the controller computed and expected one, and the
- * registers said so plainly once they were read: the check size left at its
- * reset value of 8 bits and the enable bit clear, beside a data size that had
- * correctly become 32.
- *
- * The width is chosen inside, from the selected field, so adding a third
- * field cannot silently turn the unit off again.
+ * See docs/notes/m7/x8h7_slave.md, "Enabling any check field".
  */
 #if X8H7_CHECK_FIELD != X8H7_CHECK_FIELD_NONE
 	/*
@@ -3994,37 +2811,15 @@ static void program_peripheral(SPI_TypeDef *spi)
 #endif
 
 	/*
-	 * ==================================================================
-	 * SOFTWARE SLAVE-SELECT, WHICH IS WHAT THE VENDOR'S FIRMWARE USES.
-	 * ==================================================================
+	 * SOFTWARE SLAVE-SELECT, WHICH IS WHAT THE VENDOR'S FIRMWARE USES. The
+	 * peripheral shifts on the clock and the exchange is bounded by the
+	 * transfer size. With hardware management it waits for its own
+	 * slave-select input and, on this board, never shifted at all.
 	 *
-	 * `SPI_NSS_SOFT` in `MX_SPI3_Init` of the vendor's own coprocessor
-	 * firmware, which runs on this board, on these pins, against this
-	 * controller driver - re-proved on 2026-11-29 by reverting to it and
-	 * watching the link answer immediately.
+	 * The edge interrupt is unaffected: the external interrupt controller
+	 * watches the pin whichever peripheral owns it.
 	 *
-	 * WHAT IT CHANGES. With software management the peripheral does not
-	 * gate shifting on its slave-select input at all: it shifts on the
-	 * clock, and the exchange is bounded by the transfer size. With
-	 * hardware management - which is what this line used to select - the
-	 * peripheral requires its own slave-select input to be asserted
-	 * before it will shift, and on this board it never shifted.
-	 *
-	 * MEASURED 2026-11-29. With hardware slave-select: the peripheral
-	 * enabled, pins muxed, queue full, 24 slave-select edges counted, and
-	 * both engines still at their full counts with the receive buffer all
-	 * zeros. Not one frame moved in either direction. See
-	 * docs/MEASURED.md.
-	 *
-	 * THE EDGE INTERRUPT IS UNAFFECTED. It comes from the external
-	 * interrupt controller, which watches the pin independently of which
-	 * peripheral owns it - that was proved by the same measurement, where
-	 * edges were counted while the data path was dead. So this side still
-	 * learns when an exchange ended and still re-arms on it.
-	 *
-	 * The vendor also leaves PA15 as a plain input rather than handing it
-	 * to this peripheral. That is consistent with software management
-	 * ignoring the pin, and is not required for the bus to work.
+	 * See docs/notes/m7/x8h7_slave.md, "Software slave-select".
 	 */
 	LL_SPI_SetNSSMode(spi, LL_SPI_NSS_SOFT);
 
@@ -4091,27 +2886,16 @@ static int configure_dma(void)
 	tx_cfg.source_data_size = X8H7_WORD_BYTES;
 	tx_cfg.dest_data_size = X8H7_WORD_BYTES;
 	/*
-	 * THE BURST LENGTH IS IN BYTES, NOT IN TRANSFERS, and this was 1.
-	 *
-	 * The framework divides the burst by the element size to decide
-	 * between a single transfer and a burst of 4, 8 or 16, and refuses
-	 * outright when the burst is not a whole number of elements:
+	 * THE BURST LENGTH IS IN BYTES, NOT IN TRANSFERS. The framework
+	 * refuses a burst that is not a whole number of elements:
 	 *
 	 *     if (z_burst % z_size != 0) { return -ENOTSUP; }
 	 *
-	 * At a one-byte element 1 % 1 was 0 and the quotient was 1, so a
-	 * literal 1 asked for single transfers and got them. At a four-byte
-	 * element 1 % 4 is 1, so the configuration was REFUSED - and the
-	 * refusal is the whole failure that followed. `configure_dma` returned
-	 * -EIO, `x8h7_bus_start` gave up before `x8h7x_init`, nothing was ever
-	 * armed, and the part sat in the idle thread with no fault, raising no
-	 * request and driving nothing onto the bus. The controller then read
-	 * 252 zero bytes every exchange, and the only symptom anywhere was a
-	 * check field of zero against a value that turned out to be exactly
-	 * the check of an all-zero buffer.
+	 * and that refusal leaves the part unarmed with nothing to report.
+	 * Written as the element size so the quotient is 1, single transfers,
+	 * whatever the width becomes.
 	 *
-	 * Written as the element size so the quotient is 1 whatever the width
-	 * becomes, which is what asks for single transfers.
+	 * See docs/notes/m7/x8h7_slave.md, "The burst length is in bytes".
 	 */
 	tx_cfg.source_burst_length = XCHG_BURST_BYTES;
 	tx_cfg.dest_burst_length = XCHG_BURST_BYTES;
@@ -4631,23 +3415,12 @@ uint16_t x8h7_exchange_words(void)
 }
 
 /*
- * THIS TRUNCATES AT THE CEILING AND THAT IS A KNOWN, OPEN FAULT.
+ * THIS TRUNCATES AT THE CEILING AND THAT IS A KNOWN, OPEN FAULT. At 16384
+ * words the length is 65536 BYTES, one past what 16 bits hold, so this returns
+ * 0. Widening this return alone is not the fix; the ceiling needs a pass that
+ * follows every byte-valued length through both trees.
  *
- * At 16384 words the length is 65536 BYTES, one past what 16 bits hold, so
- * this returns 0 and the exch verb reports a length of zero - which is why
- * 65536 is the one length tools/linklen.py still refuses while every length
- * from 256 to 32768 carries the link clean. The negotiation itself counts
- * words for exactly this reason; it is the byte-valued copies of it that are
- * too narrow. tools/linkcheck.py already asserts the pair: the ceiling is
- * past 16 bits of bytes and the same length in words still fits.
- *
- * WIDENING THIS ALONE IS NOT THE FIX, measured 2026-12-04. Changing this
- * return and its three holders in main.c to 32 bits produced an image that
- * answered no verb at all - no reply to whoami, with zero check errors and
- * zero resyncs, so nothing was arriving rather than arriving corrupt. The
- * cause was not found and the change was reverted rather than left in. So
- * the ceiling needs a pass of its own that follows every byte-valued length
- * through both trees, not a type change at the accessor.
+ * See docs/notes/m7/x8h7_slave.md, "Byte length truncation at the ceiling".
  */
 uint32_t x8h7_exchange_bytes(void)
 {
@@ -4866,46 +3639,25 @@ int x8h7_flow_held(void)
 /*
  * Hold the back-pressure line asserted for a while, on command.
  *
- * THIS EXISTS BECAUSE THE MECHANISM IS OTHERWISE UNTESTABLE FROM OUTSIDE.
- * In normal running the line is asserted between an exchange completing and
- * the thread collecting it, which at 480 MHz is a few microseconds against a
- * transfer roughly 1425 microseconds away - so the controller has never once
- * found it asserted, and its `flow_waits` counter has stayed at zero.
+ * THIS EXISTS BECAUSE THE MECHANISM IS OTHERWISE UNTESTABLE FROM OUTSIDE: in
+ * normal running the line is asserted far too briefly for the controller ever
+ * to find it, so a zero wait count proves nothing. Holding it longer than one
+ * transfer interval forces the question.
  *
- * A reader of that zero would conclude the controller honors the line and
- * has simply never needed to wait. A controller with the pin misrouted, the
- * polarity inverted, or the wait optimized out reports the same zero, so
- * nothing in it supports that conclusion.
+ * IT DOES NOT TOUCH THE HANDOFF, so no data is at risk while it is held.
+ * Bounded at five seconds.
  *
- * Holding the line deliberately for longer than one transfer interval forces
- * the question: the controller must either count a wait or start a transfer
- * with the line still asserted.
- *
- * IT DOES NOT TOUCH THE HANDOFF, so no data is at risk while it is held -
- * this asks the controller to wait, it does not make this side unready. If
- * the controller ignores the line the link simply runs as it does today,
- * which is why this is safe to leave in a shipped image.
- *
- * Bounded at five seconds, so a command that is never followed up cannot
- * wedge the link for longer than a person waits before looking.
+ * See docs/notes/m7/x8h7_slave.md, "The commanded hold".
  */
 #define X8H7_FLOW_HOLD_MS_MAX   5000u
 
 /*
- * A TIMER, NOT A POLL IN THE THREAD LOOP, and the first version got this
- * wrong in a way that made the test instrument lie.
+ * A TIMER, NOT A POLL IN THE THREAD LOOP. The thread runs when an exchange
+ * completes or its stall wait expires, and a held line is what stops exchanges
+ * completing, so a release from the thread would wait on the very thing the
+ * hold prevents.
  *
- * Releasing the hold from the thread's own loop cannot work, because the
- * thread runs when an exchange completes or when its 50 ms stall wait
- * expires - and a held line is precisely what stops exchanges completing. So
- * a commanded hold of 1 ms stayed asserted until the controller's own 2 ms
- * bound expired, and every short hold was recorded as a timeout. The branch
- * the test existed to demonstrate, a wait the line clears on its own, could
- * not happen at all.
- *
- * The mechanism being tested never had that circularity: its release comes
- * from the thread collecting a buffer that has already arrived, which needs
- * no further exchange.
+ * See docs/notes/m7/x8h7_slave.md, "Releasing a hold on a timer".
  */
 static void flow_hold_expired(struct k_timer *t)
 {
@@ -4968,25 +3720,16 @@ int x8h7_flow_hold_remaining(void)
 int x8h7_command_exchange(uint16_t n)
 {
 	/*
-	 * A LENGTH THE ARENA CANNOT SERVE IS REFUSED HERE, and this is the
-	 * only end of the negotiation that can refuse it for this reason.
+	 * A LENGTH THE ARENA CANNOT SERVE IS REFUSED HERE, the only end of the
+	 * negotiation that can refuse it for this reason. Today it refuses
+	 * nothing; it becomes reachable if the arena shrinks or the minimum
+	 * depth grows.
 	 *
-	 * The arena divides into at least two slots at every length the
-	 * protocol itself allows, so today this refuses nothing - the largest
-	 * length is 65536, which is exactly one stride, and the arena is two of
-	 * those. It becomes reachable the moment the arena is made smaller or
-	 * the minimum depth larger, and then it is the difference between a
-	 * refusal the operator reads and an exchange armed at a length its slot
-	 * cannot hold.
+	 * IT IS A REFUSAL AND NOT A CARVE: this runs inside the parse of the
+	 * exchange that carried the command, so a slot is held now. The carve
+	 * happens at the arming where the new length comes into force.
 	 *
-	 * IT IS A REFUSAL AND NOT A CARVE. Carving cannot happen here: this
-	 * runs inside the verb dispatch, which runs inside the parse of the
-	 * exchange that carried the command, so a slot is being held at this
-	 * instant and the ring would rightly refuse to have its addresses
-	 * moved. The carve happens in the completion handler, at the arming
-	 * where the new length comes into force - and the state machine holds
-	 * a RISE back until the ring is empty, so that arming is one where
-	 * every slot can be moved.
+	 * See docs/notes/m7/x8h7_slave.md, "Refusing an unservable length".
 	 */
 	/* `n` is a word count, the arena is bytes, so convert once here. */
 	if ((uint32_t)n * X8H7_WORD_BYTES > rx_carved_for &&

@@ -26,28 +26,13 @@
 #define X8H7_CLK_WAITSTATES   3   /* the vendor refused the wait states */
 #define X8H7_CLK_PARKED       4   /* the loop did not re-lock; on the oscillator */
 /*
- * THE DIVIDER DID NOT TAKE THE VALUE IT WAS WRITTEN. MEASURED 2026-12-06:
- * with PLL1 enabled and locked, all three writes to `PLL1DIVR` were dropped
- * by the hardware and the register still read its booted P, Q and R
- * afterwards. Nothing reported an error - the writes simply had no effect.
- *
- * WHAT THAT COST, AND WHY THERE IS A CODE FOR IT. The sequence took the write
- * on trust, lowered the flash wait states for the rate it believed it had
- * reached, and the part was still running at twice that. `FLASH_ACR` read one
- * wait state against a 240 MHz bus, so the next instruction fetch returned
- * something that was not the instruction, and the core ended in a hard fault
- * with the link dead and the debug port the only way in.
- *
- * So the divider is read back, and every figure downstream - the wait states
- * and the rate handed to the kernel - comes from what the register holds
- * rather than from what was asked for.
- *
- * THE READ-BACK STAYS WHATEVER THE MECHANISM IS. Gating the three loop
- * outputs off around the write was measured on 2026-12-06 and did not make
- * the register writable either: `PLL1DIVR` still held P=Q=R=2 with
- * `RCC_PLLCFGR` showing the enables back on. The loop is stopped outright
- * now, which is what the vendor documents - and this code is what reports it
- * if that turns out not to be enough either.
+ * THE DIVIDER DID NOT TAKE THE VALUE IT WAS WRITTEN. A dropped write to
+ * `PLL1DIVR` reports no error, so the divider is read back, and every figure
+ * downstream - the wait states and the rate handed to the kernel - comes from
+ * what the register holds rather than from what was asked for. Wait states
+ * lowered for a rate the part never reached are a hard fault. The read-back
+ * stays whatever the write mechanism is.
+ * See docs/notes/m7/coreclock.md, "The divider write that was dropped".
  */
 #define X8H7_CLK_DIVP_REFUSED 5
 /*
@@ -150,30 +135,17 @@ int x8h7_coreclock_set(uint32_t target_hz);
  * THE SAME CHANGE, BUT IT UNDOES ITSELF UNLESS SOMEBODY SAYS OTHERWISE
  * ===========================================================================
  *
- * WHAT THIS IS FOR, STATED AS THE FAILURE IT COVERS. A rung is reached by
- * commanding it over the link, and the link runs on the clock being changed.
- * A rung where the link stops answering therefore cannot be left: the command
- * that would bring the part back is carried by the thing that just died. The
- * project has one such rung already - 32 MHz, which `docs/PLAN.md` records as
- * answering nothing while its wire stays healthy - and every experiment there
- * would otherwise cost a debug-port reset to get out of.
- *
- * So the change is applied with a deadline. If `x8h7_coreclock_keep` is not
- * called within `hold_s` seconds, the part returns to the rate it booted at
- * on its own, with no command and nothing of the caller's running.
- *
- * `hold_s` of zero arms no return and is exactly `x8h7_coreclock_set`.
- *
- * THIS IS THE PATTERN THE FIRMWARE UPDATE PATH ALREADY USES, deliberately:
- * stage, try, and confirm only once the thing is known to work, with the
- * untouched state as the automatic outcome. The difference is the timescale
- * and that the state lives in a timer rather than on disk - which is the
- * right trade here, because a clock change does not survive a restart anyway.
+ * A rung is commanded over the link, which runs on the clock being changed,
+ * so a rung where the link stops answering cannot be left by command. So the
+ * change is applied with a deadline: if `x8h7_coreclock_keep` is not called
+ * within `hold_s` seconds, the part returns to the rate it booted at on its
+ * own. `hold_s` of zero arms no return and is exactly `x8h7_coreclock_set`.
  *
  * THE RETURN RUNS ON THE SYSTEM WORK QUEUE, not from a timer callback, so it
  * is a thread and may take the semaphore and assert back pressure like any
  * other caller. It is scheduled AFTER the change has been applied, so the
  * timeout is counted against the rate that is actually in force.
+ * See docs/notes/m7/coreclock.md, "Trial changes that undo themselves".
  */
 int x8h7_coreclock_set_for(uint32_t target_hz, uint32_t hold_s);
 
@@ -204,59 +176,26 @@ void x8h7_coreclock_init(void);
  * THE BREADCRUMB, AND WHY IT IS NOT IN `.bss`
  * ===========================================================================
  *
- * ON 2026-12-06 THE FIRST COMMANDED CHANGE PUT THE CORE IN A HARD FAULT and
- * the sequence had no way to say where. Read over the debug port afterwards:
- * every counter zero, the clock tree at its booted values, and the core
- * sitting in the fault handler. Three separate accounts fit those readings -
- * a refusal before any register was touched, a fault partway through, and a
- * restart that re-zeroed the evidence - and nothing on the part could tell
- * them apart. Hours went into narrowing it by inference from register
- * contents, and the answer was still a list of candidates.
+ * A record of the last change attempt that survives the fault or restart it
+ * describes. `.bss` is cleared at startup, so counters there read the same
+ * after a restart as before the first attempt; this block lives in a section
+ * the startup code does not clear.
  *
- * The counters could not help, because `.bss` is cleared at startup: after a
- * restart they read exactly as they do before the first attempt. **A
- * diagnostic that is erased by the event it diagnoses reports on the wrong
- * run.** This project has recorded that shape before - `tools/m7peek.py`
- * exists because the counters were reachable only through the link, which is
- * the thing that breaks.
- *
- * So the trace lives in a section the startup code does not clear, and
- * carries `magic` to say whether its contents mean anything. Memory that has
- * never been written holds whatever was last in it at power-on, and every
- * 32-bit value there is a syntactically valid step number - so without the
- * magic word a reader is handed a step it has no way to doubt, and sends the
- * next flash after whichever statement that number names.
+ * `magic` says whether the contents mean anything. Memory never written holds
+ * whatever was there at power-on, and every 32-bit value is a valid step
+ * number, so without it a reader is handed a step it has no way to doubt.
  *
  * `step` is written BEFORE each action, so after a fault it names the action
  * that was in progress rather than the last one that finished.
+ * See docs/notes/m7/coreclock.md, "The breadcrumb".
  */
 /*
- * THE MAGIC WORD MOVES WHENEVER THE STEP NUMBERS DO, and that is the whole
- * reason it is a word rather than a flag. The block is NOT cleared at
- * startup, so a trace written by one image is still in memory when the next
- * one boots. Keeping the magic across a renumbering would leave the new image
- * reading an old `step` against a new table - a valid number meaning a
- * different statement, which is the shape of error this block exists to stop.
- * Changing it makes the stale block fail the check and be cleared.
- *
- * "CLK1" -> "CLK2" on 2026-12-06, when the divider read-back added a step in
- * the middle of the sequence.
- *
- * "CLK2" -> "CLK3" on 2026-12-06, when stopping the loop replaced gating its
- * outputs and put three new steps in the middle. A `step` of 11 meant "about
- * to move the core back" under CLK2 and means "about to restart the loop"
- * under CLK3, so a stale block read against this table would name a statement
- * four places away from where the part actually stopped.
- *
- * "CLK3" -> "CLK4" when the voltage scale moved into the sequence, with one
- * step before the wait states rise and one after they fall. The report
- * counters live in the same uncleared memory and grew six fields, so the
- * new magic word is also what clears a block laid out for the old struct.
- *
- * "CLK4" -> "CLK5" when the multiplier joined the sequence: the trace and
- * the report each grew a field, so a block written by the CLK4 layout is
- * cleared rather than read at the wrong offsets. The step numbers did not
- * change; step DIVP now writes the multiplier as well as the dividers.
+ * THE MAGIC WORD MOVES WHENEVER THE STEP NUMBERS DO, OR THE LAYOUT OF THE
+ * TRACE OR THE REPORT COUNTERS. The block is NOT cleared at startup, so a
+ * trace written by one image is still in memory when the next one boots; a
+ * new magic word makes the stale block fail the check and be cleared, rather
+ * than read against a new step table or at the wrong offsets.
+ * See docs/notes/m7/coreclock.md, "Magic word history".
  */
 #define X8H7_CLK_TRACE_MAGIC  0x434C4B35u  /* "CLK5" */
 
@@ -304,26 +243,13 @@ struct x8h7_clk_trace {
 	 */
 	uint32_t fault_step;
 	/*
-	 * ===================================================================
 	 * THREE REGISTERS CAPTURED FROM INSIDE THE WINDOW, BECAUSE THE WINDOW
-	 * CANNOT BE OBSERVED FROM OUTSIDE IT
-	 * ===================================================================
-	 *
-	 * The sequence masks interrupts, stops the loop, writes, restarts it
-	 * and waits for the lock. By the time any reader can ask a question
+	 * CANNOT BE OBSERVED FROM OUTSIDE IT. By the time any reader can ask,
 	 * the loop is running again, so registers read afterwards say what the
-	 * sequence LEFT and not what it passed through.
-	 *
-	 * THAT COST A CONCLUSION ON 2026-12-06. Gating the three outputs off
-	 * around the write did not make the divider writable, and the
-	 * registers read afterwards showed the enables back on - which proves
-	 * the re-enable took effect and says nothing about whether the disable
-	 * ever did. The finding was sound and its proof was an inference, and
-	 * it did not have to be: the sequence holds the only vantage point
-	 * there is, so the sequence is what has to take the reading.
-	 *
-	 * Captured raw rather than reduced to a flag, so a reading nobody
-	 * anticipated is still legible to whoever reads it next.
+	 * sequence LEFT and not what it passed through; only the sequence can
+	 * take these. Captured raw, so a reading nobody anticipated is still
+	 * legible.
+	 * See docs/notes/m7/coreclock.md, "Readings from inside the window".
 	 */
 	uint32_t cr_after_off;      /* RCC_CR once the loop was seen stopped */
 	uint32_t divr_after_write;  /* PLL1DIVR after the writes, before restart */
