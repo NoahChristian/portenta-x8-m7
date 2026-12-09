@@ -57,6 +57,9 @@
 /* The transport's own channel: text keys and values. */
 #define X8H7_OP_STATUS          0x20
 #define X8H7_OP_STATUS_GET      0x21
+/* The frame stamp: boot epoch's low byte, then a frame number. */
+#define X8H7_OP_SEQ             0x22
+#define X8H7_SEQ_BYTES          2u
 #define X8H7_PROTO_MAX          256u
 
 #define X8H7_FLOW_POLL_US       5u
@@ -163,6 +166,18 @@ module_param_named(rx_oversize, x8h7_rx_oversize, ulong, 0444);
 module_param_named(rx_malformed, x8h7_rx_malformed, ulong, 0444);
 module_param_named(rx_truncated, x8h7_rx_truncated, ulong, 0444);
 module_param_named(tx_dropped, x8h7_tx_dropped, ulong, 0444);
+
+/* Frame stamps: frames that carried one, repeats dropped, numbers skipped. */
+static unsigned long x8h7_rx_stamped, x8h7_rx_repeats, x8h7_rx_seq_gaps;
+module_param_named(rx_stamped, x8h7_rx_stamped, ulong, 0444);
+module_param_named(rx_repeats, x8h7_rx_repeats, ulong, 0444);
+MODULE_PARM_DESC(rx_repeats,
+	"received frames dropped for repeating the last frame's stamp");
+module_param_named(rx_seq_gaps, x8h7_rx_seq_gaps, ulong, 0444);
+MODULE_PARM_DESC(rx_seq_gaps,
+	"frame numbers skipped between stamped frames: coprocessor frames lost");
+static bool x8h7_seq_seen;
+static u8 x8h7_seq_epoch, x8h7_seq_last;
 
 /* Back pressure: pauses, and which path ended each one. */
 static unsigned long x8h7_flow_pause, x8h7_flow_wakes, x8h7_flow_recheck;
@@ -532,6 +547,43 @@ static void x8h7_walk(struct x8h7_link *l, const u8 *p, unsigned int size)
 	}
 }
 
+/*
+ * True when a received payload repeats the last stamped frame accepted.
+ *
+ * The coprocessor re-sends a slot when it counts an exchange short, and the
+ * count can read short for a frame this end already took whole: measured with
+ * the coprocessor's core halted, in docs/MEASURED.md. The re-sent frame keeps
+ * its stamp, so a stamp equal to the last one is that repeat. A frame with no
+ * stamp (older firmware, or an empty frame) is never a repeat.
+ */
+static bool x8h7_repeat(const u8 *p, unsigned int size)
+{
+	u8 epoch, seq;
+
+	if (size < X8H7_SUBHDR_BYTES + X8H7_SEQ_BYTES ||
+	    p[0] != X8H7_PERIPH_PROTOCOL || p[1] != X8H7_OP_SEQ ||
+	    get_unaligned_le16(p + 2) != X8H7_SEQ_BYTES)
+		return false;
+	epoch = p[X8H7_SUBHDR_BYTES];
+	seq = p[X8H7_SUBHDR_BYTES + 1];
+	x8h7_rx_stamped++;
+	if (x8h7_seq_seen && epoch == x8h7_seq_epoch) {
+		if (seq == x8h7_seq_last) {
+			x8h7_rx_repeats++;
+			pr_info_ratelimited("x8h7: frame %u repeated, dropped (%lu so far)\n",
+					    seq, x8h7_rx_repeats);
+			return true;
+		}
+		x8h7_rx_seq_gaps += (u8)(seq - x8h7_seq_last - 1);
+	}
+	/* A new epoch byte is a restarted coprocessor: its numbering starts
+	 * over and nothing is compared across it. */
+	x8h7_seq_seen = true;
+	x8h7_seq_epoch = epoch;
+	x8h7_seq_last = seq;
+	return false;
+}
+
 /* The received header decides whether the exchange counts as evidence that
  * both ends agree on the length. All zeros is the absence of a frame. */
 static void x8h7_take(struct x8h7_link *l, unsigned int exch)
@@ -558,6 +610,8 @@ static void x8h7_take(struct x8h7_link *l, unsigned int exch)
 	if (pkt_debug)
 		x8h7_dump("recv", l->rx);
 	if (!size)
+		return;
+	if (x8h7_repeat(l->rx + X8H7_HDR_BYTES, size))
 		return;
 	if (x8h7_tap_fn)
 		x8h7_tap_fn(x8h7_tap_ctx, l->rx, size + X8H7_HDR_BYTES);

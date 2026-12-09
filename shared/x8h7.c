@@ -42,6 +42,7 @@ int x8h7_begin(struct x8h7_builder *b, uint8_t *buf, size_t cap)
 	b->cap = cap;
 	b->len = X8H7_HDR_BYTES;   /* reserved; written by finish() */
 	b->overflowed = 0;
+	b->seq_end = 0u;
 	memset(buf, 0, X8H7_HDR_BYTES);
 	return X8H7_OK;
 }
@@ -124,12 +125,44 @@ int x8h7_finish(struct x8h7_builder *b, size_t *total)
 		return X8H7_E_NO_ROOM;
 	}
 
+	/* A stamp with nothing after it is taken back out: an empty superframe
+	 * repeated changes nothing, so it needs no number. */
+	if (b->seq_end != 0u && b->len == b->seq_end) {
+		b->len = X8H7_HDR_BYTES;
+		b->seq_end = 0u;
+	}
+
 	payload = (uint16_t)(b->len - X8H7_HDR_BYTES);
 	x8h7_write_header(b->buf, payload);
 	if (total != NULL) {
 		*total = b->len;
 	}
 	return X8H7_OK;
+}
+
+int x8h7_add_seq(struct x8h7_builder *b, uint8_t epoch, uint8_t seq)
+{
+	const uint8_t d[X8H7_SEQ_BYTES] = { epoch, seq };
+	int rc;
+
+	if (b == NULL || b->buf == NULL) {
+		return X8H7_E_ARG;
+	}
+	/* First or not at all: the host looks for it at the start only. */
+	if (b->len != X8H7_HDR_BYTES) {
+		return X8H7_E_ARG;
+	}
+	rc = x8h7_add(b, X8H7_PERIPH_PROTOCOL, X8H7_OP_SEQ, d,
+	              (uint16_t)X8H7_SEQ_BYTES);
+	if (rc == X8H7_OK) {
+		b->seq_end = b->len;
+	}
+	return rc;
+}
+
+int x8h7_stamped(const struct x8h7_builder *b)
+{
+	return (b != NULL && b->seq_end != 0u) ? 1 : 0;
 }
 
 /* ---------------------------------------------------------------- parsing */

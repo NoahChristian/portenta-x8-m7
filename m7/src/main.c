@@ -192,6 +192,10 @@ static size_t g_out_len;
 static uint32_t g_out_dropped;
 static struct k_spinlock g_out_lock;
 
+/* The number in the next frame stamp. Only x8h7_build_outgoing touches it,
+ * and only the transport's thread calls that. */
+static uint8_t g_frame_seq;
+
 /*
  * The return-path generator's state. See the note beside V_TXFILL.
  *
@@ -2282,6 +2286,15 @@ size_t x8h7_build_outgoing(uint8_t *buf, size_t cap)
 		return 0;
 	}
 
+	/*
+	 * THE FRAME STAMP, FIRST. A short exchange re-arms the slot this
+	 * builds into without calling here again, so the re-sent frame carries
+	 * the same stamp and the host drops it instead of delivering its bytes
+	 * twice. If nothing follows, finish takes the stamp back out.
+	 * See docs/PROTOCOL.md, "The frame stamp".
+	 */
+	(void)x8h7_add_seq(&b, (uint8_t)bootepoch_count(), g_frame_seq);
+
 	key = k_spin_lock(&g_out_lock);
 
 	/*
@@ -2445,6 +2458,9 @@ size_t x8h7_build_outgoing(uint8_t *buf, size_t cap)
 		/* A superframe that lost a subframe produces nothing, and the
 		 * queued bytes stay queued for the next exchange. */
 		return 0;
+	}
+	if (x8h7_stamped(&b)) {
+		g_frame_seq++;
 	}
 	return total;
 }

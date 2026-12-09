@@ -349,5 +349,51 @@ int x8h7_selftest(void)
 	      == X8H7_OK, "and walks without delivering anything");
 	CHECK(s.count == 0, "with no subframes");
 
+	/* ---- the frame stamp ------------------------------------------- */
+	/* Stamped and carrying data: the stamp is the first subframe. */
+	x8h7_begin(&b, buf, sizeof(buf));
+	CHECK(x8h7_add_seq(&b, 0x7Au, 0x05u) == X8H7_OK, "a stamp is added");
+	CHECK(x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, "hi", 2u) == X8H7_OK,
+	      "and data after it");
+	CHECK(x8h7_finish(&b, &total) == X8H7_OK, "a stamped superframe finishes");
+	CHECK(x8h7_stamped(&b) == 1, "and reports it went out stamped");
+	CHECK(total == X8H7_HDR_BYTES + 2u * X8H7_SUBHDR_BYTES
+	               + X8H7_SEQ_BYTES + 2u, "stamp and data both counted");
+	CHECK(buf[4] == X8H7_PERIPH_PROTOCOL && buf[5] == X8H7_OP_SEQ &&
+	      buf[6] == X8H7_SEQ_BYTES && buf[7] == 0u &&
+	      buf[8] == 0x7Au && buf[9] == 0x05u,
+	      "the stamp is first: protocol channel, its opcode, two bytes, "
+	      "epoch then number");
+
+	/* Stamped and nothing else: header only, no number used. */
+	x8h7_begin(&b, buf, sizeof(buf));
+	CHECK(x8h7_add_seq(&b, 1u, 2u) == X8H7_OK, "a stamp alone is added");
+	CHECK(x8h7_finish(&b, &total) == X8H7_OK, "and finishes");
+	CHECK(total == X8H7_HDR_BYTES, "but goes out header only");
+	CHECK(x8h7_stamped(&b) == 0, "and does not count as stamped");
+	CHECK(x8h7_parse_header(buf, &size, &stats) == X8H7_OK && size == 0u,
+	      "and parses as an empty superframe");
+
+	/* Only first: after any other subframe the stamp is refused. */
+	x8h7_begin(&b, buf, sizeof(buf));
+	(void)x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, "x", 1u);
+	CHECK(x8h7_add_seq(&b, 1u, 2u) == X8H7_E_ARG,
+	      "MUST REFUSE a stamp that would not be first");
+
+	/* A host walking a stamped frame sees the stamp as one more subframe
+	 * on the protocol channel, which a receiver that does not know the
+	 * opcode ignores. */
+	x8h7_begin(&b, buf, sizeof(buf));
+	(void)x8h7_add_seq(&b, 3u, 4u);
+	(void)x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, "z", 1u);
+	(void)x8h7_finish(&b, &total);
+	memset(&s, 0, sizeof(s));
+	CHECK(x8h7_parse_payload(&buf[X8H7_HDR_BYTES],
+	                         (uint16_t)(total - X8H7_HDR_BYTES), on_sub,
+	                         NULL, &stats) == X8H7_OK && s.count == 2 &&
+	      s.periph[0] == X8H7_PERIPH_PROTOCOL && s.opcode[0] == X8H7_OP_SEQ &&
+	      s.periph[1] == X8H7_PERIPH_UI && s.first_byte[1] == 'z',
+	      "a stamped superframe walks as the stamp, then the data");
+
 	return fails;
 }

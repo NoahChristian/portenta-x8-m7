@@ -325,6 +325,16 @@ extern "C" {
 #define X8H7_OP_STATUS      0x20u  /* a package, unsolicited or in answer */
 #define X8H7_OP_STATUS_GET  0x21u  /* ask for one */
 
+/*
+ * The frame stamp, coprocessor to host only: first subframe of every
+ * superframe that carries anything, two bytes - the low byte of the boot
+ * epoch, then a number that advances once per superframe built. A short
+ * exchange re-sends its slot unchanged, so a repeat carries the same pair and
+ * the host drops it. See docs/PROTOCOL.md, "The frame stamp".
+ */
+#define X8H7_OP_SEQ         0x22u
+#define X8H7_SEQ_BYTES      2u
+
 #define X8H7_OK            0
 #define X8H7_E_ARG       (-1)
 #define X8H7_E_NO_ROOM   (-2)
@@ -347,11 +357,23 @@ struct x8h7_builder {
 	size_t cap;
 	size_t len;      /* bytes used, including the reserved header */
 	int overflowed;  /* a subframe did not fit; see x8h7_finish */
+	size_t seq_end;  /* where the stamp ends, 0 with no stamp */
 };
 
 int x8h7_begin(struct x8h7_builder *b, uint8_t *buf, size_t cap);
 int x8h7_add(struct x8h7_builder *b, uint8_t peripheral, uint8_t opcode,
              const void *data, uint16_t len);
+
+/*
+ * Put the frame stamp first. Call straight after x8h7_begin. If nothing else
+ * is added, x8h7_finish takes the stamp back out, so an empty superframe stays
+ * header only and does not use up a number.
+ */
+int x8h7_add_seq(struct x8h7_builder *b, uint8_t epoch, uint8_t seq);
+
+/* After a successful x8h7_finish: 1 if the superframe went out stamped,
+ * which is when the caller advances its number. */
+int x8h7_stamped(const struct x8h7_builder *b);
 
 /*
  * How many data bytes one more subframe can still carry. Zero when another

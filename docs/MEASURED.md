@@ -21590,3 +21590,93 @@ unserviced until Linux starts its next exchange. Linux's turnaround averaged
 about 158 us in these runs (`t_turn_sum` over `t_turn_n`). Nothing measured
 so far delays the interrupt that long, and no search for something that
 could has been made.
+
+## 2026-12-09 - processor speed control on the Cortex-A53 cores, and the host half of the frame stamp
+
+A new kernel, booted from bank p3 on trial and then confirmed. It carries two
+changes:
+
+- **Processor speed control.** `kernel/cpufreq/portenta-x8-cpufreq.cfg` turns
+  on the kernel's cpufreq framework and the i.MX 8M driver, overriding the
+  real-time kernel type's `# CONFIG_CPU_FREQ is not set`.
+- **The vendor's lower speed points.** `DVFS-0001-Add_400MHz_200MHz_100MHz.patch`
+  was already in the layer for the vendor's standard kernel and is now wired
+  into this one by `kernel/install_kernel_extras.py`.
+
+The nine host modules were rebuilt through the `x8h7` recipe against that
+kernel, carrying the frame-stamp check (`docs/PROTOCOL.md`, "The frame
+stamp"). The coprocessor still runs release 0.2.1, which stamps nothing, so
+this boot tests the stamp only as a no-op.
+
+**Before the change:** `/sys/devices/system/cpu/cpufreq` was absent. The
+clock tree showed `arm_a53_core` at 1,200,000,000 Hz, as the bootloader left
+it, with BUCK2, the core supply, at 1,000,000 uV.
+
+**The device tree.** The bank's device tree was not replaced with a freshly
+built one. It carries `fsl,spi-dma-long-burst`, which was added by hand on
+2026-12-07, and a fresh build would drop it. Instead the running tree was
+decompiled, the six nodes of the vendor patch were inserted ahead of
+`opp-1200000000`, and it was recompiled. The decompiled before and after
+differ by those 48 lines only, and the property is present in both.
+
+| File in p3 | sha256 |
+|---|---|
+| `/boot/Image-6.1.24-lmp-xeno4` | `4f0998eb70ddce0b...` |
+| `/boot/devicetree/arduino_portenta-x8.dtb` | `fbc5c5117be6355c...` (was `12ea8b3e8294cc7f...`) |
+| `extra/x8h7_drv.ko` | `0bbf505a5dc2c726...` |
+
+The kernel's own module tree was replaced from the build's modules archive.
+The previous tree is kept as a tar file in `/var/backups`, and the previous
+kernel and device tree sit beside the new ones with the suffix
+`.pre-cpufreq-20261209`. Bank p2 still holds the previous system unchanged.
+
+**The trial boot.** Back on port 22 in 16 s, root `/dev/mmcblk2p3`.
+
+- The kernel logged `imx-cpufreq-dt: cpu speed grade 2 mkt segment 2
+  supported-hw 0x4 0x4`. This part's fuses allow up to 1.6 GHz, so 1.8 GHz is
+  not offered.
+- The cpufreq driver is `cpufreq-dt`: one policy covering cores 0 to 3,
+  governor `userspace`.
+- Eight speeds are offered, 100 MHz to 1.6 GHz. The transition latency is
+  230 us.
+- All nine x8h7 modules loaded. `coprocessor epoch 382`.
+- `tools/linklen.py` passed: 9 of 9 lengths, both directions, 0 bad checks.
+- `x8bank.py confirm` passed, and p3 is now the bank that boots.
+
+**Every speed, stepped through `scaling_setspeed`.** The clock was read
+from `clk_summary` and the voltage from the regulator. The work column is a
+fixed Python loop, best of three. A0 was read through the bridged converter at
+each step.
+
+| Set (kHz) | `arm_a53_core` (Hz) | BUCK2 (uV) | Work (s) | A0 (counts) |
+|---:|---:|---:|---:|---:|
+| 100000 | 100000000 | 850000 | 5.4767 | 42057 |
+| 200000 | 200000000 | 850000 | 2.6835 | 41962 |
+| 400000 | 400000000 | 850000 | 1.3278 | 42315 |
+| 600000 | 600000000 | 850000 | 0.8822 | 42374 |
+| 800000 | 800000000 | 850000 | 0.6608 | 42091 |
+| 1000000 | 1000000000 | 850000 | 0.5277 | 42382 |
+| 1200000 | 1200000000 | 850000 | 0.4397 | 42252 |
+| 1600000 | 1600000000 | 950000 | 0.3293 | 41997 |
+| 1200000 | 1200000000 | 850000 | 0.4398 | 42123 |
+
+The clock lands exactly on each setting, and the work time scales with it: 12
+times the clock gives 12.5 times the speed, from 100 MHz to 1.2 GHz. The link
+carried a converter read at every speed, with `rx_bad_header` and
+`crc_errors` both 0 afterwards.
+
+**One change at the default speed:** BUCK2 is now 0.85 V at 1.2 GHz, where it
+was 1.0 V before. That is the vendor table's voltage for 1.2 GHz, applied
+once the driver takes the core supply over. The clock is unchanged.
+
+**What was not measured:**
+- real-time latency across a speed change;
+- link throughput at the low speeds;
+- the thermal zone slowing the cores at its passive trip point.
+
+The boot speed is 1.2 GHz under `userspace`, and nothing changes it unless a
+speed or governor is written.
+
+**Preexisting, not from this kernel:** `ModemManager.service` failed (no
+modem; recorded earlier in this file), and the audio and camera probe lines
+at error level.

@@ -455,6 +455,56 @@ peripheral they add is likelier to land in a gap than past the end.
 field — with no spare room, and widening it is a flag day on both sides for
 something a subframe carries.
 
+### The frame stamp
+
+| | |
+|---|---|
+| peripheral | `0x0B` |
+| opcode | `0x22` |
+| direction | coprocessor to host only |
+| size | 2 |
+| byte 0 | the low byte of the coprocessor's boot epoch |
+| byte 1 | the frame number, advancing by one per superframe built, wrapping at 256 |
+
+**What it is for.** When the coprocessor counts an exchange short, it arms
+the same outgoing slot again, on the reading that its frame did not all
+leave. That reading can be wrong. With the coprocessor's core halted, a frame
+the host had already taken whole was counted 62 of 63 words and sent a second
+time, and the host delivered its bytes twice. Traced in `docs/MEASURED.md`,
+"The repeated frame, traced". A re-sent slot is not rebuilt, so it carries the
+same stamp. The host drops a frame whose stamp equals the last one it
+accepted, and counts it in `rx_repeats`.
+
+**The rules.**
+
+- The stamp is the **first** subframe, or absent. The host looks for it at
+  the start of the payload only. `x8h7_add_seq` refuses to add it anywhere
+  else.
+- A superframe that would carry the stamp and nothing else goes out **empty**,
+  header only, and does not use up a number. Repeating an empty frame
+  delivers nothing, so it needs no stamp.
+- A frame without a stamp is never a repeat. That covers firmware from before
+  the stamp, so a newer host works with an older coprocessor.
+- The number advances only when a stamped frame is built, never when a slot
+  is re-armed.
+- The epoch byte changes at every coprocessor restart, so a new run's first
+  frame cannot match the old run's last. The host compares numbers only
+  within one epoch byte.
+- A number that skips ahead adds the skip to `rx_seq_gaps`: frames from the
+  coprocessor that never arrived. Exact up to 255 in a row, because it wraps.
+
+**An older host ignores it.** The `0x0B` receiver returns without acting on an
+opcode it does not know, so a coprocessor that stamps works with a host
+from before the stamp, which then still delivers repeats.
+
+**Not covered: the other direction.** The host never re-sends, so host frames
+cannot repeat. But the coprocessor discards the host frame of an exchange it
+counts short, and a short count can be wrong. Whether that has lost host
+data is unmeasured.
+
+**Cost.** Six bytes per non-empty superframe: 2.4% of the 248-byte payload
+region at the 256-byte fallback, and under 0.01% at 65536.
+
 ### Requesting a rate is deliberately not implemented
 
 The shape would be: one side asks for N bytes a second, the other replies

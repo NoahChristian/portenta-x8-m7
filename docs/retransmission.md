@@ -38,9 +38,16 @@ Three facts, each from one place in the tree:
   lost, so there is no event to retransmit on.
 
 The one exception is not retransmission: a SHORT exchange re-arms the same
-buffer at the same length, because that is the case where this side can tell
-its own data did not all leave. It never breaks a superframe into smaller
-sends.
+buffer at the same length, on the reading that its data did not all leave.
+It never breaks a superframe into smaller sends.
+
+**That reading was wrong at least once, found 2026-12-09.** With the
+coprocessor's core halted, an exchange the host had taken whole was counted
+62 of 63 words, re-sent, and delivered twice. A short count does not prove
+the far end missed the frame. Since then every non-empty superframe from the
+coprocessor carries a frame stamp, and the host drops a repeat: see
+`docs/PROTOCOL.md`, "The frame stamp". The re-arm stays. When the count is
+right, it is what delivers the frame at all.
 
 Retry in this system lives at the verb layer and nowhere else: the caller
 re-issues a request whose reply timed out, matched by request identifier. That

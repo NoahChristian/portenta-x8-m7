@@ -12,10 +12,16 @@ committed:
     kernel/spi-imx/0002-burst-one-dma-refill-at-a-time-when-asked.patch
     kernel/tracing/portenta-x8-tracing.cfg
     kernel/pstore/portenta-x8-pstore.cfg
+    kernel/cpufreq/portenta-x8-cpufreq.cfg
 
 into the directory the append's FILESEXTRAPATHS names, and adds each one to
 the `SRC_URI:append:portenta-x8` block of
 `linux-lmp-fslc-imx-xeno4_%.bbappend` if it is not already there.
+
+AND IT WIRES ONE VENDOR FILE without copying it:
+`DVFS-0001-Add_400MHz_200MHz_100MHz.patch`, already in that directory and
+listed for the vendor's standard kernel but not for this one. It adds the
+speed table's points below 1.2 GHz.
 
 AND IT TAKES RETIRED FILES OUT of that block. `0001`, the chip-select hold,
 cannot work on this controller and both patches edit the same function, so
@@ -49,6 +55,15 @@ FILES = [
     "kernel/spi-imx/0002-burst-one-dma-refill-at-a-time-when-asked.patch",
     "kernel/tracing/portenta-x8-tracing.cfg",
     "kernel/pstore/portenta-x8-pstore.cfg",
+    "kernel/cpufreq/portenta-x8-cpufreq.cfg",
+]
+
+# The vendor's own files, already in the layer directory and listed for their
+# standard kernel but not for this one. Wired, never copied: the layer is
+# where they come from. The speed table's lower points, 100 MHz to 1.0 GHz;
+# see kernel/cpufreq/portenta-x8-cpufreq.cfg.
+VENDOR = [
+    "DVFS-0001-Add_400MHz_200MHz_100MHz.patch",
 ]
 
 # Listed in the block once and to be removed from it.
@@ -122,6 +137,16 @@ def main(argv):
             missing += 1
             to_add.append(f"  {uri} \\\n")
 
+    for name in VENDOR:
+        if not os.path.isfile(os.path.join(filesdir, name)):
+            print(f"REFUSING: vendor file absent from {filesdir}: {name}")
+            return 2
+        wired = f"file://{name}" in listed
+        print(f"{'vendor':8} {'wired' if wired else 'NOT WIRED':10} {name}")
+        if not wired:
+            missing += 1
+            to_add.append(f"  file://{name} \\\n")
+
     retired_at = [i for i in range(start + 1, end)
                   if lines[i].strip().rstrip("\\").strip()
                   in {f"file://{n}" for n in RETIRED}]
@@ -154,7 +179,7 @@ def main(argv):
         return 1
     listed = {s.strip().rstrip("\\").strip()
               for s in back[block[0] + 1:block[1]]}
-    absent = [n for n in (os.path.basename(r) for r in FILES)
+    absent = [n for n in [os.path.basename(r) for r in FILES] + VENDOR
               if f"file://{n}" not in listed]
     if absent:
         print(f"FAILED: still not wired after writing: {absent}")
