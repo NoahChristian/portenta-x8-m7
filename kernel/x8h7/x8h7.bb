@@ -1,5 +1,16 @@
+# Based on recipes-kernel/kernel-modules/x8h7.bb from arduino/meta-partner-arduino,
+# whose metadata is MIT licensed. The MIT permission notice that comes with it
+# is reproduced in full in LICENSE beside this file. This recipe stays under
+# MIT; the LICENSE value below is the license of the module it builds.
+#
+# THE MODULE'S LICENSE, PER FILE. The vendor recipe said "GPLv2", which
+# kirkstone maps to GPL-2.0-only. The sources are more specific than that and
+# not uniform: x8h7_drv.c carries SPDX GPL-2.0-or-later, and the other modules
+# and headers carry no notice beyond MODULE_LICENSE("GPL v2") and the GPL
+# version 2 COPYING. Both apply to the built package, so both are named.
+
 SUMMARY = "Arduino Portenta X8 x8h7 driver"
-LICENSE = "GPLv2"
+LICENSE = "GPL-2.0-only & GPL-2.0-or-later"
 LIC_FILES_CHKSUM = "file://COPYING;md5=12f884d2ae1ff87c09e5b7ccc2c4ca7e"
 
 inherit module

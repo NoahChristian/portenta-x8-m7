@@ -2,21 +2,30 @@
 
 ## Where the boundary falls
 
-This tree is MIT except for one place, which has its own `LICENSE` saying so:
+This tree is MIT except for two places, each with its own `LICENSE` saying so:
 
 - **`kernel/x8h7/`**, the patch series for the vendor's Linux kernel modules,
-  which is GPL-2.0-or-later because those modules are. These are diffs against
-  out-of-tree kernel modules, applied during an image build; nothing in them is
-  linked into or shipped with the MIT host tools.
+  which is GPL-2.0 (GNU General Public License version 2) because those
+  modules are. Only `x8h7_drv.c` carries
+  `GPL-2.0-or-later`; the other files the patches touch carry no notice beyond
+  `MODULE_LICENSE("GPL v2")`, so "or later" is not established for them. The
+  recipe beside the patches, `x8h7.bb`, is the vendor layer's own metadata
+  and is MIT, as that layer states; its permission notice is reproduced in
+  `kernel/x8h7/LICENSE`. So the directory is GPL-2.0 except that one file.
+- **`kernel/spi-imx/`**, patches to the kernel's `drivers/spi/spi-imx.c`,
+  which is GPL-2.0-or-later.
+
+Both are diffs applied during an image build; nothing in them is linked into
+or shipped with the MIT host tools.
 
 **The boundary is the binary**, and **this paragraph used to say the M7 image
-was the GNU General Public License (GPL) side of it.** That was written while
+was the GPL side of it.** That was written while
 the M7 was going to be a fork of the vendor's GPL-3.0 firmware. It is not:
 since the Zephyr decision the M7 image is one statically linked bare-metal
 binary built from this tree's own MIT sources and Zephyr's permissive ones,
-with nothing copyleft compiled into it. The GPL side of the boundary is
-`kernel/x8h7/` alone, which builds into Linux kernel modules on the other
-processor.
+with nothing copyleft compiled into it. The GPL side of the boundary is the
+two `kernel/` patch directories, which build into the Linux kernel and its
+modules on the other processor.
 
 The host tools are separate programs in separate processes talking through a
 device node, and the M4 firmware is a separate binary in a separate flash bank
@@ -33,9 +42,10 @@ named.
 
 ## The short form
 
-MIT, except `kernel/x8h7/` (GPL-2.0-or-later), which holds patches to the
-vendor's Linux kernel modules — a patch to a copyleft work travels under it.
-See the section above, and the `LICENSE` file in `kernel/x8h7/`.
+MIT, except `kernel/x8h7/` (GPL-2.0), patches to the vendor's Linux kernel
+modules, and `kernel/spi-imx/` (GPL-2.0-or-later), patches to the kernel's
+serial peripheral controller driver — a patch to a copyleft work travels under
+it. See the section above, and the `LICENSE` file in each directory.
 
 **There is no GPL-3.0 code here.** An earlier version of this line named an
 `m7-fw/` directory for a fork of the vendor's GPL-3.0 firmware. That fork was

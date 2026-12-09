@@ -24,8 +24,13 @@ SOFTWARE.
 
 THIS LICENSE DOES NOT COVER THE WHOLE TREE, AND THE BOUNDARY IS DELIBERATE.
 
-`m7-fw/` will hold a fork of Arduino's STM32H747 bridge firmware, which is
-GPL-3.0-or-later. That subdirectory carries its own LICENSE and everything
-compiled into that one binary is governed by it. The split is recorded in
-docs/LICENSING.md under "Where the boundary falls" so that it is a
-decision rather than something discovered later.
+Two directories hold patches to copyleft Linux kernel code and carry their
+own LICENSE:
+
+- kernel/x8h7/    patches to Arduino's x8h7 kernel modules, GPL-2.0
+- kernel/spi-imx/ patches to the kernel's drivers/spi/spi-imx.c,
+                  GPL-2.0-or-later
+
+Everything else, including both coprocessor firmware images and shared/, is
+MIT. The split is recorded in docs/LICENSING.md under "Where the boundary
+falls".

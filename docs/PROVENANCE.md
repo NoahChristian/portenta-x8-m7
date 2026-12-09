@@ -16,7 +16,7 @@ driver, so a register-level question goes to ST first.
 | ST hardware abstraction and low-level drivers in the Zephyr tree | BSD-3-Clause, `Copyright 2021 STMicroelectronics` | preferred |
 | the published inter-chip protocol document | a wire format, not copyrightable | the basis of `shared/x8h7.{c,h}` |
 | Arduino's coprocessor firmware, `portentax8-stm32h7-fw` | **GPL-3.0-or-later** | read as a working reference; see below |
-| Arduino's Linux kernel modules, the `x8h7` family | **GPL-2.0-or-later** | read for protocol constants and the far end's limits; see below |
+| Arduino's Linux kernel modules, the `x8h7` family | **GPL-2.0** (`x8h7_drv.c` alone is marked or-later) | read for protocol constants and the far end's limits; see below |
 
 ## Facts taken, and from where
 
@@ -127,7 +127,7 @@ other a register-level peripheral on the far end of the wire.
 
 **The modules themselves are not in this repository.** `tdir/` is ignored by
 `.gitignore` and holds no tracked file, and this project's own changes to
-those modules live in `kernel/x8h7/` under GPL-2.0-or-later with their own
+those modules live in `kernel/x8h7/` under GPL-2.0 with their own
 `LICENSE`. The firmware links against none of it: the two run on different
 processors and communicate over a wire protocol, with no shared address space
 and no combined binary.

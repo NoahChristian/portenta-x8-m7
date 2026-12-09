@@ -1,12 +1,14 @@
 # The bridge driver patch series
 
-Six patches to the vendor's `x8h7` kernel modules — the inter-chip link
+Thirty patches to the vendor's `x8h7` kernel modules — the inter-chip link
 between the application processor and the coprocessor — plus the recipe that
 builds them.
 
-**License: GPL-2.0-or-later, not this tree's MIT.** Every file here is a diff
-against source carrying `SPDX-License-Identifier: GPL-2.0-or-later`, so the
-patches are governed by it, and `LICENSE` in this directory says so. The
+**License: GPL-2.0 for the patches, not this tree's MIT.** Every patch here is
+a diff against the vendor's GPL version 2 modules, so the patches are governed
+by that license. Only `x8h7_drv.c` carries `GPL-2.0-or-later`; the other files
+the patches touch name no version beyond 2. The recipe is the vendor layer's
+metadata and is MIT. `LICENSE` in this directory sets out both. The
 boundary is the same one `docs/LICENSING.md` draws: a patch to a
 copyleft work travels under that work's license, and nothing else in this
 repository is affected by it.

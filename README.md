@@ -113,5 +113,7 @@ What it does cost:
 
 ## License
 
-MIT, except `kernel/x8h7/` (GPL-2.0-or-later), which holds patches to the
-vendor's Linux kernel modules. See `docs/LICENSING.md`.
+MIT, except two directories of patches to copyleft Linux kernel code:
+`kernel/x8h7/` (GPL-2.0), patches to the vendor's kernel modules, and
+`kernel/spi-imx/` (GPL-2.0-or-later), patches to the kernel's serial
+peripheral controller driver. See `docs/LICENSING.md`.
