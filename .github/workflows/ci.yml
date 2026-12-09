@@ -26,15 +26,20 @@ concurrency:
 
 jobs:
   selftests:
-    name: host selftests
+    name: host selftests, Python ${{ matrix.python }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest QUICKSTART.md supports, and the newest tested.
+        python: ["3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14"
+          python-version: ${{ matrix.python }}
 
       - name: the signing library, without which two selftests run partly
         run: pip install -r tools/requirements-ci.txt
@@ -44,6 +49,20 @@ jobs:
 
       - name: QUICKSTART.md pins agree with west.yml and this workflow
         run: python tools/buildpins.py
+
+  host-driver:
+    name: MIT host driver against the board's kernel
+    # Ubuntu 22.04's aarch64 cross-compiler is GCC 11, the image's major version.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: the cross-compiler and the kernel's build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-aarch64-linux-gnu bc flex bison libssl-dev
+
+      - name: all nine modules, failing on any compiler warning
+        run: bash kernel/x8h7_host/ci/build.sh "$RUNNER_TEMP/x8h7-ci"
 
   firmware:
     name: west build

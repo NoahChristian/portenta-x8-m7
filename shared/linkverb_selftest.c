@@ -98,19 +98,33 @@ static const struct linkv_row rows[] = {
 	{ 0x13u, LINKV_OPEN, "huge",    verb_huge },
 };
 
-/* Decode the captured reply frame into its parts. Returns 1 on success. */
+/* Decode the captured reply frame into its parts. Returns 1 on success.
+ * The outputs are zeroed first, so a caller never reads one this did not
+ * write, and GCC at -O2 can see that. */
 static int reply_parts(uint8_t *verb, uint8_t *seq, uint8_t *status,
                        const uint8_t **data, uint16_t *data_len)
 {
+	*verb = 0u;
+	*seq = 0u;
+	*status = 0u;
+	*data = NULL;
+	*data_len = 0u;
+
 	/* sync(2) type(1) len(1) payload crc(2) - short form, since every
 	 * reply in this test is small. */
-	if (h.sent_len < 6u) {
+	if (h.sent_len < 4u) {
 		return 0;
 	}
 	if (h.sent[2] != LINKV_T_REPLY) {
 		return 0;
 	}
 	if (h.sent[3] < 3u) {
+		return 0;
+	}
+	/* The whole frame its length byte declares: header, payload, check.
+	 * Without this a short capture would be decoded from bytes a previous
+	 * frame left in the buffer. */
+	if (h.sent_len < 4u + (size_t)h.sent[3] + 2u) {
 		return 0;
 	}
 	*verb = h.sent[4];

@@ -10,7 +10,20 @@ module or its recipe, read it as the history of how this started.
 **Every change to the build now lives in one layer,
 `kernel/meta-portenta-x8-m7`**, since 2026-12-09; its README lists them. Where
 this file names a script that edited the fetched layers or `local.conf`,
-that script is retired, and its fix is in the layer.
+that script is retired, and its fix is in the layer. So are the U-Boot
+2023.04 repairs and survey tools (`fix_uboot_*.py`, `survey_uboot_patches.py`,
+`show_patch_hunks.py`), since the build pins 2022.04 and uses none of them,
+and the one-off repairs to `bblayers.conf` and to BitBake under Python 3.14,
+which `add_layer.py` and `pyfix/sitecustomize.py` replaced. All are in git
+history.
+
+**What is still in `kernel/`:** the build scripts `lmp_*.sh`,
+`bootstrap2204.sh`, `add_layer.py` and `fix_parallelism.py`; the driver
+build and install, `build_x8h7_host.sh` and `deploy_x8h7_modules.py`; and
+read-only diagnostics for a running or failed build: `build_status.sh`,
+`link_watch.sh`, `probe_parse.sh`, `resumed_or_restarted.sh`,
+`stop_build.sh`, `verify_stage2.sh`, `verify_pktdump.sh`, `why_failed.sh`,
+`why_stage_failed.sh`, `check_tools.py` and `check_pkgs.py`.
 
 The goal is two things that happen to need the same build: the x8h7 driver's
 own **packet dump**, which is the only instrument that can show what the
