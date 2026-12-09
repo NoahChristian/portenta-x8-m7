@@ -352,3 +352,4 @@ module_platform_driver(x8h7_h7_driver);
 
 MODULE_DESCRIPTION("Portenta X8 STM32H747 firmware identity");
 MODULE_LICENSE("Dual MIT/GPL");
+MODULE_VERSION(X8H7_HOST_VERSION);

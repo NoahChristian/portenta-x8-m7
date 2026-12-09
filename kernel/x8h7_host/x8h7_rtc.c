@@ -290,3 +290,4 @@ module_platform_driver(xrtc_driver);
 
 MODULE_DESCRIPTION("Portenta X8 STM32H747 real-time clock");
 MODULE_LICENSE("Dual MIT/GPL");
+MODULE_VERSION(X8H7_HOST_VERSION);

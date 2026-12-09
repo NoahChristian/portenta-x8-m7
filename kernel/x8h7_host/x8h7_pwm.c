@@ -248,3 +248,4 @@ module_platform_driver(x8h7_pwm_driver);
 
 MODULE_DESCRIPTION("Portenta X8 pulse-width modulation on the STM32H747");
 MODULE_LICENSE("Dual MIT/GPL");
+MODULE_VERSION(X8H7_HOST_VERSION);

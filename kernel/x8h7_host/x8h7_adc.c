@@ -182,3 +182,4 @@ module_platform_driver(x8h7_adc_driver);
 
 MODULE_DESCRIPTION("Portenta X8 STM32H747 analog inputs");
 MODULE_LICENSE("Dual MIT/GPL");
+MODULE_VERSION(X8H7_HOST_VERSION);

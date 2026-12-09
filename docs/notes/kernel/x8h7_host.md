@@ -331,3 +331,23 @@ error-active, so error-active returns only through a restart. It sends
 `TX_BO` both for a real bus-off and for a send refused while stopped; both are
 treated as bus-off. A "sent" for a frame the host already dropped could settle
 the next frame early; closing that needs a frame tag on the wire.
+
+## Version history
+
+The host modules carry one version, `X8H7_HOST_VERSION` in `x8h7_core.h`.
+Every module reports it as `MODULE_VERSION`, so `modinfo -F version` and
+`/sys/module/x8h7_*/version` show it on the board, and the recipe's `PV`
+is set to the same number. It is separate from the coprocessor's
+`FW_VERSION`; the two are paired by what each end puts on the wire.
+
+### 0.2.2: frame counting
+
+2026-12-09, the number chosen by the project's owner, and the first version
+these modules have carried; before it the recipe said `1.0` and the modules
+said nothing. The link module reads the frame stamp (peripheral 0x0B, opcode
+0x22) at the head of each received superframe. A frame whose stamp equals
+the last one accepted is a re-sent repeat: it is dropped and counted in
+`rx_repeats`. A skipped number is counted in `rx_seq_gaps`, and every
+stamped frame in `rx_stamped`. A frame with no stamp, from coprocessor
+firmware before 0.2.2, is delivered as before. docs/**protocol**.md, "The
+frame stamp", has the rules.

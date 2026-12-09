@@ -20,6 +20,13 @@
 #include <linux/wait.h>
 #include <linux/spinlock.h>
 
+/*
+ * The host modules' version, reported by every module as MODULE_VERSION
+ * and matched by the recipe's PV. 0.2.2 adds the frame-stamp check:
+ * docs/notes/kernel/x8h7_host.md, "Version history".
+ */
+#define X8H7_HOST_VERSION "0.2.2"
+
 /* Peripheral numbers, as the coprocessor firmware answers them. */
 #define X8H7_PERIPH_ADC      0x01
 #define X8H7_PERIPH_PWM      0x02

@@ -1167,3 +1167,4 @@ module_spi_driver(x8h7_driver);
 
 MODULE_DESCRIPTION("Portenta X8 inter-chip link to the STM32H747");
 MODULE_LICENSE("Dual MIT/GPL");
+MODULE_VERSION(X8H7_HOST_VERSION);

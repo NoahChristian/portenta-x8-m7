@@ -426,6 +426,19 @@ against a source-measure unit, pin levels and edges, frames on a bus with a
 second CAN node, serial loopback at the line rate, and the clock alarm. Host
 driver patches 0028 to 0030 go with it. docs/**measured**.md holds every figure.
 
+### 0.2.2: a count on every outgoing buffer
+
+2026-12-09, the number chosen by the project's owner. Every superframe this
+side sends with anything in it now starts with the frame stamp (peripheral
+0x0B, opcode 0x22): the boot epoch's low byte and a frame number that
+advances once per buffer built. A short exchange re-arms a slot without
+rebuilding it, so a re-sent frame keeps its number, and the host drops it
+instead of delivering its bytes twice. The other end can observe this: every
+non-empty frame is six bytes longer, and a host carrying the matching check
+counts `rx_stamped`, `rx_repeats` and `rx_seq_gaps`. docs/**protocol**.md,
+"The frame stamp", has the rules. The M4 image did not change and stays
+at 0.2.1.
+
 ## The sized return path
 
 **The sized return path** (`V_TXFILL`), which is a measuring instrument and

@@ -44,21 +44,27 @@ disagreed and nothing reported it.
 **AND THE RELOAD USES THE ARGUMENTS THE BOOT PATH USES.** `crc_enable` is
 read-only once the module is loaded and `insmod` does not read modprobe.d, so
 those arguments live in a drop-in on the vendor's loader unit. A bare
-`modprobe` here would bring the driver up with the check field off while the
-coprocessor still appends two bytes to every exchange, so this end would clock
-1024 where the coprocessor is armed for 1026. The arguments are read out of
-that drop-in rather than repeated here, so a reload and a boot cannot come up
-with different ones.
+`modprobe` here would bring the driver up with its own defaults - the check
+word unchecked and the link clock and exchange length the module picks - so a
+reload would run a different link from the one that boots. The arguments are
+read out of that drop-in rather than repeated here, so a reload and a boot
+cannot come up with different ones.
 
-AND IT VERIFIES BY BEHAVIOR, NOT BY PATH. `modinfo -F srcversion` is empty for
-these modules, so there is no build identifier to compare. What distinguishes
-the 1024-byte driver from the 256-byte one is the length of the transfer it
-performs, and the controller counts bytes and transfers independently:
+AND IT VERIFIES BY BEHAVIOR, NOT BY PATH. What distinguishes one exchange
+length from another is the length of the transfer the driver performs, and
+the controller counts bytes and transfers independently:
 
     bytes / transfers == the exchange size
 
-That is a measurement of the thing itself. `--expect-bytes` makes it a
-refusal rather than a line of output to read past.
+The check word is the last four bytes INSIDE the exchange, so the wire
+carries the exchange length exactly, check word or not.
+
+THE COUNTERS BELONG TO THE CONTROLLER, NOT THE MODULE. A reload does not
+reset them, so their lifetime average mixes every length run since boot: a
+reload after a length sweep up to 65536 averaged 1754 bytes on 2026-12-09
+while the driver was at 256. The length is therefore read from the
+DIFFERENCE across traffic this script provokes itself. `--expect-bytes`
+makes it a refusal rather than a line of output to read past.
 """
 
 import argparse
@@ -107,13 +113,23 @@ echo "--- loaded ---"
 lsmod | grep -c '^x8h7' | sed 's/^/  modules loaded: /'
 echo
 echo "--- the transfer length the driver is actually using ---"
-t=$(cat /sys/class/spi_master/spi2/statistics/transfers 2>/dev/null || echo 0)
-b=$(cat /sys/class/spi_master/spi2/statistics/bytes 2>/dev/null || echo 0)
+# Across traffic provoked here, not the controller's lifetime: see the
+# module docstring, "THE COUNTERS BELONG TO THE CONTROLLER".
+S=/sys/class/spi_master/spi2/statistics
+t0=$(cat $S/transfers 2>/dev/null || echo 0)
+b0=$(cat $S/bytes 2>/dev/null || echo 0)
+i=0
+while [ "$i" -lt 8 ]; do
+  timeout 5 cat /sys/kernel/x8h7_firmware/version >/dev/null 2>&1
+  i=$((i + 1))
+done
+t=$(( $(cat $S/transfers 2>/dev/null || echo 0) - t0 ))
+b=$(( $(cat $S/bytes 2>/dev/null || echo 0) - b0 ))
 if [ "$t" -gt 0 ]; then
-  printf '  transfers %s  bytes %s  -> %s bytes per transfer\n' \
+  printf '  %s transfers, %s bytes -> %s bytes per transfer\n' \
     "$t" "$b" "$((b / t))"
 else
-  echo "  the controller has performed no transfers, so there is nothing to divide"
+  echo "  the controller performed no transfers, so there is nothing to divide"
 fi
 """
 
@@ -330,9 +346,8 @@ echo "--- the load-time arguments the boot path uses ---"
 # on only because whoever loads it says so - and the vendor's loader uses
 # `insmod`, which does not read modprobe.d, so the arguments live in a
 # systemd drop-in instead. A bare `modprobe x8h7_drv` here comes up with the
-# check field off while the coprocessor still appends two bytes to every
-# exchange, so this end clocks 1024 where the coprocessor is armed for 1026
-# and the frames stop lining up.
+# module's own defaults for the check word, link clock and exchange length,
+# which is a different link from the one that boots.
 #
 # READ OUT OF THAT FILE, NEVER REPEATED HERE, so a reload and a boot cannot
 # come up with different arguments. Only `ExecStartPre` lines are considered:
@@ -349,9 +364,8 @@ printf '  %s\n' "$DROPIN"
 printf '  arguments: %s\n' "${ARGS:-NONE FOUND}"
 if [ -z "$ARGS" ] && [ "@FORCE@" -eq 0 ]; then
   echo "  REFUSING: with no arguments this reload would load the module" >&2
-  echo "  with its own defaults, which leave the check field off. Against" >&2
-  echo "  firmware that appends one, every exchange is two bytes short of" >&2
-  echo "  the length the coprocessor armed. Pass --force to load anyway." >&2
+  echo "  with its own defaults, a different link from the one that" >&2
+  echo "  boots. Pass --force to load anyway." >&2
   exit 2
 fi
 
@@ -372,40 +386,32 @@ for f in crc_enable link_hz exchange_bytes; do
 done
 
 echo
-echo "--- provoking traffic so there is something to measure ---"
+echo "--- the transfer length, which is what says WHICH driver came up ---"
+# Read across traffic provoked here, as a difference: the counters belong to
+# the controller and survive a reload (module docstring). `--expect-bytes` is
+# the exchange length, and the wire carries exactly that, because the check
+# word is inside the exchange.
+S=/sys/class/spi_master/spi2/statistics
+t0=$(cat $S/transfers 2>/dev/null || echo 0)
+b0=$(cat $S/bytes 2>/dev/null || echo 0)
 i=0
 while [ "$i" -lt 8 ]; do
   timeout 5 cat /sys/kernel/x8h7_firmware/version >/dev/null 2>&1
   i=$((i + 1))
 done
-
-echo
-echo "--- the transfer length, which is what says WHICH driver came up ---"
-t=$(cat /sys/class/spi_master/spi2/statistics/transfers 2>/dev/null || echo 0)
-b=$(cat /sys/class/spi_master/spi2/statistics/bytes 2>/dev/null || echo 0)
+t=$(( $(cat $S/transfers 2>/dev/null || echo 0) - t0 ))
+b=$(( $(cat $S/bytes 2>/dev/null || echo 0) - b0 ))
 if [ "$t" -le 0 ]; then
-  echo "  no transfers, so the length cannot be read" >&2
+  echo "  no transfers across the provoked traffic, so the length cannot be read" >&2
   exit 3
 fi
 per=$((b / t))
-# THE CHECK FIELD IS TWO BYTES ON TOP OF THE EXCHANGE. `--expect-bytes` is
-# the exchange length - the number both ends are set to, the one that appears
-# in the module parameter and in the firmware's own counters. The controller
-# counts what was clocked, which is that plus the check field when the check
-# field is on. Deriving the difference here keeps the argument the number
-# everything else calls the exchange length.
 want=@EXPECT@
-crc=$(cat /sys/module/x8h7_drv/parameters/crc_enable 2>/dev/null || echo N)
-if [ "$want" -ne 0 ] && [ "$crc" = "Y" ]; then
-  want=$((want + 2))
-  printf '  the check field is on, so the wire carries %s\n' "$want"
-fi
-printf '  transfers %s  bytes %s  -> %s bytes per transfer\n' "$t" "$b" "$per"
+printf '  %s transfers, %s bytes -> %s bytes per transfer\n' "$t" "$b" "$per"
 if [ "$want" -ne 0 ] && [ "$per" -ne "$want" ]; then
   echo "  EXPECTED $want BYTES PER TRANSFER, GOT $per" >&2
-  echo "  The counters are cumulative across the driver's life, so a" >&2
-  echo "  reload resets them and this average is of the reloaded driver" >&2
-  echo "  alone. A wrong value here means the wrong module came up." >&2
+  echo "  A wrong value here means the wrong module came up, or it is" >&2
+  echo "  running a different exchange length from the one expected." >&2
   exit 3
 fi
 echo "  which is the expected exchange size"

@@ -650,3 +650,4 @@ module_platform_driver(xcan_driver);
 
 MODULE_DESCRIPTION("Portenta X8 CAN controllers on the STM32H747");
 MODULE_LICENSE("Dual MIT/GPL");
+MODULE_VERSION(X8H7_HOST_VERSION);

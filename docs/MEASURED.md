@@ -21680,3 +21680,68 @@ speed or governor is written.
 **Preexisting, not from this kernel:** `ModemManager.service` failed (no
 modem; recorded earlier in this file), and the audio and camera probe lines
 at error level.
+
+## 2026-12-09 - release 0.2.2 at both ends: the repeated frame is dropped
+
+The coprocessor's `FW_VERSION` moved to 0.2.2, and the host modules gained a
+version of their own, `X8H7_HOST_VERSION` 0.2.2, with the recipe's `PV` set
+to match. Both numbers were chosen by the project's owner. The M4 did not
+change and stays at 0.2.1.
+
+| Side | Image | Build |
+|---|---|---|
+| M7 | `zephyr.bin` 100420 bytes, sha256 `28b14f355d1d9cfcbda5d9acd948a0c13698f4dec13a69c882b00a081955a770` | 0 warnings; the emulated `linkframe` self-tests passed |
+| Host | nine modules from the `x8h7` recipe, each reporting `version=0.2.2`; `x8h7_drv.ko` sha256 `a4dac6f016d4a423...` | the recipe completed |
+
+The M7 image was signed and verified `VERDICT valid`, staged, flashed
+(`Verified OK`) and gated. `whoami` answered `portenta-x8-m7 fw 0.2.2`.
+linkcheck passed 87 checks before the flash. The modules were installed with
+`kernel/deploy_x8h7_modules.py`, and `/sys/module/x8h7_*/version` reads
+0.2.2 for all nine. linklen then passed 9 of 9 lengths in both directions,
+recorded against image `28b14f355d1d9cfc`, and the image was confirmed.
+
+**The halt test, repeated.** It is the trial that produced the repeated
+frame on 0.2.1 (above, "The repeated frame, traced"): a 60,000-byte serial
+loopback at 115200 baud with flow control on, the coprocessor core halted for
+2.3 s through the debug port partway through. Five trials:
+
+| Trial | Loopback | Host `rx_bad_header` | Host `rx_repeats` | M7 `short_exchanges` | Frame dropped |
+|---:|---|---:|---:|---:|---:|
+| 1 | 60000 of 60000 in place | 0 -> 1 | 0 -> 1 | 0 -> 1 | 29 |
+| 2 | 60000 of 60000 in place | 1 -> 2 | 1 -> 2 | 1 -> 2 | 6 |
+| 3 | 60000 of 60000 in place | 2 -> 3 | 2 -> 3 | 2 -> 3 | 36 |
+| 4 | 60000 of 60000 in place | 3 -> 4 | 3 -> 4 | 3 -> 4 | 58 |
+| 5 | 60000 of 60000 in place | 4 -> 5 | 4 -> 5 | 4 -> 5 | 87 |
+
+Every halt still produced the sequence the trace described: one all-zero
+header discarded while the core was halted, then one exchange counted short
+and its slot re-sent on resume. The re-sent frame now arrives carrying the
+number of the frame already accepted, and the host logged `frame N repeated,
+dropped` for it. **No byte arrived twice in any of the five**, where 0.2.1
+delivered 3 or 4 bytes twice in at least 11 of 13 halts. `rx_repeats` rose by
+exactly as much as the coprocessor's `short_exchanges`, as predicted. After
+the trials the host had accepted 88,799 stamped frames with `rx_seq_gaps` 0:
+no frame number was skipped, so nothing went missing in that direction.
+
+**Still open.** The host-to-coprocessor direction carries no stamp. A short
+count on the coprocessor discards the frame it received, and in the halt case
+that frame was probably complete. These trials show no byte missing from the
+loopback, but that does not establish that nothing can be lost that way.
+
+**The deploy script's length check was wrong for this driver.** It reported
+`EXPECTED 258 BYTES PER TRANSFER, GOT 1754` on this install, with all nine
+modules loaded and working. It had two faults:
+
+- **It added a 2-byte check field to the exchange length.** The current
+  driver's check word is the last four bytes inside the exchange, so the wire
+  carries exactly the exchange length.
+- **It averaged the controller's lifetime counters.** Those belong to the
+  serial peripheral interface (SPI) controller, not the module, so a reload
+  does not reset them. Here the average included a length sweep up to 65536
+  bytes run earlier in the same boot.
+
+It now measures across traffic it provokes itself, as the difference between
+readings taken before and after. Proved both ways on the board: `--check`
+read 24 transfers of exactly 256 bytes; a reinstall with `--expect-bytes 256`
+passed; and the same reinstall with `--expect-bytes 1024` refused with exit 3,
+`EXPECTED 1024 BYTES PER TRANSFER, GOT 256`.
