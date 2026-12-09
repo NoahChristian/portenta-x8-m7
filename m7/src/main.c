@@ -427,7 +427,7 @@
  * patch step because the host sees a different device set, not a fix.
  *
  * ==========================================================================
- * 1.2.1: THE BRIDGED PERIPHERALS ARE EXERCISED END TO END.
+ * 0.2.1: THE BRIDGED PERIPHERALS ARE EXERCISED END TO END.
  * ==========================================================================
  *
  * 2026-12-08, the number chosen by the project's owner. What it carries over
@@ -440,7 +440,7 @@
  * clock alarm. Host driver patches 0028 to 0030 go with it. docs/MEASURED.md
  * holds every figure.
  */
-#define FW_VERSION "1.2.1"
+#define FW_VERSION "0.2.1"
 
 /*
  * The string the vendor's flashing script compares against what is in the

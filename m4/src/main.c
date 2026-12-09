@@ -78,7 +78,7 @@ BUILD_ASSERT((M4_STACK_REGION_BASE & 0xFF000000UL) == 0x10000000UL,
 
 /* Kept equal to the Cortex-M7's FW_VERSION, which is how the two have been
  * numbered since this core first answered. */
-#define FW_VERSION "1.2.1"
+#define FW_VERSION "0.2.1"
 
 /* ------------------------------------------------------------------- verbs */
 

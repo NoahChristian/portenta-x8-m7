@@ -38,16 +38,16 @@ tree, because it looks for a lookup table `shared/linkframe.c` no longer holds.
 
 ## 2. Flash a prebuilt signed Cortex-M7 image, and revert it
 
-The prebuilt image is `m7-0.1.12.signed.bin`, firmware **0.1.12**, attached to
-the [v0.1.12 release](https://github.com/NoahChristian/portenta-x8-m7/releases/tag/v0.1.12)
+The prebuilt image is `m7-0.2.1.signed.bin`, firmware **0.2.1**, attached to
+the [v0.2.1 release](https://github.com/NoahChristian/portenta-x8-m7/releases/tag/v0.2.1)
 with its `SHA256SUMS`. It must verify against the committed public key
 `tools/update_pubkey.h`, and the `checksig` line below is that check. The bare
-image inside it has SHA-256 `938cba92c5427c46ec09a4243d91809d16722e2637af3ed48634779ba876424c`,
+image inside it has SHA-256 `d893e87a4368f85e25022e59008e3abef4019d09fce663c7538dce720480034d`,
 and path 3 rebuilds it byte for byte from the tag. An image you built and
 signed yourself goes through the same commands.
 
 ```powershell
-gh release download v0.1.12 -R NoahChristian/portenta-x8-m7 -p 'm7-0.1.12.signed.bin' -p SHA256SUMS
+gh release download v0.2.1 -R NoahChristian/portenta-x8-m7 -p 'm7-0.2.1.signed.bin' -p SHA256SUMS
 ```
 
 Host: Python 3.14.6 with **paramiko 5.1.0**. The board must run an image that
@@ -59,9 +59,9 @@ mounted, where the loader keeps its state. Path 3's image meets both conditions.
 ```powershell
 $env:X8_PASSWORD = '<board password>'          # account fio, over secure shell (SSH)
 python tools/linkcheck.py                      # mandatory before any flash
-python tools/imgsign.py checksig --pub tools/update_pubkey.h --core m7 --in m7-0.1.12.signed.bin
+python tools/imgsign.py checksig --pub tools/update_pubkey.h --core m7 --in m7-0.2.1.signed.bin
 python tools/m7load.py install-revert --host <host>     # once per board
-python tools/m7load.py stage   --host <host> --image m7-0.1.12.signed.bin --pub tools/update_pubkey.h
+python tools/m7load.py stage   --host <host> --image m7-0.2.1.signed.bin --pub tools/update_pubkey.h
 python tools/m7load.py flash   --host <host> --yes-flash
 python tools/m7load.py gate    --host <host>   # the firmware must answer for itself
 python tools/m7load.py confirm --host <host>   # only this marks the image good
@@ -114,14 +114,14 @@ cmake -GNinja -S m7 -B build/m7 -DBOARD=arduino_portenta_x8/stm32h747xx/m7 \
       -DBOARD_ROOT=$PWD -DPython3_EXECUTABLE=<venv>/bin/python
 ninja -C build/m7                              # -> build/m7/zephyr/zephyr.bin
 python tools/imgsign.py sign --key <private key> --core m7 \
-      --in build/m7/zephyr/zephyr.bin --out m7-0.1.12.signed.bin
+      --in build/m7/zephyr/zephyr.bin --out m7-0.2.1.signed.bin
 ```
 
 **Reproducing the released image.** The only build-dependent bytes are the
-`__DATE__ __TIME__` stamp `whoami` reports. Pin it and the tag `v0.1.12`
-builds the released image exactly: with `export SOURCE_DATE_EPOCH=1796626795`
+`__DATE__ __TIME__` stamp `whoami` reports. Pin it and the tag `v0.2.1`
+builds the released image exactly: with `export SOURCE_DATE_EPOCH=1796792703`
 before `cmake`, `sha256sum build/m7/zephyr/zephyr.bin` gives
-`938cba92c5427c46ec09a4243d91809d16722e2637af3ed48634779ba876424c`. Checked
+`d893e87a4368f85e25022e59008e3abef4019d09fce663c7538dce720480034d`. Checked
 on 2026-12-08 with the pins in the table above. Your own key gives a
 different signature over the same image.
 

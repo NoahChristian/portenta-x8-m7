@@ -21243,19 +21243,33 @@ waking the application processor from suspend with this alarm has not been
 tried. The clock module still prints a trace line to the console for each
 operation, about six per alarm.
 
-## 2026-12-08 - version 1.2.1
+## 2026-12-08 - release 0.2.1, flashed on both cores
 
-Both cores' `FW_VERSION` moved from 0.2.0 to 1.2.1, the number chosen by
-the project's owner; `m7/src/main.c` records what it carries. Built, not
-flashed:
+Both cores' `FW_VERSION` moved from 0.2.0 to 0.2.1, the number chosen by
+the project's owner; `m7/src/main.c` records what it carries. Built from
+fresh build directories with `SOURCE_DATE_EPOCH=1796792703`, twice, with
+identical results both times:
 
-| Core | Image bytes | SHA-256 of `zephyr.bin` |
-|---|---|---|
-| M7 | 100228 | `c358f31fc3abaf7795c339ed47d32f7cd852ff2cac44ceca323fed0b0832d021` |
-| M4 | 26940 | `c20788740aafb214b03909fcc889ab2b580f3bcbd2a927989f437167ff234fdd` |
+| Core | Image bytes | SHA-256 of `zephyr.bin` | Build warnings |
+|---|---|---|---|
+| M7 | 100228 | `d893e87a4368f85e25022e59008e3abef4019d09fce663c7538dce720480034d` | 0 |
+| M4 | 26940 | `b3b4a85971751e0cc4337b62a71e6d2783744678e9607ebf0e25431bf56b6eea` | 4, the linker's orphan-section notes for `.itcm` and `.dtcm_data` |
 
-The M7 build differs from image `2f801a6e`, on which the serial and alarm
-figures above were taken, in 4 bytes: `0.2.0` to `1.2.1` at two places in
-each of two copies of the version string (`cmp -l`). So those figures
-describe 1.2.1's code. The length gate is keyed on the version, so a 1.2.1
-image needs its own `tools/linklen.py` pass before a sweep is run on it.
+Both signed and verified `VERDICT valid` against `tools/update_pubkey.h`.
+The M7 image was staged, flashed (`Verified OK`), gated and confirmed; the
+M4 was programmed from the same build's ELF with the vendor's OpenOCD
+script (`Verified OK`). `whoami` answers `portenta-x8-m7 fw 0.2.1` and
+`m4whoami` `portenta-x8-m4 fw 0.2.1`.
+
+**linkcheck** 87 checks passed before the flash and after it. **linklen**
+passed 9 of 9 lengths, 256 to 65536 bytes, in both directions, recorded in
+`docs/measured/length_gate.csv`, where the image appears by the last 16
+digits of its hash, `538dce720480034d`; the return
+leg carried 1.567 MB/s at 65536.
+
+The M7 image differs from `2f801a6e`, on which the serial and alarm figures
+above were taken, in 8 bytes (`cmp -l`): the version string's last digit in
+its two copies, and six bytes of the build stamp. Repeated on 0.2.1 itself:
+a single 20,000-byte write at 115200 came back whole at 11,521 bytes/s, a
+50,000-byte write at 921600 whole at 73,778 bytes/s, and an alarm 5 s ahead
+fired after 4.48 s.
