@@ -21373,3 +21373,38 @@ to 0.61 V, as recorded with nothing connected.
 The old script was not run beside this one, so whether its timer ever cost
 a reply is not measured. A lost reply there would usually have been covered
 by the next request, because each block is requested three times.
+
+## 2026-12-08 - the relay and the table's verb reads drop their timers too
+
+The last two board scripts that ended a read with a timer signal were
+`tools/x8relay_board.py`, which carries every verb `tools/x8link.py` sends,
+and `ask_coprocessor` in `tools/linktable_board.py`. Both now read with a
+thread that is never interrupted and wait on a condition with the old
+deadline and quiet period. Neither is left with a race that can throw a
+completed read away.
+
+`linktable_board.py` asks several times in one process, and the driver has
+one receive queue for every descriptor. A reader left blocked by one request
+would therefore take the next request's reply. So it starts one reader for
+the whole process, on one descriptor kept open. Each request first discards
+whatever is buffered, because bytes that arrived before the request was
+written cannot be its reply, and `field` reads the first occurrence of a
+name. The relay runs once per process, so it starts its reader before
+writing and exits with `os._exit` while the reader is still blocked.
+
+**Measured** on 0.2.1 (`d893e87a`), 480 MHz core:
+
+- `whoami`, `m4whoami` and `wire` through the relay. The `wire` reply, about
+  880 bytes in four pieces at 256, arrived with all 60 fields.
+- `tools/linktable.py --sizes 256,512,4096 --clocks 6250000,12500000
+  --seconds 1 --no-results --csv ""`: no `n/a` in any cell. The
+  coprocessor-sourced columns are filled at 256 and 512 on the 6.25 MHz
+  link, where a truncated reply used to empty them. 0 check errors in every
+  cell. This is a test of the script, so it is not in the sweep log.
+- `tools/linklen.py` 9 of 9 lengths in both directions, and
+  `tools/linkcheck.py` 87 checks passed.
+
+`tools/linkfill_board.py` still has a timer, as a watchdog on a read that
+has blocked through a silence. That race remains possible there, and a
+capture it touches is refused, not scored: see "the small-length return loss
+was the capture tool, not the link".

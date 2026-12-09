@@ -23,52 +23,103 @@ EXIT CODES
 """
 
 import os
-import signal
 import sys
+import threading
 import time
 
 
 DEVICE = "/dev/x8h7_ui"
 
-
-class ReadTimeout(Exception):
-    pass
-
-
-def _alarm(signum, frame):
-    del signum, frame
-    raise ReadTimeout()
+# Silence after the first bytes that ends a reply. An answer longer than one
+# exchange arrives in pieces, one exchange's payload at a time, and those
+# follow each other in well under a millisecond at every rate this link runs.
+QUIET_S = 0.25
 
 
-def bounded_read(fd, size, seconds):
-    """Read with a deadline, by interrupting the kernel rather than polling.
+# ======================================================================
+# THE PIPE IS READ BY A THREAD WITH NO TIMER ON ITS READS.
+# ======================================================================
+#
+# THE DRIVER IGNORES O_NONBLOCK AND HAS NO POLL HANDLER, and both halves of
+# that matter:
+#
+#   * `x8h7_ui_read` calls `wait_event_interruptible` unconditionally, so a
+#     read with nothing queued does not return however the file was opened.
+#   * With no `.poll`, the kernel reports the file permanently ready, so
+#     `select` returns at once and says nothing about whether bytes exist.
+#
+# So the obvious shape - select, then read - returns immediately from the
+# select and then blocks forever in the read, and the caller's own timeout
+# never runs. That is what made this relay hang: the channel carrying it
+# expired first, which reads as a network fault.
+#
+# The read used to be bounded by a timer signal whose handler raised. If the
+# signal landed after `read` had returned bytes but before Python had stored
+# them, the exception unwound past the result, and those bytes had already
+# left the driver's queue. The same race in tools/linkfill_board.py lost
+# exactly one exchange of payload in about a fifth of its captures, recorded
+# in docs/MEASURED.md on 2026-12-08. Here it would cut a reply short, and the
+# host would see a frame that does not decode.
+#
+# So a thread blocks in `read` and is never interrupted, every read that
+# returns is stored, and the deadline is on the wait for it. The process
+# leaves with the thread still blocked, which nothing can wake.
 
-    THE DRIVER IGNORES O_NONBLOCK AND HAS NO POLL HANDLER, and both halves of
-    that matter:
 
-      * `x8h7_ui_read` calls `wait_event_interruptible` unconditionally, so a
-        read with nothing queued does not return however the file was opened.
-      * With no `.poll`, the kernel reports the file permanently ready, so
-        `select` returns at once and says nothing about whether bytes exist.
+class Reader(threading.Thread):
+    """Store every read from `fd`, and let the caller wait for a quiet pipe."""
 
-    So the obvious shape - select, then read - returns immediately from the
-    select and then blocks forever in the read, and the caller's own timeout
-    never runs. That is what made this relay hang: the channel carrying it
-    expired first, which reads as a network fault.
+    def __init__(self, fd):
+        super().__init__(daemon=True)
+        self.fd = fd
+        self.cond = threading.Condition()
+        self.buf = bytearray()
+        self.error = None
 
-    The wait IS interruptible, so a signal breaks it and the read returns.
-    A handler that raises is what turns that into a timeout here, because
-    Python otherwise retries a read interrupted by a signal.
-    """
-    old = signal.signal(signal.SIGALRM, _alarm)
-    signal.setitimer(signal.ITIMER_REAL, seconds)
-    try:
-        return os.read(fd, size)
-    except ReadTimeout:
-        return b""
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, old)
+    def run(self):
+        while True:
+            try:
+                data = os.read(self.fd, 4096)
+            except OSError as exc:
+                with self.cond:
+                    self.error = exc
+                    self.cond.notify_all()
+                return
+            if not data:
+                return
+            with self.cond:
+                self.buf += data
+                self.cond.notify_all()
+
+    def collect(self, seconds, quiet):
+        """What arrives within `seconds`, ending once `quiet` passes with
+        nothing new after the first bytes."""
+        deadline = time.monotonic() + seconds
+        with self.cond:
+            while not self.buf and self.error is None:
+                left = deadline - time.monotonic()
+                if left <= 0.0:
+                    break
+                self.cond.wait(left)
+            last_len = len(self.buf)
+            last_t = time.monotonic()
+            while self.buf and self.error is None:
+                now = time.monotonic()
+                if now >= deadline or now - last_t >= quiet:
+                    break
+                self.cond.wait(min(quiet - (now - last_t), deadline - now))
+                if len(self.buf) != last_len:
+                    last_len = len(self.buf)
+                    last_t = time.monotonic()
+            return bytes(self.buf), self.error
+
+
+def leave(code):
+    """Exit without waiting for the reader or closing the descriptor under
+    it: it is blocked in `read`, and nothing can wake it."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
 
 
 def main(argv):
@@ -84,8 +135,8 @@ def main(argv):
         return 2
     timeout = float(argv[2]) if len(argv) > 2 else 3.0
 
-    # Opened blocking, because O_NONBLOCK buys nothing here - see
-    # bounded_read - and asking for it would suggest the reads below are
+    # Opened blocking, because O_NONBLOCK buys nothing here - see the note
+    # above Reader - and asking for it would suggest the reads are
     # non-blocking when they are not.
     try:
         fd = os.open(DEVICE, os.O_RDWR)
@@ -93,44 +144,34 @@ def main(argv):
         print(f"relay: cannot open {DEVICE}: {exc}", file=sys.stderr)
         return 2
 
+    # Started before the write, so the reply has a reader the moment it
+    # arrives. Whatever an earlier user left queued is read too, as it was
+    # when this relay read the pipe itself; the host matches replies by
+    # sequence number.
+    reader = Reader(fd)
+    reader.start()
+
     try:
-        try:
-            os.write(fd, payload)
-        except OSError as exc:
-            print(f"relay: write failed: {exc}", file=sys.stderr)
-            return 2
+        os.write(fd, payload)
+    except OSError as exc:
+        print(f"relay: write failed: {exc}", file=sys.stderr)
+        leave(2)
 
-        # COLLECT FOR THE WHOLE WINDOW rather than stopping at the first
-        # chunk, because an answer longer than one exchange arrives in
-        # pieces: the superframe payload declares at most 248 bytes and a
-        # subframe of it carries 244, while a whoami answer is 258 framed.
-        # Returning the first piece would look like a corrupt frame rather
-        # than an incomplete one.
-        got = bytearray()
-        deadline = time.monotonic() + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            step = 0.25 if remaining > 0.25 else remaining
-            try:
-                chunk = bounded_read(fd, 4096, step)
-            except OSError as exc:
-                print(f"relay: read failed: {exc}", file=sys.stderr)
-                break
-            if chunk:
-                got += chunk
-            elif got:
-                break   # it went quiet after sending something
+    # COLLECT UNTIL THE PIPE GOES QUIET rather than stopping at the first
+    # chunk, because an answer longer than one exchange arrives in pieces:
+    # the superframe payload declares at most 248 bytes and a subframe of it
+    # carries 244, while a whoami answer is 258 framed. Returning the first
+    # piece would look like a corrupt frame rather than an incomplete one.
+    got, error = reader.collect(timeout, QUIET_S)
+    if error is not None:
+        print(f"relay: read failed: {error}", file=sys.stderr)
 
-        if not got:
-            print(f"relay: nothing within {timeout}s", file=sys.stderr)
-            return 3
+    if not got:
+        print(f"relay: nothing within {timeout}s", file=sys.stderr)
+        leave(3)
 
-        print(got.hex())
-        return 0
-    finally:
-        os.close(fd)
+    print(got.hex())
+    leave(0)
 
 
 if __name__ == "__main__":

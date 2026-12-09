@@ -49,7 +49,6 @@ fits a line through these rows rather than believing the column heading.
 
 import argparse
 import os
-import signal
 import sys
 import threading
 import time
@@ -256,13 +255,105 @@ def write_param(name, value):
         fh.write("%d" % value)
 
 
-class ReadTimeout(Exception):
-    pass
+# ======================================================================
+# ONE READER THREAD FOR THE WHOLE PROCESS, AND NO TIMER ON ITS READS.
+# ======================================================================
+#
+# The byte pipe ignores O_NONBLOCK and has no poll handler, so a read with
+# nothing queued blocks until bytes arrive. Each read here used to be bounded
+# by a timer signal whose handler raised. If the signal landed after `read`
+# had returned bytes but before Python had stored them, the exception unwound
+# past the result, and those bytes had already left the driver's queue. The
+# same race in tools/linkfill_board.py lost exactly one exchange of payload
+# in about a fifth of its captures, recorded in docs/MEASURED.md on
+# 2026-12-08. Here it would have cut the end off a reply, and the cell would
+# have printed n/a.
+#
+# So a thread blocks in `read` and is never interrupted; every read that
+# returns is stored, and the caller waits on a condition with a timeout.
+#
+# IT IS STARTED ONCE AND NEVER STOPPED, because a blocked read cannot be
+# woken, and the driver keeps ONE receive queue for every descriptor. A
+# reader left behind by one request would take the next request's reply off
+# a second descriptor. One reader for the process, on one descriptor kept
+# open, is the only arrangement in which every reply has one place to go.
+# The process exits with it still blocked, which is harmless: it is a daemon
+# thread holding nothing.
 
 
-def _alarm(signum, frame):
-    del signum, frame
-    raise ReadTimeout()
+class PipeReader(threading.Thread):
+    """Store every read from `fd`, and let a caller wait for a quiet pipe."""
+
+    def __init__(self, fd):
+        super().__init__(daemon=True)
+        self.fd = fd
+        self.cond = threading.Condition()
+        self.buf = bytearray()
+        self.error = None
+
+    def run(self):
+        while True:
+            try:
+                data = os.read(self.fd, 65536)
+            except OSError as exc:
+                with self.cond:
+                    self.error = exc
+                    self.cond.notify_all()
+                return
+            if not data:
+                with self.cond:
+                    self.error = EOFError("the pipe returned end of file")
+                    self.cond.notify_all()
+                return
+            with self.cond:
+                self.buf += data
+                self.cond.notify_all()
+
+    def discard(self):
+        """Drop what is buffered: it was sent before the next request."""
+        with self.cond:
+            self.buf = bytearray()
+
+    def collect(self, seconds, quiet, cap):
+        """What arrives within `seconds`, ending once `quiet` passes with
+        nothing new after the first bytes, or `cap` bytes are in hand."""
+        deadline = time.monotonic() + seconds
+        with self.cond:
+            while not self.buf and self.error is None:
+                left = deadline - time.monotonic()
+                if left <= 0.0:
+                    break
+                self.cond.wait(left)
+            last_len = len(self.buf)
+            last_t = time.monotonic()
+            while self.buf and self.error is None and len(self.buf) < cap:
+                now = time.monotonic()
+                if now >= deadline or now - last_t >= quiet:
+                    break
+                self.cond.wait(min(quiet - (now - last_t), deadline - now))
+                if len(self.buf) != last_len:
+                    last_len = len(self.buf)
+                    last_t = time.monotonic()
+            out = bytes(self.buf)
+            self.buf = bytearray()
+        return out
+
+
+_reader = None
+
+
+def pipe_reader():
+    """The process's one reader, opened on first use. None if the pipe
+    cannot be opened."""
+    global _reader
+    if _reader is None:
+        try:
+            fd = os.open(PIPE, os.O_RDWR)
+        except OSError:
+            return None
+        _reader = PipeReader(fd)
+        _reader.start()
+    return _reader
 
 
 def ask_coprocessor(frame_hex, seconds=3.0, quiet=0.25, cap=65536):
@@ -278,9 +369,11 @@ def ask_coprocessor(frame_hex, seconds=3.0, quiet=0.25, cap=65536):
     reads the same fields through the real decoder, so a disagreement between
     the two is visible rather than silent.
 
-    THE READ NEEDS A DEADLINE DELIVERED BY A SIGNAL. The byte pipe ignores
-    O_NONBLOCK and has no poll handler, so select returns at once and the
-    read then blocks forever - the failure that made the relay hang.
+    THE READ NEEDS A DEADLINE, AND A SIGNAL WAS THE WRONG WAY TO GIVE IT ONE.
+    The byte pipe ignores O_NONBLOCK and has no poll handler, so select
+    returns at once and the read then blocks forever - the failure that made
+    the relay hang. The deadline is now on the wait for `PipeReader`, above,
+    and never on the read itself.
 
     ==================================================================
     THE READ IS A LOOP, AND ONE READ WAS A DEFECT.
@@ -321,46 +414,23 @@ def ask_coprocessor(frame_hex, seconds=3.0, quiet=0.25, cap=65536):
         payload = bytes.fromhex(frame_hex)
     except ValueError:
         return None
+    reader = pipe_reader()
+    if reader is None:
+        return None
+    # Bytes already buffered arrived before this request was written, so
+    # none of them is its reply. Left in place, an earlier reply's text would
+    # come first, and `field` reads the first occurrence of a name.
+    reader.discard()
     try:
-        fd = os.open(PIPE, os.O_RDWR)
+        os.write(reader.fd, payload)
     except OSError:
         return None
-    old = signal.signal(signal.SIGALRM, _alarm)
-    try:
-        os.write(fd, payload)
-        deadline = time.monotonic() + seconds
-        chunks = []
-        total = 0
-        while True:
-            left = deadline - time.monotonic()
-            if left <= 0.0:
-                break
-            # The FIRST read waits for the round trip; later ones only for
-            # the next chunk of a reply already on its way.
-            budget = left if not chunks else min(quiet, left)
-            signal.setitimer(signal.ITIMER_REAL, budget)
-            try:
-                data = os.read(fd, 4096)
-            except ReadTimeout:
-                # Nothing more is coming. With chunks in hand that is a
-                # complete reply; with none it is no reply at all.
-                break
-            finally:
-                signal.setitimer(signal.ITIMER_REAL, 0)
-            if not data:
-                break
-            chunks.append(data)
-            total += len(data)
-            if total >= cap:
-                break
-        if not chunks:
-            return None
-        return b"".join(chunks).decode("utf-8", "replace")
-    except OSError:
+    # The first bytes may take the whole round trip; after them, silence for
+    # `quiet` means the reply is complete.
+    data = reader.collect(seconds, quiet, cap)
+    if not data:
         return None
-    finally:
-        signal.signal(signal.SIGALRM, old)
-        os.close(fd)
+    return data.decode("utf-8", "replace")
 
 
 def establish_locally(want_bytes, frame_hex, wire_hex):
