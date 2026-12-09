@@ -21519,12 +21519,13 @@ No flash, and no reset.
 | on | `RXNE` 1, `ORE` 0; PD4 reads 1; PD3 reads 1, `ISR` `CTS` 0; `TXE` 0, `TC` 0 | the unread byte made the peripheral deassert request to send, clear to send followed through the wire, and the next byte stayed in the transmit register: no overrun |
 | off | `RXNE` 1, `ORE` 1; `TXE` 1, `TC` 1 | the next byte went out and overran the full receive register |
 
-Across 10 halts with flow control on (four runs), the receive side never
-overran and no byte was lost. With it off, every halt set `ORE` and lost
-bytes.
+Four runs, 13 halts: 9 with flow control on, 4 with it off. With flow control
+on, `ORE` read 0 at every halt where the registers were printed, and the 4
+streams aligned byte by byte had no byte missing. The 2 halts with it off
+whose registers were printed both read `ORE` 1.
 
-**A separate finding: one received frame delivered twice.** In 9 of the 12
-halts, flow control on or off, Linux received a block of 3 or 4 bytes twice,
+**A separate finding: one received frame delivered twice.** In at least 11 of
+the 13 halts, flow control on or off (one was clean, one was not inspected), Linux received a block of 3 or 4 bytes twice,
 immediately after the last bytes it had before the halt. For example, sent
 `... d3 da e1 e8 ef f6 ...`, received `... d3 da e1 e8 d3 da e1 e8 ef f6 ...`.
 That block is one exchange's worth of received bytes at this baud rate. Each
