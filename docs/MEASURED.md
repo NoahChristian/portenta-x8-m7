@@ -21198,3 +21198,64 @@ At 921600 the single write reaches 80% of the line and the 200-byte writes
 interrupt fires per byte with the first-in first-out buffer off and wakes
 the peripheral thread each time, so a reply to the host can carry as little
 as one byte. Hardware flow control was not exercised.
+
+## 2026-12-08 - driver 0030: the clock alarm reaches Linux
+
+Before it, `RTC_ALM_SET` on `/dev/rtc1` returned `EINVAL` and the
+coprocessor's `rtc_alarms` never moved: the host's `x8h7_rtc.c` compiled
+`read_alarm`, `set_alarm` and `alarm_irq_enable` but left them out of its
+operations table under `#if 0`. The coprocessor already served all four
+alarm opcodes.
+
+Driver 0030 puts them in the table and changes three things so they work:
+`set_alarm` turns the coprocessor's alarm interrupt on when the alarm is
+enabled, because the clock core arms through `set_alarm` alone and calls
+`alarm_irq_enable` only to turn it off; it refuses an alarm more than 28
+days ahead with `ERANGE`, because the coprocessor's alarm compares second,
+minute, hour and day of the month only; and the receive hook is attached
+before the device registers, because registering now reads the alarm.
+
+**Prediction, stated before the run:** an alarm 20 s ahead reads back as
+set, fires near 20 s, and `rtc_alarms` rises by one per alarm.
+
+Method: a bench script on the board reads the time with `RTC_RD_TIME`, sets
+an alarm N seconds ahead with `RTC_ALM_SET`, reads it back with
+`RTC_ALM_READ`, turns it on with `RTC_AIE_ON` and times `poll()` on the
+device with the monotonic clock. Coprocessor firmware image `2f801a6e`.
+
+| Alarm | Result |
+|---|---|
+| 20 s ahead | read back equal; fired after 19.71 s, event word 0x1a0 |
+| 5 s ahead | read back equal; fired after 4.73 s |
+| 27.9 days ahead, `RTC_WKALM_SET` enabled | accepted |
+| 28.1 days and 40 days ahead | refused, `ERANGE` |
+| 3 s ahead, after the refusals | read back equal; fired after 2.18 s |
+
+`rtc_alarms` went 0 to 3, one per alarm that fired. Every alarm fired early
+by less than a second: it is set in whole seconds from a read taken partway
+through one. The event word is a count of one (0x100) with `RTC_IRQF` and
+`RTC_AF` (0x80, 0x20). No timeouts, discarded replies or faults in the
+kernel log after the reload, and the board stayed up through it.
+
+Not shown: `/sys/class/rtc/rtc1/wakealarm` does not appear, because the
+clock core shows it only for a device marked able to wake the system, and
+waking the application processor from suspend with this alarm has not been
+tried. The clock module still prints a trace line to the console for each
+operation, about six per alarm.
+
+## 2026-12-08 - version 1.2.1
+
+Both cores' `FW_VERSION` moved from 0.2.0 to 1.2.1, the number chosen by
+the project's owner; `m7/src/main.c` records what it carries. Built, not
+flashed:
+
+| Core | Image bytes | SHA-256 of `zephyr.bin` |
+|---|---|---|
+| M7 | 100228 | `c358f31fc3abaf7795c339ed47d32f7cd852ff2cac44ceca323fed0b0832d021` |
+| M4 | 26940 | `c20788740aafb214b03909fcc889ab2b580f3bcbd2a927989f437167ff234fdd` |
+
+The M7 build differs from image `2f801a6e`, on which the serial and alarm
+figures above were taken, in 4 bytes: `0.2.0` to `1.2.1` at two places in
+each of two copies of the version string (`cmp -l`). So those figures
+describe 1.2.1's code. The length gate is keyed on the version, so a 1.2.1
+image needs its own `tools/linklen.py` pass before a sweep is run on it.

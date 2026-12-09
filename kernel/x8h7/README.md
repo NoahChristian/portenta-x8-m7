@@ -49,6 +49,12 @@ it, and those will not apply.
 | 0004 | stops the clock and the input expander reporting stale or missing data as a reading | a clock read returned whatever the caller's structure already held; a weekday of 0 was sent to a chip that defines 1 to 7 |
 | 0005 | makes the per-transfer dump a runtime switch, off by default | the dump wrote both 256-byte buffers to a serial console on every exchange, pacing the link at 3 round trips a second against 1045 |
 | 0006 | stops the analog and pulse peripherals reporting a failure as a reading | a timed-out analog read reached userspace as a successful reading of −110, because the caller tested `== -1` and the value was `-ETIMEDOUT` |
+| 0028 | sizes each serial transmit record to the exchange in force, and compiles the serial module's trace prints out | a serial loopback carried 87 bytes/s at any baud, because several prints per packet went to the 115200 baud console; and at a 256-byte exchange a write over 239 bytes was refused with `-ENOMEM` after leaving the transmit buffer, so it was lost |
+| 0029 | keeps a transmit window from the coprocessor's serial status | a single 20,000-byte write at 115200 kept 4,226 bytes in place, because the coprocessor's 4096-byte ring overflowed |
+| 0030 | enables the clock alarm | `RTC_ALM_SET` returned `EINVAL`: the alarm operations were compiled but left out of the operations table under `#if 0` |
+
+Rows for 0007 to 0027 are not written here yet. Each patch's own message
+says what it changes and why.
 
 `docs/MEASURED.md` carries the measurement behind each row, with the command
 that produced it.

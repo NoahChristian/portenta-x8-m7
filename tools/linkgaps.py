@@ -203,17 +203,6 @@ GAPS = [
                     "forced off",
     },
     {
-        "key": "interrupts-reach-the-host",
-        "claim": "a pin-expander edge and a clock alarm each raise an "
-                 "interrupt the host's modules deliver",
-        "why": "pin edges do (2026-12-08, 20 of 20 on PB10). The alarm "
-               "cannot be asked for: the host's x8h7_rtc.c has its alarm "
-               "operations inside `#if 0`, so `RTC_ALM_SET` returns EINVAL",
-        "exercise": "enable the alarm operations in the host's clock module, "
-                    "then an alarm a minute ahead through "
-                    "`/sys/class/rtc/rtc1/wakealarm`",
-    },
-    {
         "key": "analog-scale",
         "claim": "each Industrial I/O (IIO) raw value is a 16-bit count of "
                  "the converter's reference span, and input N in the host's "

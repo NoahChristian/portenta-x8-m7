@@ -49,14 +49,17 @@ so the vendor's Linux drivers, unmodified, register the same devices:
 
 | Identifier | Device | Checked on the board | Not exercised yet |
 |---|---|---|---|
-| `0x01` | eight analog-to-digital converter (ADC) inputs | eight readings; A0 to A7 streamed for 10 s with nothing lost; A5 driven 0 to 3.0 V reads on input 5 only, linear at 21132 counts per volt with a 1 mV offset, so full scale is 3.101 V | the other seven inputs against a source |
+| `0x01` | eight analog-to-digital converter (ADC) inputs | eight readings; A0 to A7 streamed for 10 s with nothing lost; A0 and A5 each driven 0 to 3.0 V, each read on its own input only, linear at 21153 and 21132 counts per volt with offsets under 1.1 mV, so full scale is 3.10 V on both converters | the other six inputs against a source |
 | `0x02` | ten pulse-width modulation (PWM) outputs | all ten registered; PWM3 captured on PWM5 through a jumper, exact at three signals and four core clocks, capture included | the other eight outputs on a pin |
-| `0x03`, `0x04` | both controller area network (CAN) controllers, FDCAN1 and FDCAN2 | `can0` up at 500 kbit/s | no frame on a bus: there is no second node on the bench |
-| `0x05` | the serial port `/dev/ttyX0`, a universal asynchronous receiver/transmitter (UART) | its configuration accepted | no byte seen on the pins |
-| `0x06` | the real-time clock (RTC) | counting | its alarm reaching Linux |
-| `0x07` | the 34-pin general-purpose input/output (GPIO) expander | all 34 lines registered | a pin interrupt reaching Linux |
+| `0x03`, `0x04` | both controller area network (CAN) controllers, FDCAN1 and FDCAN2 | `can1`, on the carrier's transceiver, exchanged frames both ways at 500 kbit/s with a second node: 20 of 20 sent, and a CANopen reply received | `can0`, which has no transceiver on this carrier; either one during a core clock trial |
+| `0x05` | the serial port `/dev/ttyX0`, a universal asynchronous receiver/transmitter (UART) | transmit jumpered to receive: a single 20,000-byte write at 115200 and a 50,000-byte write at 921600 come back whole, at the line rate at 115200 | hardware flow control |
+| `0x06` | the real-time clock (RTC) | counting; alarms 3 to 20 s ahead reach Linux within the second | its rate to 1 ppm (one 300 s run read -21 ppm, +/- 43); waking a suspended application processor |
+| `0x07` | the 34-pin general-purpose input/output (GPIO) expander | all 34 lines registered; two pins jumpered: levels 20 of 20 both ways, and 20 of 20 edges reaching Linux as interrupts | the other 32 lines on a pin |
 
-Registering and answering is all the third column claims.
+The third column is what was measured, each with its figures in
+`docs/MEASURED.md`. Two of those results need this project's patches to the
+host's driver, not the vendor's modules as shipped: the serial port's whole
+writes (patches 0028 and 0029) and the clock alarm (0030).
 `tools/linkgaps.py` lists each open item with the exercise that would close
 it. Beside these, `0x09` is the coprocessor describing itself, `0x0A` the byte
 pipe the application protocol rides in, and `0x0B` the transport describing

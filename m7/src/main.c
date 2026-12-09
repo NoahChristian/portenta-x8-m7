@@ -425,8 +425,22 @@
  * eight analog inputs replace the synthetic source as what `block` returns.
  * Verbs 0x80 to 0xBF are carried to the Cortex-M4. A minor rather than a
  * patch step because the host sees a different device set, not a fix.
+ *
+ * ==========================================================================
+ * 1.2.1: THE BRIDGED PERIPHERALS ARE EXERCISED END TO END.
+ * ==========================================================================
+ *
+ * 2026-12-08, the number chosen by the project's owner. What it carries over
+ * 0.2.0: pulse-width capture served and outputs re-timed across core clock
+ * changes; the serial port's status message (opcode 0x02), which lets the
+ * host keep a transmit window so a write of any size arrives whole; and the
+ * peripherals checked through Linux against outside sources - two analog
+ * inputs against a source-measure unit, pin levels and edges, frames on a
+ * bus with a second CAN node, serial loopback at the line rate, and the
+ * clock alarm. Host driver patches 0028 to 0030 go with it. docs/MEASURED.md
+ * holds every figure.
  */
-#define FW_VERSION "0.2.0"
+#define FW_VERSION "1.2.1"
 
 /*
  * The string the vendor's flashing script compares against what is in the
