@@ -24,8 +24,19 @@
 size_t x8h7_build_outgoing(uint8_t *buf, size_t cap);
 void x8h7_consume_incoming(const uint8_t *payload, uint16_t size);
 int x8h7_bus_pending(void);
+/* The link has just switched into format P, so anything sent only once in
+ * format S - the startup announcement - is due again. */
+void x8h7_link_now_project(void);
 
 /* ---- provided by the transport */
+
+/* The wire format: what is armed now ('P' or 'S'), the times the peripheral
+ * was reprogrammed for one, format S exchanges whose structure failed, and
+ * exchanges the format hunt asked for. See docs/STOCK_STARTUP.md. */
+char x8h7_link_format(void);
+uint32_t x8h7_format_programmed(void);
+uint32_t x8h7_stock_invalid(void);
+uint32_t x8h7_hunt_solicits(void);
 
 int x8h7_bus_start(void);
 void x8h7_bus_kick(void);

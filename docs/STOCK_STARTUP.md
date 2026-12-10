@@ -1,7 +1,10 @@
 # Starting in the stock format: a design
 
-**Nothing here is built yet.** This is the plan for making path 2 work on
-the vendor's stock image, written 2026-12-09.
+**Built, and proved on path 3's image only.** This is the plan for making
+path 2 work on the vendor's stock image, written 2026-12-09 and built the
+same day. Where the build departed from the plan, the plan's text is kept
+and the section "What was built differently" says what changed and why.
+Path 2 on a stock image has not been run with it yet.
 
 ## The goal
 
@@ -137,6 +140,42 @@ tested on path 3's image without writing a stock image to the board.
 - `docs/PROTOCOL.md`, "The fallback is one state", becomes two formats at one
   length, with the argument above.
 - QUICKSTART's path 2 section, once it passes.
+
+## What was built differently
+
+- **Format S frames keep the stamp.** The frame builder adds it first in
+  either format. The stock driver skips its peripheral (`0x0B`) as it skips
+  every peripheral it has no handler for, so it costs 6 of the 248 bytes (a
+  4-byte subframe header and 2 bytes of data) and nothing else. Leaving it
+  out would have put a format test inside the builder for those 6 bytes.
+- **The announcement is sent again on every switch into format P**, rather
+  than held back until the first format P exchange. The coprocessor cannot
+  know at boot which format it will end in, so the boot announcement goes
+  out in format S, where this project's driver cannot read it, and is
+  marked due again when the switch lands (`x8h7_link_now_project` in
+  `m7/src/main.c`).
+- **The coprocessor asks for exchanges while the format is in doubt.** The
+  hunt advances only on exchanges, and a driver in the other format clocks
+  only when asked. After an invalid exchange the coprocessor raises the
+  request line, within a budget of
+  `2 * (X8H7X_SETTLE_LIMIT + 2 * X8H7X_IDLE_LIMIT)` that a valid exchange
+  refills, so nothing on the other end can keep it asking forever
+  (`m7/src/x8h7_slave_thread.c`, "Asking for exchanges while the format is
+  in doubt").
+- **The counters are different.** The coprocessor's `stats` verb reports
+  `link_format`, `to_stock`, `to_project`, `format_programmed` (times the
+  peripheral was reprogrammed for a format), `stock_invalid` (format S
+  exchanges that failed the structural test) and `hunt_solicits`. Exchanges
+  per format were not added: `stock_invalid` and the switch counts answer
+  the questions they were for.
+- **The switch takes effect one exchange late.** It is staged by the eighth
+  invalid exchange and applied when the next one is set up, which is already
+  clocking. So a hunt from format S to format P counts 9 invalid exchanges,
+  not 8.
+- **`tools/linkpair.py` reads the format S width out of `apply_format` in
+  `m7/src/x8h7_slave.c`**, and checks it against the stock driver's 8 bits
+  and the format S length against the fallback; a planted 16-bit width in
+  its self-test is refused.
 
 ## The clock
 

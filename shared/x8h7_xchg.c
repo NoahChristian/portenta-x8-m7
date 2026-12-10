@@ -45,8 +45,44 @@ static uint8_t tx_next(const struct x8h7x *x, uint8_t slot)
 	return (n >= x->tx_depth) ? 0u : n;
 }
 
+/*
+ * WHAT THE PERIPHERAL IS ARMED FOR, IN ITS OWN DATA FRAMES, which is also
+ * what a complete exchange reports moving.
+ *
+ *   P  one word short of the transferred length: the check unit appends
+ *      the last word out of a register, and the engine never sees it.
+ *   S  every byte of the transferred length: there is no check field.
+ *
+ * Both are the same 2,048 clocks at the fallback length. Derived here from
+ * the format and the length rather than kept as a field, so the arming and
+ * the completion cannot disagree about it.
+ */
+static uint16_t armed_frames(const struct x8h7x *x)
+{
+	if (x->format == X8H7X_FORMAT_S) {
+		return (uint16_t)(x->exchange_words * X8H7_WORD_BYTES);
+	}
+	return (uint16_t)(x->exchange_words - 1u);
+}
+
 static void arm_active(struct x8h7x *x, struct x8h7x_arm *arm)
 {
+	/*
+	 * A STAGED FORMAT COMES INTO FORCE HERE, at the same boundary as a
+	 * length and for the same reason: no transfer is in flight, so none
+	 * can be judged against a format it was not armed in. Only staged at
+	 * the fallback length, where both formats clock the same.
+	 */
+	if (x->pending_format != x->format) {
+		x->format = x->pending_format;
+		/* A new format has not failed yet. */
+		x->idle_run = 0u;
+		if (x->format == X8H7X_FORMAT_S) {
+			x->stats.to_stock++;
+		} else {
+			x->stats.to_project++;
+		}
+	}
 
 	/*
 	 * A staged length comes into force HERE and nowhere else. This is the
@@ -99,18 +135,17 @@ static void arm_active(struct x8h7x *x, struct x8h7x_arm *arm)
 
 	arm->offset = 0u;
 	/*
-	 * THE ARMED COUNT IS ONE WORD SHORT OF THE TRANSFERRED LENGTH.
-	 *
-	 * The peripheral's check unit appends the last word itself, out of a
-	 * register, without the memory-access engine seeing it - so the engine
-	 * is programmed for everything except that word. Arming the full
-	 * transferred length would make the part clock one word too many and
-	 * the controller would see a transfer longer than it asked for.
-	 *
-	 * This is the one place the two differ, which is why they are derived
-	 * here rather than kept as separate fields that could drift.
+	 * IN FORMAT P THE ARMED COUNT IS ONE WORD SHORT OF THE TRANSFERRED
+	 * LENGTH. The peripheral's check unit appends the last word itself, out
+	 * of a register, without the memory-access engine seeing it - so the
+	 * engine is programmed for everything except that word. Arming the
+	 * full transferred length would make the part clock one word too many
+	 * and the controller would see a transfer longer than it asked for.
+	 * Format S has no check word, so it arms every byte. See
+	 * `armed_frames`.
 	 */
-	arm->len_words = (uint16_t)(x->exchange_words - 1u);
+	arm->len_frames = armed_frames(x);
+	arm->format = x->format;
 	arm->tx_buf = x->tx_slot;
 	arm->rx_buf = x->rx_slot;
 	/*
@@ -136,9 +171,27 @@ static void arm_active(struct x8h7x *x, struct x8h7x_arm *arm)
 
 void x8h7x_init(struct x8h7x *x, struct x8h7x_arm *arm)
 {
+	x8h7x_init_as(x, arm, (uint8_t)X8H7X_BOOT_FORMAT);
+}
+
+uint8_t x8h7x_format(const struct x8h7x *x)
+{
+	return (x == NULL) ? (uint8_t)X8H7X_FORMAT_P : x->format;
+}
+
+void x8h7x_init_as(struct x8h7x *x, struct x8h7x_arm *arm, uint8_t format)
+{
 	if (x == NULL) {
 		return;
 	}
+
+	/* Anything but the two known formats starts in P, which is what
+	 * every build before format S knew. */
+	x->format = (format == X8H7X_FORMAT_S) ? (uint8_t)X8H7X_FORMAT_S
+					       : (uint8_t)X8H7X_FORMAT_P;
+	x->pending_format = x->format;
+	x->stats.to_stock = 0u;
+	x->stats.to_project = 0u;
 
 	/*
 	 * SLOT 0 IS ARMED, AND IT IS WHAT THE CALLER BUILT INTO. There is no
@@ -200,6 +253,17 @@ void x8h7x_init(struct x8h7x *x, struct x8h7x_arm *arm)
 int x8h7x_set_exchange(struct x8h7x *x, uint16_t n)
 {
 	if (x == NULL) {
+		return 0;
+	}
+
+	/*
+	 * ONLY IN FORMAT P, and not while a switch out of it is staged. The
+	 * check field is what makes a length change safe; format S has none,
+	 * and its only other party is a driver that never commands a length.
+	 */
+	if (x->format != X8H7X_FORMAT_P ||
+	    x->pending_format != X8H7X_FORMAT_P) {
+		x->stats.sizes_refused++;
 		return 0;
 	}
 
@@ -368,7 +432,22 @@ int x8h7x_note_invalid(struct x8h7x *x)
 
 	/* The run is reset inside the fallback, so a refused one does not
 	 * leave the counter at the limit and revert on the next exchange. */
-	return x8h7x_fallback(x);
+	if (x8h7x_fallback(x)) {
+		return 1;
+	}
+
+	/*
+	 * ALREADY AT THE FALLBACK LENGTH, so the length is not the problem and
+	 * the format is the next suspect: stage the other one. Not counted as a
+	 * revert, which records length failures. The run was cleared by the
+	 * fallback call; it is cleared again where the switch takes effect.
+	 */
+	if (x->pending_format == x->format) {
+		x->pending_format = (x->format == X8H7X_FORMAT_S)
+				    ? (uint8_t)X8H7X_FORMAT_P
+				    : (uint8_t)X8H7X_FORMAT_S;
+	}
+	return 0;
 }
 
 int x8h7x_note_stopped(struct x8h7x *x)
@@ -434,7 +513,9 @@ int x8h7x_exchange_done(struct x8h7x *x, uint16_t moved, struct x8h7x_arm *arm)
 	 * as short, and the idle run that followed would drive a working link
 	 * to the fallback.
 	 */
-	if (moved != (uint16_t)(x->exchange_words - 1u)) {
+	/* In the frames of the format this transfer was armed in, which is the
+	 * format in force: a staged switch has not been armed yet. */
+	if (moved != armed_frames(x)) {
 		/*
 		 * Short. The controller released slave-select before the
 		 * agreed length, so whatever arrived is a fragment and the
@@ -765,6 +846,19 @@ static int done_drained(struct x8h7x *x, uint16_t transferred,
 	return rc;
 }
 
+/* The same for format S, where a complete exchange moves every byte of the
+ * fallback length and there is no check word to leave out. */
+static int done_stock(struct x8h7x *x, struct x8h7x_arm *arm)
+{
+	int rc = x8h7x_exchange_done(x, (uint16_t)X8H7_FALLBACK_BYTES, arm);
+	uint8_t slot;
+
+	if (rc == X8H7X_TAKEN && x8h7x_rx_take(x, &slot)) {
+		x8h7x_rx_release(x);
+	}
+	return rc;
+}
+
 int x8h7x_selftest(void)
 {
 	struct x8h7x x;
@@ -775,7 +869,7 @@ int x8h7x_selftest(void)
 	x8h7x_selftest_failed_case = NULL;
 
 	/* Starts on set 0, armed for a whole exchange from the beginning. */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	CHECK(a.tx_buf == 0u, "init arms set 0");
 	CHECK(a.offset == 0u, "init arms offset 0");
 	/*
@@ -788,7 +882,7 @@ int x8h7x_selftest(void)
 	 * where the engine clocks one word too many, which the controller sees
 	 * as a transfer longer than it asked for.
 	 */
-	CHECK(a.len_words == X8H7X_EXCHANGE_WORDS - 1u,
+	CHECK(a.len_frames == X8H7X_EXCHANGE_WORDS - 1u,
 	      "init arms every word except the one the check unit appends");
 	CHECK(x8h7x_tx_claim(&x, &slot) == 1, "a slot is free to build into");
 	CHECK(slot == 1u, "and it is not the one being clocked");
@@ -885,13 +979,13 @@ int x8h7x_selftest(void)
 	 * three exist to show the failure path does something rather than
 	 * nothing - the two-phase version's bug was reporting a clean
 	 * exchange of truncated data. */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	rc = done_drained(&x, 3u, &a);
 	CHECK(rc == 0, "a short exchange is not handed up");
 	CHECK(x.stats.short_exchanges == 1u, "a short exchange is counted");
 	CHECK(x.stats.exchanges == 0u, "a short exchange is not a completion");
 	CHECK(a.tx_buf == 0u, "a short exchange re-arms the same set");
-	CHECK(a.len_words == X8H7X_EXCHANGE_WORDS - 1u,
+	CHECK(a.len_frames == X8H7X_EXCHANGE_WORDS - 1u,
 	      "and armed for every word except the check unit's");
 	/* AND THE RECEIVE SET MUST NOT MOVE HERE. Nothing was handed up, so
 	 * no thread owns a buffer, and flipping would strand the partial
@@ -915,7 +1009,7 @@ int x8h7x_selftest(void)
 
 	/* A short exchange must not lose a superframe that was already built,
 	 * and must not count it as having gone out. */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	CHECK(x8h7x_tx_claim(&x, &slot) == 1, "claim a slot");
 	x8h7x_tx_built(&x);
 	rc = done_drained(&x, 10u, &a);
@@ -932,7 +1026,7 @@ int x8h7x_selftest(void)
 
 	/* The default is in force from the start, so a build that never
 	 * negotiates behaves exactly as it did before this was added. */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	CHECK(x8h7x_exchange_words(&x) == X8H7X_EXCHANGE_WORDS,
 	      "the default length is in force after init");
 
@@ -962,7 +1056,7 @@ int x8h7x_selftest(void)
 	 */
 	CHECK(x8h7x_exchange_words(&x) == X8H7X_EXCHANGE_WORDS,
 	      "one arming of delay keeps the old length for the reply");
-	CHECK(a.len_words == X8H7X_EXCHANGE_WORDS - 1u,
+	CHECK(a.len_frames == X8H7X_EXCHANGE_WORDS - 1u,
 	      "so the reply is armed at the old length");
 	CHECK(x.stats.sizes_taken == 0u, "and nothing is counted taken yet");
 
@@ -977,7 +1071,7 @@ int x8h7x_selftest(void)
 	rc = done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	CHECK(rc == 1, "the reply exchange completes at the old length");
 	CHECK(x8h7x_exchange_words(&x) == 2048u, "the new length is now in force");
-	CHECK(a.len_words == 2048u - 1u, "and the arming uses it");
+	CHECK(a.len_frames == 2048u - 1u, "and the arming uses it");
 	CHECK(a.park == 0u, "with nothing parked on account of it");
 	CHECK(x.stats.sizes_taken == 1u, "taking a length is counted once");
 
@@ -990,7 +1084,7 @@ int x8h7x_selftest(void)
 
 	/* REFUSED, NOT CLAMPED - and each refusal leaves the length in force
 	 * untouched, so a bad command cannot take the link down. */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	/*
 	 * THE NUMBERS HERE ARE WORDS NOW, so the cases that used to be about
 	 * bytes say something different and had to be rewritten rather than
@@ -1033,7 +1127,7 @@ int x8h7x_selftest(void)
 	/* THE FALLBACK, which is the whole reason a lost command is survivable.
 	 * Below the limit nothing happens - a successful size change costs a
 	 * few mismatched exchanges and must not be mistaken for a dead link. */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command a larger length");
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
@@ -1068,7 +1162,7 @@ int x8h7x_selftest(void)
 	(void)done_drained(&x, 4096u, &a);
 	CHECK(x8h7x_exchange_words(&x) == X8H7X_EXCHANGE_FALLBACK,
 	      "a fallback is in force after ONE arming");
-	CHECK(a.len_words == X8H7X_EXCHANGE_FALLBACK - 1u,
+	CHECK(a.len_frames == X8H7X_EXCHANGE_FALLBACK - 1u,
 	      "which is what gets armed");
 
 	/*
@@ -1085,7 +1179,7 @@ int x8h7x_selftest(void)
 
 	/* ONE: a newly applied length survives a whole idle limit of failures,
 	 * because those are the switch and not the length. */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command a larger length");
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
@@ -1118,7 +1212,7 @@ int x8h7x_selftest(void)
 	/* THREE: the window EXPIRES. A length the controller never follows to
 	 * must still end at the fallback, or a mistyped length would wedge the
 	 * link until someone reset the part. */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command it again");
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
@@ -1149,7 +1243,7 @@ int x8h7x_selftest(void)
 	 * every commanded length on hardware. It went straight to the
 	 * fallback, so it beat the window that every other failure respected.
 	 */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command a larger length");
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
@@ -1172,7 +1266,7 @@ int x8h7x_selftest(void)
 
 	/* A stop also SPENDS the window, so a length nothing follows to is
 	 * abandoned rather than stopping forever. */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command it once more");
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
@@ -1191,7 +1285,7 @@ int x8h7x_selftest(void)
 	/* A fallback overrides a command staged just before it, rather than
 	 * being applied after it. Otherwise a revert would be followed
 	 * immediately by a return to the length that was failing. */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "stage a command");
 	for (unsigned i = 0u; i < (unsigned)X8H7X_IDLE_LIMIT; i++) {
 		(void)x8h7x_note_invalid(&x);
@@ -1218,7 +1312,7 @@ int x8h7x_selftest(void)
 	 * somewhere there is something to retreat from, which is what a stall
 	 * worth recovering from looks like anyway.
 	 */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	CHECK(x8h7x_set_exchange(&x, 4096u) == 1, "command a larger length");
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
@@ -1235,14 +1329,14 @@ int x8h7x_selftest(void)
 	x8h7x_rearm(&x, &a);
 	CHECK(x8h7x_exchange_words(&x) == X8H7X_EXCHANGE_FALLBACK,
 	      "rearm applies it without a completion");
-	CHECK(a.len_words == X8H7X_EXCHANGE_FALLBACK - 1u, "and arms it");
+	CHECK(a.len_frames == X8H7X_EXCHANGE_FALLBACK - 1u, "and arms it");
 	CHECK(a.offset == 0u, "from the start of the buffer");
 	x8h7x_rearm(NULL, &a);
 	x8h7x_rearm(&x, NULL);
 
 	/* A valid exchange resets the run, so an occasional bad one never
 	 * accumulates into a revert across a long clean period. */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	(void)x8h7x_note_invalid(&x);
 	(void)x8h7x_note_invalid(&x);
 	x8h7x_note_valid(&x);
@@ -1256,7 +1350,7 @@ int x8h7x_selftest(void)
 	 * the problem, so no further reverts are counted. Without this the
 	 * count would measure how long the link has been down rather than how
 	 * often a size change failed. */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	CHECK(x8h7x_set_exchange(&x, X8H7X_EXCHANGE_FALLBACK) == 1,
 	      "sit at the fallback");
 	(void)done_drained(&x, X8H7X_EXCHANGE_WORDS, &a);
@@ -1270,7 +1364,7 @@ int x8h7x_selftest(void)
 
 	/* Commanding the length already in force is agreement, not a change:
 	 * accepted, nothing staged, and no revert hiding behind it. */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	CHECK(x8h7x_set_exchange(&x, X8H7X_EXCHANGE_WORDS) == 1,
 	      "the current length is accepted");
 	CHECK(x.pending_words == 0u, "and stages nothing");
@@ -1288,7 +1382,7 @@ int x8h7x_selftest(void)
 	 * re-divide the arena because IT requires both rings idle, and the
 	 * engines were armed for more bytes than a slot holds.
 	 */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	CHECK(x8h7x_rx_depth(&x, 4u) == 1, "at a depth of four");
 	CHECK(x8h7x_tx_depth(&x, 4u) == 1, "on both sides");
 	/* A PRODUCER THAT BUILDS ON EVERY PASS, which is what the firmware
@@ -1311,7 +1405,7 @@ int x8h7x_selftest(void)
 	CHECK(x8h7x_exchange_words(&x) == 4096u,
 	      "and the rise is in force anyway, because the slot addresses do "
 	      "not depend on the length");
-	CHECK(a.len_words == 4096u - 1u, "so that is what gets armed");
+	CHECK(a.len_frames == 4096u - 1u, "so that is what gets armed");
 	CHECK(a.park == 0u, "and nothing is parked for it");
 	CHECK(x.pending_words == 0u, "with nothing left staged");
 
@@ -1322,7 +1416,7 @@ int x8h7x_selftest(void)
 	 * also what the largest negotiable exchange leaves room for, so these
 	 * first cases describe the transport at its ceiling.
 	 */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	CHECK(x.rx_depth == (uint8_t)X8H7X_RX_DEPTH_MIN,
 	      "init takes the minimum depth, never zero");
 	CHECK(x8h7x_rx_free(&x) == (uint8_t)X8H7X_RX_DEPTH_MIN,
@@ -1440,7 +1534,7 @@ int x8h7x_selftest(void)
 	 * it - so nothing on the wire would be wrong and the subframes handed
 	 * up would be nonsense.
 	 */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	CHECK(x8h7x_rx_depth(&x, 2u) == 1, "at the minimum depth");
 	CHECK(x8h7x_exchange_done(&x, X8H7X_EXCHANGE_WORDS - 1u, &a) == X8H7X_TAKEN,
 	      "one exchange arrives");
@@ -1467,7 +1561,7 @@ int x8h7x_selftest(void)
 
 	/* A short exchange touches the ring not at all: nothing was handed
 	 * up, so no slot was consumed and none is waiting. */
-	x8h7x_init(&x, &a);
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
 	CHECK(x8h7x_exchange_done(&x, 7u, &a) == X8H7X_SHORT, "short");
 	CHECK(x8h7x_rx_pending(&x) == 0, "a short exchange fills no slot");
 	CHECK(a.rx_buf == 0u, "and leaves the engine on the same one");
@@ -1499,6 +1593,100 @@ int x8h7x_selftest(void)
 	CHECK(x8h7x_tx_free(NULL) == 0u, "and has no free outgoing slots");
 	CHECK(x8h7x_tx_depth(NULL, 4u) == 0, "and takes no depth");
 	x8h7x_tx_built(NULL);
+
+	/*
+	 * ==================================================================
+	 * FORMAT S AND THE HUNT. See docs/STOCK_STARTUP.md.
+	 * ==================================================================
+	 */
+	CHECK(X8H7X_EXCHANGE_WORDS == X8H7X_EXCHANGE_FALLBACK,
+	      "the boot length is the fallback, the only length format S has");
+
+	x8h7x_init(&x, &a);
+	CHECK(a.format == X8H7X_FORMAT_S && x8h7x_format(&x) == X8H7X_FORMAT_S,
+	      "the boot format is the stock driver's");
+	CHECK(a.len_frames == X8H7_FALLBACK_BYTES,
+	      "armed for every byte of the fallback, with no check word left out");
+	CHECK(x8h7x_exchange_done(&x, (uint16_t)(X8H7_FALLBACK_BYTES - 1u), &a)
+	      == X8H7X_SHORT, "a byte short is short in format S");
+	CHECK(done_stock(&x, &a) == X8H7X_TAKEN, "every byte is complete");
+	CHECK(x8h7x_set_exchange(&x, 256u) == 0,
+	      "MUST REFUSE a length in format S, which has no check field");
+
+	/* A run short of the limit, then a valid exchange, restarts it. */
+	for (rc = 0; rc < (int)X8H7X_IDLE_LIMIT - 1; rc++) {
+		(void)x8h7x_note_invalid(&x);
+	}
+	x8h7x_note_valid(&x);
+	for (rc = 0; rc < (int)X8H7X_IDLE_LIMIT - 1; rc++) {
+		(void)x8h7x_note_invalid(&x);
+	}
+	CHECK(done_stock(&x, &a) == X8H7X_TAKEN && a.format == X8H7X_FORMAT_S,
+	      "a valid exchange restarts the run, so two short runs switch nothing");
+
+	/* The limit, at the fallback length: the format switches, not the
+	 * length, and the exchange already armed completes in the old one. */
+	CHECK(x8h7x_note_invalid(&x) == 0,
+	      "reaching the limit in format S is not a length revert");
+	CHECK(x.stats.reverts == 0u, "and is not counted as one");
+	CHECK(x8h7x_set_exchange(&x, 256u) == 0,
+	      "MUST REFUSE a length while a switch is staged");
+	CHECK(done_stock(&x, &a) == X8H7X_TAKEN,
+	      "the exchange in flight completes in format S");
+	CHECK(a.format == X8H7X_FORMAT_P &&
+	      a.len_frames == X8H7X_EXCHANGE_FALLBACK - 1u,
+	      "and the next is armed in format P, one word short for the check");
+	CHECK(x.stats.to_project == 1u && x.stats.to_stock == 0u,
+	      "counted once, in that direction");
+	CHECK(done_drained(&x, X8H7X_EXCHANGE_FALLBACK, &a) == X8H7X_TAKEN,
+	      "format P completes on its own count");
+	CHECK(x8h7x_set_exchange(&x, 256u) == 1,
+	      "and a length may be negotiated again");
+
+	/* The other way, from format P at the fallback. */
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
+	for (rc = 0; rc < (int)X8H7X_IDLE_LIMIT; rc++) {
+		CHECK(x8h7x_note_invalid(&x) == 0,
+		      "at the fallback length no run is a length revert");
+	}
+	CHECK(done_drained(&x, X8H7X_EXCHANGE_FALLBACK, &a) == X8H7X_TAKEN,
+	      "the exchange in flight completes in format P");
+	CHECK(a.format == X8H7X_FORMAT_S && a.len_frames == X8H7_FALLBACK_BYTES,
+	      "and the next is armed in format S");
+	CHECK(x.stats.to_stock == 1u && x.stats.reverts == 0u,
+	      "counted as a format switch, not a revert");
+
+	/*
+	 * THE LADDER: a long length reverts to the fallback in format P first,
+	 * and only a run there switches to format S. The fallback is applied
+	 * with a settling window, which forgives that many failures first.
+	 */
+	x8h7x_init_as(&x, &a, X8H7X_FORMAT_P);
+	CHECK(x8h7x_set_exchange(&x, 256u) == 1, "command 1024 bytes");
+	(void)done_drained(&x, X8H7X_EXCHANGE_FALLBACK, &a);
+	(void)done_drained(&x, X8H7X_EXCHANGE_FALLBACK, &a);
+	CHECK(a.len_frames == 256u - 1u && a.format == X8H7X_FORMAT_P,
+	      "it comes into force in format P");
+	x8h7x_note_valid(&x);
+	for (rc = 0; rc < (int)X8H7X_IDLE_LIMIT - 1; rc++) {
+		(void)x8h7x_note_invalid(&x);
+	}
+	CHECK(x8h7x_note_invalid(&x) == 1, "a run at 1024 reverts the length");
+	(void)done_drained(&x, 256u, &a);
+	CHECK(a.format == X8H7X_FORMAT_P &&
+	      a.len_frames == X8H7X_EXCHANGE_FALLBACK - 1u,
+	      "to the fallback, still in format P");
+	for (rc = 0;
+	     rc < (int)(X8H7X_SETTLE_LIMIT + X8H7X_IDLE_LIMIT); rc++) {
+		(void)x8h7x_note_invalid(&x);
+	}
+	(void)done_drained(&x, X8H7X_EXCHANGE_FALLBACK, &a);
+	CHECK(a.format == X8H7X_FORMAT_S && x.stats.reverts == 1u &&
+	      x.stats.to_stock == 1u,
+	      "and a run there, after the window, switches to format S");
+
+	CHECK(x8h7x_format(NULL) == X8H7X_FORMAT_P,
+	      "a null machine reports format P");
 
 	return 0;
 }

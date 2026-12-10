@@ -21941,3 +21941,78 @@ in the user's own known-hosts file, which the helper also reads, so the
 suggested `ssh-keygen -R` matched nothing. The new key was checked against
 the one the board printed over the Android Debug Bridge (ADB) on USB, and
 the board was reached by its stock hostname, which had no recorded key.
+
+## 2026-12-09 - the coprocessor starts in the stock format and hunts to this project's
+
+The design in `docs/STOCK_STARTUP.md`, built and run on path 3's image. The
+coprocessor boots in format S (the stock driver's 8-bit words, no check
+field) and switches between that and format P (32-bit words with the check
+word) at the 256-byte fallback length, after `X8H7X_IDLE_LIMIT` invalid
+exchanges. Lengths are negotiated only in format P.
+
+**Image:** coprocessor firmware 0.2.2, image `33361ccbd1d00e55` (version
+string unchanged; the next version moves when path 2 passes on a stock
+image). Linux modules 0.2.2 rebuilt with a test switch, `stock_format`, that
+makes this project's driver clock format S.
+
+**Before the flash:** 0 compiler warnings in the firmware and in the nine
+modules; the emulator self-tests pass; `tools/linkcheck.py` passed 87
+checks; `tools/selftests.py` 32 of 32; `tools/linkpair.py` agrees, with two
+new pairs (format S width 8, format S length 256) and a planted 16-bit
+format S width refused by its self-test.
+
+**Predicted before flashing:** this project's driver clocks format P, so the
+coprocessor, booting in format S, finds about 8 invalid exchanges and
+switches once; the gate passes. Falsifier: the gate fails.
+
+**Measured, coprocessor counters after the flash and gate:**
+
+| Counter | Value |
+|---|---:|
+| `link_format` | P |
+| `to_stock` | 0 |
+| `to_project` | 1 |
+| `format_programmed` | 2 |
+| `stock_invalid` | 9 |
+| `hunt_solicits` | 6 |
+| `bus_check_errors` | 0 |
+
+Nine, not eight: the switch is staged by the eighth invalid exchange and
+applied when the next one is set up, and that one is already clocking.
+`gate` passed, the image was confirmed, and `tools/linklen.py` passed 9 of 9
+lengths in both directions (row in `docs/measured/length_gate.csv`).
+
+**The driver's test switch, toggled twice each way** with a few seconds
+between steps:
+
+| After | `to_stock` | `to_project` | `stock_invalid` | Driver `crc_errors` |
+|---|---:|---:|---:|---:|
+| flash | 0 | 1 | 9 | 0 |
+| first on, then off | 1 | 2 | 18 | 9 |
+| second on, then off | 2 | 3 | 27 | 18 |
+
+Every toggle moved the switch counts by exactly one. Each switch back to
+format P cost the driver 9 discarded exchanges, the mirror of the
+coprocessor's 9. In format S, `whoami`, `stats` (26 fields) and `wire` (58
+fields) all answered in full, and the driver's stamped-frame count kept
+rising with 0 repeats and 0 gaps.
+
+**The first request after each switch is lost.** Held 10 s in the new
+format, the first `stats` still returned nothing and the next two returned
+all 26 fields, in both directions. The coprocessor learns of a switch only
+from traffic, so the request that starts the hunt travels in a frame the
+coprocessor rejects. It is inherent to hunting and happens only at a
+switch; nothing in normal use toggles the format.
+
+**A reboot of the board:** the coprocessor started in format S, the driver
+discarded 9 exchanges on the check word between 6.463 s and 6.566 s of
+uptime, and the re-sent announcement landed at 6.576 s (`coprocessor epoch
+5`). The peripheral modules registered after that (the real-time clock at
+6.921 s), and the clock, the analog converter's scale, `/dev/ttyX0`, both
+CAN interfaces and the GPIO chips were all present and answered. So no
+boot-time request was lost on this boot. It is a race in principle: a
+module that sent within the first 0.11 s of the link would lose its first
+request.
+
+**Not yet measured:** path 2 on stock image 1007, and format S at the stock
+overlay's 20 MHz clock. This project's image clocks 12.5 MHz.

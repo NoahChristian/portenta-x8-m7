@@ -431,6 +431,30 @@ int x8h7_parse_payload(const uint8_t *payload, uint16_t size,
 /* Build a header for a payload of this length, into a 4-byte buffer. */
 void x8h7_write_header(uint8_t *hdr, uint16_t size);
 
+/*
+ * ==========================================================================
+ * THE STOCK DRIVER'S FRAME, for format S (shared/x8h7_xchg.h).
+ * ==========================================================================
+ *
+ * As the vendor's `x8h7_drv.c` builds it: one 256-byte exchange, the same
+ * header and subframes as here, at most `X8H7_BUF_SIZE - 8` = 248 bytes
+ * declared, and every byte past the frame zero, because it zeroes its
+ * buffer after every exchange. Its idle frame is all zero, header included.
+ *
+ * With no check field, validity is structural, and `x8h7_stock_valid`
+ * requires all of it: the header (or an all-zero one), the cap, a walk
+ * that ends exactly at the declared size, and a zero tail. The tail is what
+ * keeps format P traffic out: its check word sits in the last four bytes.
+ *
+ * See docs/STOCK_STARTUP.md, "What counts as valid in format S".
+ */
+#define X8H7_STOCK_BYTES        256u
+#define X8H7_STOCK_MAX_DECLARED 248u
+#define X8H7_E_TAIL      (-6)   /* a nonzero byte past a stock frame */
+
+/* `len` is the bytes carried. Writes the declared size through *size. */
+int x8h7_stock_valid(const uint8_t *frame, size_t len, uint16_t *size);
+
 int x8h7_selftest(void);
 extern const char *x8h7_selftest_failed_case;
 

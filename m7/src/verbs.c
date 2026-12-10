@@ -224,7 +224,14 @@ static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
 	              */
 	             "idle_run_max %u\nbad_hdr %u\n"
 	             "bad_hdr_first 0x%08x\nbad_hdr_first_words %u\n"
-	             "bad_hdr_last 0x%08x\nbad_hdr_last_words %u\n",
+	             "bad_hdr_last 0x%08x\nbad_hdr_last_words %u\n"
+	             /* THE WIRE FORMAT, also here for want of room in `wire`:
+	              * what is armed now, the switches each way, how often the
+	              * peripheral was reprogrammed for one, format S exchanges
+	              * that failed the structural test, and exchanges the hunt
+	              * asked for. See docs/STOCK_STARTUP.md. */
+	             "link_format %c\nto_stock %u\nto_project %u\n"
+	             "format_programmed %u\nstock_invalid %u\nhunt_solicits %u\n",
 	             (unsigned)g_acq_stats.blocks,
 	             (unsigned)g_acq_stats.rejected,
 	             (unsigned long long)g_acq_stats.gap_us,
@@ -244,7 +251,13 @@ static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
 	             (unsigned)x8h7_bad_hdr_first(),
 	             (unsigned)x8h7_bad_hdr_first_words(),
 	             (unsigned)x8h7_bad_hdr_last(),
-	             (unsigned)x8h7_bad_hdr_last_words());
+	             (unsigned)x8h7_bad_hdr_last_words(),
+	             x8h7_link_format(),
+	             (unsigned)x8h7_xchg_stats()->to_stock,
+	             (unsigned)x8h7_xchg_stats()->to_project,
+	             (unsigned)x8h7_format_programmed(),
+	             (unsigned)x8h7_stock_invalid(),
+	             (unsigned)x8h7_hunt_solicits());
 	if (n < 0 || (size_t)n >= out_cap) {
 		return LINKV_S_TOO_BIG;
 	}

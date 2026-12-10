@@ -160,6 +160,37 @@ extern "C" {
 #define X8H7X_SETTLE_LIMIT 256u
 
 /*
+ * ==========================================================================
+ * THE TWO WIRE FORMATS, both at the fallback length.
+ * ==========================================================================
+ *
+ *   P  32-bit words, with the check field in the last word. Every length
+ *      above the fallback is negotiated in this format and no other, because
+ *      the check field is what makes negotiation safe.
+ *   S  the stock driver's format: 8-bit words and no check field. The boot
+ *      format, because the stock driver never commands anything.
+ *
+ * WHY THE FORMAT MAY HUNT WHEN THE LENGTH MAY NOT. Two ends armed for
+ * different lengths complete nothing, so neither length can be tested. At
+ * the fallback length both formats move the same number of clocks, so every
+ * exchange completes in either, and each is judged on live traffic. After
+ * X8H7X_IDLE_LIMIT invalid exchanges at the fallback length, the other
+ * format is armed.
+ *
+ * See docs/STOCK_STARTUP.md.
+ */
+#define X8H7X_FORMAT_P    0u
+#define X8H7X_FORMAT_S    1u
+#define X8H7X_BOOT_FORMAT X8H7X_FORMAT_S
+
+/* Bytes in one of the peripheral's data frames: a word in format P, a byte
+ * in format S. Every count the peripheral reports is in these frames. */
+static inline uint8_t x8h7x_frame_bytes(uint8_t format)
+{
+	return (format == X8H7X_FORMAT_S) ? 1u : (uint8_t)X8H7_WORD_BYTES;
+}
+
+/*
  * THERE IS NO PAYLOAD-REGION CONSTANT, deliberately, and this note is here so
  * one does not come back.
  *
@@ -190,15 +221,18 @@ extern "C" {
  */
 struct x8h7x_arm {
 	/*
-	 * BOTH FIELDS CARRY THEIR UNIT IN THEIR NAME. `len_words` feeds the
-	 * transfer-size register, which counts WORDS at a 32-bit width; the
-	 * memory-access engine's reload takes BYTES, so a caller must convert.
-	 * The name is the guard: it makes the compiler walk the uses.
+	 * BOTH FIELDS CARRY THEIR UNIT IN THEIR NAME. `len_frames` feeds the
+	 * transfer-size register, which counts the peripheral's DATA FRAMES:
+	 * words in format P and bytes in format S, so the same exchange is 63
+	 * in one and 256 in the other. The memory-access engine's reload takes
+	 * BYTES, so a caller converts with `x8h7x_frame_bytes(format)`. The
+	 * name is the guard: it makes the compiler walk the uses.
 	 *
 	 * See docs/notes/shared/x8h7_xchg.md, "Units in the arm fields".
 	 */
 	uint16_t offset;	/* bytes into the slot */
-	uint16_t len_words;	/* data frames, which are words at 32 bits */
+	uint16_t len_frames;	/* data frames, in `format`'s unit */
+	uint8_t format;		/* X8H7X_FORMAT_P or X8H7X_FORMAT_S */
 	uint8_t tx_buf;
 	uint8_t rx_buf;
 	/*
@@ -273,6 +307,10 @@ struct x8h7x_stats {
 	 */
 	uint32_t settles;
 	uint32_t settle_forgiven;
+	/* Format switches that came into force, each way. Both rising together
+	 * without a valid exchange between says neither format works. */
+	uint32_t to_stock;
+	uint32_t to_project;
 	/*
 	 * THE DROP COUNT IS NOT HERE, because there is no drop path in this
 	 * layer for it to count. An exchange with nowhere to go does not
@@ -396,6 +434,13 @@ struct x8h7x {
 	 * exists and why it is not a flow-control hold.
 	 */
 	uint16_t settle_left;
+	/*
+	 * The format in force, and one staged for the next arming. Staged for
+	 * the same reason a length is: the thread decides, while the
+	 * interrupt has already armed the next exchange in the old format.
+	 */
+	uint8_t format;
+	uint8_t pending_format;
 	struct x8h7x_stats stats;
 };
 
@@ -406,6 +451,13 @@ struct x8h7x {
  * stale buffer would go out.
  */
 void x8h7x_init(struct x8h7x *x, struct x8h7x_arm *arm);
+
+/* The same, starting in a given format. `x8h7x_init` starts in
+ * X8H7X_BOOT_FORMAT; the self-tests start the project-format cases in P. */
+void x8h7x_init_as(struct x8h7x *x, struct x8h7x_arm *arm, uint8_t format);
+
+/* The format in force: what the exchange being clocked was armed in. */
+uint8_t x8h7x_format(const struct x8h7x *x);
 
 /*
  * The end-of-transfer interrupt ended an exchange whose memory-access engine

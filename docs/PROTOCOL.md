@@ -267,6 +267,16 @@ Every path that can lose synchronization lands on exactly that triple, on
 both processors: power-on, a coprocessor reset, a module reload, the
 idle-limit revert, and a refused command. There is no second meeting point.
 
+**One exception, at the same length: format S.** Since 2026-12-09 the
+coprocessor boots in the stock driver's format - 8-bit words, no check field
+- and hunts between that and the format above after
+`X8H7X_IDLE_LIMIT` invalid exchanges, always at 256 bytes. This does not
+reopen the failure below, which was two lengths: at one length every
+exchange completes in either format, so each format is judged on live
+traffic and the hunt converges. Lengths are still negotiated only in the
+format above, and the host's boot state is unchanged. See
+`docs/STOCK_STARTUP.md`.
+
 **Why a length alone was not enough, and this was learned the expensive way.**
 The length both ends retreated to was 256 while the length in force at boot
 was 1024. Each of those agreed with its counterpart in the other tree, so the

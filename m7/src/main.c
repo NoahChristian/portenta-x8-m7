@@ -247,6 +247,17 @@ static void status_due(void)
 }
 
 /*
+ * The link switched into format P. The announcement marked due at boot rode
+ * the first exchange, which was in format S, where this project's driver
+ * reads nothing - and that driver is the one that needs the epoch. So it is
+ * due again. See docs/STOCK_STARTUP.md.
+ */
+void x8h7_link_now_project(void)
+{
+	status_due();
+}
+
+/*
  * Prepared here and copied under the lock, so that the builder - which runs
  * in the window between the controller starting an exchange and this side
  * arming the next one - does no formatting of its own. The scratch buffer is

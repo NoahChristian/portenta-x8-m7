@@ -97,9 +97,30 @@ def datawidth(slave_text):
     takes effect. A constant naming a width the peripheral is never set to
     would pair agreeably with the host and clock something else.
     """
+    return _width_in(slave_text, "void program_peripheral(")
+
+
+def stock_datawidth(slave_text):
+    """The width format S programs, in bits: the first call in
+    `apply_format`, whose first branch is format S. See
+    docs/STOCK_STARTUP.md.
+    """
+    return _width_in(slave_text, "static void apply_format(")
+
+
+def _width_in(slave_text, start_marker):
+    """The first data width set after `start_marker`, or None.
+
+    READ FROM ONE FUNCTION, not the file. Format P's width is programmed in
+    `program_peripheral` and format S's in `apply_format`, so the first call
+    in the file says nothing about which state it belongs to.
+    """
     pat = re.compile(r"LL_SPI_SetDataWidth\s*\([^,]+,\s*"
                      r"LL_SPI_DATAWIDTH_(\d+)BIT\s*\)")
-    m = pat.search(slave_text)
+    start = slave_text.find(start_marker)
+    if start < 0:
+        return None
+    m = pat.search(slave_text, start)
     return int(m.group(1)) if m else None
 
 
@@ -496,6 +517,22 @@ def relations(xchg_text, wire_text, drv_text, slave_text="", conf_text=""):
             "not the state the part comes up in",
         ),
         (
+            "format S width is the stock driver's",
+            stock_datawidth(slave_text),
+            8,
+            "the stock driver sets no bits_per_word, so it clocks 8-bit "
+            "words; format S exists to meet it, so a different width there "
+            "answers nothing the stock image sends (docs/STOCK_STARTUP.md)",
+        ),
+        (
+            "format S length is the fallback length",
+            resolve(wire_text, "X8H7_STOCK_BYTES"),
+            resolve_fallback(wire_text),
+            "the two formats share one length, which is what lets the format "
+            "hunt while the length stays put: at equal lengths every "
+            "exchange completes in either format and can be judged",
+        ),
+        (
             "boot argument length is the fallback",
             insmod_arg(conf_text, "exchange_bytes"),
             resolve_fallback(wire_text),
@@ -650,6 +687,11 @@ def selftest():
     check("a data-width disagreement", (
         xchg, wire, drv,
         slave.replace("LL_SPI_DATAWIDTH_32BIT", "LL_SPI_DATAWIDTH_8BIT")))
+
+    # Format S at a width the stock driver does not clock.
+    check("a format S width that is not the stock driver's", (
+        xchg, wire, drv,
+        slave.replace("LL_SPI_DATAWIDTH_8BIT", "LL_SPI_DATAWIDTH_16BIT")))
 
     # A width the host sets explicitly against the coprocessor's 32.
     check("a host data width set against the coprocessor's", (

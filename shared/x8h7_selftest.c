@@ -395,5 +395,60 @@ int x8h7_selftest(void)
 	      s.periph[1] == X8H7_PERIPH_UI && s.first_byte[1] == 'z',
 	      "a stamped superframe walks as the stamp, then the data");
 
+	/* ---- format S: the stock driver's frame ------------------------ */
+	{
+		static uint8_t f[X8H7_STOCK_BYTES];
+		static const uint8_t req[3] = { 0x01u, 0x02u, 0x03u };
+		uint16_t got = 0xFFFFu;
+
+		/* Its idle frame: every byte zero. */
+		memset(f, 0, sizeof(f));
+		CHECK(x8h7_stock_valid(f, sizeof(f), &got) == X8H7_OK && got == 0u,
+		      "the stock driver's all-zero idle frame is a valid empty frame");
+
+		/* A request as the stock driver builds it, tail zeroed. */
+		x8h7_begin(&b, f, sizeof(f));
+		(void)x8h7_add(&b, X8H7_PERIPH_H7, 0x10u, req, sizeof(req));
+		(void)x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, NULL, 0u);
+		(void)x8h7_finish(&b, &total);
+		memset(&f[total], 0, sizeof(f) - total);
+		CHECK(x8h7_stock_valid(f, sizeof(f), &got) == X8H7_OK &&
+		      got == (uint16_t)(total - X8H7_HDR_BYTES),
+		      "a stock request with a zero tail is valid, at its declared size");
+
+		/* MUST REJECT: a nonzero byte anywhere past the frame. */
+		f[sizeof(f) - 1u] = 0x01u;
+		CHECK(x8h7_stock_valid(f, sizeof(f), &got) == X8H7_E_TAIL,
+		      "MUST REJECT a nonzero byte in the tail, where format P keeps its check word");
+		f[sizeof(f) - 1u] = 0u;
+		f[total] = 0x80u;
+		CHECK(x8h7_stock_valid(f, sizeof(f), &got) == X8H7_E_TAIL,
+		      "MUST REJECT a nonzero byte just past the frame");
+		f[total] = 0u;
+
+		/* MUST REJECT: a walk that does not end at the declared size. */
+		x8h7_write_header(f, (uint16_t)(total - X8H7_HDR_BYTES - 1u));
+		CHECK(x8h7_stock_valid(f, sizeof(f), &got) != X8H7_OK,
+		      "MUST REJECT a declared size the subframes do not fill exactly");
+
+		/* MUST REJECT: more than the stock driver's 248. */
+		memset(f, 0, sizeof(f));
+		x8h7_write_header(f, (uint16_t)(X8H7_STOCK_MAX_DECLARED + 4u));
+		CHECK(x8h7_stock_valid(f, sizeof(f), &got) == X8H7_E_TOO_LONG,
+		      "MUST REJECT a declaration over 248");
+
+		/*
+		 * MUST REJECT: format P's empty frame clocked as 8-bit words.
+		 * Its header goes out as one 32-bit word, so read a byte at a
+		 * time it lands reversed: 55 55 00 00, a size of 0x5555 with a
+		 * check of zero, which agree - and the cap refuses it.
+		 */
+		memset(f, 0, sizeof(f));
+		f[0] = 0x55u;
+		f[1] = 0x55u;
+		CHECK(x8h7_stock_valid(f, sizeof(f), &got) == X8H7_E_TOO_LONG,
+		      "MUST REJECT format P's empty header read as format S");
+	}
+
 	return fails;
 }

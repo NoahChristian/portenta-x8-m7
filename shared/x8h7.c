@@ -221,6 +221,49 @@ int x8h7_parse_header(const uint8_t *hdr, uint16_t *size,
 	return X8H7_OK;
 }
 
+int x8h7_stock_valid(const uint8_t *frame, size_t len, uint16_t *size)
+{
+	uint16_t declared;
+	uint16_t check;
+	size_t i;
+
+	if (frame == NULL || size == NULL || len < X8H7_HDR_BYTES) {
+		return X8H7_E_ARG;
+	}
+
+	declared = get16(&frame[0]);
+	check = get16(&frame[2]);
+
+	/* The stock driver's idle frame is all zero, header included, where
+	 * this project's empty frame carries the check 0x5555. Both are an
+	 * empty frame. */
+	if (!(declared == 0u && check == 0u) &&
+	    (uint16_t)(declared ^ X8H7_CHECK_XOR) != check) {
+		return X8H7_E_CHECK;
+	}
+	if (declared > X8H7_STOCK_MAX_DECLARED ||
+	    (size_t)declared > len - X8H7_HDR_BYTES) {
+		return X8H7_E_TOO_LONG;
+	}
+	if (x8h7_parse_payload(&frame[X8H7_HDR_BYTES], declared, NULL, NULL,
+	                       NULL) != X8H7_OK) {
+		return X8H7_E_MALFORMED;
+	}
+	/*
+	 * THE ZERO TAIL, which is the test that matters. A format P exchange
+	 * read as format S ends in its check word, which is zero only once in
+	 * about 4 billion exchanges.
+	 */
+	for (i = X8H7_HDR_BYTES + (size_t)declared; i < len; i++) {
+		if (frame[i] != 0u) {
+			return X8H7_E_TAIL;
+		}
+	}
+
+	*size = declared;
+	return X8H7_OK;
+}
+
 int x8h7_parse_payload(const uint8_t *payload, uint16_t size,
                        x8h7_sub_fn cb, void *ctx, struct x8h7_stats *stats)
 {

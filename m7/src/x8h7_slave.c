@@ -441,6 +441,9 @@ K_SEM_DEFINE(exchange_done, 0, 1);
  */
 volatile uint16_t rx_len_of[X8H7X_RX_DEPTH_MAX];
 volatile uint8_t rx_bad_of[X8H7X_RX_DEPTH_MAX];
+/* The format the slot was clocked in, which says what unit `rx_len_of`
+ * holds and how the thread must judge the bytes. */
+volatile uint8_t rx_fmt_of[X8H7X_RX_DEPTH_MAX];
 
 /*
  * THE ENGINE IS IDLE BECAUSE THERE IS NOWHERE TO PUT AN EXCHANGE, and how
@@ -653,6 +656,40 @@ struct dma_config rx_cfg;
  *
  * See docs/notes/m7/x8h7_slave.md, "Arming order".
  */
+/*
+ * THE WIRE FORMAT THE PERIPHERAL IS PROGRAMMED FOR. `program_peripheral`
+ * programs format P and sets this; the arming reprograms only when the
+ * state machine asks for the other, so a compare is the whole cost of an
+ * exchange that does not switch.
+ *
+ * FORMAT S IS 8-BIT FRAMES PACKED FOUR TO A WORD. The memory-access engines
+ * stay at four-byte elements: at an 8-bit data size and a four-frame queue
+ * threshold, each 32-bit access moves four frames, the first on the wire in
+ * the lowest byte - wire order in memory, as the stock driver's buffer has
+ * it. The check unit is off, so all 256 bytes come from the buffer. All
+ * three fields change only with the peripheral disabled, as the arming
+ * leaves it. See docs/STOCK_STARTUP.md.
+ */
+uint8_t periph_format = X8H7X_FORMAT_P;
+uint32_t format_programmed_n;
+
+static void apply_format(SPI_TypeDef *spi, uint8_t format)
+{
+	if (format == X8H7X_FORMAT_S) {
+		LL_SPI_DisableCRC(spi);
+		LL_SPI_SetDataWidth(spi, LL_SPI_DATAWIDTH_8BIT);
+		LL_SPI_SetFIFOThreshold(spi, LL_SPI_FIFO_TH_04DATA);
+	} else {
+		LL_SPI_SetDataWidth(spi, LL_SPI_DATAWIDTH_32BIT);
+		LL_SPI_SetFIFOThreshold(spi, LL_SPI_FIFO_TH_01DATA);
+#if X8H7_CHECK_FIELD != X8H7_CHECK_FIELD_NONE
+		LL_SPI_EnableCRC(spi);
+#endif
+	}
+	periph_format = format;
+	format_programmed_n++;
+}
+
 static void arm_exchange(const struct x8h7x_arm *a)
 {
 	SPI_TypeDef *spi = SPI_REG;
@@ -732,6 +769,11 @@ compile out silently and the stall counters read zero forever."
 	}
 	spi_ovr_since_arm = false;
 
+	/* After the reset above, which leaves format P programmed. */
+	if (a->format != periph_format) {
+		apply_format(spi, a->format);
+	}
+
 	/*
 	 * ------------------------------------------------------------------
 	 * ARM. Each engine started, then ITS OWN request enabled.
@@ -745,18 +787,19 @@ compile out silently and the stall counters read zero forever."
 	/*
 	 * THE TWO UNITS, CONVERTED ONCE AND NAMED. `dma_reload`'s size is in
 	 * BYTES; the peripheral's transfer-size register counts data frames,
-	 * which are words at a 32-bit width.
+	 * which are words in format P and bytes in format S.
 	 *
 	 * See docs/notes/m7/x8h7_slave.md, "The engines count bytes".
 	 */
-	const uint32_t len_bytes = (uint32_t)a->len_words * X8H7_WORD_BYTES;
+	const uint32_t len_bytes = (uint32_t)a->len_frames *
+				   x8h7x_frame_bytes(a->format);
 
 	/*
 	 * A ZERO LENGTH IS REFUSED RATHER THAN ARMED, and this check is what
 	 * licenses dropping the two `dma_start` calls below.
 	 *
-	 * `len_words` is `exchange_words - 1` and the smallest length either
-	 * end will hold is the 64-word fallback, so it cannot be zero by any
+	 * `len_frames` is at least the 63 words of the format P fallback or
+	 * the 256 bytes of format S, so it cannot be zero by any
 	 * route this code has - but "cannot happen" is the reasoning that put
 	 * the ambiguity in the short-exchange counters. With it checked, a
 	 * reloaded engine is always left running, which is the premise the
@@ -809,9 +852,9 @@ compile out silently and the stall counters read zero forever."
 	}
 	LL_SPI_EnableDMAReq_TX(spi);
 
-	/* WORDS HERE, because this register counts data frames. The engines
+	/* DATA FRAMES HERE, because this register counts them. The engines
 	 * above were given the same number in bytes. */
-	LL_SPI_SetTransferSize(spi, a->len_words);
+	LL_SPI_SetTransferSize(spi, a->len_frames);
 
 	/*
 	 * NOTHING OF THE STALL PATH'S IS TOUCHED HERE, AND THAT IS DELIBERATE.
@@ -1046,6 +1089,7 @@ static void x8h7_spi_isr_body(const void *arg)
 	 * are equal until the first exchange is handed up and then diverge. */
 	uint8_t finished_tx;
 	uint8_t finished_rx;
+	uint8_t finished_fmt;
 	uint8_t check_bad = 0u;
 	int rc;
 
@@ -1126,9 +1170,11 @@ static void x8h7_spi_isr_body(const void *arg)
 	remaining = (uint16_t)LL_SPI_GetRemainingDataFrames(spi);
 	moved = (remaining > armed) ? 0u : (uint16_t)(armed - remaining);
 
-	/* Both read BEFORE the call below, which is what advances them. */
+	/* All three read BEFORE the call below, which is what advances them:
+	 * the arming it does may bring a staged format into force. */
 	finished_tx = xchg.tx_slot;
 	finished_rx = xchg.rx_slot;
+	finished_fmt = x8h7x_format(&xchg);
 
 	rc = x8h7x_exchange_done(&xchg, moved, &next);
 
@@ -1182,6 +1228,7 @@ static void x8h7_spi_isr_body(const void *arg)
 		 * afterwards would name the one about to arrive. */
 		rx_len_of[finished_rx] = armed;
 		rx_bad_of[finished_rx] = check_bad;
+		rx_fmt_of[finished_rx] = finished_fmt;
 	}
 
 	if (rc == X8H7X_NO_SLOT) {
@@ -1397,4 +1444,11 @@ void program_peripheral(SPI_TypeDef *spi)
 	 * Leaving them open across a reload means the peripheral can raise a
 	 * request against an engine that is being reprogrammed underneath it.
 	 */
+
+	/* Format P is what was just programmed, so the next arming in format
+	 * S reprograms it, including after a reset of the block. The queue
+	 * threshold is written for the same reason: a reset leaves it at one
+	 * frame, and so does this. */
+	LL_SPI_SetFIFOThreshold(spi, LL_SPI_FIFO_TH_01DATA);
+	periph_format = X8H7X_FORMAT_P;
 }

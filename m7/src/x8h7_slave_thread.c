@@ -225,9 +225,35 @@ static inline int tx_waiting(void)
  *
  * See docs/notes/m7/x8h7_slave.md, "Locking the thread's calls".
  */
+/*
+ * ==========================================================================
+ * ASKING FOR EXCHANGES WHILE THE FORMAT IS IN DOUBT.
+ * ==========================================================================
+ *
+ * The format hunt advances only on exchanges, and a driver speaking the
+ * other format clocks only when asked or when it has something to send. So
+ * after an invalid exchange this side asks for the next one.
+ *
+ * BOUNDED, because with nothing on the other end that either format
+ * satisfies - a wrong clock, or a driver that answers every request - the
+ * asking would never stop. The budget covers a settling window and the
+ * runs to switch both ways twice, and a valid exchange refills it.
+ *
+ * See docs/STOCK_STARTUP.md.
+ */
+#define HUNT_BUDGET (2u * (X8H7X_SETTLE_LIMIT + 2u * X8H7X_IDLE_LIMIT))
+
+uint32_t stock_invalid_n;
+uint32_t hunt_solicits_n;
+static uint32_t hunt_budget = HUNT_BUDGET;
+static bool hunt_due;
+static uint32_t seen_to_project;
+
 static void xchg_note_valid(void)
 {
 	unsigned int key = irq_lock();
+
+	hunt_budget = HUNT_BUDGET;
 
 	x8h7x_note_valid(&xchg);
 	/*
@@ -249,6 +275,11 @@ static void xchg_note_invalid(void)
 
 	(void)x8h7x_note_invalid(&xchg);
 	irq_unlock(key);
+
+	if (hunt_budget != 0u) {
+		hunt_budget--;
+		hunt_due = true;
+	}
 }
 
 static int xchg_set_exchange(uint16_t n)
@@ -280,7 +311,8 @@ static int xchg_rx_pending(void)
 	return n;
 }
 
-static int xchg_rx_take(uint8_t *slot, uint16_t *len, uint8_t *bad)
+static int xchg_rx_take(uint8_t *slot, uint16_t *len, uint8_t *bad,
+			uint8_t *fmt)
 {
 	unsigned int key = irq_lock();
 	int got = x8h7x_rx_take(&xchg, slot);
@@ -290,6 +322,7 @@ static int xchg_rx_take(uint8_t *slot, uint16_t *len, uint8_t *bad)
 		 * cannot be the next exchange's by the time it is used. */
 		*len = rx_len_of[*slot];
 		*bad = rx_bad_of[*slot];
+		*fmt = rx_fmt_of[*slot];
 	}
 	irq_unlock(key);
 	return got;
@@ -691,7 +724,9 @@ void slave_loop(void *a, void *b, void *c)
 	for (;;) {
 		uint8_t done;
 		uint8_t bad;
+		uint8_t done_fmt;
 		uint16_t done_len;
+		uint32_t done_bytes;
 		uint16_t built;
 		uint16_t their_payload = 0;
 		uint32_t work_started;
@@ -895,7 +930,7 @@ void slave_loop(void *a, void *b, void *c)
 		 * that case there is no work, so this must not be counted as a
 		 * pass that serviced an exchange.
 		 */
-		if (!xchg_rx_take(&done, &done_len, &bad)) {
+		if (!xchg_rx_take(&done, &done_len, &bad, &done_fmt)) {
 			/*
 			 * A DOORBELL WITH NO EXCHANGE BEHIND IT IS A KICK:
 			 * something outside this thread queued an answer -
@@ -916,6 +951,14 @@ void slave_loop(void *a, void *b, void *c)
 		thread_iters++;
 
 		/*
+		 * `done_len` IS IN THE PERIPHERAL'S DATA FRAMES, which are
+		 * words in format P and bytes in format S - so the same
+		 * 256-byte exchange is 63 in one and 256 in the other. Every
+		 * use below that needs bytes takes them from here.
+		 */
+		done_bytes = (uint32_t)done_len * x8h7x_frame_bytes(done_fmt);
+
+		/*
 		 * INVALIDATE WHAT THE ENGINE JUST WROTE, before this core
 		 * reads a byte of it. This core never writes the incoming
 		 * buffers, so there is no dirty line to lose and invalidating
@@ -926,20 +969,19 @@ void slave_loop(void *a, void *b, void *c)
 		 * exchange, which would spend most of what the cache was
 		 * added to save.
 		 */
-		if (done_len > 0u) {
+		if (done_bytes > 0u) {
 			/*
-			 * `done_len` IS IN WORDS AND THIS CALL TAKES BYTES.
-			 * Invalidating too short a range leaves the rest of
-			 * the exchange read from whatever the cache still
-			 * held, and nothing on this core reads an exchange end
-			 * to end to notice.
+			 * THIS CALL TAKES BYTES. Invalidating too short a
+			 * range leaves the rest of the exchange read from
+			 * whatever the cache still held, and nothing on this
+			 * core reads an exchange end to end to notice - except
+			 * the format S test below, which reads every byte.
 			 *
 			 * See docs/notes/m7/x8h7_slave.md, "Invalidating in bytes".
 			 */
 			sys_cache_data_invd_range(
 				rx_slot_at[done],
-				ROUND_UP((uint32_t)done_len * X8H7_WORD_BYTES,
-					 XCHG_LINE));
+				ROUND_UP(done_bytes, XCHG_LINE));
 		}
 
 		/*
@@ -951,6 +993,36 @@ void slave_loop(void *a, void *b, void *c)
 		 * See docs/notes/m7/x8h7_slave.md, "Freeing the slot after the parse".
 		 */
 		request_release();
+
+		/*
+		 * FORMAT S: THE STOCK DRIVER'S FRAME, judged on its structure
+		 * because it has no check field - the header, the 248-byte
+		 * cap, a walk that ends at the declared size, and a zero tail.
+		 * The tail is what keeps format P traffic from passing: its
+		 * check word sits in the last four bytes. A failure here feeds
+		 * the same run as a failed check field, and a run at the
+		 * fallback length switches to format P.
+		 *
+		 * See docs/STOCK_STARTUP.md, "What counts as valid in format S".
+		 */
+		if (done_fmt == X8H7X_FORMAT_S) {
+			if (x8h7_stock_valid(rx_slot_at[done], done_bytes,
+					     &their_payload) != X8H7_OK) {
+				stock_invalid_n++;
+				xchg_note_invalid();
+				goto parsed;
+			}
+			xchg_note_valid();
+			if (their_payload > 0u) {
+				uint32_t t0 = k_cycle_get_32();
+
+				x8h7_consume_incoming(
+					rx_slot_at[done] + X8H7_HDR_BYTES,
+					their_payload);
+				cyc_add(&consume_cycles, t0);
+			}
+			goto parsed;
+		}
 
 		/*
 		 * A FAILED CHECK FIELD IS COUNTED AND THE PAYLOAD DROPPED.
@@ -1101,6 +1173,22 @@ parsed:
 		recarve_fall();
 
 		/*
+		 * A SWITCH INTO FORMAT P SENDS THE ANNOUNCEMENT AGAIN, before
+		 * the build below so it rides this pass. The one marked due at
+		 * boot went out in format S, which this project's driver
+		 * cannot read, and it is that driver that needs the epoch. A
+		 * driver already holding the epoch ignores a repeat.
+		 */
+		{
+			uint32_t to_p = xchg.stats.to_project;
+
+			if (to_p != seen_to_project) {
+				seen_to_project = to_p;
+				x8h7_link_now_project();
+			}
+		}
+
+		/*
 		 * BUILD INTO A SLOT THE RING GIVES, and build nothing when it
 		 * gives none.
 		 *
@@ -1164,7 +1252,12 @@ parsed:
 		 */
 		if (built > 0u || tx_waiting() || x8h7_bus_pending() != 0) {
 			request_assert();
+		} else if (hunt_due && !exchange_in_progress()) {
+			/* The hunt's request, when nothing else asked. */
+			request_assert();
+			hunt_solicits_n++;
 		}
+		hunt_due = false;
 
 		cyc_add(&thread_cycles, work_started);
 	}

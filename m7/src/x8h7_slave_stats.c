@@ -31,6 +31,27 @@ uint32_t x8h7_arm_failures(void)
 	return arm_failures;
 }
 
+/* The wire format, as the peripheral is programmed now. */
+char x8h7_link_format(void)
+{
+	return (periph_format == X8H7X_FORMAT_S) ? 'S' : 'P';
+}
+
+uint32_t x8h7_format_programmed(void)
+{
+	return format_programmed_n;
+}
+
+uint32_t x8h7_stock_invalid(void)
+{
+	return stock_invalid_n;
+}
+
+uint32_t x8h7_hunt_solicits(void)
+{
+	return hunt_solicits_n;
+}
+
 /* The peripheral's own fault flags, apart rather than lumped. See the
  * declarations for which repair each one points at. */
 uint32_t x8h7_spi_spurious(void)

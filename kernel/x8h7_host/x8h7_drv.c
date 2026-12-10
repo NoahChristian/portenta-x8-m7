@@ -94,6 +94,18 @@ static void *x8h7_tap_ctx;
 
 static bool crc_enable;
 module_param(crc_enable, bool, 0444);
+
+/*
+ * A TEST SWITCH: clock the stock driver's format instead of this driver's -
+ * 256 bytes in 8-bit words, with no check field - so the coprocessor's
+ * format S and its hunt can be exercised without a stock image on the board.
+ * Not for use: nothing above the fallback length is reachable while it is
+ * set. See docs/STOCK_STARTUP.md.
+ */
+static bool stock_format;
+module_param(stock_format, bool, 0644);
+MODULE_PARM_DESC(stock_format,
+	"test only: clock the stock driver's wire format (256 bytes, 8-bit words, no check field)");
 MODULE_PARM_DESC(crc_enable,
 	"check every exchange with the 32-bit word in its last word; load time "
 	"only, and must match the coprocessor firmware");
@@ -467,7 +479,7 @@ static void x8h7_flow_wait(struct x8h7_link *l)
 
 /* ------------------------------------------------------------ the exchange */
 
-static int x8h7_transfer(struct x8h7_link *l, unsigned int len)
+static int x8h7_transfer(struct x8h7_link *l, unsigned int len, bool bytes)
 {
 	struct spi_transfer t = {
 		.tx_buf = l->tx,
@@ -479,8 +491,12 @@ static int x8h7_transfer(struct x8h7_link *l, unsigned int len)
 	s64 d;
 	int ret;
 
-	/* Words, so the controller's bursts are counted in 32-bit words. */
+	/* Words, so the controller's bursts are counted in 32-bit words. The
+	 * literal is what tools/linkpair.py pairs with the coprocessor. */
 	t.bits_per_word = 32;
+	/* Bytes only under the stock_format test switch. */
+	if (bytes)
+		t.bits_per_word = 8;
 	t.speed_hz = hz ? hz : l->dt_hz;
 
 	if (x8h7_t_thread) {
@@ -624,8 +640,11 @@ static int x8h7_exchange(struct x8h7_link *l)
 {
 	/* Read once: a write to the parameter mid-exchange must not change the
 	 * length the two check fields are computed over. */
-	const unsigned int exch = READ_ONCE(exchange_bytes);
+	const bool stock = READ_ONCE(stock_format);
+	const unsigned int exch = stock ? X8H7_EXCHANGE_FALLBACK
+					: READ_ONCE(exchange_bytes);
 	const unsigned int body = exch - X8H7_CRC_BYTES;
+	const bool crc = crc_enable && !stock;
 	bool crc_bad = false;
 	ktime_t t0;
 	int ret;
@@ -643,7 +662,7 @@ static int x8h7_exchange(struct x8h7_link *l)
 	put_unaligned_le16(l->tx_used, l->tx);
 	put_unaligned_le16(l->tx_used ^ X8H7_HDR_XOR, l->tx + 2);
 
-	if (crc_enable) {
+	if (crc) {
 		t0 = ktime_get();
 		put_unaligned_le32(x8h7_crc_words(l->tx, body / 4), l->tx + body);
 		x8h7_since(&x8h7_txcrc_n, &x8h7_txcrc_sum, t0);
@@ -655,7 +674,7 @@ static int x8h7_exchange(struct x8h7_link *l)
 	x8h7_flow_wait(l);
 	x8h7_since(&x8h7_flow_n, &x8h7_flow_sum, t0);
 
-	ret = x8h7_transfer(l, exch);
+	ret = x8h7_transfer(l, exch, stock);
 	if (ret) {
 		pr_warn_ratelimited("x8h7: transfer of %u bytes failed (%d)\n",
 				    exch, ret);
@@ -664,7 +683,7 @@ static int x8h7_exchange(struct x8h7_link *l)
 		return ret;
 	}
 
-	if (crc_enable) {
+	if (crc) {
 		u32 want, got;
 
 		t0 = ktime_get();
