@@ -114,6 +114,7 @@ python tools/x8link.py <host> wire        # exchange_bytes, size_reverts, stalls
 | `docs/measured/` | what the tools write: the per-rung tables, `sweep_log.csv` (always appended), `length_gate.csv` and the 2026-12-01 sweeps |
 | `docs/LICENSING.md` | where the license boundary falls, and why |
 | `docs/HOST_DRIVER_REWRITE.md` | scope, not built: replacing the patched vendor modules with an MIT-licensed host driver |
+| `docs/STOCK_STARTUP.md` | design, not built: booting in the stock driver's wire format so path 2 works on a stock image |
 | `docs/HARDWARE_FROM_MANUAL.md` | read from a datasheet, never seen on hardware |
 | `docs/timing.md` | what governs the link's clock: both parts' published figures, the single edge-to-edge budget they compose into, what each achievable rate costs, and why the rate in use is outside a published number and works |
 | `docs/PROTOCOL.md` | frame format, verb table, acquisition seam |
