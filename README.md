@@ -110,6 +110,10 @@ What it does cost:
 
 ## Where the rest is
 
+To get started you need only `QUICKSTART.md`. Everything under `docs/` is the
+evidence behind the claims in this README and in `STATUS.md`: the measurements,
+the designs and the reasoning. None of it is required reading.
+
 | File | What it holds |
 |---|---|
 | `QUICKSTART.md` | host tests, flashing a released image, and the full build |
