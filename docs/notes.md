@@ -11,6 +11,64 @@ account of getting there.
 
 ---
 
+## 2026-12-10 — formats S and P, and the hunt, in plain terms
+
+Written because the letters and the word "hunt" read as jargon to the
+project's owner, which means they read that way to everyone else too.
+
+### Two formats, because there are two possible drivers
+
+Linux talks to the M7 coprocessor over the serial peripheral interface
+(SPI). Each exchange is a fixed 256-byte block, sent in both directions at
+once. How that block is laid out depends on which driver Linux has loaded:
+
+- **Format S** is the stock code from Arduino's message format: what the
+  vendor's own driver sends, the one on the factory image. Bytes, no error
+  check.
+- **Format P** is the custom project code from this repository: what this
+  project's host driver sends. 32-bit words, with a cyclic redundancy check
+  (CRC) at the end of the block, so a damaged block is detected.
+
+The M7 has no way to ask which driver is loaded. It has to work it out from
+the bytes that arrive.
+
+### The hunt
+
+Since 0.2.3 the M7 starts out expecting format S, because a board straight
+from the factory speaks that. It judges every block it receives. A block that
+makes sense resets the count. Eight blocks in a row that do not make sense,
+and it assumes Linux is speaking the other format and switches. Eight more
+failures and it switches back. That is all the hunt is.
+
+Under pure noise it therefore changes format once every eight blocks, and
+nothing reaches the application, because nothing passes either format's
+checks.
+
+### The backlog, which is the one way the hunt could fail
+
+The M7 does not judge a block the instant it arrives. The hardware keeps
+receiving into a small queue while the judging code catches up. So at the
+moment of a switch, a few blocks still waiting in the queue arrived in the
+old format. They get judged under the new format, fail, and count toward the
+new format's eight.
+
+With seven or more blocks waiting, those leftovers alone would reach eight.
+The M7 would switch back before it ever saw a real block in the new format,
+and would flip between the two indefinitely. The queue holds at most four, so
+this cannot happen today. `shared/x8h7_hunt_selftest.c` fails the build's
+emulator run if the queue depth or the limit of eight ever change enough for
+it to.
+
+### The size of 85
+
+A block's header declares how many payload bytes follow. 85 is the byte
+0x55, which reads the same whichever way the bytes are ordered, so a header
+declaring 85 can still look valid when it is read in the wrong format. The
+test sends that size on purpose, so the other checks have to be what refuses
+it. The detail is in `docs/notes/shared/x8h7_hunt_selftest.md`.
+
+---
+
 ## 2026-11-24 — end of the plan's software, and what the hardware still owes
 
 Everything in the plan that can be built and proved without a converter board

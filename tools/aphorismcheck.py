@@ -150,7 +150,7 @@ This gate's own message asks for the wrong conclusion a reader would draw,
 and naming one generally requires saying that two things look alike - so the
 construction the rule demands and the construction these patterns match are
 the same construction. What separates them is whether either side is
-OBSERVABLE, which is the test `notes.md` already records: two unobservables
+OBSERVABLE, which is the test `docs/notes.md` already records: two unobservables
 being indistinguishable is true by definition. No pattern can see
 observability. Fourteen false positives to reach one mild finding is how a
 gate stops being run.

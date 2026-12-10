@@ -163,6 +163,8 @@ customization point; the checker is not.
 |---|---|
 | `CCITT-FALSE` | the name of one CRC-16 variant — International Telegraph and Telephone Consultative Committee polynomial, with the non-reflected initial value that the "FALSE" distinguishes |
 | `CRC` | cyclic redundancy check |
+| `S` | as in format S: the stock code from Arduino's message format, what the vendor's host driver sends. 8-bit words, no check field. See `docs/notes.md`, 2026-12-10 |
+| `P` | as in format P: the custom project code from this repository, what this project's host driver sends. 32-bit words with a CRC over the block. See `docs/notes.md`, 2026-12-10 |
 | `DRDY` | data ready — the converter's conversion-complete output |
 | `MISO` | master in, slave out |
 | `MOSI` | master out, slave in |

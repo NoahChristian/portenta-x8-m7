@@ -120,7 +120,7 @@ python tools/x8link.py <host> wire        # exchange_bytes, size_reverts, stalls
 | `docs/PROTOCOL.md` | frame format, verb table, acquisition seam |
 | `docs/returnpath.md` | the coprocessor-to-host direction, which the whole recorded envelope was swept without driving: the counting pattern and its reader, the measured per-exchange build cost, and the traced sequence by which no length above the fallback survives traffic on it |
 | `docs/OTA.md` | updating both halves of the board, what the image can and cannot do, and the decision the Linux side needs |
-| `notes.md` | the running log — wrong turns, and the order facts arrived in |
+| `docs/notes.md` | the running log — wrong turns, and the order facts arrived in |
 | `acronyms.md` | the glossary, and the list `tools/acrocheck.py` reads |
 
 Moving a fact up that ladder means **deleting it from the page below**, not
