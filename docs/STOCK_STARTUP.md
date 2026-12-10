@@ -1,10 +1,12 @@
 # Starting in the stock format: a design
 
-**Built, and proved on path 3's image only.** This is the plan for making
+**Built, and proved on both images.** Path 2 on stock 1007 passed on
+2026-12-09 (`docs/MEASURED.md`, "path 2 on a stock image passes with the
+stock-format startup"). This is the plan for making
 path 2 work on the vendor's stock image, written 2026-12-09 and built the
 same day. Where the build departed from the plan, the plan's text is kept
 and the section "What was built differently" says what changed and why.
-Path 2 on a stock image has not been run with it yet.
+Path 2 on a stock image has since been run with it, and passed.
 
 ## The goal
 

@@ -22014,5 +22014,76 @@ boot-time request was lost on this boot. It is a race in principle: a
 module that sent within the first 0.11 s of the link would lose its first
 request.
 
-**Not yet measured:** path 2 on stock image 1007, and format S at the stock
+**Not yet measured** when this was written: path 2 on stock image 1007 (run the same day, in the next section), and format S at the stock
 overlay's 20 MHz clock. This project's image clocks 12.5 MHz.
+
+## 2026-12-09 - path 2 on a stock image passes with the stock-format startup
+
+Image `33361ccb` (the startup described in `docs/STOCK_STARTUP.md`, built as
+0.2.2) on the vendor's stock image, version 1007, through the vendor's own
+Linux driver. The order was the one `docs/RECOVERY.md` gives: refresh the
+whole-device backup, write stock 1007, run path 2, then restore.
+
+**The backup, refreshed first.** The boot partition, the inactive bank and
+both hardware boot areas matched the morning's record. The root and `/data`
+were copied again in 16 MiB chunks with each filesystem frozen; 28 chunks
+had changed. The copy on the computer matched the new record in every
+region.
+
+**Stock 1007 written** with the vendor's flashing script: every step
+reported Okay, the image in 203 s.
+
+**Path 2, with the vendor's driver:**
+
+| Step | Result |
+|---|---|
+| `prepare` | every requirement ok |
+| `stage` | signature valid, hash matches after the copy |
+| linkcheck, then `flash` | 87 checks passed; written and read back equal |
+| `gate` | passes: `gate: PASS`, `whoami answered: appid 'portenta-x8-m7 fw 0.2.2'` |
+| `confirm` | confirmed |
+| reboot | no revert; the confirmed image came straight back |
+
+The coprocessor's counters after the gate and again after the reboot:
+
+```
+bus_check_errors 0
+link_format S
+to_stock 0
+to_project 0
+stock_invalid 0
+hunt_solicits 0
+```
+
+So against the stock driver it never hunted: every frame the stock driver
+sent was a valid format S frame, from the first.
+
+**One read through each vendor module after the reboot:**
+
+| Module | Read | Result |
+|---|---|---|
+| `x8h7_rtc` | `/sys/class/rtc/rtc1` date and time | `2000-01-01 00:00:07`, the clock never having been set |
+| `x8h7_adc` | `in_voltage0_raw` to `in_voltage7_raw` | all 8 answered (42482 on channel 0, 10596 to 12885 on the rest) |
+| `x8h7_gpio` | line 0 (`gpio160`), as an input | `value 0` |
+| `x8h7_uart` | 4000 random bytes through `/dev/ttyX0` at 115200 baud over the transmit-to-receive jumper | 4000 received, 0 mismatched |
+| `x8h7_pwm`, `x8h7_can` | registered (`pwmchip0`, 10 channels; `can0` and `can1` initialized) | not exercised: the stock image has no `ip` command to bring a CAN interface up |
+
+The driver's interrupt count rose from 6 to 1024 over these reads, and the
+kernel log carried no error from any x8h7 module.
+
+**Not measured:** the bus clock. The stock overlay sets 20 MHz where this
+project's image sets 12.5 MHz; everything above ran at whatever the stock
+image clocks, which was not read off the wire. PWM output and CAN traffic on
+the stock image were not exercised.
+
+**The restore.** The user area wrote cleanly (1357 s). The boot-area step
+failed at its first `mmc write`, because the restore script still wrote from
+`${fastboot_buffer}`, which this loader leaves unset (section 4 of
+`docs/RECOVERY.md`). Writing both boot areas through the buffer at
+`0x42800000`, with 12 spot-checks per file before the write and a read-back
+compare after it, passed every step. The restored system then matched the
+record: boot0, boot1 and the 4.4 GB head region hashed equal. The firmware
+on the coprocessor was not touched by the restore and is still `33361ccb`;
+under this project's driver it hunted once (9 invalid exchanges, 6
+solicits) to format P, with 0 check errors, and the length gate passed 9 of
+9.

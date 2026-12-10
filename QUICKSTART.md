@@ -56,10 +56,9 @@ gh release download v0.2.1 -R NoahChristian/portenta-x8-m7 -p 'm7-0.2.1.signed.b
 
 Host: path 1's Python, plus the **paramiko** package (tested with 5.1.0).
 
-**The board needs path 3's image for this firmware to answer.** On the
-vendor's stock image the loader's steps all work, but the firmware fails the
-gate and is reverted at the next boot; see the end of this section. The
-stock Linux microPlatform (LmP) image cannot be published from here: it
+**This works on the vendor's stock image.** The firmware starts in the stock
+driver's wire format, so it answers the vendor's driver; see the end of this
+section. The stock Linux microPlatform (LmP) image cannot be published from here: it
 carries the chip vendor's binaries under a license that grants use and not
 redistribution (`kernel/README.md`). So the loader adapts to the image
 instead. `prepare` adds what a stock image lacks, once per board:
@@ -112,17 +111,17 @@ with nothing on trial, it writes the vendor's bridge firmware,
 by itself on the next Linux boot. That needs Linux to boot; if it does not,
 `docs/RECOVERY.md` covers recovery over serial wire debug (SWD).
 
-**On the vendor's stock image this firmware does not pass the gate.** Run on
-2026-12-09 on stock version 1007: `prepare`, `stage` and `flash` all
-succeed, and the firmware runs, but it never answers through the stock
-driver, so `gate` fails. The stock driver clocks 8-bit words with no check
-field; this firmware expects 32-bit words and a 32-bit check field in the
-last four bytes, so it drops every stock frame, queues no reply, and never
-raises the interrupt the stock driver waits for. The revert does its job: on the
-next boot the vendor firmware is written back and the failed image is
-recorded, so `stage` refuses it again. **Use path 3's image for this
-firmware.** The measurement is in `docs/MEASURED.md`, "path 2 on a stock
-image".
+**On the vendor's stock image it passes.** Run on 2026-12-09 on stock
+version 1007, through the vendor's own driver: `prepare`, `stage`, `flash`,
+`gate` and `confirm` all pass, the image survives a reboot, and the clock,
+analog inputs, a GPIO line and a serial loopback all answer through the
+vendor's modules. The firmware starts in the stock driver's format (8-bit
+words, no check field) and moves to this project's only when this project's
+driver asks for it (`docs/STOCK_STARTUP.md`). Release 0.2.1 and earlier did
+not: they expected this project's format from the start and failed the gate
+on stock. PWM and CAN were not exercised on the stock image, and the stock
+bus clock was not measured. The measurements are in `docs/MEASURED.md`,
+"path 2 on a stock image passes with the stock-format startup".
 
 ## 3. Full build: the Cortex-M7 image and the Linux image
 
