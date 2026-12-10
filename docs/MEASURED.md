@@ -22183,9 +22183,41 @@ logged `Finished` and the governor read `schedutil`. All ten x8h7 modules
 loaded. The only failed unit was `ModemManager.service`, which fails on every
 boot of this image (no modem).
 
+**Idle die temperature, the old default against schedutil.** A single read
+did not settle it: 62 degrees Celsius before, 61 after a quiet minute, from a
+sensor that reports whole degrees. So four blocks, alternated to cancel drift
+in the room. Each block switched the unit, rebooted (so the old default is the
+real boot state, BUCK2 at 1.0 V), waited 240 s, then read
+`thermal_zone0/temp` every 5 s for 360 s with the shell's builtin `read`, so
+sampling started no process between reads. Nothing else ran.
+
+Prediction, stated before the run: 1 to 3 degrees Celsius lower under
+`schedutil`; a difference under 0.5 would say there is none.
+
+| Block | Governor | BUCK2 (uV) | Reads | Mean (degrees Celsius) | Range | Time at 100 MHz |
+|---|---|---:|---:|---:|---|---:|
+| 1 | `userspace`, 1.2 GHz | 1000000 | 73 | 60.01 | 60 to 61 | 0% |
+| 2 | `schedutil` | 850000 | 73 | 59.01 | 59 to 60 | 67% |
+| 3 | `userspace`, 1.2 GHz | 1000000 | 73 | 60.33 | 60 to 61 | 0% |
+| 4 | `schedutil` | 850000 | 73 | 59.62 | 59 to 61 | 68% |
+
+Each neighboring pair differs in the same direction: 1.00, 1.32 and 0.71
+degrees. The mean of the two `schedutil` blocks is **0.85 degrees Celsius
+lower** than the mean of the two others, short of the predicted range and
+above the threshold for none. Blocks 3 and 4 both read warmer than 1 and 2,
+which is the room drifting, and the alternation is what keeps that out of
+the difference.
+
+The likely reason the difference is small, inferred and not measured here:
+an idle core sits in WFI, which stops its clock whatever speed is set. What `schedutil` changes at
+idle is the voltage, 0.85 V against 1.0 V, and the brief wakeups. A single
+read cannot resolve 0.85 degrees from a sensor that reports whole degrees;
+an average over minutes can.
+
 **What was not measured:**
 - **power.** Nothing on this bench meters the module's supply current, so the
-  saving is inferred from time at low speed and low voltage, not observed;
+  saving is inferred from time at low speed and low voltage and the die
+  temperature above, not observed;
 - real-time latency across a speed change, now about 14 changes per second at
   idle;
 - link throughput: linklen checks correctness, not rate. Every throughput
