@@ -37,6 +37,9 @@ target_sources(app PRIVATE
 	# fallback, the buffer alternation and now the receive ring - was
 	# tested only by running it on hardware.
 	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/x8h7_xchg.c
+	# The hunt between formats S and P, driven by frame bytes rather than
+	# by verdicts. See docs/STOCK_STARTUP.md.
+	${CMAKE_CURRENT_SOURCE_DIR}/../../shared/x8h7_hunt_selftest.c
 	# THE CORE-CLOCK PLANNER, from m7/ rather than shared/ because it is
 	# this part's clock tree and no other target in the repository has one.
 	# It is listed here for the reason the note above gives: arithmetic that

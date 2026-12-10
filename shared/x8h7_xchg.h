@@ -667,6 +667,10 @@ void x8h7x_rearm(struct x8h7x *x, struct x8h7x_arm *arm);
 int x8h7x_selftest(void);
 extern const char *x8h7x_selftest_failed_case;
 
+/* The hunt driven by frame bytes in each format, in x8h7_hunt_selftest.c. */
+int x8h7_hunt_selftest(void);
+extern const char *x8h7_hunt_selftest_failed_case;
+
 #ifdef __cplusplus
 }
 #endif

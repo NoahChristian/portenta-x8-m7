@@ -148,10 +148,11 @@ int main(void)
 	int x8h7_fails = x8h7_selftest();
 	int phase_fails = x8h7p_selftest();
 	int xchg_fails = x8h7x_selftest();
+	int hunt_fails = x8h7_hunt_selftest();
 	int status_fails = links_selftest();
 	int clk_fails = x8h7_clk_plan_selftest();
 	int fails = frame_fails + verb_fails + whoami_fails + acq_fails + x8h7_fails +
-		    phase_fails + xchg_fails + status_fails + clk_fails;
+		    phase_fails + xchg_fails + hunt_fails + status_fails + clk_fails;
 
 	dump_vectors();
 	dump_block_vectors();
@@ -263,6 +264,17 @@ int main(void)
 		printk("  first failing case: %s\n",
 		       x8h7x_selftest_failed_case ? x8h7x_selftest_failed_case
 						  : "(not recorded)");
+	}
+
+	printk("x8h7 hunt selftest\n");
+	printk("  run limit    %u invalid exchanges, ring %u deep in the firmware\n",
+	       (unsigned)X8H7X_IDLE_LIMIT, (unsigned)X8H7X_RX_DEPTH_WANT);
+	printk("  failures     %d\n", hunt_fails);
+	if (hunt_fails != 0) {
+		printk("  first failing case: %s\n",
+		       x8h7_hunt_selftest_failed_case
+			       ? x8h7_hunt_selftest_failed_case
+			       : "(not recorded)");
 	}
 
 	printk("coreclock plan selftest\n");

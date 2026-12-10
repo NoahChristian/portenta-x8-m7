@@ -208,7 +208,18 @@ has to stay at a fast core clock while in format S.
   stamp. The repeat was only ever seen with the core halted by a debugger.
 - **The hunt can oscillate** when neither format validates, for example at a
   clock the core cannot service. Each switch costs exchanges, not a stall,
-  and the switch counters make it visible.
+  and the switch counters make it visible. `shared/x8h7_hunt_selftest.c`
+  measures it on the emulator: under noise the format switches once every 8
+  exchanges, every exchange is still armed, and nothing is delivered.
+- **A thread that falls behind can make the hunt oscillate by itself.** A
+  switch comes into force before the thread has judged the exchanges
+  clocked in the old format, so their failures count against the new
+  format. With a backlog of L exchanges, L + 1 of them land there, and at a
+  backlog of 7 the new format is abandoned before any exchange in it is
+  judged, whatever the peer speaks. The firmware's ring is at most 4 deep
+  (`rx_carve_plan`), so the backlog stays at 4 or less, and the hunt
+  self-test fails if the ring depth or the run limit moves until the two
+  meet.
 - **The extra 7.5 MHz** is unmeasured, as above.
 
 ## How it would be proved
@@ -217,6 +228,10 @@ has to stay at a fast core clock while in format S.
    including the reversed format P header and a nonzero tail); the hunt in
    both directions; the ladder from a long length down to format S; the
    stock parser's two rules on built frames.
+   Since 2026-12-10, also the hunt driven by frame bytes
+   (`shared/x8h7_hunt_selftest.c`): a peer sending whole exchanges in format
+   S, in format P, or noise, each judged in the format armed for it, at
+   every backlog from 0 to 8 exchanges.
 2. **The emulator job** runs them.
 3. **On path 3's image:** linkcheck and linklen, to show format P is
    unchanged. Then the driver's `stock_format` parameter: the gate in
