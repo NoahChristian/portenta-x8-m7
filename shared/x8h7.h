@@ -40,12 +40,12 @@ extern "C" {
  *
  * BOTH SIDES ARM THE SAME LENGTH, so a disagreement leaves the link silent in
  * both directions with no error anywhere; the two named values make which one
- * is selected a visible line. 256 is the stock driver's `X8H7_BUF_SIZE`,
- * and the length is all the two share: the stock driver clocks 8-bit words
- * with no check field, and this side expects 32-bit words with a check field
- * in the last four bytes, so it drops every stock frame. Only the project's
- * driver, `kernel/x8h7_host/`, talks to this firmware. 1024 was the patched
- * vendor driver's size, which that driver replaced.
+ * is selected a visible line. 256 is the stock driver's `X8H7_BUF_SIZE`.
+ * At that length the stock driver clocks 8-bit words with no check field,
+ * which is format S; this project's driver clocks 32-bit words with a check
+ * field in the last four bytes, format P. The firmware starts in format S
+ * and hunts between the two (shared/x8h7_xchg.h). 1024 was the patched
+ * vendor driver's size, which `kernel/x8h7_host/` replaced.
  *
  * The stock driver's declared-payload cap is `X8H7_BUF_SIZE - 8`, four bytes
  * under the payload region, so a declared size must stay under it.

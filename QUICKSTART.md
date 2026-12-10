@@ -117,9 +117,9 @@ version 1007, through the vendor's own driver: `prepare`, `stage`, `flash`,
 analog inputs, a GPIO line and a serial loopback all answer through the
 vendor's modules. The firmware starts in the stock driver's format (8-bit
 words, no check field) and moves to this project's only when this project's
-driver asks for it (`docs/STOCK_STARTUP.md`). Release 0.2.1 and earlier did
-not: they expected this project's format from the start and failed the gate
-on stock. PWM and CAN were not exercised on the stock image, and the stock
+driver asks for it (`docs/STOCK_STARTUP.md`). That arrived in release 0.2.3;
+releases before it expect this project's format from the start, and 0.2.1
+failed the gate on stock. PWM and CAN were not exercised on the stock image, and the stock
 bus clock was not measured. The measurements are in `docs/MEASURED.md`,
 "path 2 on a stock image passes with the stock-format startup".
 
