@@ -34,7 +34,7 @@ so no probe or cable is needed.
 |---|---|---|
 | Exchange | `m7/src/x8h7_slave*.c`, `shared/x8h7_xchg.*`, `kernel/x8h7_host/`, `kernel/spi-imx/` | both ends clock the same length, 256 to 65536 bytes in multiples of four, with a check field over the whole exchange; both fall back to 256 on their own |
 | Superframe | `shared/x8h7.*` | subframes, each tagged with a peripheral identifier and an opcode |
-| Peripherals | `m7/src/p_*.c`, `m7/src/periph.c` | identifiers `0x01`-`0x07` answered as the vendor firmware did, so the vendor's Linux drivers work unmodified |
+| Peripherals | `m7/src/p_*.c`, `m7/src/periph.c` | identifiers `0x01`-`0x07` answered as the vendor firmware did, so Linux keeps the same devices; they are served by this project's MIT driver, `kernel/x8h7_host/`, since the vendor's driver cannot read this link's frames (`docs/MEASURED.md`, "path 2 on a stock image") |
 | Byte pipe | identifier `0x0A`, `/dev/x8h7_ui` | bytes in order, with no message boundaries |
 | Frames | `shared/linkframe.*`, `tools/linkframe.py` | `A5 5A`, type, length, payload, checksum; an unknown type is skipped and counted |
 | Verbs and identity | `shared/linkverb.*`, `shared/whoami_*`, `m7/src/verbs.c` | a table of verbs with their authorization beside them; `whoami` at every version |
