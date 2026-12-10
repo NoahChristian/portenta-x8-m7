@@ -22107,3 +22107,26 @@ above). Only the version strings changed from the image that passed there.
 
 Path 2 on the stock image was not run again for 0.2.3; the code it ran is
 the same apart from the version string.
+
+## 2026-12-10 - the v0.2.3 release image, built reproducibly
+
+Built from a fresh clone of the published repository at `ed80c59`, with
+`SOURCE_DATE_EPOCH=1796884511` (that commit's time), the pins in QUICKSTART
+path 3, and fresh build directories:
+
+| Core | Image bytes | SHA-256 of `zephyr.bin` | Build warnings |
+|---|---|---|---|
+| M7 | 101356 | `411b06b77d4bc617cd65a8536a5542c95387070a946625a9d79cf5a517ce2789` | 0 |
+
+Signed and verified `VERDICT valid` against `tools/update_pubkey.h`; the
+signed file is 101437 bytes. It was not flashed. Against the images that
+were (`cmp -l`):
+
+- `5c59ff45`, the flashed and gated 0.2.3 above: 8 bytes, all in the build
+  stamp.
+- `33361ccb`, the image that passed path 2 on stock: 9 bytes, the version
+  string's last digit in its two copies and seven bytes of the build stamp.
+
+The release carries the M7 image only. The Cortex-M4 source has changed
+since 0.2.1 and still says 0.2.1, and no M4 image built from it has run, so
+the v0.2.1 M4 image remains the published one.

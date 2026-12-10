@@ -42,16 +42,18 @@ Each prints `RESULT pass` or its own pass line and exits 0.
 
 ## 2. Flash a prebuilt signed Cortex-M7 image, and revert it
 
-The prebuilt image is `m7-0.2.1.signed.bin`, firmware **0.2.1**, attached to
-the [v0.2.1 release](https://github.com/NoahChristian/portenta-x8-m7/releases/tag/v0.2.1)
-with its `SHA256SUMS`. It must verify against the committed public key
-`tools/update_pubkey.h`, and the `checksig` line below is that check. The bare
-image inside it has SHA-256 `d893e87a4368f85e25022e59008e3abef4019d09fce663c7538dce720480034d`,
-and path 3 rebuilds it byte for byte from the tag. An image you built and
-signed yourself goes through the same commands.
+The prebuilt image is `m7-0.2.3.signed.bin`, firmware **0.2.3**, attached to
+the [v0.2.3 release](https://github.com/NoahChristian/portenta-x8-m7/releases/tag/v0.2.3)
+with its `SHA256SUMS`. Use 0.2.3 or later: earlier releases fail the gate on
+the vendor's stock image (end of this section). It must verify against the
+committed public key `tools/update_pubkey.h`, and the `checksig` line below
+is that check. The bare image inside it has SHA-256
+`411b06b77d4bc617cd65a8536a5542c95387070a946625a9d79cf5a517ce2789`, and
+path 3 rebuilds it byte for byte from the tag. An image you built and signed
+yourself goes through the same commands.
 
 ```sh
-gh release download v0.2.1 -R NoahChristian/portenta-x8-m7 -p 'm7-0.2.1.signed.bin' -p SHA256SUMS
+gh release download v0.2.3 -R NoahChristian/portenta-x8-m7 -p 'm7-0.2.3.signed.bin' -p SHA256SUMS
 ```
 
 Host: path 1's Python, plus the **paramiko** package (tested with 5.1.0).
@@ -90,9 +92,9 @@ Then:
 
 ```sh
 python tools/linkcheck.py                      # mandatory before any flash
-python tools/imgsign.py checksig --pub tools/update_pubkey.h --core m7 --in m7-0.2.1.signed.bin
+python tools/imgsign.py checksig --pub tools/update_pubkey.h --core m7 --in m7-0.2.3.signed.bin
 python tools/m7load.py prepare   --host <host> # once per board; read-only check: preflight
-python tools/m7load.py stage   --host <host> --image m7-0.2.1.signed.bin --pub tools/update_pubkey.h
+python tools/m7load.py stage   --host <host> --image m7-0.2.3.signed.bin --pub tools/update_pubkey.h
 python tools/m7load.py flash   --host <host> --yes-flash
 python tools/m7load.py gate    --host <host>   # the firmware must answer for itself
 python tools/m7load.py confirm --host <host>   # only this marks the image good
@@ -119,8 +121,11 @@ vendor's modules. The firmware starts in the stock driver's format (8-bit
 words, no check field) and moves to this project's only when this project's
 driver asks for it (`docs/STOCK_STARTUP.md`). That arrived in release 0.2.3;
 releases before it expect this project's format from the start, and 0.2.1
-failed the gate on stock. PWM and CAN were not exercised on the stock image, and the stock
-bus clock was not measured. The measurements are in `docs/MEASURED.md`,
+failed the gate on stock. The run used image `33361ccb`, which differs from
+the released 0.2.3 image in 9 bytes: the version string and the build stamp.
+Pulse-width modulation (PWM) and controller area network (CAN) traffic were
+not exercised on the stock image,
+and the stock bus clock was not measured. The measurements are in `docs/MEASURED.md`,
 "path 2 on a stock image passes with the stock-format startup".
 
 ## 3. Full build: the Cortex-M7 image and the Linux image
@@ -157,15 +162,15 @@ cmake -GNinja -S m7 -B build/m7 -DBOARD=arduino_portenta_x8/stm32h747xx/m7 \
       -DBOARD_ROOT=$PWD -DPython3_EXECUTABLE=<venv>/bin/python
 ninja -C build/m7                              # -> build/m7/zephyr/zephyr.bin
 python tools/imgsign.py sign --key <private key> --core m7 \
-      --in build/m7/zephyr/zephyr.bin --out m7-0.2.1.signed.bin
+      --in build/m7/zephyr/zephyr.bin --out m7-0.2.3.signed.bin
 ```
 
 **Reproducing the released image.** The only build-dependent bytes are the
-`__DATE__ __TIME__` stamp `whoami` reports. Pin it and the tag `v0.2.1`
-builds the released image exactly: with `export SOURCE_DATE_EPOCH=1796792703`
+`__DATE__ __TIME__` stamp `whoami` reports. Pin it and the tag `v0.2.3`
+builds the released image exactly: with `export SOURCE_DATE_EPOCH=1796884511`
 before `cmake`, `sha256sum build/m7/zephyr/zephyr.bin` gives
-`d893e87a4368f85e25022e59008e3abef4019d09fce663c7538dce720480034d`. Checked
-on 2026-12-08 with the pins in the table above. Your own key gives a
+`411b06b77d4bc617cd65a8536a5542c95387070a946625a9d79cf5a517ce2789`. Checked
+on 2026-12-10 from a fresh clone, with the pins in the table above. Your own key gives a
 different signature over the same image.
 
 The C selftest on an emulated Cortex-M3 uses the same toolchain. The emulator
