@@ -351,3 +351,12 @@ the last one accepted is a re-sent repeat: it is dropped and counted in
 stamped frame in `rx_stamped`. A frame with no stamp, from coprocessor
 firmware before 0.2.2, is delivered as before. docs/**protocol**.md, "The
 frame stamp", has the rules.
+
+### 0.2.3: a switch to the stock format
+
+2026-12-09, released with coprocessor firmware 0.2.3. The link module
+gains the `stock_format` parameter, a test switch that makes this driver
+clock the stock driver's format: 8-bit words, no check field, the
+256-byte fallback length. It lets the coprocessor's stock-format path be
+tested on this project's image. Left at 0, the default, nothing changes
+on the wire. docs/STOCK_STARTUP.md has the design.

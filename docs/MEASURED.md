@@ -22087,3 +22087,23 @@ on the coprocessor was not touched by the restore and is still `33361ccb`;
 under this project's driver it hunted once (9 invalid exchanges, 6
 solicits) to format P, with 0 check errors, and the length gate passed 9 of
 9.
+
+## 2026-12-09 - release 0.2.3 at both ends
+
+The version moved because path 2 passed on the stock image (the section
+above). Only the version strings changed from the image that passed there.
+
+- **Coprocessor:** image `5c59ff45`, 0 warnings, the emulated self-tests
+  pass. Signed, linkcheck passed (87 checks), flashed and read back equal,
+  `gate: PASS` with `whoami answered: appid 'portenta-x8-m7 fw 0.2.3'`, and
+  confirmed.
+- **Linux modules:** built with `kernel/build_x8h7_host.sh`, 0 warnings, all
+  nine report 0.2.3 in `/sys/module/x8h7_*/version`. Installed with
+  `kernel/deploy_x8h7_modules.py --expect-bytes 256`: 24 transfers of
+  exactly 256 bytes.
+- **Together:** the coprocessor hunted once to format P with 0 check errors,
+  and the length gate passed 9 of 9 lengths in both directions, recorded
+  against `fw 0.2.3, image 5c59ff457aa3fd02`.
+
+Path 2 on the stock image was not run again for 0.2.3; the code it ran is
+the same apart from the version string.

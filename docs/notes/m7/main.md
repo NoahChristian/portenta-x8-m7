@@ -446,6 +446,19 @@ counts `rx_stamped`, `rx_repeats` and `rx_seq_gaps`. docs/**protocol**.md,
 "The frame stamp", has the rules. The M4 image did not change and stays
 at 0.2.1.
 
+### 0.2.3: the stock driver's format first
+
+2026-12-09, after path 2 passed on the vendor's stock image. The
+coprocessor now boots in the stock driver's wire format (8-bit words, no
+check field, 256 bytes) and moves to this project's format only when it
+sees this project's driver, by hunting after eight invalid exchanges.
+The other end can observe this: the vendor's driver gets answers where
+0.2.2 and earlier gave none, this project's driver sees nine discarded
+exchanges at boot, and `stats` reports `link_format`, `to_stock`,
+`to_project`, `format_programmed`, `stock_invalid` and `hunt_solicits`.
+docs/STOCK_STARTUP.md has the design. The M4 image did not change and
+stays at 0.2.1.
+
 ## The sized return path
 
 **The sized return path** (`V_TXFILL`), which is a measuring instrument and
