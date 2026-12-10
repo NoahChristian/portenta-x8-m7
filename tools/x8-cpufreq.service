@@ -1,0 +1,15 @@
+[Unit]
+Description=Application processor speed follows load (schedutil governor)
+# The kernel boots under the userspace governor, which holds the speed the
+# bootloader set (1.2 GHz) until something changes it. This hands the speed
+# to schedutil: down to 100 MHz when idle, up to 1.6 GHz under load.
+# Measured 2026-12-10 in docs/MEASURED.md. Undo: disable this unit and reboot.
+ConditionPathExists=/sys/devices/system/cpu/cpufreq/policy0/scaling_governor
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo schedutil > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor'
+
+[Install]
+WantedBy=multi-user.target

@@ -22130,3 +22130,66 @@ were (`cmp -l`):
 The release carries the M7 image only. The Cortex-M4 source has changed
 since 0.2.1 and still says 0.2.1, and no M4 image built from it has run, so
 the v0.2.1 M4 image remains the published one.
+
+## 2026-12-10 - the application processor's speed follows load (schedutil)
+
+Until now the four Cortex-A53 cores sat at 1.2 GHz under the `userspace`
+governor, which the kernel boots with (`kernel/cpufreq/`). The project's owner
+asked for power saving at idle, so `tools/x8-cpufreq.service` now hands the
+speed to `schedutil` at every boot. No kernel change and no flash: the
+governor was already built in. The unit is managed by `tools/x8state.py`
+(item `cpufrequnit`).
+
+**Before:** governor `userspace`, `scaling_cur_freq` 1200000, BUCK2 1000000 uV,
+and `time_in_state` showed every second since boot at 1.2 GHz. Die 62 degrees
+Celsius. Bank p3, kernel `6.1.24-lmp-xeno4`, host modules 0.2.3, coprocessor
+image `5c59ff45`.
+
+**Idle, 60 s with nothing running** (the probe slept the whole time, so the
+measurement does not wake the cores). Time at each speed, from the kernel's
+`stats/time_in_state`:
+
+| Speed (MHz) | 100 | 200 | 400 | 600 | 800 | 1000 | 1200 | 1600 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Seconds of 60 | 42.0 | 4.3 | 5.0 | 3.3 | 2.3 | 1.6 | 1.5 | 0.1 |
+
+70% of idle time at 100 MHz and 91% at 600 MHz or below. 836 speed changes in
+the 60 s, about 14 per second, each a 230 us transition. Die 61 degrees
+Celsius afterwards.
+
+An earlier attempt sampled `scaling_cur_freq` from a shell loop every 0.5 s
+and read mostly 1.2 GHz: each sample started processes, and that woke the
+cores. The counters above are the measurement; the loop was not.
+
+**Under load** all four cores busy reads 1.6 GHz at 0.95 V. A fixed Python
+loop, best of three: 2.5933 s at a fixed 1.2 GHz, 1.9432 s under
+`schedutil`, a ratio of 1.33, which is 1.6 / 1.2. So the default is now
+faster under load as well as slower at idle.
+
+**The link, with the speed moving under it.** `tools/linklen.py` at
+12.5 MHz, coprocessor at 480 MHz:
+
+| Run | Lengths | Speed changes during the run | Result |
+|---|---|---:|---|
+| 1 | all nine, 256 to 65536 | not counted | passed, 0 bad checks either direction |
+| 2 | 256, 4096, 65536 | 1157, across all eight speeds | passed, 0 bad checks either direction |
+| 3, after a reboot | 256, 65536 | not counted | passed |
+
+In run 2 the cores spent 10.8 s at 100 MHz and 10.3 s at 1.6 GHz, with the
+rest spread across the six speeds between.
+
+**At boot:** after `systemctl reboot`, port 22 answered in 27.6 s. The unit
+logged `Finished` and the governor read `schedutil`. All ten x8h7 modules
+loaded. The only failed unit was `ModemManager.service`, which fails on every
+boot of this image (no modem).
+
+**What was not measured:**
+- **power.** Nothing on this bench meters the module's supply current, so the
+  saving is inferred from time at low speed and low voltage, not observed;
+- real-time latency across a speed change, now about 14 changes per second at
+  idle;
+- link throughput: linklen checks correctness, not rate. Every throughput
+  figure earlier in this file was taken at a fixed 1.2 GHz.
+
+**Undo:** `systemctl disable --now x8-cpufreq.service`, then reboot or write
+`userspace` to `scaling_governor`.

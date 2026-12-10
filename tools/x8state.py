@@ -355,6 +355,20 @@ ITEMS = [
                   "systemctl enable x8-precrash.service",
                   "systemctl restart x8-precrash.service"],
     },
+    {
+        "key": "cpufrequnit",
+        "path": "/etc/systemd/system/x8-cpufreq.service",
+        "mode": 0o644,
+        "why": "hands the application processor's speed to the schedutil "
+               "governor at every boot, so it idles at 100 MHz and rises "
+               "to 1.6 GHz under load. Without it the kernel's default "
+               "governor holds 1.2 GHz forever",
+        "repo": "tools/x8-cpufreq.service",
+        "from_repo": True,
+        "after": ["systemctl daemon-reload",
+                  "systemctl enable x8-cpufreq.service",
+                  "systemctl start x8-cpufreq.service"],
+    },
 ]
 
 # State that is an ABSENCE, which a file-copying tool would otherwise lose.
