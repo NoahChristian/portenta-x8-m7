@@ -22757,3 +22757,30 @@ in reset and its clock root restored to `0x01000000`.
 **Still untested:** writes from the M4, any gated peripheral (its clock
 would have to be turned on first, which changes state Linux owns), and the
 interrupt path between the cores.
+
+## 2026-12-11 - the clock read status, flashed
+
+M7 image 104356 bytes, sha256
+`8d21e8d8a4b50b275a065dabd5933dcb0c4763aec0b6014ee7ecd6cc99888375`, the
+build recorded under "a third review", from source unchanged since
+`e71be25`. linkcheck 87 passed; signature valid; `Verified OK`; gate answered
+`portenta-x8-m7 fw 0.2.3`; confirmed. Host modules from the same tree
+deployed with `kernel/deploy_x8h7_modules.py`: 9 of 9 loaded, 256 bytes per
+transfer; the installed `x8h7_rtc.ko` hashes to `7ce021e2...`, the build's.
+Epoch 24.
+
+| Check | Result |
+|---|---|
+| announcement | `reply_tag 1`, `rtc_ack 1`; module `rtc_ack` `Y` |
+| `hwclock -w` on `rtc1`, twice | rc 0 both times; equal to the system time to the second |
+| `hwclock -r` | rc 0, the date returned |
+| alarm 5 s ahead with enable, read back, wait, interrupt off | ok, same time and enabled 1, event `0x1a0`, ok |
+| tags across the clock tests | 11 to 31, all answered, `rx_stale_replies` 0 |
+| PWM capture, output 3 to input 5, three times | `1000000 250000` each |
+| after the capture | 160 tags sent, 160 received, 0 stale, `crc_errors` 0 |
+| `tools/linklen.py` | `PASS. 9 of 9` |
+
+As with the write status, the new answers (not ready, calendar would not
+synchronize) were not produced: the crystal is running, and neither state can
+be reached from Linux without a fault planted in the firmware. What this run
+shows is that reads and writes still work with both ends changed.
