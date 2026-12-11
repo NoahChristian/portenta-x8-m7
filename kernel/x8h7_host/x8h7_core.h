@@ -91,12 +91,16 @@ int x8h7_tap(void (*fn)(void *ctx, const u8 *frame, u16 len), void *ctx);
  * outstanding request, hands every received subframe to x8h7_reply_offer
  * from its receiver, and waits in x8h7_call. Only a subframe carrying the
  * awaited opcode completes the call, so an unsolicited one is never taken for
- * the answer.
+ * the answer. When the coprocessor announces `reply_tag 1`, the request is
+ * also tagged and only a reply carrying that tag completes it, so a reply to
+ * an earlier call that timed out is refused rather than taken.
+ * See docs/notes/kernel/x8h7_host.md, "A late reply".
  */
 struct x8h7_reply {
 	spinlock_t           lock;
 	wait_queue_head_t    wait;
 	int                  want;     /* opcode awaited, or -1 when idle */
+	int                  want_tag; /* tag awaited, or -1 for any */
 	bool                 done;
 	struct x8h7_subframe sf;       /* the reply, once done */
 };

@@ -155,6 +155,40 @@ int x8h7_selftest(void)
 	CHECK(size == X8H7_DOC_MAX, "and yields its length");
 	CHECK(stats.oversize == 1u, "with no further oversize counted");
 
+	/* ---- the reply tag: both subframes or neither -------------------- */
+	CHECK(x8h7_begin(&b, buf, sizeof(buf)) == X8H7_OK, "a builder starts");
+	CHECK(x8h7_add_tagged(&b, X8H7_PERIPH_ADC, 0x01u, "ab", 2u, 0x5A)
+	      == X8H7_OK, "a tagged subframe is added");
+	CHECK(b.len == X8H7_HDR_BYTES + (4u + X8H7_TAG_BYTES) + (4u + 2u),
+	      "as a tag subframe and then the subframe");
+	CHECK(buf[X8H7_HDR_BYTES] == X8H7_PERIPH_PROTOCOL &&
+	      buf[X8H7_HDR_BYTES + 1u] == X8H7_OP_TAG &&
+	      buf[X8H7_HDR_BYTES + 4u] == 0x5Au,
+	      "the tag comes first and carries its byte");
+	CHECK(x8h7_add_tagged(&b, X8H7_PERIPH_ADC, 0x01u, "ab", 2u, -1)
+	      == X8H7_OK &&
+	      b.len == X8H7_HDR_BYTES + (4u + X8H7_TAG_BYTES) + (4u + 2u) +
+		       (4u + 2u),
+	      "a negative tag adds the subframe alone");
+	CHECK(x8h7_add_tagged(&b, X8H7_PERIPH_ADC, 0x01u, "ab", 2u, 256)
+	      == X8H7_E_ARG, "MUST REJECT a tag past one byte");
+	/* Fill to where the subframe alone would fit but not with its tag. */
+	{
+		size_t before;
+		size_t fill = x8h7_room(&b) - (X8H7_SUBHDR_BYTES + 2u);
+
+		CHECK(x8h7_add(&b, X8H7_PERIPH_UI, X8H7_OP_DATA, big,
+			       (uint16_t)fill) == X8H7_OK,
+		      "the builder is filled to just under a tagged subframe");
+		before = b.len;
+		CHECK(x8h7_room(&b) >= 2u, "the subframe alone would still fit");
+		CHECK(x8h7_add_tagged(&b, X8H7_PERIPH_ADC, 0x01u, "ab", 2u, 7)
+		      == X8H7_E_NO_ROOM,
+		      "MUST REJECT a tagged subframe whose tag does not fit with it");
+		CHECK(b.len == before,
+		      "and adds neither half: no tag is left to name another");
+	}
+
 	/* ---- building and walking -------------------------------------- */
 	CHECK(x8h7_begin(&b, buf, sizeof(buf)) == X8H7_OK, "a builder starts");
 	CHECK(x8h7_add(&b, X8H7_PERIPH_H7, X8H7_OP_FW_VERSION, "0.1.0", 5u)

@@ -146,9 +146,10 @@ V_CLK = 0x19
 # The bridged peripherals' counters, since 0.2.0, in sections because all of
 # them are over two kilobytes and a reply is one frame: 0 queues, 1 analog
 # inputs and pulse outputs, 2 CAN, 3 serial port, clock and pin expander,
-# 4 the Cortex-M4 channel. See m7/src/periph.h.
+# 4 the Cortex-M4 channel, 5 the watchdog (since the reply tag; older
+# firmware refuses 5). See m7/src/periph.h and m7/src/wdog.h.
 V_PERIPH = 0x1A
-PERIPH_SECTIONS = 5
+PERIPH_SECTIONS = 6
 
 # ADC1 and ADC2 together, streamed on the byte pipe: `start <code>`, `stop`,
 # or nothing for the counters. Driven by tools/adcdual.py; from here only the

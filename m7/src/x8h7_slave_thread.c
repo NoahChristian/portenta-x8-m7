@@ -8,6 +8,7 @@
  */
 
 #include "x8h7_slave_priv.h"
+#include "wdog.h"
 
 /*
  * THE FALL, FROM THE THREAD, WHICH IS THE ONLY PLACE IT CAN BE TAKEN. The
@@ -730,6 +731,10 @@ void slave_loop(void *a, void *b, void *c)
 		uint16_t built;
 		uint16_t their_payload = 0;
 		uint32_t work_started;
+
+		/* Every pass, and the wait below is bounded, so a quiet link
+		 * still beats. See m7/src/wdog.h. */
+		wdog_beat(WDOG_BUS);
 
 		/*
 		 * A BOUNDED WAIT, not K_FOREVER, so a link whose exchanges

@@ -64,6 +64,9 @@ extern "C" {
  * and a reader cannot see that from the ceiling alone.
  */
 #define LINKS_KEY_EXCHANGE_NOW "exchange_now"
+/* 1 when this end copies a request's reply tag onto its answer. The host
+ * tags requests only after reading it. See docs/PROTOCOL.md, "The reply tag". */
+#define LINKS_KEY_REPLY_TAG    "reply_tag"
 
 #define LINKS_OK         0
 #define LINKS_E_ARG    (-1)   /* a key or a value this format cannot carry */

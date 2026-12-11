@@ -59,6 +59,9 @@
 #define X8H7_OP_STATUS_GET      0x21
 /* The frame stamp: boot epoch's low byte, then a frame number. */
 #define X8H7_OP_SEQ             0x22
+/* The reply tag: one byte naming the subframe after it. */
+#define X8H7_OP_TAG             0x23
+#define X8H7_TAG_BYTES          1
 #define X8H7_SEQ_BYTES          2u
 #define X8H7_PROTO_MAX          256u
 
@@ -177,6 +180,16 @@ module_param_named(rx_bad_header, x8h7_rx_bad_header, ulong, 0444);
 module_param_named(rx_oversize, x8h7_rx_oversize, ulong, 0444);
 module_param_named(rx_malformed, x8h7_rx_malformed, ulong, 0444);
 module_param_named(rx_sub_dropped, x8h7_rx_sub_dropped, ulong, 0444);
+
+/* The reply tag: whether the coprocessor said it echoes one, tags sent and
+ * received, and replies refused for carrying another call's tag. */
+static bool x8h7_reply_tags;
+static int x8h7_rx_cur_tag = -1;   /* the tag of the subframe being delivered */
+static unsigned long x8h7_tags_sent, x8h7_rx_tags, x8h7_rx_stale_replies;
+module_param_named(reply_tags, x8h7_reply_tags, bool, 0444);
+module_param_named(tags_sent, x8h7_tags_sent, ulong, 0444);
+module_param_named(rx_tags, x8h7_rx_tags, ulong, 0444);
+module_param_named(rx_stale_replies, x8h7_rx_stale_replies, ulong, 0444);
 module_param_named(tx_dropped, x8h7_tx_dropped, ulong, 0444);
 
 /* Frame stamps: frames that carried one, repeats dropped, numbers skipped. */
@@ -529,12 +542,14 @@ static void x8h7_wipe(struct x8h7_link *l, unsigned int exch)
 static void x8h7_walk(struct x8h7_link *l, const u8 *p, unsigned int size)
 {
 	unsigned int off = 0;
+	int tag = -1;
 
 	while (off + X8H7_SUBHDR_BYTES <= size) {
 		u8 periph = p[off];
 		u8 op = p[off + 1];
 		unsigned int len = get_unaligned_le16(p + off + 2);
 		struct x8h7_subframe *sf = l->rx_sf;
+		int this_tag = tag;
 
 		/* A zero peripheral or length ends the superframe. */
 		if (!periph || !len)
@@ -544,6 +559,16 @@ static void x8h7_walk(struct x8h7_link *l, const u8 *p, unsigned int size)
 			pr_warn_ratelimited("x8h7: subframe of %u bytes runs past a %u-byte superframe\n",
 					    len, size);
 			return;
+		}
+		/* A reply tag names the next subframe only; one of the wrong
+		 * size names nothing. See docs/PROTOCOL.md, "The reply tag". */
+		tag = -1;
+		if (periph == X8H7_PERIPH_PROTOCOL && op == X8H7_OP_TAG) {
+			if (len == X8H7_TAG_BYTES)
+				tag = p[off + X8H7_SUBHDR_BYTES];
+			x8h7_rx_tags++;
+			off += X8H7_SUBHDR_BYTES + len;
+			continue;
 		}
 		/* Too long for a receiver: dropped whole, never handed over cut
 		 * short as if complete. The walk continues past it. */
@@ -557,7 +582,12 @@ static void x8h7_walk(struct x8h7_link *l, const u8 *p, unsigned int size)
 			sf->opcode = op;
 			sf->size = len;
 			memcpy(sf->data, p + off + X8H7_SUBHDR_BYTES, sf->size);
+			/* Beside the subframe rather than in it: the
+			 * structure is also the identity device's user ABI.
+			 * Receivers run here, under the link lock. */
+			x8h7_rx_cur_tag = this_tag;
 			x8h7_rx[periph].fn(x8h7_rx[periph].ctx, sf);
+			x8h7_rx_cur_tag = -1;
 		}
 		off += X8H7_SUBHDR_BYTES + len;
 	}
@@ -792,6 +822,40 @@ int x8h7_send(u8 peripheral, u8 opcode, u16 len, const void *data)
 }
 EXPORT_SYMBOL(x8h7_send);
 
+/*
+ * One request preceded by its reply tag, in one exchange. Both or neither: a
+ * tag left queued without its request would name whatever subframe a later
+ * sender queued next.
+ */
+static int x8h7_send_tagged(u8 peripheral, u8 opcode, u16 len,
+			    const void *data, u8 tag)
+{
+	struct x8h7_link *l = x8h7_link;
+	unsigned int region;
+	int ret;
+
+	if (!l)
+		return -ENODEV;
+	mutex_lock(&l->lock);
+	region = X8H7_REGION_BYTES(READ_ONCE(exchange_bytes));
+	/* The same strict test x8h7_enqueue applies, for both together. */
+	if (l->tx_used + 2 * X8H7_SUBHDR_BYTES + X8H7_TAG_BYTES + len >=
+	    region) {
+		mutex_unlock(&l->lock);
+		return -ENOMEM;
+	}
+	ret = x8h7_enqueue(l, X8H7_PERIPH_PROTOCOL, X8H7_OP_TAG,
+			   X8H7_TAG_BYTES, &tag);
+	if (!ret)
+		ret = x8h7_enqueue(l, peripheral, opcode, len, data);
+	if (!ret) {
+		x8h7_tags_sent++;
+		ret = x8h7_exchange(l);
+	}
+	mutex_unlock(&l->lock);
+	return ret;
+}
+
 unsigned int x8h7_room(void)
 {
 	unsigned int room = X8H7_REGION_BYTES(READ_ONCE(exchange_bytes)) -
@@ -806,6 +870,7 @@ void x8h7_reply_init(struct x8h7_reply *r)
 	spin_lock_init(&r->lock);
 	init_waitqueue_head(&r->wait);
 	r->want = -1;
+	r->want_tag = -1;
 	r->done = false;
 }
 EXPORT_SYMBOL(x8h7_reply_init);
@@ -817,6 +882,18 @@ bool x8h7_reply_offer(struct x8h7_reply *r, const struct x8h7_subframe *sf)
 
 	spin_lock_irqsave(&r->lock, flags);
 	if (r->want == sf->opcode && !r->done) {
+		/* A tagged call takes only its own tag. An untagged reply
+		 * with the awaited opcode is an earlier untagged call's. */
+		int tag = READ_ONCE(x8h7_rx_cur_tag);
+
+		if (r->want_tag >= 0 && tag != r->want_tag) {
+			x8h7_rx_stale_replies++;
+			spin_unlock_irqrestore(&r->lock, flags);
+			pr_info_ratelimited("x8h7: reply to peripheral %u opcode %u carries tag %d, awaiting %d; refused as a late reply (%lu so far)\n",
+					    sf->peripheral, sf->opcode, tag,
+					    r->want_tag, x8h7_rx_stale_replies);
+			return false;
+		}
 		r->sf.peripheral = sf->peripheral;
 		r->sf.opcode = sf->opcode;
 		r->sf.size = sf->size;
@@ -845,16 +922,23 @@ static bool x8h7_reply_done(struct x8h7_reply *r)
 int x8h7_call(struct x8h7_reply *r, u8 peripheral, u8 opcode, u16 len,
 	      const void *data, u8 reply_opcode, long timeout)
 {
+	static atomic_t next_tag = ATOMIC_INIT(0);
+	bool tagged = READ_ONCE(x8h7_reply_tags);
+	u8 tag = (u8)atomic_inc_return(&next_tag);
 	unsigned long flags;
 	int ret;
 
 	/* Armed before the request goes, so a reply cannot arrive unawaited. */
 	spin_lock_irqsave(&r->lock, flags);
 	r->want = reply_opcode;
+	r->want_tag = tagged ? tag : -1;
 	r->done = false;
 	spin_unlock_irqrestore(&r->lock, flags);
 
-	ret = x8h7_send(peripheral, opcode, len, data);
+	if (tagged)
+		ret = x8h7_send_tagged(peripheral, opcode, len, data, tag);
+	else
+		ret = x8h7_send(peripheral, opcode, len, data);
 	if (!ret)
 		wait_event_timeout(r->wait, x8h7_reply_done(r), timeout);
 
@@ -862,6 +946,7 @@ int x8h7_call(struct x8h7_reply *r, u8 peripheral, u8 opcode, u16 len,
 	if (!ret && !r->done)
 		ret = -ETIMEDOUT;
 	r->want = -1;
+	r->want_tag = -1;
 	spin_unlock_irqrestore(&r->lock, flags);
 	return ret;
 }
@@ -951,6 +1036,16 @@ static void x8h7_proto_rx(void *ctx, const struct x8h7_subframe *sf)
 	memset(x8h7_proto_status, 0, sizeof(x8h7_proto_status));
 	memcpy(x8h7_proto_status, sf->data, n);
 	x8h7_proto_packages++;
+
+	/* Every package, not only a restart's: firmware replaced by a build
+	 * without tags must stop being sent them at once. */
+	{
+		u32 tags = 0;
+
+		(void)x8h7_proto_value(x8h7_proto_status, n, "reply_tag",
+				       &tags);
+		WRITE_ONCE(x8h7_reply_tags, tags == 1);
+	}
 
 	if (!x8h7_proto_value(x8h7_proto_status, n, "epoch", &epoch)) {
 		x8h7_proto_malformed++;

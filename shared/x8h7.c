@@ -160,6 +160,32 @@ int x8h7_add_seq(struct x8h7_builder *b, uint8_t epoch, uint8_t seq)
 	return rc;
 }
 
+int x8h7_add_tagged(struct x8h7_builder *b, uint8_t peripheral,
+                    uint8_t opcode, const void *data, uint16_t len, int tag)
+{
+	uint8_t t;
+	int rc;
+
+	if (tag < 0) {
+		return x8h7_add(b, peripheral, opcode, data, len);
+	}
+	if (tag > 0xFF) {
+		return X8H7_E_ARG;
+	}
+	/* Room for the tag's byte, the second subframe header and the data,
+	 * checked before either is added. */
+	if (x8h7_room(b) < X8H7_TAG_BYTES + X8H7_SUBHDR_BYTES + (size_t)len) {
+		return X8H7_E_NO_ROOM;
+	}
+	t = (uint8_t)tag;
+	rc = x8h7_add(b, X8H7_PERIPH_PROTOCOL, X8H7_OP_TAG, &t,
+	              (uint16_t)X8H7_TAG_BYTES);
+	if (rc != X8H7_OK) {
+		return rc;
+	}
+	return x8h7_add(b, peripheral, opcode, data, len);
+}
+
 int x8h7_stamped(const struct x8h7_builder *b)
 {
 	return (b != NULL && b->seq_end != 0u) ? 1 : 0;

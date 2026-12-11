@@ -44,6 +44,11 @@
 	status = "okay";
 };
 
+/* The independent watchdog, started and fed by m7/src/wdog.c. */
+&iwdg1 {
+	status = "okay";
+};
+
 &dmamux1 {
 	status = "okay";
 };

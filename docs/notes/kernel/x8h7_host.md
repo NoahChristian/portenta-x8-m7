@@ -117,10 +117,17 @@ armed is taken as that call's answer. Found by the same review.
   answers, now fails after 1.5 s instead of 0.1 s.
 - **The GPIO read** checks the line number in its reply, which protects a
   read of a different line and not a repeat of the same one.
-- **The real fix is a sequence byte**, sent in the request and echoed in the
-  reply, so a reply names the request it answers. That is a change to both
-  ends, and it needs a coprocessor flash. The vendor's driver sends no such
-  byte, so the coprocessor must echo one only when a request carries it.
+- **The fix is the reply tag**, built 2026-12-11: a one-byte subframe before
+  the request, copied by the coprocessor onto the reply, so a reply names the
+  request it answers and a late one is refused and counted in
+  `rx_stale_replies`. The host tags only when the coprocessor's package says
+  `reply_tag 1`, so it changes nothing against older firmware or for the
+  vendor's driver. The rules are in `docs/PROTOCOL.md`, "The reply tag".
+- **The tag travels beside the subframe, not in it.** `struct x8h7_subframe`
+  is also the identity device's user-space packet, pinned by a
+  `BUILD_BUG_ON`, so a field added to it changes that ABI. The walk sets
+  `x8h7_rx_cur_tag` around each receiver call instead, and
+  `x8h7_reply_offer` reads it there; every receiver offers synchronously.
 
 A host-only discard of "the next matching reply after a timeout" was
 considered and rejected: when the late reply never comes, it discards the

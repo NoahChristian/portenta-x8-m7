@@ -10,15 +10,18 @@
 #include <string.h>
 
 #include "periph.h"
+#include "wdog.h"
 #include "x8h7.h"
 
 /*
- * A record is a four-byte head - peripheral, opcode, length low, length high
- * - and then that many bytes. Records are written and read through the ring
- * in two copies at most, so a record never needs to be contiguous in the
- * ring and no space is wasted on a wrap marker.
+ * A record is a six-byte head - peripheral, opcode, length low, length high,
+ * whether it carries a reply tag, the tag - and then that many bytes. Records
+ * are written and read through the ring in two copies at most, so a record
+ * never needs to be contiguous in the ring and no space is wasted on a wrap
+ * marker.
  */
-#define REC_HEAD_BYTES 4u
+#define REC_HEAD_BYTES 6u
+#define REC_NO_TAG     (-1)
 
 struct ring {
 	uint8_t *buf;
@@ -54,7 +57,7 @@ static void ring_copy_out(const struct ring *r, uint32_t at, uint8_t *dst,
 
 /* Caller holds the lock. Returns 0, or -1 with nothing written. */
 static int ring_put_locked(struct ring *r, uint8_t periph, uint8_t opcode,
-                           const uint8_t *data, uint16_t len_bytes)
+                           const uint8_t *data, uint16_t len_bytes, int tag)
 {
 	uint8_t head[REC_HEAD_BYTES];
 	uint32_t need = REC_HEAD_BYTES + len_bytes;
@@ -67,6 +70,8 @@ static int ring_put_locked(struct ring *r, uint8_t periph, uint8_t opcode,
 	head[1] = opcode;
 	head[2] = (uint8_t)(len_bytes & 0xFFu);
 	head[3] = (uint8_t)(len_bytes >> 8);
+	head[4] = (tag >= 0) ? 1u : 0u;
+	head[5] = (tag >= 0) ? (uint8_t)tag : 0u;
 	ring_copy_in(r, r->head, head, REC_HEAD_BYTES);
 	ring_copy_in(r, (r->head + REC_HEAD_BYTES) % r->cap_bytes, data,
 	             len_bytes);
@@ -83,7 +88,7 @@ static uint32_t ring_tail(const struct ring *r)
 
 /* Caller holds the lock. Returns 0 and fills the head, or -1 when empty. */
 static int ring_peek_locked(const struct ring *r, uint8_t *periph,
-                            uint8_t *opcode, uint16_t *len_bytes)
+                            uint8_t *opcode, uint16_t *len_bytes, int *tag)
 {
 	uint8_t head[REC_HEAD_BYTES];
 
@@ -94,6 +99,7 @@ static int ring_peek_locked(const struct ring *r, uint8_t *periph,
 	*periph = head[0];
 	*opcode = head[1];
 	*len_bytes = (uint16_t)(head[2] | ((uint16_t)head[3] << 8));
+	*tag = head[4] ? (int)head[5] : REC_NO_TAG;
 	return 0;
 }
 
@@ -136,9 +142,18 @@ struct periph_counts {
 
 static struct periph_counts counts[PERIPH_IDS];
 static uint32_t reply_high_bytes;
+static uint32_t replies_tagged;
+
+/*
+ * The request the peripheral thread is serving, so an answer it queues while
+ * serving it carries that request's tag. Written and read on that thread only.
+ */
+static struct k_thread periph_thread;
+static int serving_tag = REC_NO_TAG;
+static uint8_t serving_periph;
 
 int periph_request(uint8_t periph, uint8_t opcode, const uint8_t *data,
-                   uint16_t len_bytes)
+                   uint16_t len_bytes, int tag)
 {
 	k_spinlock_key_t key;
 	int rc;
@@ -147,7 +162,7 @@ int periph_request(uint8_t periph, uint8_t opcode, const uint8_t *data,
 		return 0;
 	}
 	key = k_spin_lock(&req_ring.lock);
-	rc = ring_put_locked(&req_ring, periph, opcode, data, len_bytes);
+	rc = ring_put_locked(&req_ring, periph, opcode, data, len_bytes, tag);
 	if (rc == 0) {
 		counts[periph].requests++;
 	} else {
@@ -163,12 +178,40 @@ int periph_request(uint8_t periph, uint8_t opcode, const uint8_t *data,
 int periph_reply(uint8_t periph, uint8_t opcode, const void *data,
                  uint16_t len_bytes)
 {
+	int tag = REC_NO_TAG;
+
+	/*
+	 * TAGGED ONLY WHEN IT ANSWERS THE TAGGED REQUEST: queued on the
+	 * peripheral thread, outside an interrupt (which reads the interrupted
+	 * thread as current), for the peripheral being served. An interrupt's
+	 * answer is unsolicited and stays untagged.
+	 */
+	if (periph == serving_periph) {
+		tag = periph_serving_tag();
+	}
+	return periph_reply_tagged(periph, opcode, data, len_bytes, tag);
+}
+
+int periph_serving_tag(void)
+{
+	if (k_is_in_isr() || k_current_get() != &periph_thread) {
+		return REC_NO_TAG;
+	}
+	return serving_tag;
+}
+
+int periph_reply_tagged(uint8_t periph, uint8_t opcode, const void *data,
+                        uint16_t len_bytes, int tag)
+{
 	k_spinlock_key_t key;
 	int rc;
 
 	key = k_spin_lock(&reply_ring.lock);
 	rc = ring_put_locked(&reply_ring, periph, opcode,
-	                     (const uint8_t *)data, len_bytes);
+	                     (const uint8_t *)data, len_bytes, tag);
+	if (rc == 0 && tag != REC_NO_TAG) {
+		replies_tagged++;
+	}
 	if (periph < PERIPH_IDS) {
 		if (rc == 0) {
 			counts[periph].replies++;
@@ -202,13 +245,23 @@ void periph_out_drain(struct x8h7_builder *b)
 	uint8_t periph;
 	uint8_t opcode;
 	uint16_t len_bytes;
+	int tag;
+	size_t need;
 	k_spinlock_key_t key;
 
 	for (;;) {
 		key = k_spin_lock(&reply_ring.lock);
 		if (ring_peek_locked(&reply_ring, &periph, &opcode,
-		                     &len_bytes) != 0 ||
-		    x8h7_room(b) < len_bytes) {
+		                     &len_bytes, &tag) != 0) {
+			k_spin_unlock(&reply_ring.lock, key);
+			return;
+		}
+		/* A tagged answer needs room for its tag subframe as well. */
+		need = len_bytes;
+		if (tag != REC_NO_TAG) {
+			need += X8H7_TAG_BYTES + X8H7_SUBHDR_BYTES;
+		}
+		if (x8h7_room(b) < need) {
 			/*
 			 * Empty, or the next answer does not fit this
 			 * exchange. It is NOT split: a subframe is one
@@ -221,7 +274,8 @@ void periph_out_drain(struct x8h7_builder *b)
 		ring_take_locked(&reply_ring, body, len_bytes);
 		k_spin_unlock(&reply_ring.lock, key);
 
-		if (x8h7_add(b, periph, opcode, body, len_bytes) != X8H7_OK) {
+		if (x8h7_add_tagged(b, periph, opcode, body, len_bytes, tag)
+		    != X8H7_OK) {
 			/*
 			 * Room was checked above and only this thread adds,
 			 * so this is not expected. Counted rather than
@@ -246,7 +300,6 @@ void periph_wake(void)
 #define PERIPH_PRIORITY    6
 
 static K_THREAD_STACK_DEFINE(periph_stack, PERIPH_STACK_BYTES);
-static struct k_thread periph_thread;
 
 static void dispatch(uint8_t periph, uint8_t opcode, const uint8_t *d,
                      uint16_t n)
@@ -284,6 +337,7 @@ static void periph_loop(void *a, void *b, void *c)
 	uint8_t periph;
 	uint8_t opcode;
 	uint16_t len_bytes;
+	int tag;
 	k_spinlock_key_t key;
 
 	ARG_UNUSED(a);
@@ -305,18 +359,25 @@ static void periph_loop(void *a, void *b, void *c)
 	p_rtc_init();
 
 	for (;;) {
-		(void)k_sem_take(&periph_sem, K_FOREVER);
+		/* Bounded, so an idle thread still shows the watchdog it is
+		 * alive. See m7/src/wdog.h. */
+		wdog_beat(WDOG_PERIPH);
+		(void)k_sem_take(&periph_sem, K_MSEC(WDOG_BEAT_IDLE_MS));
 
 		for (;;) {
 			key = k_spin_lock(&req_ring.lock);
 			if (ring_peek_locked(&req_ring, &periph, &opcode,
-			                     &len_bytes) != 0) {
+			                     &len_bytes, &tag) != 0) {
 				k_spin_unlock(&req_ring.lock, key);
 				break;
 			}
 			ring_take_locked(&req_ring, body, len_bytes);
 			k_spin_unlock(&req_ring.lock, key);
+			serving_tag = tag;
+			serving_periph = periph;
 			dispatch(periph, opcode, body, len_bytes);
+			serving_tag = REC_NO_TAG;
+			wdog_beat(WDOG_PERIPH);
 		}
 
 		/* Work an interrupt left that is not a request: serial input
@@ -405,8 +466,9 @@ static int report_queues(char *out, size_t cap)
 		}
 		used += (size_t)n;
 	}
-	n = snprintk(&out[used], cap - used, "reply_ring_high_bytes %u\n",
-	             (unsigned)reply_high_bytes);
+	n = snprintk(&out[used], cap - used,
+	             "reply_ring_high_bytes %u\nreplies_tagged %u\n",
+	             (unsigned)reply_high_bytes, (unsigned)replies_tagged);
 	if (n < 0 || (size_t)n >= cap - used) {
 		return -1;
 	}

@@ -39,9 +39,11 @@ struct x8h7_builder;
  * subframe walk. Returns 1 when the identifier is one this layer serves -
  * whether or not the queue had room, which is counted separately - and 0 for
  * anything else, so the caller's unknown-peripheral count stays meaningful.
+ * tag is the reply tag the host sent before the request, or -1 for none; an
+ * answer queued while serving the request carries it.
  */
 int periph_request(uint8_t periph, uint8_t opcode, const uint8_t *data,
-                   uint16_t len_bytes);
+                   uint16_t len_bytes, int tag);
 
 /*
  * Queue an answer for the host. Callable from any context, interrupt
@@ -50,6 +52,15 @@ int periph_request(uint8_t periph, uint8_t opcode, const uint8_t *data,
  */
 int periph_reply(uint8_t periph, uint8_t opcode, const void *data,
                  uint16_t len_bytes);
+
+/*
+ * For an answer that leaves after its handler has returned - a capture that
+ * completes in an interrupt - the handler keeps periph_serving_tag() and the
+ * answer goes through periph_reply_tagged() with it. -1 means untagged.
+ */
+int periph_serving_tag(void);
+int periph_reply_tagged(uint8_t periph, uint8_t opcode, const void *data,
+                        uint16_t len_bytes, int tag);
 
 /* Whether any answer is waiting for an exchange. */
 int periph_out_pending(void);

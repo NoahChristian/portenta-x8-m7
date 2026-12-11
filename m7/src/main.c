@@ -35,6 +35,7 @@
 #include "m4link.h"
 #include "m4route.h"
 #include "periph.h"
+#include "wdog.h"
 #include "whoami_app.h"
 #include "x8h7.h"
 #include "verbs.h"
@@ -160,8 +161,17 @@ static bool g_fill_ring_ready;
 static uint8_t g_h7_reply[H7_REPLY_MAX];
 static uint16_t g_h7_reply_len;
 static uint8_t g_h7_reply_opcode;
+static int g_h7_reply_tag = -1;
 static bool g_h7_reply_pending;
 static uint32_t g_h7_reply_dropped;
+
+/*
+ * The reply tag the host sent for the subframe that comes next, or -1. Set
+ * by a tag subframe and consumed by whatever subframe follows it, tagged or
+ * not, so a tag never outlives the one subframe it names. Bus thread only.
+ */
+static int g_rx_tag = -1;
+static uint32_t g_tags_rx;
 
 static uint64_t now_us(void)
 {
@@ -333,6 +343,10 @@ static bool status_build(void)
 	if (now != 0u) {
 		(void)links_add_u32(&b, LINKS_KEY_EXCHANGE_NOW, (uint32_t)now);
 	}
+
+	/* This build copies a request's tag onto its answer; the host tags
+	 * only after reading this. */
+	(void)links_add_u32(&b, LINKS_KEY_REPLY_TAG, 1u);
 
 	if (links_finish(&b, &len) != LINKS_OK) {
 		len = 0u;
@@ -553,7 +567,8 @@ static int on_frame(void *ctx, uint8_t type, const uint8_t *payload,
  * caller so that the one place that fills the slot is the one place that
  * knows the rule for a slot already full.
  */
-static void h7_reply(uint8_t opcode, const uint8_t *data, uint16_t len)
+static void h7_reply(uint8_t opcode, const uint8_t *data, uint16_t len,
+                     int tag)
 {
 	k_spinlock_key_t key;
 
@@ -570,6 +585,7 @@ static void h7_reply(uint8_t opcode, const uint8_t *data, uint16_t len)
 		memcpy(g_h7_reply, data, len);
 		g_h7_reply_len = len;
 		g_h7_reply_opcode = opcode;
+		g_h7_reply_tag = tag;
 		g_h7_reply_pending = true;
 	}
 	k_spin_unlock(&g_out_lock, key);
@@ -584,7 +600,7 @@ static void h7_reply(uint8_t opcode, const uint8_t *data, uint16_t len)
  * the same answer on every board flashed with that image, so anything using
  * this to tell one unit from another would see them all as one.
  */
-static void h7_reply_uid(uint8_t opcode)
+static void h7_reply_uid(uint8_t opcode, int tag)
 {
 	const volatile uint32_t *uid = (const volatile uint32_t *)UID_BASE;
 	uint32_t words[3];
@@ -593,13 +609,24 @@ static void h7_reply_uid(uint8_t opcode)
 	words[1] = uid[1];
 	words[2] = uid[2];
 
-	h7_reply(opcode, (const uint8_t *)words, (uint16_t)sizeof(words));
+	h7_reply(opcode, (const uint8_t *)words, (uint16_t)sizeof(words), tag);
 }
 
 static int on_subframe(void *ctx, uint8_t periph, uint8_t opcode,
                        const uint8_t *data, uint16_t len)
 {
+	int tag = g_rx_tag;
+
 	ARG_UNUSED(ctx);
+
+	/* A reply tag names the next subframe and is consumed by it. A tag
+	 * of the wrong size names nothing. See docs/PROTOCOL.md. */
+	if (periph == X8H7_PERIPH_PROTOCOL && opcode == X8H7_OP_TAG) {
+		g_rx_tag = (len == X8H7_TAG_BYTES) ? (int)data[0] : -1;
+		g_tags_rx++;
+		return 1;
+	}
+	g_rx_tag = -1;
 
 	switch (periph) {
 	case X8H7_PERIPH_UI:
@@ -634,13 +661,13 @@ static int on_subframe(void *ctx, uint8_t periph, uint8_t opcode,
 			 * at `data[size]`, so the length EXCLUDES the
 			 * terminator. */
 			h7_reply(opcode, (const uint8_t *)fw_version_string,
-			         (uint16_t)strlen(fw_version_string));
+			         (uint16_t)strlen(fw_version_string), tag);
 			return 1;
 
 		case X8H7_OP_GET_UID:
 			/* Three 32-bit words, which is what the driver's own
 			 * union for this reply is sized for. */
-			h7_reply_uid(opcode);
+			h7_reply_uid(opcode, tag);
 			return 1;
 
 		default:
@@ -702,7 +729,7 @@ static int on_subframe(void *ctx, uint8_t periph, uint8_t opcode,
 		 * their own thread, because nothing that waits on hardware may
 		 * run here: see m7/src/periph.h.
 		 */
-		return periph_request(periph, opcode, data, len);
+		return periph_request(periph, opcode, data, len, tag);
 
 	default:
 		/* A peripheral this firmware does not serve. Returning 0 has
@@ -748,8 +775,9 @@ size_t x8h7_build_outgoing(uint8_t *buf, size_t cap)
 	 * it should be the one with a reader behind it.
 	 */
 	if (g_h7_reply_pending) {
-		if (x8h7_add(&b, X8H7_PERIPH_H7, g_h7_reply_opcode,
-		             g_h7_reply, g_h7_reply_len) == X8H7_OK) {
+		if (x8h7_add_tagged(&b, X8H7_PERIPH_H7, g_h7_reply_opcode,
+		                    g_h7_reply, g_h7_reply_len, g_h7_reply_tag)
+		    == X8H7_OK) {
 			g_h7_reply_pending = false;
 			g_h7_reply_len = 0;
 		}
@@ -803,9 +831,8 @@ size_t x8h7_build_outgoing(uint8_t *buf, size_t cap)
 	 */
 	/*
 	 * AS MANY SUBFRAMES AS FIT, NOT ONE AS LARGE AS FITS. No subframe may
-	 * exceed X8H7_PEER_SUBPKT_MAX: the other end TRUNCATES a longer one,
-	 * and the bytes past it are dropped inside the driver with nothing on
-	 * this side to show it.
+	 * exceed X8H7_PEER_SUBPKT_MAX: the other end drops a longer one whole
+	 * (it truncated before 2026-12-11), and only its counter shows it.
 	 *
 	 * An offset rather than a move per subframe: the queue is shifted once
 	 * at the end, which at a filled exchange is one move instead of sixteen.
@@ -1144,6 +1171,13 @@ int main(void)
 	k_thread_name_set(&acq_thread, "acq");
 
 	(void)x8h7_bus_start();
+
+	/*
+	 * LAST, once both watched threads exist. Each has a grace period for
+	 * its first beat, so the RTC oscillator's start on the peripheral
+	 * thread does not count against it. See m7/src/wdog.h.
+	 */
+	wdog_start();
 	(void)fw_version_string;
 
 	return 0;

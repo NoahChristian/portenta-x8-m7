@@ -26,6 +26,7 @@
 #include "tenant.h"
 #include "m4link.h"
 #include "m4route.h"
+#include "wdog.h"
 #include "periph.h"
 #include "whoami_app.h"
 #include "x8h7.h"
@@ -1456,6 +1457,15 @@ static uint8_t verb_periph(void *ctx, const uint8_t *args, uint16_t args_len,
 	}
 	if (section < PERIPH_REPORT_SECTIONS) {
 		n = periph_report((char *)out, out_cap, section);
+		if (n < 0) {
+			return LINKV_S_TOO_BIG;
+		}
+		*out_len = (size_t)n;
+		return LINKV_S_OK;
+	}
+	/* The section after the M4's: the watchdog's counters. */
+	if (section == PERIPH_REPORT_SECTIONS + 1u) {
+		n = wdog_report((char *)out, out_cap);
 		if (n < 0) {
 			return LINKV_S_TOO_BIG;
 		}

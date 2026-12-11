@@ -339,6 +339,17 @@ extern "C" {
 #define X8H7_OP_SEQ         0x22u
 #define X8H7_SEQ_BYTES      2u
 
+/*
+ * The reply tag, both directions: one byte that names the subframe directly
+ * after it. The host tags a request; the coprocessor copies the tag onto the
+ * reply, so a reply that arrives after its request timed out is not taken
+ * for the next request's answer. Untagged traffic is unchanged, and the
+ * coprocessor announces `reply_tag 1` before the host sends one.
+ * See docs/PROTOCOL.md, "The reply tag".
+ */
+#define X8H7_OP_TAG         0x23u
+#define X8H7_TAG_BYTES      1u
+
 #define X8H7_OK            0
 #define X8H7_E_ARG       (-1)
 #define X8H7_E_NO_ROOM   (-2)
@@ -374,6 +385,14 @@ int x8h7_add(struct x8h7_builder *b, uint8_t peripheral, uint8_t opcode,
  * header only and does not use up a number.
  */
 int x8h7_add_seq(struct x8h7_builder *b, uint8_t epoch, uint8_t seq);
+
+/*
+ * Add a subframe, preceded by a reply tag when tag is 0 to 255. Both or
+ * neither: a tag left at the end of a superframe would name whatever
+ * subframe came first in the next one. A negative tag adds the subframe alone.
+ */
+int x8h7_add_tagged(struct x8h7_builder *b, uint8_t peripheral,
+                    uint8_t opcode, const void *data, uint16_t len, int tag);
 
 /* After a successful x8h7_finish: 1 if the superframe went out stamped,
  * which is when the caller advances its number. */

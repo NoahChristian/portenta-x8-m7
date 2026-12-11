@@ -108,6 +108,7 @@ struct capture {
 	uint8_t edges;            /* 0..3 edges taken in sequence */
 	uint64_t ts[3];           /* rising, falling, rising */
 	uint8_t dirty;            /* a setting arrived for this timer */
+	int tag;                  /* the request's reply tag, or -1 */
 	struct saved sv;
 };
 
@@ -520,6 +521,9 @@ static int capture_start(uint8_t i)
 
 	memset(&cap, 0, sizeof(cap));
 	save_state(o, &cap.sv);
+	/* Kept for the answer, which leaves from a work item after this
+	 * handler has returned. */
+	cap.tag = periph_serving_tag();
 	cap.out = i;
 	cap.tim = t;
 	cap.hz = timer_hz(o->apb2);
@@ -681,6 +685,7 @@ static void cap_done_fn(struct k_work *w)
 	uint8_t out;
 	uint32_t period_ns, high_ns;
 	int moved;
+	int tag;
 
 	ARG_UNUSED(w);
 	if (cap.phase != CAP_DONE) {
@@ -688,6 +693,7 @@ static void cap_done_fn(struct k_work *w)
 		return;
 	}
 	out = cap.out;
+	tag = cap.tag;
 	moved = (timer_hz(outs[out].apb2) != cap.hz);
 	period_ns = ticks_to_ns(cap.ts[2] - cap.ts[0], cap.hz);
 	high_ns = ticks_to_ns(cap.ts[1] - cap.ts[0], cap.hz);
@@ -712,8 +718,8 @@ static void cap_done_fn(struct k_work *w)
 	}
 	put_le32(&pkt[0], high_ns << 2);
 	put_le32(&pkt[4], period_ns);
-	if (periph_reply(X8H7_PERIPH_PWM, (uint8_t)(PWM_CAPTURE_OP | out), pkt,
-	                 PWM_PKT_BYTES) == 0) {
+	if (periph_reply_tagged(X8H7_PERIPH_PWM, (uint8_t)(PWM_CAPTURE_OP | out),
+	                        pkt, PWM_PKT_BYTES, tag) == 0) {
 		capture_replied_n++;
 	} else {
 		capture_reply_full_n++;

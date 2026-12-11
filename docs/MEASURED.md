@@ -22262,3 +22262,38 @@ Plus two compiler warnings that appear only with `-Wshadow` and
 **Not exercised:** a subframe over 1020 bytes, which the coprocessor does not
 send, so the drop path has not run; and an ADC read while the dual-converter
 stream holds both converters, which should now fail after 1.5 s.
+
+## 2026-12-11 - the reply tag and the watchdog, built; the coprocessor half not flashed
+
+Both from the same review. The reply tag is `docs/PROTOCOL.md`, "The reply
+tag"; the watchdog is `docs/notes/m7/wdog.md`. `FW_VERSION` stays 0.2.3 until
+the image has passed on the board.
+
+| Build | Result |
+|---|---|
+| M7 image from the working tree | 0 warnings, 103572 bytes (2216 more than 0.2.3), sha256 `6cd716217a51f1eadc191c4d1f3362ad896ff262a496d85a7c0973590d31a059`. **Not flashed** |
+| Host modules, W=1 | 0 warnings; `x8h7_drv.ko` sha256 `8ca4c6a50788d139...` |
+| Emulator selftests | `RESULT pass`, every suite 0 failures, including the new reply-tag cases in `shared/x8h7_selftest.c`: the tag goes first, a negative tag adds the subframe alone, a tag past one byte is refused, and a tagged subframe that does not fit with its tag adds neither half |
+
+The new self-test's first run failed on its own arithmetic (a tagged pair is
+11 bytes, and the case said 15), not on the code; corrected and passed.
+
+**The host half against the 0.2.3 coprocessor**, installed with
+`kernel/deploy_x8h7_modules.py --expect-bytes 256`. This is the compatibility
+case: that firmware announces no `reply_tag`, so the host must not tag.
+
+| Read | Result |
+|---|---|
+| `reply_tags` | `N` |
+| `tags_sent`, `rx_tags`, `rx_stale_replies` | 0, 0, 0, before and after the reads below |
+| all eight analog inputs | answered, 9992 to 42460 counts |
+| the real-time clock, `rtc1` | answered |
+| `rx_malformed`, `rx_bad_header`, `crc_errors` | 0 |
+
+**At the flash, check:** `reply_tags` reads `Y` and `tags_sent` rises with
+each analog read while `rx_stale_replies` stays 0; a PWM capture still
+returns, because its answer leaves from a work item and carries the tag kept
+at the request; `periph` section 5 shows `wdog_running 1` and `wdog_feeds`
+rising; a core halted through the debug port for longer than 4 s is not
+reset; `whoami` after a power-on reads an ordinary start; linkcheck and
+linklen pass.

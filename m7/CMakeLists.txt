@@ -75,6 +75,9 @@ target_sources(app PRIVATE
 	src/adcdual.c
 	# The fast-path table: streams drained into every exchange.
 	src/tenant.c
+	# The independent watchdog, fed while the bus and peripheral threads
+	# make progress. See docs/notes/m7/wdog.md.
+	src/wdog.c
 	${CMAKE_CURRENT_SOURCE_DIR}/../shared/x8h7.c
 	# x8h7_xchg.c replaced x8h7_phase.c on 2026-11-29: one transfer per
 	# exchange rather than two. The reason given at the time - that the

@@ -90,6 +90,14 @@ int bootepoch_kept(void);
  */
 #define BOOTEPOCH_REASON_WEDGE 0x5745444Eu  /* "WEDN" in a memory dump */
 
+/*
+ * The independent watchdog reset it: a thread m7/src/wdog.c watches stopped
+ * making progress. Never written to the backup register, because a part that
+ * has hung cannot leave a note. Read from the reset controller's own flag at
+ * startup instead, and only when no note was left.
+ */
+#define BOOTEPOCH_REASON_WATCHDOG 0x57444F47u  /* "WDOG" */
+
 /* The raw code read at startup, or NONE. */
 uint32_t bootepoch_reason(void);
 

@@ -515,6 +515,51 @@ data is unmeasured.
 **Cost.** Six bytes per non-empty superframe: 2.4% of the 248-byte payload
 region at the 256-byte fallback, and under 0.01% at 65536.
 
+### The reply tag
+
+| | |
+|---|---|
+| peripheral | `0x0B` |
+| opcode | `0x23` |
+| direction | both |
+| size | 1 |
+| byte 0 | the tag, 0 to 255 |
+
+**What it is for.** The host matches a reply to its request by opcode alone.
+A call that times out stops waiting, but its reply can still come, and if it
+arrives after the next call with the same opcode has started waiting, it is
+taken as that call's answer. Found by a code review on 2026-12-11; the
+reasoning is in `docs/notes/kernel/x8h7_host.md`, "A late reply". The tag
+names the request, so a late reply carries an older tag and is refused.
+
+**The rules.**
+
+- A tag names **the subframe directly after it**, in the same superframe,
+  and nothing else. A tag of the wrong size names nothing.
+- The host tags a request only when the coprocessor's package carries
+  `reply_tag 1`. It reads that key in every package, so a coprocessor
+  replaced by a build without tags stops being sent them at once.
+- The coprocessor copies a request's tag onto the answer it queues while
+  serving that request, and onto an answer that leaves later on that
+  request's behalf (a PWM capture). An interrupt's unsolicited answer is
+  never tagged.
+- A tag and its subframe are added together or not at all, at both ends: a
+  tag left alone at the end of a superframe would name whatever came first in
+  the next. `x8h7_add_tagged` and the host's `x8h7_send_tagged` enforce it,
+  and `shared/x8h7_selftest.c` tests the refusal.
+- A tagged call takes only a reply carrying its tag. A refused reply is
+  counted in `rx_stale_replies`.
+
+**Compatibility.** The vendor's driver never sends a tag, so the coprocessor
+never tags anything for it. An older coprocessor never announces
+`reply_tag`, so a newer host never tags. An older host ignores the tag
+subframes, because its `0x0B` receiver returns on an opcode it does not know.
+
+**Cost.** Five bytes on each tagged request and on its reply.
+
+**Limit.** Tags wrap at 256, so a reply exactly 256 calls late would carry a
+matching tag and be accepted.
+
 ### Requesting a rate is deliberately not implemented
 
 The shape would be: one side asks for N bytes a second, the other replies

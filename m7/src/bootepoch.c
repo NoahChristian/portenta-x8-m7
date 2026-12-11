@@ -164,6 +164,17 @@ void bootepoch_init(void)
 		s_reason = BOOTEPOCH_REASON_NONE;
 	}
 
+	/*
+	 * A watchdog reset leaves no note, so the reset controller's flag is
+	 * the record. Then every flag is cleared, so the next restart is not
+	 * read as this one.
+	 */
+	if (s_reason == BOOTEPOCH_REASON_NONE &&
+	    (RCC->RSR & RCC_RSR_IWDG1RSTF) != 0u) {
+		s_reason = BOOTEPOCH_REASON_WATCHDOG;
+	}
+	RCC->RSR |= RCC_RSR_RMVF;
+
 	next = stored + 1u;
 	if (next == 0u) {
 		/*
@@ -235,6 +246,8 @@ const char *bootepoch_reason_text(void)
 		return "could not announce a waiting reply";
 	case BOOTEPOCH_REASON_WEDGE:
 		return "exchanges stopped completing and no length restored them";
+	case BOOTEPOCH_REASON_WATCHDOG:
+		return "the watchdog: a watched thread stopped making progress";
 	case BOOTEPOCH_REASON_NONE:
 		return "no reason recorded, so an ordinary start";
 	default:
