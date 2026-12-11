@@ -22346,3 +22346,32 @@ At each restart the host discarded frames reading `check word 00000000`, the
 all-zero frames of a coprocessor that is not running. `crc_errors` rose from
 18 to 54 over the four restarts since the last reading (two for the flash,
 two for these resets): 36 in all, about 9 a restart.
+
+## 2026-12-11 - the Cortex-M4 brought to 0.2.3
+
+`m4/src/main.c` says the M4's `FW_VERSION` is kept equal to the M7's, and it
+still read 0.2.1 while the M7 read 0.2.3: it was missed at the 0.2.2 and
+0.2.3 releases. Set to 0.2.3. This is also the first M4 image built from the
+source since 0.2.1 to run. Since then `m4/src/main.c` has changed only in
+comments; the shared layers have changed underneath it.
+
+| | |
+|---|---|
+| `zephyr.bin` | 26940 bytes, the same size as 0.2.1; sha256 `55940643f155754674c6aa74435f05c4df8e7b95997abc87b3fc30333c2df789` |
+| `zephyr.elf` | sha256 `49a24eb3634ca7d54b4c23473eb4f75256d3ef8ff5907a025c6d9816888a0739` |
+| build warnings | 4, the same linker orphan-section notes for `.itcm` and `.dtcm_data` as 0.2.1 |
+
+Programmed through the vendor's own upload unit: the ELF was copied to the
+path `monitor-m4-elf-file.path` watches, and its OpenOCD `program ... verify
+reset exit` wrote bank 2 and read it back (`Verified OK`). That reset
+restarts the M7 as well.
+
+| Check | Result |
+|---|---|
+| `m4whoami` | `portenta-x8-m4 fw 0.2.3`, built today; channel bound; started by the part at power-up; core clock 240 MHz |
+| `m4stats` | 922 blocks, 0 rejected, 0 frame check errors, 0 resyncs, 2 requests answered, 0 denied |
+| `whoami` | `portenta-x8-m7 fw 0.2.3`, an ordinary start |
+| linklen | passed, 9 of 9 lengths, both directions |
+
+The v0.2.1 release still carries the 0.2.1 M4 image. A release carrying this
+one is a separate decision.
