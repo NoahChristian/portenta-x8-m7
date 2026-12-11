@@ -117,6 +117,14 @@
  */
 #define V_ADCDUAL  0x1Bu
 
+/*
+ * THE WATCHDOG TEST: `0` stops the bus thread for good, `1` the peripheral
+ * thread, 500 ms after the reply, so the watchdog has to reset the part.
+ * Refused while the watchdog is not running. See docs/notes/m7/wdog.md.
+ */
+#define V_WDHANG   0x1Cu
+#define WDHANG_DELAY_MS 500u
+
 /* ------------------------------------------------------------------ verbs */
 
 static uint8_t verb_block(void *ctx, const uint8_t *args, uint16_t args_len,
@@ -1542,6 +1550,30 @@ static uint8_t verb_adcdual(void *ctx, const uint8_t *args,
 	return LINKV_S_OK;
 }
 
+static uint8_t verb_wdhang(void *ctx, const uint8_t *args, uint16_t args_len,
+                           uint8_t *out, size_t out_cap, size_t *out_len)
+{
+	static const char *const names[WDOG_SOURCES] = { "bus", "periph" };
+	enum wdog_source s;
+	int n;
+
+	ARG_UNUSED(ctx);
+	if (args_len != 1u || (args[0] != '0' && args[0] != '1')) {
+		return LINKV_S_BAD_ARGS;
+	}
+	s = (args[0] == '0') ? WDOG_BUS : WDOG_PERIPH;
+	if (wdog_hang(s, WDHANG_DELAY_MS) != 0) {
+		return LINKV_S_FAILED;
+	}
+	n = snprintk((char *)out, out_cap, "wdog_hang %s\nwdog_hang_in_ms %u\n",
+	             names[s], (unsigned)WDHANG_DELAY_MS);
+	if (n < 0 || (size_t)n >= out_cap) {
+		return LINKV_S_TOO_BIG;
+	}
+	*out_len = (size_t)n;
+	return LINKV_S_OK;
+}
+
 static const struct linkv_row verb_rows[] = {
 	{ LINKV_V_WHOAMI, LINKV_OPEN, "whoami", whoami_app_verb },
 	{ V_PERIPH,       LINKV_OPEN, "periph", verb_periph },
@@ -1556,6 +1588,7 @@ static const struct linkv_row verb_rows[] = {
 	{ V_DWT,          LINKV_OPEN, "dwt",    verb_dwt },
 	{ V_CLK,          LINKV_OPEN, "clk",    verb_clk },
 	{ V_ADCDUAL,      LINKV_OPEN, "adcdual", verb_adcdual },
+	{ V_WDHANG,       LINKV_OPEN, "wdhang", verb_wdhang },
 };
 
 const struct linkv_table verb_table = {

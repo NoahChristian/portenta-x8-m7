@@ -35,11 +35,33 @@ static int start_error;
 
 static const char *const source_names[WDOG_SOURCES] = { "bus", "periph" };
 
+/* The test hook's request: which thread, from when. -1 is none. */
+static atomic_t hang_src = ATOMIC_INIT(-1);
+static uint32_t hang_at_ms;
+
 void wdog_beat(enum wdog_source s)
 {
-	if (s < WDOG_SOURCES) {
-		(void)atomic_inc(&beats[s]);
+	if (s >= WDOG_SOURCES) {
+		return;
 	}
+	if (atomic_get(&hang_src) == (atomic_val_t)s &&
+	    (int32_t)(k_uptime_get_32() - hang_at_ms) >= 0) {
+		/* The hang the hook asked for: this thread never beats again. */
+		for (;;) {
+			k_sleep(K_FOREVER);
+		}
+	}
+	(void)atomic_inc(&beats[s]);
+}
+
+int wdog_hang(enum wdog_source s, uint32_t delay_ms)
+{
+	if (s >= WDOG_SOURCES || channel < 0) {
+		return -1;
+	}
+	hang_at_ms = k_uptime_get_32() + delay_ms;
+	atomic_set(&hang_src, (atomic_val_t)s);
+	return 0;
 }
 
 /* True while every watched thread has beaten recently enough. */

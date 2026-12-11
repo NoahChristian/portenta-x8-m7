@@ -155,6 +155,9 @@ PERIPH_SECTIONS = 6
 # or nothing for the counters. Driven by tools/adcdual.py; from here only the
 # bare, read-only form is sent. See m7/src/adcdual.c.
 V_ADCDUAL = 0x1B
+# Test hook: 0 stops the bus thread, 1 the peripheral thread, so the
+# watchdog must reset the coprocessor. See docs/notes/m7/wdog.md.
+V_WDHANG = 0x1C
 
 # The Cortex-M4's verbs, passed across by the M7: shared/m4route.h.
 V_M4_WHOAMI = 0x80
@@ -540,7 +543,8 @@ def main(argv=None):
     ap.add_argument("verb", nargs="?", default="whoami",
                     choices=["whoami", "stats", "wire", "exch", "crcpol",
                              "flowhold", "proto", "txfill", "dwt", "clk",
-                             "periph", "m4whoami", "m4stats", "adcdual"])
+                             "periph", "m4whoami", "m4stats", "adcdual",
+                             "wdhang"])
     ap.add_argument("length", nargs="?", type=int,
                     help="for exch: bytes per exchange, a multiple of 128 "
                          "from 256 to 65536. The host's own module parameter "
@@ -648,13 +652,13 @@ def main(argv=None):
     # field names on this side, and the firmware already owns that list.
     if args.verb in ("stats", "wire", "exch", "crcpol", "flowhold", "proto",
                      "txfill", "dwt", "clk", "periph", "m4whoami", "m4stats",
-                     "adcdual"):
+                     "adcdual", "wdhang"):
         verb = {"stats": V_STATS, "wire": V_WIRE, "exch": V_EXCH,
                 "crcpol": V_CRCPOL, "flowhold": V_FLOWHOLD,
                 "proto": V_PROTO, "txfill": V_TXFILL,
                 "dwt": V_DWT, "clk": V_CLK, "periph": V_PERIPH,
                 "m4whoami": V_M4_WHOAMI, "m4stats": V_M4_STATS,
-                "adcdual": V_ADCDUAL}[args.verb]
+                "adcdual": V_ADCDUAL, "wdhang": V_WDHANG}[args.verb]
         payload = b""
 
         # `periph` takes its section as ONE BYTE, not text: the firmware
@@ -666,7 +670,7 @@ def main(argv=None):
                 return 2
             payload = bytes([args.length])
 
-        if args.verb in ("exch", "crcpol", "flowhold", "txfill"):
+        if args.verb in ("exch", "crcpol", "flowhold", "txfill", "wdhang"):
             payload = str(args.length).encode("ascii")
 
         # `clk` IS THE ONE VERB WHOSE ARGUMENT IS OPTIONAL, and the empty

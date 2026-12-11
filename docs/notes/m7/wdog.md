@@ -67,7 +67,16 @@ Section 5 of the `periph` verb: `wdog_running`, `wdog_feeds`,
 `wdog_withheld` (checks that found a thread silent), `wdog_start_error`, and
 per thread its beat count and how long since it last beat.
 
-## Not tested
+## The test hook
 
-The reset itself has not been made to happen. Doing so needs a build that
-hangs a watched thread on command, which this one does not carry.
+`python tools/x8link.py wdhang 0` stops the bus thread and `wdhang 1` the
+peripheral thread, 500 ms after the reply so the reply can leave. The thread
+blocks forever at its next beat, so the feed stops and the watchdog must reset
+the part. The verb is refused while the watchdog is not running, because then
+nothing would end the hang short of a power cycle.
+
+It stays in the image. It costs a few hundred bytes, and a watchdog that can
+no longer be shown to fire has stopped being tested.
+
+Both threads were reset on 2026-12-11, each about 12 s after the reply, and
+`whoami` named the watchdog both times. Measured in `docs/MEASURED.md`.

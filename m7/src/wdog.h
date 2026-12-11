@@ -32,6 +32,14 @@ void wdog_beat(enum wdog_source s);
 /* Start the watchdog. Once started it cannot be stopped short of a reset. */
 void wdog_start(void);
 
+/*
+ * TEST HOOK: the watched thread s stops for good at its first beat after
+ * delay_ms, so the watchdog must reset the part. The delay lets the verb's
+ * reply leave first. Refused (-1) unless the watchdog is running, because
+ * without it the hang would last until a power cycle.
+ */
+int wdog_hang(enum wdog_source s, uint32_t delay_ms);
+
 /* The counters, as "key value" lines. Returns the length, or -1. */
 int wdog_report(char *out, size_t cap);
 

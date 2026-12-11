@@ -22310,3 +22310,39 @@ them, during the restarts around the flash.
 
 **Still not exercised:** a watchdog reset itself, which needs a build that can
 hang a watched thread on command.
+
+## 2026-12-11 - the watchdog made to fire, on both watched threads
+
+A test hook, the `wdhang` verb (`docs/notes/m7/wdog.md`, "The test hook"):
+it stops one watched thread for good 500 ms after its reply. Image 104004
+bytes, 0 warnings, sha256
+`f410ac2466be4c65c7b971a8a06c117988604351263b4dceb90b76f4c32d6105`, still
+0.2.3. linkcheck passed 87 of 87 first. Flashed with `m7load.py`: the flash
+read back equal, the gate passed, and the image was confirmed before the
+test.
+
+Restart time is from the verb's reply on the computer to the epoch change in
+the host driver's `proto_status`, polled every 250 ms on the board. The two
+clocks were not synchronized, so these are good to about a second.
+
+| Thread stopped | Reply to restart | Epoch | `whoami` afterward |
+|---|---:|---|---|
+| peripheral (`wdhang 1`) | about 12.2 s | 15 to 16 | `the watchdog: a watched thread stopped making progress` |
+| bus (`wdhang 0`) | about 12.5 s | 16 to 17 | the same |
+
+The design predicts 11.5 s to 13 s: the 500 ms delay, then 8000 ms with no
+beat, up to 500 ms for the check to see it, then the 4000 ms hardware
+timeout.
+
+**Stopping the bus thread is the case the watchdog exists for.** With it
+stopped, the host gets no answers and waits with no deadline. The reset ended
+that with nothing done on the host.
+
+After both resets: linklen passed 9 of 9 lengths in both directions. Reply
+tags were still on, 228 sent and 228 received, with 0 refused as late. PWM
+capture still read `1000000 250000`.
+
+At each restart the host discarded frames reading `check word 00000000`, the
+all-zero frames of a coprocessor that is not running. `crc_errors` rose from
+18 to 54 over the four restarts since the last reading (two for the flash,
+two for these resets): 36 in all, about 9 a restart.
