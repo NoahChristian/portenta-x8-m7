@@ -22636,3 +22636,62 @@ message appeared during the runs.
 instance, no messaging, no interrupt between the cores, no peripheral. The
 program uses only its TCM and the cycle counter. Reproduce with
 `bash tools/imxm4/build.sh` and `python tools/imxm4/run.py --host H`.
+
+## 2026-12-11 - what the i.MX's Cortex-M4 could have, and a register read that restarted Linux
+
+**Sources.** The M4's own address map from NXP's device header in the Zephyr
+tree (`MIMX8MM6_cm4_COMMON.h`, `PERI_RDC.h`) and Zephyr's
+`nxp_imx8mm_m4.dtsi`; what Linux holds from the board's live device tree,
+`/proc/iomem` and the bound drivers. Nothing below was accessed from the M4
+except its two TCMs.
+
+### Memory
+
+| Memory | M4 address | Linux address | Size | On this board |
+|---|---|---|---:|---|
+| code TCM | `0x1FFE0000` | `0x007E0000` | 128 KiB | free; `tools/imxm4/` runs from it |
+| data TCM | `0x20000000` | `0x00800000` | 128 KiB | free |
+| on-chip RAM (OCRAM) | `0x20200000`, code alias `0x00900000` | `0x00900000` | 256 KiB | not in `/proc/iomem`; whether the secure firmware runs from it was not checked |
+| small on-chip RAM (OCRAM_S) | `0x20180000`, code alias `0x00180000` | `0x00180000` | 32 KiB | not in `/proc/iomem`; use not checked |
+| external DRAM | `0x40000000` up | same | | Linux has all of `0x40000000`-`0xBDFFFFFF` as system RAM, 1954 MiB; trusted firmware at `0xBE000000` and `0xBFE00000`. **No carve-out for the M4** |
+
+The header also lists 16 KiB of instruction and 16 KiB of data cache on the
+M4's system bus. NXP's own evaluation-kit device tree for running the M4
+under Linux (`imx8mm-evk-rpmsg.dts`) reserves 16 MiB at `0x80000000` for M4
+code and puts the messaging rings and resource table at `0xB8000000`; doing
+the same here is a device-tree change.
+
+### Peripherals
+
+The header's full list, sorted by what Linux on this board does with each:
+
+| Linux on this board | Peripherals |
+|---|---|
+| disabled in the device tree: free | PWM1-4; watchdogs 2 and 3; SAI2 and SAI3 audio interfaces; FlexSPI |
+| no device-tree node at all: free | general-purpose timers GPT1-6; hardware semaphores (SEMA4); the M4's end of the messaging unit (MU B, `0x30AB0000`). Linux binds MU A (`imx_mu`) with no client |
+| in use | UART1-4; I2C1-4; ECSPI1 and 2 (`spidev`); **ECSPI3, the STM32 link**; GPIO banks 1-5; SDMA1-3; Ethernet; both USB controllers; uSDHC1-3; SAI1, 5 and 6; SPDIF; display, camera and MIPI interfaces; watchdog 1 |
+
+A peripheral in use can be handed over by disabling it in the device tree.
+The GPIO banks are shared registers, so an M4 driving a pin Linux does not
+use still races Linux on read-modify-write. Which free peripherals have
+pins reaching a connector on this module and carrier was not checked.
+
+### The resource domain controller (RDC), and what reading it cost
+
+The RDC decides which core may reach each peripheral and memory region, and
+the secure firmware programs it at boot. Read from Linux through `/dev/mem`:
+the version register alone, `0x040761B4`, no kernel message. Then a dump of
+the master assignments, the peripheral permissions and the 64 memory-region
+registers: **the SSH session stopped answering and Linux restarted**; uptime
+read 0:00 when it next answered. The journal keeps only the current boot, and
+pstore held nothing, so which register stopped it, and whether the watchdog
+or a bus error restarted it, is not known. Not retried.
+
+After the restart: host modules loaded, the coprocessor at epoch 22 with
+`reply_tag 1` and `rtc_ack 1`, the M4 held in reset with its clock root at
+`0x01000000` as Linux sets it, and `tools/linklen.py` `PASS. 9 of 9`.
+
+So whether the secure firmware lets the M4 reach any peripheral is
+**unknown**. The way to find out is from the M4: read a free peripheral's
+register from `m4spin`-style code and report it through data TCM. A refused
+access there should fault the M4 rather than Linux; that is also untested.

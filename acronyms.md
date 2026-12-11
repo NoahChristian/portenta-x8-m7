@@ -131,6 +131,10 @@ customization point; the checker is not.
 | `OCRAM` | on-chip random-access memory |
 | `PWM` | pulse-width modulation |
 | `RAM` | random-access memory |
+| `RDC` | resource domain controller: the i.MX block that assigns each core, peripheral and memory region to an access domain |
+| `MU` | messaging unit: the i.MX's doorbell and mailbox registers between its Cortex-A53 cores and its Cortex-M4 |
+| `SPDIF` | Sony/Philips digital interface, a serial digital audio format |
+| `MIPI` | Mobile Industry Processor Interface, the alliance whose camera and display serial interfaces the i.MX carries |
 | `ROM` | read-only memory |
 | `RTC` | real-time clock |
 | `RTOS` | real-time operating system |
