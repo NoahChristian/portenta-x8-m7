@@ -22695,3 +22695,65 @@ So whether the secure firmware lets the M4 reach any peripheral is
 **unknown**. The way to find out is from the M4: read a free peripheral's
 register from `m4spin`-style code and report it through data TCM. A refused
 access there should fault the M4 rather than Linux; that is also untested.
+
+## 2026-12-11 - the M4 reads the chip
+
+`tools/imxm4/m4probe.c`, 428 bytes, run on the i.MX's Cortex-M4 at 200 MHz
+by `tools/imxm4/probe.py`. Each probe is one read. A refused read raises a
+bus fault, which the M4 records with its fault status register and steps
+over. Each result goes into data TCM as it finishes; Linux prints the report
+with `imxm4ctl dump`.
+
+**Only clocked peripherals were probed**, and only registers whose read has
+no side effect. On this part a read of a peripheral whose clock is gated can
+stall the bus rather than fault. Read from Linux's clock tree first:
+
+| Clock on | Clock off |
+|---|---|
+| GPIO1, GPIO2, watchdog 1, UART1, SPI1 | GPT1, PWM1-4, watchdogs 2 and 3, the messaging unit, UART4, I2C1, SAI2, FlexSPI |
+
+GPT2-6 have no clock in Linux's tree at all. Most of the peripherals found
+free in the entry above are gated, so they were not probed.
+
+| Address (M4) | What | The M4 read | Linux read |
+|---|---|---|---|
+| `0x20000000` | data TCM, its own | `0x4528C141` | — |
+| `0x20200000` | OCRAM | `0x9C801CB0` | not read |
+| `0x20180000` | OCRAM_S | `0x00180060` | not read |
+| `0x40000000` | DRAM, Linux's first page | `0x00000000` | refused by `STRICT_DEVMEM` |
+| `0x80000000` | DRAM, where NXP's kit puts M4 code | `0xD7FF5FB8` | refused by `STRICT_DEVMEM` |
+| `0x30388080` | its own clock root | `0x11000000` | `0x11000000` |
+| `0x3039000C` | its own reset bits | `0x000000A8` | `0x000000A8` |
+| `0x303D0000` | RDC version | `0x040761B4` | `0x040761B4` |
+| `0x30200008` | GPIO1 pad status | `0x00004660` | `0x00004660` |
+| `0x30210008` | GPIO2 pad status | `0x00000000` | `0x00000000` |
+| `0x30280000` | watchdog 1 control, 16-bit | `0x773D` | `0x773D` |
+| `0x30860080` | UART1 control 1 | **bus fault**, status `0x00008200` | `0x00000125` |
+| `0x30820008` | SPI1 control | `0x00000000` | `0x00000000` |
+
+**Every read Linux could repeat agrees**, and the nonzero ones (GPIO1's pads,
+the watchdog, the clock and reset registers, the RDC version) show the M4
+reads the live register rather than a default. The zeros agree but prove
+less.
+
+**UART1 refused the M4 and answered Linux.** Status `0x8200` is a precise
+bus error with a valid fault address: the read reached the bus and was turned
+back. That is the shape an RDC assignment that keeps UART1 from the M4 would
+give; the RDC's permission for UART1 was not read, so that is the likely
+cause, not a measured one. Linux was unaffected, and the fault handler let
+the probe go on to SPI1. So **a refused access faults the M4, not Linux**,
+the question the entry above left open.
+
+**Memory.** Both TCMs, both on-chip RAMs and DRAM at both addresses read
+without fault, so nothing blocks the M4 from reading Linux's memory. Whether
+the values are what Linux sees there could not be checked, because Linux's
+`/dev/mem` refuses its own RAM.
+
+The control tool printed "CPUID `0x0000000D`" for this run: that word is
+the probe count in `m4probe`'s layout, not the identification register,
+which `m4spin` reported earlier as `0x410FC241`. Afterward the core is held
+in reset and its clock root restored to `0x01000000`.
+
+**Still untested:** writes from the M4, any gated peripheral (its clock
+would have to be turned on first, which changes state Linux owns), and the
+interrupt path between the cores.

@@ -6,6 +6,7 @@
  *
  *   imxm4ctl status
  *   imxm4ctl run <image.bin> <mux> <post_div> <seconds>
+ *   imxm4ctl dump                    print m4probe's report from data TCM
  *   imxm4ctl stop [clock_root_hex]   hold the core; restore the clock root
  *
  * Addresses and bits as the Linux drivers for this part use them, not read
@@ -106,6 +107,28 @@ int main(int argc, char **argv)
 		show(src, ccm);
 		return 0;
 	}
+	if (!strcmp(argv[1], "dump")) {
+		/* m4probe's report: n, finished, done marker, then 4 words a
+		 * probe from word 8. Only while the M4's clock is on. */
+		if (!(ccm[M4_ROOT / 4] & ROOT_ENABLE)) {
+			printf("M4 clock off: data TCM not read\n");
+			return 1;
+		}
+		volatile uint32_t *sh = map(TCMU_BASE, TCM_BYTES) + SHARED_OFF / 4;
+		uint32_t n = sh[3] > 64 ? 64 : sh[3];
+		printf("probes %u, finished %u, %s\n", sh[3], sh[4],
+		       sh[5] == 0x454E4F44u ? "done" : "NOT done");
+		for (uint32_t i = 0; i < n && i < sh[4]; i++) {
+			volatile uint32_t *e = sh + 8 + 4 * i;
+			if (e[2])
+				printf("  0x%08x  FAULT  status 0x%08x%s%s\n", e[0],
+				       e[3], e[3] & (1u << 9) ? " precise" : "",
+				       e[3] & (1u << 10) ? " imprecise" : "");
+			else
+				printf("  0x%08x  read   0x%08x\n", e[0], e[1]);
+		}
+		return 0;
+	}
 	if (strcmp(argv[1], "run") || argc < 6)
 		return argc < 6 && !strcmp(argv[1], "status") ? 0 : 2;
 
@@ -148,7 +171,8 @@ int main(int argc, char **argv)
 	src[SRC_M4RCR / 4] = (src[SRC_M4RCR / 4] & ~M4_MASK) | M4_START;
 	usleep(200000);
 	show(src, ccm);
-	printf("magic 0x%08x (want 0x4b4f344d), CPUID 0x%08x\n", sh[0], sh[4]);
+	printf("magic 0x%08x (want 0x4b4f344d), word 4 0x%08x (m4spin: CPUID)\n",
+	       sh[0], sh[4]);
 	if (sh[0] != 0x4B4F344Du)
 		return 1;
 
