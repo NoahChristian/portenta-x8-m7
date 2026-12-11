@@ -22,10 +22,10 @@
 
 /*
  * The host modules' version, reported by every module as MODULE_VERSION
- * and matched by the recipe's PV. 0.2.3 adds the stock_format switch:
+ * and matched by the recipe's PV. Each step is in
  * docs/notes/kernel/x8h7_host.md, "Version history".
  */
-#define X8H7_HOST_VERSION "0.2.3"
+#define X8H7_HOST_VERSION "0.2.4"
 
 /* Peripheral numbers, as the coprocessor firmware answers them. */
 #define X8H7_PERIPH_ADC      0x01

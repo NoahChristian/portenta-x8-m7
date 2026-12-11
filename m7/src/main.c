@@ -48,7 +48,7 @@
  *
  * See docs/notes/m7/main.md, "Version history".
  */
-#define FW_VERSION "0.2.3"
+#define FW_VERSION "0.2.4"
 
 /*
  * The string the vendor's flashing script compares against what is in the

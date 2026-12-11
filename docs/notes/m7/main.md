@@ -459,6 +459,28 @@ exchanges at boot, and `stats` reports `link_format`, `to_stock`,
 docs/STOCK_STARTUP.md has the design. The M4 image did not change and
 stays at 0.2.1.
 
+### 0.2.4: reply tags, a clock status, and a watchdog
+
+2026-12-11. The other end can observe three changes:
+
+- **The reply tag.** A host that announces it tags each request, and the
+  coprocessor echoes the tag in the reply, so a reply that arrives after
+  its caller gave up is refused instead of answering the next call.
+  `whoami` reports `reply_tag 1`. docs/PROTOCOL.md, "The reply tag".
+- **The clock status.** A tagged clock write is answered with one status
+  byte (ok, not ready, timeout, bad size, bad value), and a tagged clock
+  read that cannot be answered gets the same byte in place of the date.
+  `whoami` reports `rtc_ack 1`. docs/PROTOCOL.md, "Clock status".
+- **An independent watchdog**, fed only while the bus thread and the
+  peripheral thread both make progress, and a `wdhang` test verb that stops
+  one of them to prove it fires. docs/notes/m7/wdog.md.
+
+Who may send a verb is now written down: docs/PROTOCOL.md, "Who may send a
+verb". The M4 moves to 0.2.4 with it. It was brought to 0.2.3 earlier the
+same day, having been missed at 0.2.2 and 0.2.3, and since then its only
+change is a build-time check that its inter-core buffer holds the largest
+frame.
+
 ## The sized return path
 
 **The sized return path** (`V_TXFILL`), which is a measuring instrument and

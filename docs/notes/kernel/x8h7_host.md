@@ -416,3 +416,18 @@ clock the stock driver's format: 8-bit words, no check field, the
 256-byte fallback length. It lets the coprocessor's stock-format path be
 tested on this project's image. Left at 0, the default, nothing changes
 on the wire. docs/STOCK_STARTUP.md has the design.
+
+### 0.2.4: reply tags and clock status
+
+2026-12-11, released with coprocessor firmware 0.2.4. When the coprocessor
+announces `reply_tag 1`, the link module tags each request and accepts only
+the reply carrying that tag; a late reply is counted in `rx_stale_replies`
+and dropped. When it announces `rtc_ack 1`, the clock module reads the
+one-byte status on writes and failed reads and returns the matching error
+(`-EAGAIN`, `-EIO`, `-EPROTO`, `-EINVAL`) instead of waiting out a timeout.
+Both are off against firmware that does not announce them. The analog
+module's reply wait rises to 1500 ms, the same as the other modules', and
+a received subframe longer than a receiver takes is dropped whole and
+counted in `rx_sub_dropped`, where it was cut short and delivered as if
+complete. docs/PROTOCOL.md,
+"The reply tag" and "Clock status".
