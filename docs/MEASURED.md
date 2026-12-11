@@ -22263,7 +22263,7 @@ Plus two compiler warnings that appear only with `-Wshadow` and
 send, so the drop path has not run; and an ADC read while the dual-converter
 stream holds both converters, which should now fail after 1.5 s.
 
-## 2026-12-11 - the reply tag and the watchdog, built; the coprocessor half not flashed
+## 2026-12-11 - the reply tag and the watchdog, built and flashed
 
 Both from the same review. The reply tag is `docs/PROTOCOL.md`, "The reply
 tag"; the watchdog is `docs/notes/m7/wdog.md`. `FW_VERSION` stays 0.2.3 until
@@ -22290,10 +22290,23 @@ case: that firmware announces no `reply_tag`, so the host must not tag.
 | the real-time clock, `rtc1` | answered |
 | `rx_malformed`, `rx_bad_header`, `crc_errors` | 0 |
 
-**At the flash, check:** `reply_tags` reads `Y` and `tags_sent` rises with
-each analog read while `rx_stale_replies` stays 0; a PWM capture still
-returns, because its answer leaves from a work item and carries the tag kept
-at the request; `periph` section 5 shows `wdog_running 1` and `wdog_feeds`
-rising; a core halted through the debug port for longer than 4 s is not
-reset; `whoami` after a power-on reads an ordinary start; linkcheck and
-linklen pass.
+### On the board, the same day
+
+Flashed with `m7load.py` (stage, flash, gate, confirm) after linkcheck passed
+87 of 87. The flash read back equal to the image above, the gate passed, and
+the image is confirmed. It still reports 0.2.3.
+
+| Check | Result |
+|---|---|
+| the coprocessor's package | carries `reply_tag 1`; host `reply_tags` reads `Y` |
+| 8 analog inputs, 100 more reads of A0, the clock, the firmware version | all answered, 0 failed; `tags_sent` and `rx_tags` both 0 to 111, `rx_stale_replies` 0 |
+| PWM capture, output 3 driven at 1 ms period and 0.25 ms high, read on output 5, 3 times | `1000000 250000` each time; tags 111 to 114, `rx_stale_replies` 0. The answer from the work item carries its request's tag |
+| linklen | passed, 9 of 9 lengths, both directions |
+| `periph` section 5 at 2 min 40 s uptime | `wdog_running 1`, `wdog_feeds 330` (one per 500 ms), `wdog_withheld 0`, bus thread last beat 319 ms ago, peripheral thread 819 ms ago |
+| core halted through the debug port with the on-board OpenOCD, 8.1 s by the board's clock | `DHCSR` read `0x00030003` (halted) at both ends of the halt. The epoch stayed 13 and `whoami` still reads an ordinary start: no watchdog reset. Afterward `wdog_feeds` 372 and `wdog_withheld` 0 |
+
+`crc_errors` read 18 before and after these checks. Those errors came before
+them, during the restarts around the flash.
+
+**Still not exercised:** a watchdog reset itself, which needs a build that can
+hang a watched thread on command.
