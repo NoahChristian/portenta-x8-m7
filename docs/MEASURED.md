@@ -22405,3 +22405,39 @@ modules W=1, 0 warnings: `x8h7_rtc.ko` `0171e09a3b54f560...`, `x8h7_drv.ko`
 `rtc_ack` reads `N`; `hwclock -w` on `rtc1` returned 0 twice and moved the
 clock from `2000-01-01 00:29:14` to the system time to the second; tags
 11 to 17, `rx_stale_replies` 0.
+
+## 2026-12-11 - the open verbs, decided
+
+**The verbs left open, on purpose.** The coprocessor cannot tell who sent a
+frame: everything reaches it through the host driver, and root on the host
+can already reflash or reset it through the on-board OpenOCD. Marking a verb
+`LINKV_AUTH` would need a credential and a secret on the coprocessor to check
+it against, and it has none. The access control that exists is who may open
+`/dev/x8h7_ui`. So the verbs stay `LINKV_OPEN`, and this is the decision the
+finding asked for.
+
+## 2026-12-11 - the clock write status, flashed
+
+M7 image 104292 bytes, 0 warnings, sha256
+`3456e4e650239de3d7a0d1cd69bb658c00353ee0a09a2cc00ebe09a8206bc3b2`, built
+from `08093d6`. It differs from the `1d3a74b5` above only in the build stamp.
+linkcheck 87 passed; signature valid; `Verified OK`; gate answered
+`portenta-x8-m7 fw 0.2.3`; confirmed. Epoch 20.
+
+| Check | Result |
+|---|---|
+| announcement | `reply_tag 1`, `rtc_ack 1`; module `rtc_ack` reads `Y` |
+| `hwclock -w` on `rtc1`, twice | rc 0 both times; clock equal to the system time to the second |
+| alarm 5 s ahead, `RTC_WKALM_SET` with enable | ok; read back the same time, enabled 1 |
+| the alarm firing | event `0x1a0` on `/dev/rtc1` within the 15 s wait: alarm flag, interrupt flag, count 1 |
+| `RTC_AIE_OFF` | ok |
+| tags across the clock tests | 17 to 37 sent, 17 to 37 received, `rx_stale_replies` 0, no `refused` line in the kernel log |
+| PWM capture, output 3 to input 5, three times | `1000000 250000` each |
+| tags after the capture | 151 sent, 151 received, 0 stale |
+| `tools/linklen.py` | `PASS. 9 of 9` |
+
+Every write here was answered `ok`. The refusal codes (not ready, timeout,
+bad size) were not exercised: none can be produced from the host without a
+fault planted in the firmware, and that would take a flash to test a guess.
+The alarm test is a small program built against the `linux/rtc.h` ioctls,
+because the board's Python has no `fcntl`.
