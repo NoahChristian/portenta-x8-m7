@@ -115,14 +115,50 @@ static int xrtc_fetch(struct xrtc *x, u8 op, struct rtc_time *tm)
 	return rtc_valid_tm(tm);
 }
 
-/* A write: the coprocessor does not answer, so success means it was sent. */
+/* The status byte a write is answered with: docs/PROTOCOL.md, "Clock write
+ * status". */
+#define XRTC_ST_OK        0
+#define XRTC_ST_NOT_READY 1
+#define XRTC_ST_TIMEOUT   2
+#define XRTC_ST_BAD_SIZE  3
+#define XRTC_ST_BAD_VALUE 4
+
+static int xrtc_status(u8 st)
+{
+	switch (st) {
+	case XRTC_ST_OK:        return 0;
+	case XRTC_ST_NOT_READY: return -EAGAIN;   /* crystal not started yet */
+	case XRTC_ST_BAD_SIZE:  return -EPROTO;   /* module and firmware disagree */
+	case XRTC_ST_BAD_VALUE: return -EINVAL;
+	default:                return -EIO;      /* a register timed out */
+	}
+}
+
+/*
+ * A write. Where the coprocessor says it answers one, wait for its status,
+ * so a write it refused is an error here rather than a success. Older
+ * firmware and the vendor's send no answer, and there success means sent.
+ */
 static int xrtc_post(struct xrtc *x, u8 op, u16 len, const u8 *data)
 {
 	int ret;
 
 	mutex_lock(&x->lock);
-	ret = x8h7_send(X8H7_PERIPH_RTC, op, len, data);
+	if (!x8h7_peer_acks_rtc()) {
+		ret = x8h7_send(X8H7_PERIPH_RTC, op, len, data);
+		mutex_unlock(&x->lock);
+		return ret;
+	}
+	ret = x8h7_call(&x->reply, X8H7_PERIPH_RTC, op, len, data, op,
+			XRTC_REPLY_WAIT);
+	if (!ret && x->reply.sf.size != 1)
+		ret = -EIO;
+	if (!ret)
+		ret = xrtc_status(x->reply.sf.data[0]);
 	mutex_unlock(&x->lock);
+	if (ret && ret != -EAGAIN)
+		dev_warn_ratelimited(&x->rtc->dev, "write 0x%02x refused: %d\n",
+				     op, ret);
 	return ret;
 }
 

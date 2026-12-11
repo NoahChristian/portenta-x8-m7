@@ -347,6 +347,8 @@ static bool status_build(void)
 	/* This build copies a request's tag onto its answer; the host tags
 	 * only after reading this. */
 	(void)links_add_u32(&b, LINKS_KEY_REPLY_TAG, 1u);
+	/* And answers a tagged clock write with its status. */
+	(void)links_add_u32(&b, LINKS_KEY_RTC_ACK, 1u);
 
 	if (links_finish(&b, &len) != LINKS_OK) {
 		len = 0u;

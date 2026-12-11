@@ -118,4 +118,11 @@ bool x8h7_reply_offer(struct x8h7_reply *r, const struct x8h7_subframe *sf);
 int x8h7_call(struct x8h7_reply *r, u8 peripheral, u8 opcode, u16 len,
 	      const void *data, u8 reply_opcode, long timeout);
 
+/*
+ * True when the coprocessor's announcement says it answers a tagged clock
+ * write with a status byte, and tags are in use, so x8h7_call can wait for
+ * that answer. False against older firmware and the vendor's.
+ */
+bool x8h7_peer_acks_rtc(void);
+
 #endif /* X8H7_CORE_H */

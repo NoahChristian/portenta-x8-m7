@@ -12,6 +12,11 @@ itself (`BOOTEPOCH_REASON_MUTE`, `BOOTEPOCH_REASON_WEDGE`) are decisions taken
 by the bus thread, and a thread that has stopped running cannot take one.
 The watchdog resets the part from outside, and the reset releases the line.
 
+**It covers a thread that stops, not a thread that runs and holds the line
+by mistake.** A held line is also legitimate back pressure with no deadline,
+so the watchdog does not watch the line. The reasoning is in
+`docs/notes/kernel/x8h7_host.md`, "What the watchdog covers, exactly".
+
 ## What keeps it fed
 
 Progress, not time. Two threads beat:

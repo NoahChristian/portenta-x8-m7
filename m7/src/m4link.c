@@ -27,6 +27,12 @@
 
 #include "m4link.h"
 #include "m4route.h"
+#include "linkframe.h"
+
+/* The same assertion as m4/src/transport_ipc.c, for the same reason: this
+ * core receives into its own buffer what the other sends up to the limit. */
+BUILD_ASSERT(CONFIG_PBUF_RX_READ_BUF_SIZE >= LINKF_MAX_FRAME,
+	     "the inter-core read buffer must hold the largest link frame");
 
 #define M4_FLASH_BASE  0x08100000u
 #define M4_STACK_TOP_BYTE 0x10000000u
@@ -156,10 +162,11 @@ int m4link_send(const uint8_t *data, size_t len)
 	if (!bound) {
 		return -ENOTCONN;
 	}
-	/* Past the far side's read buffer the message would never be read and
-	 * would hold up everything after it: see CONFIG_PBUF_RX_READ_BUF_SIZE
-	 * in m7/prj.conf. Refused here, where it can be counted. */
-	if (len > CONFIG_PBUF_RX_READ_BUF_SIZE) {
+	/* Past the shared frame limit, which the M4's read buffer is asserted
+	 * to hold, the message would never be read and would hold up everything
+	 * after it: see CONFIG_PBUF_RX_READ_BUF_SIZE in m7/prj.conf. Refused
+	 * here, where it can be counted. */
+	if (len > LINKF_MAX_FRAME) {
 		too_big_n++;
 		return -EMSGSIZE;
 	}

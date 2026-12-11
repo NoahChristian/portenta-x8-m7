@@ -20,6 +20,16 @@
 #include <zephyr/ipc/ipc_service.h>
 
 #include "m4route.h"
+#include "linkframe.h"
+
+/*
+ * EACH CORE SENDS UP TO THE SHARED FRAME LIMIT AND RECEIVES INTO ITS OWN
+ * BUFFER, so the buffer is checked against the shared limit, on both cores,
+ * at build time. A buffer shrunk on one side fails that side's build, where
+ * it used to jam the channel with nothing reported.
+ */
+BUILD_ASSERT(CONFIG_PBUF_RX_READ_BUF_SIZE >= LINKF_MAX_FRAME,
+	     "the inter-core read buffer must hold the largest link frame");
 
 void x8_transport_receive(const uint8_t *data, size_t len);
 
@@ -64,9 +74,10 @@ void x8_transport_send(const uint8_t *data, size_t len)
 		x8_ipc_unbound_drops++;
 		return;
 	}
-	/* A message past the M7's read buffer would never be read and would
-	 * hold up every reply after it - see m7/prj.conf. */
-	if (len > CONFIG_PBUF_RX_READ_BUF_SIZE) {
+	/* Past the shared frame limit, which the M7's read buffer is asserted
+	 * to hold, a message would never be read and would hold up every reply
+	 * after it - see m7/prj.conf. */
+	if (len > LINKF_MAX_FRAME) {
 		x8_ipc_too_big++;
 		return;
 	}

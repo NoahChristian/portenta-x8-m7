@@ -101,6 +101,19 @@ wait in uninterruptible sleep, so the kernel logs hung-task warnings after
 coprocessor covers that case without a deadline: it resets the coprocessor,
 and the reset releases the line. Reviewed and adjudicated.
 
+**What the watchdog covers, exactly.** A watched thread that stops: proved
+on both on 2026-12-11 (`docs/notes/m7/wdog.md`). It does not cover a thread
+that keeps running and leaves the line held by mistake. A second review on
+2026-12-11 suggested withholding the feed when the line has been held for
+more than a few seconds outside a commanded hold. **Not adopted**, for the
+same reason as the limit above, applied at the other end: the handoff holds
+the line legitimately for as long as the coprocessor's consumer cannot take
+more, and a serial peer holding its own flow control keeps that consumer
+waiting for as long as it likes. A watchdog that fired on a held line would
+reset a coprocessor that is doing its job. Telling that hold apart from a
+held line nobody will ever release needs knowledge of why the consumer is
+waiting, which nothing in the transport has.
+
 ## A late reply
 
 A request and its reply are matched by opcode alone (`x8h7_call`). A call

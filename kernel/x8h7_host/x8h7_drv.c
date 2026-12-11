@@ -190,6 +190,9 @@ module_param_named(reply_tags, x8h7_reply_tags, bool, 0444);
 module_param_named(tags_sent, x8h7_tags_sent, ulong, 0444);
 module_param_named(rx_tags, x8h7_rx_tags, ulong, 0444);
 module_param_named(rx_stale_replies, x8h7_rx_stale_replies, ulong, 0444);
+/* Whether the coprocessor answers a tagged clock write with its status. */
+static bool x8h7_rtc_ack;
+module_param_named(rtc_ack, x8h7_rtc_ack, bool, 0444);
 module_param_named(tx_dropped, x8h7_tx_dropped, ulong, 0444);
 
 /* Frame stamps: frames that carried one, repeats dropped, numbers skipped. */
@@ -952,6 +955,12 @@ int x8h7_call(struct x8h7_reply *r, u8 peripheral, u8 opcode, u16 len,
 }
 EXPORT_SYMBOL(x8h7_call);
 
+bool x8h7_peer_acks_rtc(void)
+{
+	return READ_ONCE(x8h7_reply_tags) && READ_ONCE(x8h7_rtc_ack);
+}
+EXPORT_SYMBOL(x8h7_peer_acks_rtc);
+
 /* ------------------------------------------------------ protocol channel */
 
 /*
@@ -1045,6 +1054,10 @@ static void x8h7_proto_rx(void *ctx, const struct x8h7_subframe *sf)
 		(void)x8h7_proto_value(x8h7_proto_status, n, "reply_tag",
 				       &tags);
 		WRITE_ONCE(x8h7_reply_tags, tags == 1);
+		tags = 0;
+		(void)x8h7_proto_value(x8h7_proto_status, n, "rtc_ack",
+				       &tags);
+		WRITE_ONCE(x8h7_rtc_ack, tags == 1);
 	}
 
 	if (!x8h7_proto_value(x8h7_proto_status, n, "epoch", &epoch)) {

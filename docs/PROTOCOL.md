@@ -560,6 +560,33 @@ subframes, because its `0x0B` receiver returns on an opcode it does not know.
 **Limit.** Tags wrap at 256, so a reply exactly 256 calls late would carry a
 matching tag and be accepted.
 
+### Clock write status
+
+The clock's writes (`0x01` set date, `0x11` set alarm, `0x13` alarm
+interrupt on or off, on peripheral `0x03`) had no answer, so a write the
+coprocessor refused looked like success to Linux. Found by a code review on
+2026-12-11.
+
+A coprocessor that announces `rtc_ack 1` answers each **tagged** write with
+one byte under the write's own opcode:
+
+| Byte | Meaning | Linux error |
+|---:|---|---|
+| 0 | done | none |
+| 1 | the clock's crystal has not started yet | `-EAGAIN` |
+| 2 | a calendar register did not become ready in time | `-EIO` |
+| 3 | the request was the wrong size: module and firmware disagree | `-EPROTO` |
+| 4 | a field out of range | `-EINVAL` |
+
+**Only a tagged write is answered.** Only this project's host tags, so the
+vendor's driver, which expects no answer, never gets one. The host waits for
+the answer only when the package says both `reply_tag 1` and `rtc_ack 1`;
+against older firmware it sends the write and reports success, as before.
+
+Value 4 should not arrive from Linux: the clock module declares the range
+2000 to 2099, and Linux refuses a date outside it, or one that does not
+validate, before the module runs.
+
 ### Requesting a rate is deliberately not implemented
 
 The shape would be: one side asks for N bytes a second, the other replies

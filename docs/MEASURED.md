@@ -22375,3 +22375,33 @@ restarts the M7 as well.
 
 The v0.2.1 release still carries the 0.2.1 M4 image. A release carrying this
 one is a separate decision.
+
+## 2026-12-11 - a second code review: the inter-core buffer and clock writes
+
+Four findings. Where each went:
+
+| Finding | Outcome |
+|---|---|
+| state-changing verbs are all `LINKV_OPEN` | open, for the project's owner to decide |
+| the watchdog misses a running thread that holds the flow line | not adopted; reasoning in `docs/notes/kernel/x8h7_host.md`, "What the watchdog covers, exactly" |
+| each core checks a message against its own receive buffer | fixed: both cores assert at build time that the buffer holds `LINKF_MAX_FRAME`, and send up to that shared limit |
+| refused clock writes look like success to Linux | fixed in source, not flashed: `docs/PROTOCOL.md`, "Clock write status". The date-range part was withdrawn: the module declares 2000 to 2099 and Linux refuses anything else first |
+
+**The buffer assertion, planted.** Each core built with
+`CONFIG_PBUF_RX_READ_BUF_SIZE=512` on the command line refused with `the
+inter-core read buffer must hold the largest link frame`. With the real 1024
+the rebuilt M7 differed from the flashed `f410ac24` in 4 bytes, all in the
+build stamp, so this needs no flash. The M4 is the same constant in the same
+comparison. Its flashed ELF was overwritten by the rebuild before it could be
+compared, so that comparison was not made.
+
+**The clock status, built.** M7 image 104292 bytes, 0 warnings, sha256
+`1d3a74b5cc20947b8c014785131e815e4f1298e7d5d9a85a06f405c9424269c4`. Host
+modules W=1, 0 warnings: `x8h7_rtc.ko` `0171e09a3b54f560...`, `x8h7_drv.ko`
+`31ee67b2f691ed78...`. Emulator `RESULT pass`.
+
+**The new host modules against the flashed firmware**, which announces no
+`rtc_ack`, so the module must keep sending writes unanswered:
+`rtc_ack` reads `N`; `hwclock -w` on `rtc1` returned 0 twice and moved the
+clock from `2000-01-01 00:29:14` to the system time to the second; tags
+11 to 17, `rx_stale_replies` 0.

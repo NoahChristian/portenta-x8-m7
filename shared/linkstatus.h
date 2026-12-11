@@ -67,6 +67,9 @@ extern "C" {
 /* 1 when this end copies a request's reply tag onto its answer. The host
  * tags requests only after reading it. See docs/PROTOCOL.md, "The reply tag". */
 #define LINKS_KEY_REPLY_TAG    "reply_tag"
+/* 1 when this end answers a tagged clock write with a status byte. See
+ * docs/PROTOCOL.md, "Clock write status". */
+#define LINKS_KEY_RTC_ACK      "rtc_ack"
 
 #define LINKS_OK         0
 #define LINKS_E_ARG    (-1)   /* a key or a value this format cannot carry */
