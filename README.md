@@ -33,7 +33,29 @@ This repository builds the inverse split:
 | 4 x Cortex-A53, Linux | everything | aggregate, store, report, own both MCU flashes |
 | Cortex-M7, 480 MHz | peripheral bridge | acquisition and signal processing |
 | Cortex-M4, 240 MHz | user sketch | hard real time |
-| i.MX Cortex-M4 | unused | unresolved — see `docs/MEASURED.md` |
+| i.MX Cortex-M4, 24 to 400 MHz | unused | **available, no role yet** — runs from Linux at every clock measured, 24 to 400 MHz |
+
+**The i.MX's own M4 is available.** The shipped kernel can drive it, but the
+device tree does not describe it, so Linux leaves its clock off and the core
+in reset. `tools/imxm4/` starts it anyway, from Linux through `/dev/mem`: it
+enables the clock, loads a program into the core's tightly coupled memory
+(TCM) and releases reset. The core's own cycle counter, read from Linux,
+measured each clock it was set to within 60 parts per million (ppm). Most
+sources are outputs of the chip's system phase-locked loop (PLL) circuits:
+
+| Clock source | Divider | Set | Measured |
+|---|---:|---:|---:|
+| 24 MHz crystal oscillator | 1 | 24 MHz | 24.001 MHz |
+| system PLL 2, 200 MHz output | 2 | 100 MHz | 100.006 MHz |
+| system PLL 2, 200 MHz output (Linux's setting) | 1 | 200 MHz | 200.011 MHz |
+| system PLL 1, 266 MHz output | 1 | 266.7 MHz | 266.682 MHz |
+| system PLL 3, 750 MHz | 2 | 375 MHz | 375.021 MHz |
+| system PLL 1, 800 MHz output | 2 | 400 MHz | 400.023 MHz |
+
+Any of these sources divided by 1 to 8 is a valid
+speed up to 400 MHz, the part's rating. Three further sources exist, but Linux
+keeps them switched off. The M4 has no task in this project yet. Method and
+the full list of speeds: `docs/MEASURED.md`, "the i.MX's own Cortex-M4 runs".
 
 **Only what is worth sending crosses the link.** Versions are held together by
 a `whoami` handshake, and because Linux owns the flash of both STM32 cores over

@@ -87,6 +87,7 @@ customization point; the checker is not.
 | `CAN` | controller area network |
 | `SDO` | service data object — the CANopen request and reply for reading or writing one entry of a node's object dictionary |
 | `CS` | chip select |
+| `CPUID` | the Cortex-M identification register at `0xE000ED00`: implementer, variant, part number and revision |
 | `CPU` | central processing unit — here, time a thread spent executing on one, as `/proc/<pid>/schedstat` counts it |
 | `ADB` | Android Debug Bridge — the vendor's documented route to the board over universal serial bus; the daemon is absent from the image this board currently runs |
 | `DHCP` | dynamic host configuration protocol — how both of this board's interfaces are given an address, and why neither address is a stable handle |
@@ -104,7 +105,7 @@ customization point; the checker is not.
 | `EXTI` | extended interrupts and events controller — the coprocessor's edge detector, which is what turns a chip-select edge into an interrupt. Its registers are shared between this part's two cores, so the driver serializes every access to them with a hardware semaphore |
 | `HSEM` | hardware semaphore — the block at 0x58026400 that arbitrates between the coprocessor's two cores; the EXTI driver takes and releases one per interrupt line it examines |
 | `RCC` | reset and clock control — the coprocessor block holding the oscillator enables, the loop multipliers and dividers, and the bus prescalers. Shared between this part's two cores, so every write to it is guarded by a hardware semaphore |
-| `PLL` | phase-locked loop — the frequency multiplier the coprocessor's core clock is derived from. This part has three; only the first drives the core |
+| `PLL` | phase-locked loop: a frequency multiplier a clock is derived from. The STM32 has three, and only the first drives its core; the i.MX's system PLLs feed its own Cortex-M4 |
 | `SYSCLK` | system clock — the loop output after its own divider, before the bus prescalers. On this board it equals the core clock, because the core prescaler is one |
 | `HCLK` | the bus clock, `SYSCLK` divided by the bus prescaler. It is the frequency the flash wait states are chosen against, which is why it and `SYSCLK` must not be confused |
 | `DIVP` | the first loop's output divider, the field that sets `SYSCLK` from the loop frequency. It is what `m7/boards/coreclock.overlay` varies to make the nine core-clock rungs |
@@ -139,6 +140,7 @@ customization point; the checker is not.
 | `IER` | interrupt enable register |
 | `SDIO` | secure digital input/output |
 | `SoC` | system on chip |
+| `SMU` | source-measure unit: a supply that measures what it delivers |
 | `SPE` | serial peripheral enable, the bit that powers the peripheral up. Set before anything is loaded, because the transmit register will not accept a byte until it is |
 | `SPI` | serial peripheral interface |
 | `SR` | status register |

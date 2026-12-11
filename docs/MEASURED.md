@@ -22490,3 +22490,149 @@ modules 0 warnings. Emulator `RESULT pass`. The M4 builds at 26940 bytes; its
 change is a comment. A host module from before this change treats the 1-byte
 answer as a wrong length and returns `-EIO` at once, so neither order of
 updating the two ends brings back the wait.
+
+## 2026-12-11 - pulse outputs and A0 across core clocks, on 0.2.3 `3456e4e6`
+
+**What drove A0 near 2 V in the entry above:** a bench source-measure unit
+(SMU) holding it at 2.000 V against the board's ground, 5 mA limit. Its
+41933 counts are 1.989 V on the line below.
+
+### Pulse-width modulation (PWM): output 3 into input 5 at four core clocks
+
+The 2026-12-08 method, unchanged: PWM3 drives, PWM5 captures through the
+jumper, every capture through the host's sysfs, three captures per signal
+per clock. Each clock below 480 MHz is a `clk --hold 120` trial, ended with
+`clk 480`.
+
+| Signal | 480 MHz | 240 MHz | 120 MHz | 32 MHz |
+|---|---|---|---|---|
+| 1 kHz, 250 us high | 3 of 3 exact | 3 of 3 | 3 of 3 | 3 of 3 |
+| 10 kHz, 70 us high | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 |
+| 50 Hz, 1.5 ms high | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 |
+
+"Exact" means the capture returned the set period and high time to the
+nanosecond. Counters afterward: `pwm_captures` 36, `pwm_capture_replied` 36,
+`pwm_retimed` 18 (three signals × three lower clocks × down and back), and 0
+for busy, no signal, clock moved, restarts and bad output. The clock verb:
+`clk_changes` 18 in 9 trials, `clk_faults` 0, `clk_auto_reverts` 0. As on
+12-08, this checks the outputs against the timers' own clock, not an outside
+reference.
+
+### A0 swept at four core clocks
+
+The 2026-12-08 sweep, run at every clock at each step: the SMU stepped 0 to
+3.0 V by 0.5 V; at each step the core went through 480, 240, 120 and 32 MHz,
+confirmed by `clk_hz` before reading; each point is 10 reads of
+`in_voltage0_raw`, each between two readings of the SMU's own voltmeter. The
+fit leaves out 0 V, where readings clip at 0 counts.
+
+| Core | Counts per volt | Offset | Full scale | Worst residual | Slope against 480 MHz |
+|---|---:|---:|---:|---:|---:|
+| 480 MHz | 21078.3 | +1.86 mV | 3.1091 V | 4.37 mV | — |
+| 240 MHz | 21075.9 | +1.33 mV | 3.1095 V | 4.95 mV | -0.011% |
+| 120 MHz | 21128.6 | -0.14 mV | 3.1017 V | 1.80 mV | +0.239% |
+| 32 MHz | 21119.5 | -2.18 mV | 3.1031 V | 8.85 mV | +0.195% |
+
+Point means, counts (sd over the 10 reads in brackets):
+
+| Set | 480 MHz | 240 MHz | 120 MHz | 32 MHz |
+|---|---:|---:|---:|---:|
+| 0 V | 1.3 (3.0) | 3.5 (8.4) | 1.6 (5.1) | 31.8 (59.9) |
+| 0.5 V | 10570.9 (57) | 10506.6 (174) | 10506.5 (115) | 10530.6 (80) |
+| 1.0 V | 21076.5 (96) | 21190.1 (231) | 21131.8 (178) | 21104.0 (67) |
+| 1.5 V | 31635.8 (148) | 31604.0 (213) | 31679.1 (121) | 31420.6 (620) |
+| 2.0 V | 42245.5 (218) | 42112.2 (224) | 42260.1 (181) | 42245.8 (177) |
+| 2.5 V | 52637.3 (408) | 52657.2 (148) | 52824.7 (244) | 52818.9 (173) |
+| 3.0 V | 63311.5 (259) | 63314.7 (278) | 63349.9 (304) | 63278.8 (253) |
+
+**Linear at every clock, and no clock dependence this can resolve.** Of the
+24 residuals, 23 are within 1.5 standard errors of their own point's mean
+(sd / sqrt(10), 18 to 196 counts here); the 24th, +48 counts at 1.0 V and
+32 MHz, is 2.3. The largest in counts, -187 at 1.5 V and 32 MHz, is 0.95: that
+point's sd is 620, the widest in the table, from one read of 29890.
+
+Each slope's standard error, from its own residuals, is 28.7 counts per volt
+at 480 MHz (0.14%), 36.1 at 240 (0.17%), 14.5 at 120 (0.07%) and 52.7 at 32
+(0.25%). The widest gap, 480 against 120 MHz, is 50.3 counts per volt, 1.6
+times their combined standard error. So these runs do not show the core
+clock changing the gain. The 12-08 A0 fit gave 21152.6 counts per volt and
+3.0982 V; today's 480 MHz line is 0.35% lower.
+
+## 2026-12-11 - the i.MX's own Cortex-M4 runs
+
+**The question left open on 2026-11-24** was whether the i.MX 8M Mini's
+Cortex-M4 can run on this image. The kernel drives remote processors
+(`CONFIG_IMX_REMOTEPROC=y`), but the device tree has no node for this core, so
+`/sys/class/remoteproc/` is empty. Today, on kernel 6.1.24:
+
+```
+arm_m4_core   enable 0  prepare 0  rate 200000000  parent sys_pll2_200m   hardware N
+SRC_M4RCR   0x000000ab  enable 1, core held 1
+M4 root     0x01000000  enable 0, source sys_pll2_200m, divide by 1
+```
+
+Linux has the core held in reset and its clock root switched off, because no
+driver claims it.
+
+**Started from Linux, no device-tree change.** `tools/imxm4/imxm4ctl` maps
+the registers through `/dev/mem` (`CONFIG_STRICT_DEVMEM=y` without
+`IO_STRICT_DEVMEM`, so device regions map). It holds the core in reset and
+enables and sets the clock root. Only then does it touch the TCM, which is
+reached through the M4 platform. It writes `tools/imxm4/m4spin.c`, 108 bytes,
+into code TCM (`0x007E0000` from Linux, `0x1FFE0000` from the M4), reads it
+back, and releases reset. The program starts the M4's cycle counter and writes it, a
+loop count and a marker into the top of data TCM (`0x0081F000`), and Linux
+reads them 5 s apart against `CLOCK_MONOTONIC`.
+
+Register addresses and bits come from the Linux drivers for this part:
+`imx_rproc.c` for the reset register's start and stop bits, `clk-imx8mm.c`
+for the clock root at `0x30388080` and its source list. They were not read
+from the reference manual; the board confirms them.
+
+| Source | Divider | Set | Measured | Cycles per loop |
+|---|---:|---:|---:|---:|
+| `osc_24m` | 1 | 24 MHz | 24.001 MHz | 9.00 |
+| `sys_pll2_200m` | 2 | 100 MHz | 100.006 MHz | 9.00 |
+| `sys_pll2_200m` (Linux's setting) | 1 | 200 MHz | 200.011 MHz | 9.00 |
+| `sys_pll1_266m` | 1 | 266.7 MHz | 266.682 MHz | 9.00 |
+| `sys_pll3_out` | 2 | 375 MHz | 375.021 MHz | 9.00 |
+| `sys_pll1_800m` | 2 | 400 MHz | 400.023 MHz | 9.00 |
+
+Every run: marker present, the CPUID register 0x410FC241 (a Cortex-M4,
+revision r0p1), image read back equal. 200 and 400 MHz were also run once
+earlier the same day with the same figures. 
+
+**Every rate reads the same 56 ppm (parts per million) high.** 24.001 is
+the coarsest at 0.001 MHz resolution; the other five fall between 55 and 60
+ppm. The same ratio at every source and divider points at the reference, not
+at the M4. Linux's monotonic clock can be steered by time synchronization;
+whether that is the cause was not checked.
+
+**Valid speeds.** A source divided by 1 to 8, up to 400 MHz, the M4's
+rating in NXP's datasheet IMX8MMIEC. The A53 cores here top out at 1.6 GHz,
+which is the industrial grade that datasheet covers. Source rates read from
+the kernel's clock tree on this board:
+
+| Source | Rate | Running | Speeds at ÷1 to ÷8, up to 400 MHz |
+|---|---:|---|---|
+| `osc_24m` | 24 MHz | yes | 24, 12, 8, 6, 4.8, 4, 3.43, 3 |
+| `sys_pll2_200m` | 200 MHz | yes | 200, 100, 66.7, 50, 40, 33.3, 28.6, 25 |
+| `sys_pll1_266m` | 266.7 MHz | yes | 266.7, 133.3, 88.9, 66.7, 53.3, 44.4, 38.1, 33.3 |
+| `sys_pll1_800m` | 800 MHz | yes | 400, 266.7, 200, 160, 133.3, 114.3, 100 |
+| `sys_pll3_out` | 750 MHz | yes | 375, 250, 187.5, 150, 125, 107.1, 93.75 |
+| `sys_pll2_250m` | 250 MHz | gated | 250, 125, 83.3, 62.5, 50, 41.7, 35.7, 31.25 |
+| `audio_pll1_out` | 393.216 MHz | gated | 393.2, 196.6, 131.1, 98.3, … |
+| `video_pll1_out` | 1039.5 MHz | gated | 346.5, 259.9, 207.9, 173.3, … |
+
+The gated three were not tried. Selecting one leaves the M4 without a clock
+unless its gate is opened first, and Linux owns those gates.
+
+**Put back as found.** After the runs the core is held in reset and the
+clock root register is written back to the value read at the start,
+`0x01000000`; the kernel's clock summary then read as before. No kernel
+message appeared during the runs.
+
+**What this does not show.** Nothing talks to the M4 yet: no remote-processor
+instance, no messaging, no interrupt between the cores, no peripheral. The
+program uses only its TCM and the cycle counter. Reproduce with
+`bash tools/imxm4/build.sh` and `python tools/imxm4/run.py --host H`.
