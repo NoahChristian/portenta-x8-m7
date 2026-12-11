@@ -48,11 +48,22 @@ extern "C" {
 #define LINKV_S_TOO_BIG     0x04u  /* the answer will not fit one frame */
 #define LINKV_S_FAILED      0x05u  /* the verb ran and could not comply */
 
-/* Does a verb require the caller to be authorized? Declared per row, beside
- * the verb, for the reason in the header comment. */
+/*
+ * Does a verb require the caller to be authorized? Declared per row, beside
+ * the verb, for the reason in the header comment.
+ *
+ * On this board every verb is LINKV_OPEN, including ones that change state
+ * (clk, flowhold, wdhang). The coprocessor cannot tell callers apart: every
+ * frame reaches it through the host driver, and it holds no secret to check
+ * a credential against. So the access control is the permission on
+ * /dev/x8h7_ui, root only (0600), and it must not be loosened.
+ * docs/PROTOCOL.md, "Who may send a verb".
+ */
 enum linkv_auth {
-	LINKV_OPEN = 0,   /* anyone may ask; the answer discloses nothing */
-	LINKV_AUTH = 1    /* must be authorized */
+	LINKV_OPEN = 0,   /* served to anything that can reach the link */
+	LINKV_AUTH = 1    /* only when the table's authorized() hook says yes;
+	                   * for a transport whose callers can be told apart.
+	                   * No verb on this board uses it. */
 };
 
 /*

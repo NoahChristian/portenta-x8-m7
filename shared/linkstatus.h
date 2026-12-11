@@ -68,7 +68,7 @@ extern "C" {
  * tags requests only after reading it. See docs/PROTOCOL.md, "The reply tag". */
 #define LINKS_KEY_REPLY_TAG    "reply_tag"
 /* 1 when this end answers a tagged clock write with a status byte. See
- * docs/PROTOCOL.md, "Clock write status". */
+ * docs/PROTOCOL.md, "Clock status". */
 #define LINKS_KEY_RTC_ACK      "rtc_ack"
 
 #define LINKS_OK         0

@@ -1594,8 +1594,9 @@ static const struct linkv_row verb_rows[] = {
 const struct linkv_table verb_table = {
 	.rows = verb_rows,
 	.count = ARRAY_SIZE(verb_rows),
-	/* Nothing guarded yet. A NULL hook refuses every LINKV_AUTH verb, so
-	 * the first verb that moves an output cannot ship without one. */
+	/* No hook: every verb above is LINKV_OPEN, including the ones that
+	 * change state, and the root-only /dev/x8h7_ui is the access control.
+	 * shared/linkverb.h, and docs/PROTOCOL.md, "Who may send a verb". */
 	.authorized = NULL,
 	.ctx = NULL,
 };

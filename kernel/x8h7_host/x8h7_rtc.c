@@ -90,10 +90,13 @@ static void xrtc_decode(const u8 *b, struct rtc_time *tm)
 	tm->tm_yday = rtc_year_days(tm->tm_mday, tm->tm_mon, tm->tm_year);
 }
 
+static int xrtc_status(u8 st);
+
 /*
  * Ask for a date and wait for the reply of the same opcode. Any failure is
  * returned as an error and tm is left alone: a timeout, a wrong length or a
- * date that does not validate never reaches the caller as a reading.
+ * date that does not validate never reaches the caller as a reading. A
+ * one-byte reply is the status a tagged read gets in place of a date.
  */
 static int xrtc_fetch(struct xrtc *x, u8 op, struct rtc_time *tm)
 {
@@ -103,7 +106,9 @@ static int xrtc_fetch(struct xrtc *x, u8 op, struct rtc_time *tm)
 	mutex_lock(&x->lock);
 	ret = x8h7_call(&x->reply, X8H7_PERIPH_RTC, op, 0, NULL, op,
 			XRTC_REPLY_WAIT);
-	if (!ret && x->reply.sf.size != XRTC_DATE_BYTES)
+	if (!ret && x->reply.sf.size == 1)
+		ret = xrtc_status(x->reply.sf.data[0]) ?: -EIO;
+	else if (!ret && x->reply.sf.size != XRTC_DATE_BYTES)
 		ret = -EIO;
 	if (!ret)
 		memcpy(b, x->reply.sf.data, sizeof(b));
@@ -115,8 +120,8 @@ static int xrtc_fetch(struct xrtc *x, u8 op, struct rtc_time *tm)
 	return rtc_valid_tm(tm);
 }
 
-/* The status byte a write is answered with: docs/PROTOCOL.md, "Clock write
- * status". */
+/* The status byte a write is answered with, and a read that cannot be:
+ * docs/PROTOCOL.md, "Clock status". */
 #define XRTC_ST_OK        0
 #define XRTC_ST_NOT_READY 1
 #define XRTC_ST_TIMEOUT   2

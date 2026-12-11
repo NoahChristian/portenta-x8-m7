@@ -343,10 +343,10 @@ static void alarm_irq(int on)
 }
 
 /*
- * THE ANSWER TO A WRITE, one status byte under the write's own opcode, sent
- * only when the write carried a reply tag. Only this project's host tags,
- * so the vendor's driver, which expects no answer, never gets one. See
- * docs/PROTOCOL.md, "Clock write status".
+ * A STATUS BYTE under the request's own opcode, sent only when the request
+ * carried a reply tag: every write gets one, and a read gets one in place of
+ * the date it cannot give. Only this project's host tags, so the vendor's
+ * driver never sees one. See docs/PROTOCOL.md, "Clock status".
  */
 #define RTC_ST_OK        0u
 #define RTC_ST_NOT_READY 1u   /* the crystal has not started */
@@ -354,7 +354,7 @@ static void alarm_irq(int on)
 #define RTC_ST_BAD_SIZE  3u
 #define RTC_ST_BAD_VALUE 4u
 
-static void write_status(uint8_t opcode, uint8_t status)
+static void tagged_status(uint8_t opcode, uint8_t status)
 {
 	if (periph_serving_tag() >= 0) {
 		(void)periph_reply(X8H7_PERIPH_RTC, opcode, &status, 1u);
@@ -369,10 +369,11 @@ static uint8_t status_of(int rc)
 	return (rc == -EINVAL) ? RTC_ST_BAD_VALUE : RTC_ST_TIMEOUT;
 }
 
-static int is_write(uint8_t opcode)
+static int is_known(uint8_t opcode)
 {
 	return opcode == OP_SET_DATE || opcode == OP_SET_ALARM ||
-	       opcode == OP_ALARM_IEN;
+	       opcode == OP_ALARM_IEN || opcode == OP_GET_DATE ||
+	       opcode == OP_GET_ALARM;
 }
 
 void p_rtc_handle(uint8_t opcode, const uint8_t *d, uint16_t n)
@@ -383,10 +384,11 @@ void p_rtc_handle(uint8_t opcode, const uint8_t *d, uint16_t n)
 	try_ready();
 	if (state != RTC_READY && state != RTC_FOREIGN) {
 		/* The crystal has not started yet. No date reply: a time from
-		 * an unclocked calendar is not a time. A write is told so. */
+		 * an unclocked calendar is not a time. A tagged request is told
+		 * so at once, rather than left to the host's reply wait. */
 		not_ready_n++;
-		if (is_write(opcode)) {
-			write_status(opcode, RTC_ST_NOT_READY);
+		if (is_known(opcode)) {
+			tagged_status(opcode, RTC_ST_NOT_READY);
 		}
 		return;
 	}
@@ -396,6 +398,7 @@ void p_rtc_handle(uint8_t opcode, const uint8_t *d, uint16_t n)
 		reads_n++;
 		if (read_date(out) != 0) {
 			errors_n++;
+			tagged_status(opcode, RTC_ST_TIMEOUT);
 			return;
 		}
 		(void)periph_reply(X8H7_PERIPH_RTC, OP_GET_DATE, out,
@@ -405,7 +408,7 @@ void p_rtc_handle(uint8_t opcode, const uint8_t *d, uint16_t n)
 	case OP_SET_DATE:
 		if (n != RTC_DATE_BYTES) {
 			bad_size_n++;
-			write_status(opcode, RTC_ST_BAD_SIZE);
+			tagged_status(opcode, RTC_ST_BAD_SIZE);
 			return;
 		}
 		writes_n++;
@@ -413,20 +416,20 @@ void p_rtc_handle(uint8_t opcode, const uint8_t *d, uint16_t n)
 		if (rc != 0) {
 			errors_n++;
 		}
-		write_status(opcode, status_of(rc));
+		tagged_status(opcode, status_of(rc));
 		return;
 
 	case OP_SET_ALARM:
 		if (n != RTC_DATE_BYTES) {
 			bad_size_n++;
-			write_status(opcode, RTC_ST_BAD_SIZE);
+			tagged_status(opcode, RTC_ST_BAD_SIZE);
 			return;
 		}
 		rc = write_alarm(d);
 		if (rc != 0) {
 			errors_n++;
 		}
-		write_status(opcode, status_of(rc));
+		tagged_status(opcode, status_of(rc));
 		return;
 
 	case OP_GET_ALARM:
@@ -435,6 +438,7 @@ void p_rtc_handle(uint8_t opcode, const uint8_t *d, uint16_t n)
 			 * unset alarm reads as, rather than an invented one. */
 			if (read_date(out) != 0) {
 				errors_n++;
+				tagged_status(opcode, RTC_ST_TIMEOUT);
 				return;
 			}
 		} else {
@@ -447,11 +451,11 @@ void p_rtc_handle(uint8_t opcode, const uint8_t *d, uint16_t n)
 	case OP_ALARM_IEN:
 		if (n != 1u) {
 			bad_size_n++;
-			write_status(opcode, RTC_ST_BAD_SIZE);
+			tagged_status(opcode, RTC_ST_BAD_SIZE);
 			return;
 		}
 		alarm_irq(d[0] == LINUX_RTC_AF);
-		write_status(opcode, RTC_ST_OK);
+		tagged_status(opcode, RTC_ST_OK);
 		return;
 
 	default:

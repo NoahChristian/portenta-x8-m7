@@ -171,12 +171,9 @@ static uint8_t verb_stats(void *ctx, const uint8_t *args, uint16_t args_len,
 }
 
 /*
- * Every verb here is LINKV_OPEN, and that is a decision rather than an
- * oversight. All three disclose measurements and counters, and none of them
- * changes anything. The first verb that moves an output, writes a
- * calibration, or starts a conversion is LINKV_AUTH - and the authorization
- * hook below has to exist by then, because a NULL hook refuses every guarded
- * verb rather than allowing it.
+ * Every verb here is LINKV_OPEN, by decision: the coprocessors cannot tell
+ * callers apart, so the access control is the root-only /dev/x8h7_ui.
+ * shared/linkverb.h, and docs/PROTOCOL.md, "Who may send a verb".
  */
 static const struct linkv_row verb_rows[] = {
 	{ V_WHOAMI, LINKV_OPEN, "whoami", whoami_app_verb },

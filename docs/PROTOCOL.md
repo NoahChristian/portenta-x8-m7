@@ -185,6 +185,26 @@ without its requirement stated is the one that gets forgotten individually.
 `whoami` is the first verb and the only one guaranteed to exist at every
 version.
 
+### Who may send a verb
+
+**Anyone who can open `/dev/x8h7_ui`, and that is root only.** Every verb on
+both cores is `LINKV_OPEN`, including those that change state: `clk` sets the
+core clock, `flowhold` holds the flow line, `wdhang` stops a thread so the
+watchdog restarts the coprocessor. The coprocessor cannot tell one caller
+from another. Every frame reaches it through the host driver, and it holds no
+secret to check a credential against. Root on the host can also reflash or
+reset it through the on-board OpenOCD, so a check on the coprocessor would
+guard nothing root cannot already do.
+
+So the access control is the device's permission: `crw-------`, root. **Do
+not loosen it**, by a udev rule, a group or a `chmod`. Any user who can write
+to the device can stop the coprocessor.
+
+`LINKV_AUTH` stays in `shared/linkverb.h` for a transport whose callers can be
+told apart. A verb marked with it runs only when the table's `authorized()`
+hook says yes, and with no hook it is refused. `shared/linkverb_selftest.c`
+proves both. No verb on this board uses it.
+
 ## Identity and version negotiation
 
 Identity uses the bench's existing specification rather than a new format. The
@@ -560,7 +580,7 @@ subframes, because its `0x0B` receiver returns on an opcode it does not know.
 **Limit.** Tags wrap at 256, so a reply exactly 256 calls late would carry a
 matching tag and be accepted.
 
-### Clock write status
+### Clock status
 
 The clock's writes (`0x01` set date, `0x11` set alarm, `0x13` alarm
 interrupt on or off, on peripheral `0x03`) had no answer, so a write the
@@ -586,6 +606,15 @@ against older firmware it sends the write and reports success, as before.
 Value 4 should not arrive from Linux: the clock module declares the range
 2000 to 2099, and Linux refuses a date outside it, or one that does not
 validate, before the module runs.
+
+**A read that cannot be answered gets the same byte.** A tagged `0x02` (get
+date) or `0x12` (get alarm) is answered with 1 in place of the 7-byte date
+while the crystal has not started, and with 2 if the calendar would not
+synchronize. Before, such a read had no answer, so Linux waited out the
+module's 1.5 s reply wait and reported a timeout while a write in the same
+state failed at once with `-EAGAIN`. The host tells the two replies apart by
+length. Older firmware never sends the 1-byte form, so the host needs no
+announcement for it. Found by a code review on 2026-12-11.
 
 ### Requesting a rate is deliberately not implemented
 

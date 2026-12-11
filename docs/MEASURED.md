@@ -22441,3 +22441,52 @@ bad size) were not exercised: none can be produced from the host without a
 fault planted in the firmware, and that would take a flash to test a guess.
 The alarm test is a small program built against the `linux/rtc.h` ioctls,
 because the board's Python has no `fcntl`.
+
+## 2026-12-11 - a third review: the verb rule in the code, clock reads, two stale hashes
+
+Three findings, all taken.
+
+| Finding | Outcome |
+|---|---|
+| the open-verb decision lived only in this log and a commit message, while `shared/linkverb.h` still said an open verb "discloses nothing" | the rule is now in `shared/linkverb.h`, both verb tables and `docs/PROTOCOL.md`, "Who may send a verb": the coprocessor cannot tell callers apart, so the root-only `/dev/x8h7_ui` is the access control and must not be loosened. `LINKV_AUTH` is kept and its purpose stated |
+| a clock read in the not-ready state waited out the 1.5 s reply wait while a write failed at once | a tagged date or alarm read now gets the status byte in place of the date: 1 while the crystal has not started, 2 if the calendar would not synchronize. Built, not flashed |
+| STATUS cited image `5459bdc8` in two rows, and the hash appears in no log | both rows re-measured on the flashed image instead |
+
+**The device's permission, read on the board:** `crw------- root root
+/dev/x8h7_ui`, and no udev rule names it.
+
+**Where `5459bdc8` came from.** It entered STATUS in `63374cd` and nowhere
+else. The 0.2.0 passes of `tools/linklen.py` that day are logged under
+`948d852e`, `8116dda2`, `22da45e0` and `aed9f154`, and the analog stream run
+the row quotes is not in this log at all. Which image it was cannot be
+recovered, so both rows now cite a run that is.
+
+**The re-measurement**, on 0.2.3 image `3456e4e6`, coprocessor reset through
+OpenOCD first, 480 MHz core, 12.5 MHz link:
+
+- `tools/linklen.py`: `PASS. 9 of 9`.
+- `tools/adcstream.py --seconds 10`, 256-byte exchanges: 1250 requests, 418
+  blocks, 832 refused as no new block yet, 0 undecodable; 417 of 417 joins
+  contiguous, worst 0 us, 0 lost; 10032 sets over 10.032 s of board time =
+  1000.0 sets/s; 0 filled, 0 clipped, 0 frame check errors.
+
+| input | mean, counts | mean at 3.3 V nominal | RMS noise, counts |
+|---|---:|---:|---:|
+| A0 | 41933.0 | 2.1115 V | 231.3 |
+| A1 | 11470.9 | 0.5776 V | 211.1 |
+| A2 | 10220.9 | 0.5147 V | 43.6 |
+| A3 | 12288.2 | 0.6188 V | 111.6 |
+| A4 | 11943.3 | 0.6014 V | 114.1 |
+| A5 | 10690.5 | 0.5383 V | 104.0 |
+| A6 | 9893.4 | 0.4982 V | 51.9 |
+| A7 | 10828.3 | 0.5453 V | 113.6 |
+
+RMS noise is the standard deviation over the 10 s window. A0 is not floating
+on the bench today: something is driving it near 2.1 V. What, was not checked.
+
+**The clock-read change, built.** M7 image 104356 bytes, 0 warnings, sha256
+`8d21e8d8a4b50b275a065dabd5933dcb0c4763aec0b6014ee7ecd6cc99888375`. Host
+modules 0 warnings. Emulator `RESULT pass`. The M4 builds at 26940 bytes; its
+change is a comment. A host module from before this change treats the 1-byte
+answer as a wrong length and returns `-EIO` at once, so neither order of
+updating the two ends brings back the wait.
