@@ -45,8 +45,8 @@ extern "C" {
 
 /* The most sets a block of `channels` can hold. */
 #define ACQ_SETS_FOR(channels) \
-	((ACQ_MAX_SAMPLES / (channels)) < ACQ_MAX_SETS ? \
-	 (ACQ_MAX_SAMPLES / (channels)) : ACQ_MAX_SETS)
+	((uint16_t)((ACQ_MAX_SAMPLES / (channels)) < ACQ_MAX_SETS ? \
+		    (ACQ_MAX_SAMPLES / (channels)) : ACQ_MAX_SETS))
 
 /* One flag per SAMPLE SET, not per channel: the converter this is built for
  * samples all channels simultaneously, so a conversion is good or bad for the

@@ -86,12 +86,12 @@ int linkf_selftest(void)
 	{
 		static uint8_t obuf[LINKF_MAX_FRAME];
 		struct linkf_rx orx;
-		uint8_t frame[LINKF_MAX_FRAME];
+		uint8_t oframe[LINKF_MAX_FRAME];
 		uint8_t junk[LINKF_MAX_FRAME];
 		size_t flen;
 		size_t k;
 
-		CHECK(linkf_encode(0x01u, "after", 5, frame, sizeof(frame),
+		CHECK(linkf_encode(0x01u, "after", 5, oframe, sizeof(oframe),
 				   &flen) == LINKF_OK,
 		      "offset: a frame to find encodes");
 
@@ -118,7 +118,7 @@ int linkf_selftest(void)
 		      "offset: and the read offset never passes the write end");
 
 		/* The frame must still be found after all of that. */
-		linkf_rx_feed(&orx, frame, flen);
+		linkf_rx_feed(&orx, oframe, flen);
 		CHECK(orx.stats.frames == 1u,
 		      "offset: a frame after a bufferful of junk is found");
 
@@ -133,7 +133,7 @@ int linkf_selftest(void)
 		CHECK(linkf_rx_init(&orx, obuf, sizeof(obuf), NULL, NULL) ==
 		      LINKF_OK, "offset: state re-initializes");
 		for (k = 0; k < 20u; k++) {
-			linkf_rx_feed(&orx, frame, flen);
+			linkf_rx_feed(&orx, oframe, flen);
 		}
 		CHECK(orx.stats.frames == 20u,
 		      "offset: twenty frames in a row are all delivered");

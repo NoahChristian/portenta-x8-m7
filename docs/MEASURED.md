@@ -22225,3 +22225,40 @@ an average over minutes can.
 
 **Undo:** `systemctl disable --now x8-cpufreq.service`, then reboot or write
 `userspace` to `scaling_governor`.
+
+## 2026-12-11 - host driver changes from a code review: oversize subframes dropped, the ADC waits 1500 ms
+
+Two host-only changes, reasoning in `docs/notes/kernel/x8h7_host.md`
+("Back pressure has no deadline" and "A late reply"):
+
+- A received subframe longer than 1020 bytes is dropped whole and counted in
+  the new `rx_sub_dropped`. It was cut to 1020 bytes and handed to its
+  receiver as if complete, counted in `rx_truncated`, which is gone.
+- The ADC module's reply wait is 1500 ms, as in every other module. It was
+  100 ms.
+
+Plus two compiler warnings that appear only with `-Wshadow` and
+`-Wconversion`, flags this project's builds do not set: a shadowed local in
+`shared/linkframe_selftest.c` was renamed, and `ACQ_SETS_FOR` in
+`shared/acq.h` now yields a `uint16_t`.
+
+| Build | Result |
+|---|---|
+| Host modules, `kernel/build_x8h7_host.sh`, W=1 | 0 warnings; `x8h7_drv.ko` sha256 `0d89b1a9da4972e8...`, `x8h7_adc.ko` `20e95d847b02186f...` |
+| Emulator selftests, `tests/linkframe` on `qemu_cortex_m3` | `RESULT pass`, every suite 0 failures; 4 warnings, the linker orphan-section notes already there |
+| M7 image from the working tree | 0 warnings, 101356 bytes. Not flashed |
+
+**On the board**, installed with `kernel/deploy_x8h7_modules.py --expect-bytes
+256` (9 of 9 loaded, 256 bytes per transfer):
+
+- `rx_sub_dropped` reads 0 and `rx_truncated` no longer exists;
+  `rx_malformed`, `rx_bad_header` and `crc_errors` all 0;
+- all eight analog inputs answered (A0 42135, the others 10455 to 12650), and
+  200 reads of A0 in a row took 5.0 ms each including the shell's process
+  start, with none failing;
+- `tools/linklen.py` passed 9 of 9 lengths in both directions against
+  coprocessor image `5c59ff45`.
+
+**Not exercised:** a subframe over 1020 bytes, which the coprocessor does not
+send, so the drop path has not run; and an ADC read while the dual-converter
+stream holds both converters, which should now fail after 1.5 s.

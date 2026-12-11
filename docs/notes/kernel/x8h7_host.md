@@ -57,7 +57,7 @@ Different from the patched driver:
   `rx_malformed`. The old walk subtracted from a 16-bit remainder and could
   wrap past zero and read the stale tail of the buffer;
 - new read-only counters: `rx_bad_header`, `rx_oversize`, `rx_malformed`,
-  `rx_truncated`, `tx_dropped`. The old driver kept the first two on the
+  `rx_sub_dropped`, `tx_dropped`. The old driver kept the first two on the
   device where nothing could read them;
 - the packet dump is always compiled in, and prints a bounded summary;
 - the debug tap hands over the whole superframe, header included.
@@ -91,6 +91,43 @@ woken by the line's rising edge (patch 0023); its 100 ms timeout is a re-check
 of the level, not a limit, and a pause that the re-check ended rather than an
 edge is counted in `flow_recheck`.
 
+**What that costs, from a review on 2026-12-11.** A coprocessor that wedges
+with the line held stops every bridged driver: each waits on the link lock or
+inside this wait, in uninterruptible sleep, so the kernel prints hung-task
+warnings after 120 s and `rmmod` hangs until the line is released. The
+review suggested a long bound that returns `-EBUSY` and counts. It was not
+adopted, because a bound is exactly the deadline this section rules out.
+What would cover the case without one is a watchdog on the coprocessor, which
+resets it and so releases the line; it has none today. Whether the
+application processor's resync service notices a held line has not been
+checked.
+
+## A late reply
+
+A request and its reply are matched by opcode alone (`x8h7_call`). A call
+that times out disarms, so a reply arriving while nothing is armed is
+refused. But a reply arriving after the next call with the same opcode has
+armed is taken as that call's answer. Found by the same review.
+
+- **The ADC is the exposed module.** Its opcode names the input, so the
+  risk is a later read of the same input. Its wait was 100 ms while every
+  other module waits 1500 ms, and during a stream the flow wait plus one
+  65536-byte exchange (about 21 ms) spends part of that before the request
+  is even sent. Raised to 1500 ms on 2026-12-11. The cost: a read while the
+  dual-converter stream holds both converters, which the coprocessor never
+  answers, now fails after 1.5 s instead of 0.1 s.
+- **The GPIO read** checks the line number in its reply, which protects a
+  read of a different line and not a repeat of the same one.
+- **The real fix is a sequence byte**, sent in the request and echoed in the
+  reply, so a reply names the request it answers. That is a change to both
+  ends, and it needs a coprocessor flash. The vendor's driver sends no such
+  byte, so the coprocessor must echo one only when a request carries it.
+
+A host-only discard of "the next matching reply after a timeout" was
+considered and rejected: when the late reply never comes, it discards the
+next real reply instead, that call times out too, and every call after it
+stays one reply out of step.
+
 ## The byte pipe
 
 `/dev/x8h7_ui`. A write of up to 65532 bytes is cut into subframes of at most
@@ -123,7 +160,7 @@ opcode n + 1 and no payload, answered with the same opcode carrying one
 16-bit little-endian count. The coprocessor sends no reply when it cannot
 convert, for example while the dual-converter stream holds both converters,
 so a missing reply is the normal failure and the read returns `-ETIMEDOUT`
-after 100 ms, never a number (patch 0006: the old module once reported a
+after 1500 ms, never a number (patch 0006: the old module once reported a
 timed-out read as a reading of -110). The analog stream travels on the byte
 pipe, so nothing unsolicited arrives on `0x01`.
 

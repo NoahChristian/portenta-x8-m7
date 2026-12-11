@@ -43,12 +43,14 @@
 /*
  * The most data one received subframe can hand a receiver. The coprocessor
  * splits at the same number (X8H7_PEER_SUBPKT_MAX in shared/x8h7.h), so a
- * larger one is a disagreement and is truncated and counted.
+ * larger one is a disagreement and is dropped and counted.
  */
 #define X8H7_SUBFRAME_MAX    1020u
 
-/* How long a request waits for its reply unless the caller says otherwise. */
-#define X8H7_REPLY_TIMEOUT   (HZ / 10)
+/* How long a request waits for its reply unless the caller says otherwise.
+ * The same 1500 ms the other modules use. See docs/notes/kernel/x8h7_host.md,
+ * "A late reply". */
+#define X8H7_REPLY_TIMEOUT   msecs_to_jiffies(1500)
 
 struct x8h7_subframe {
 	u8  peripheral;

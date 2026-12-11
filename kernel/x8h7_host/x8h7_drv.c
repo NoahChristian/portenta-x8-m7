@@ -172,11 +172,11 @@ module_param_named(crc_checked, x8h7_crc_checked, ulong, 0444);
 module_param_named(crc_errors, x8h7_crc_errors, ulong, 0444);
 
 static unsigned long x8h7_rx_bad_header, x8h7_rx_oversize;
-static unsigned long x8h7_rx_malformed, x8h7_rx_truncated, x8h7_tx_dropped;
+static unsigned long x8h7_rx_malformed, x8h7_rx_sub_dropped, x8h7_tx_dropped;
 module_param_named(rx_bad_header, x8h7_rx_bad_header, ulong, 0444);
 module_param_named(rx_oversize, x8h7_rx_oversize, ulong, 0444);
 module_param_named(rx_malformed, x8h7_rx_malformed, ulong, 0444);
-module_param_named(rx_truncated, x8h7_rx_truncated, ulong, 0444);
+module_param_named(rx_sub_dropped, x8h7_rx_sub_dropped, ulong, 0444);
 module_param_named(tx_dropped, x8h7_tx_dropped, ulong, 0444);
 
 /* Frame stamps: frames that carried one, repeats dropped, numbers skipped. */
@@ -545,17 +545,17 @@ static void x8h7_walk(struct x8h7_link *l, const u8 *p, unsigned int size)
 					    len, size);
 			return;
 		}
-		if (periph < X8H7_PERIPH_COUNT && x8h7_rx[periph].fn) {
+		/* Too long for a receiver: dropped whole, never handed over cut
+		 * short as if complete. The walk continues past it. */
+		if (len > X8H7_SUBFRAME_MAX) {
+			x8h7_rx_sub_dropped++;
+			pr_warn_ratelimited("x8h7: peripheral %u sent a %u-byte subframe, over %u, dropped (%lu so far)\n",
+					    periph, len, X8H7_SUBFRAME_MAX,
+					    x8h7_rx_sub_dropped);
+		} else if (periph < X8H7_PERIPH_COUNT && x8h7_rx[periph].fn) {
 			sf->peripheral = periph;
 			sf->opcode = op;
 			sf->size = len;
-			if (sf->size > X8H7_SUBFRAME_MAX) {
-				x8h7_rx_truncated++;
-				pr_warn_ratelimited("x8h7: peripheral %u sent a %u-byte subframe, truncated to %u\n",
-						    periph, len,
-						    X8H7_SUBFRAME_MAX);
-				sf->size = X8H7_SUBFRAME_MAX;
-			}
 			memcpy(sf->data, p + off + X8H7_SUBHDR_BYTES, sf->size);
 			x8h7_rx[periph].fn(x8h7_rx[periph].ctx, sf);
 		}
