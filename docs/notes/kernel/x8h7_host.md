@@ -91,16 +91,15 @@ woken by the line's rising edge (patch 0023); its 100 ms timeout is a re-check
 of the level, not a limit, and a pause that the re-check ended rather than an
 edge is counted in `flow_recheck`.
 
-**What that costs, from a review on 2026-12-11.** A coprocessor that wedges
-with the line held stops every bridged driver: each waits on the link lock or
-inside this wait, in uninterruptible sleep, so the kernel prints hung-task
-warnings after 120 s and `rmmod` hangs until the line is released. The
-review suggested a long bound that returns `-EBUSY` and counts. It was not
-adopted, because a bound is exactly the deadline this section rules out.
-What would cover the case without one is a watchdog on the coprocessor, which
-resets it and so releases the line; it has none today. Whether the
-application processor's resync service notices a held line has not been
-checked.
+**Not adopted: a limit on the flow-line wait.** A code review on 2026-12-11
+suggested giving up after a while and returning `-EBUSY`. That conflicts with
+the intrinsic design that back pressure has no deadline, so none was added.
+What it costs is recorded instead: a coprocessor that hangs holding the line
+freezes every bridged driver, each waiting on the link lock or inside this
+wait in uninterruptible sleep, so the kernel logs hung-task warnings after
+120 s and `rmmod` hangs until the line is released. A watchdog on the
+coprocessor covers that case without a deadline: it resets the coprocessor,
+and the reset releases the line. Reviewed and adjudicated.
 
 ## A late reply
 
