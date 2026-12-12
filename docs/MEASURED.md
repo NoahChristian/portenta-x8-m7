@@ -22912,3 +22912,28 @@ two is that the board was handled and left unpowered for the stock run.
 A width read long by a constant, with the period exact, is what a shifted
 edge at the input produces; whether that is the jumper, or a capture sitting
 on a tick boundary since the cold start, was not settled.
+
+## 2026-12-11 - the divider tool reads through regpeek
+
+`tools/ecspi_divider_board.py` now reads `CONREG` and `PERIODREG` by running
+`tools/regpeek.c` (default `/tmp/regpeek`, or a path given as its argument)
+in place of `os.pread` on `/dev/mem`, which "the stock bus clock, measured"
+found cannot reach a device register on this processor. The root clock
+comes from `ecspi3_root_clk/clk_rate` in debugfs, mounting it if needed, in
+place of a column of `clk_summary`, whose layout differs between the two
+kernels here. On this project's image, 0.2.4 at both ends:
+
+```
+CONREG      0x3FF030F1
+PERIODREG   0x00000000
+  burst length    1024 bits
+  PRE_DIVIDER     3   (divides by 4)
+  POST_DIVIDER    0   (divides by 1)
+root clock      50.000 MHz
+SERIAL CLOCK    12.500 MHz
+```
+
+`devmem2 0x30840008` read `0x3FF030F1` beside it. Given a reader path that
+does not exist, it refuses with exit 2 and says how to build one. It has
+not been run on the stock image; the reading there was taken by hand with
+the same reader.
