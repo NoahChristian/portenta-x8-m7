@@ -235,6 +235,20 @@ def fill_totals(frames):
     return out
 
 
+S_UNKNOWN = 0x01
+BENCH_VERBS_ABSENT = (
+    "the coprocessor answered txfill with \"no such verb\": this image was "
+    "built without the bench verbs, which is the default. Build the M7 with "
+    "-DCONFIG_X8_BENCH_VERBS=y to measure the return path.")
+
+
+def txfill_refused(frames):
+    """True when a txfill reply says the verb is not in this build."""
+    return any(ftype == T_REPLY and len(payload) >= 3
+               and payload[0] == V_TXFILL and payload[2] == S_UNKNOWN
+               for _off, ftype, payload in frames)
+
+
 def produced(before, after):
     """Bytes the generator emitted between two readings of `fill_total`.
 
@@ -372,6 +386,11 @@ def selftest():
     check(len(r["frames"]) == 2, "two frames are both extracted")
     check(fill_totals(r["frames"]) == [4096],
           "and only the txfill reply yields a total")
+    check(not txfill_refused(r["frames"]),
+          "a txfill reply carrying a total is not a refusal")
+    refused = scan(lf.encode(T_REPLY, bytes([V_TXFILL, 0, S_UNKNOWN])))
+    check(txfill_refused(refused["frames"]),
+          "a txfill reply of \"no such verb\" names the build, not a loss")
 
     bad = 0
     for what, ok in checks:
@@ -568,6 +587,8 @@ def capture(board, fill, seconds, cap, settle):
     # 256 and 512 bytes, and that was recorded as a link loss until
     # 2026-12-08.
     res = scan(blob)
+    if txfill_refused(res["frames"]):
+        return (None, None, meta, BENCH_VERBS_ABSENT)
     totals = fill_totals(res["frames"])
     prod = produced(totals[0], totals[-1]) if len(totals) >= 2 else None
     return (res, prod, meta, None)

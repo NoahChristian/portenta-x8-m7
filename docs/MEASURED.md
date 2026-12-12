@@ -23192,3 +23192,47 @@ journal holds no second entry for it.
 `tools/linklen.py` on the new image passed, 9 of 9 lengths, both
 directions. The M4 still runs the v0.2.4 release image, and the host
 modules are `a9d37a8f`, from `a9cb2df`.
+
+## 2026-12-11 - the signature checker's parser, and the bench verbs off by default
+
+A third review. Nothing was flashed.
+
+**Three defects in `tools/ecdsa_p256.py`, each now refused by its
+self-check:**
+
+- The public key's order check could not fail. `_mul` reduces its scalar
+  modulo N, so N times any point, (1, 2) included, came out as infinity.
+  It is deleted. P-256's cofactor is 1, so the on-curve check is the whole
+  validation.
+- `der_to_rs` accepted bytes after s inside the sequence. The committed
+  code parsed `30 08 02 01 01 02 01 01 00 00` as (1, 1); it now raises
+  `SignatureError`.
+- A header cut off before s raised `IndexError`, not `SignatureError`.
+  The committed code raised `IndexError` on `30 06 02 04 01 02 03 04`. The
+  first draft of the new case, `30 06 02 04 aa bb cc dd`, was refused by
+  the negative-integer check before reaching the missing bounds check, so
+  it would have passed on the old code too; the case uses bytes with the
+  top bit clear.
+
+`prepare` reinstalled the checker on the board, with the key unchanged.
+The board-side check gave the same three results as before: the v0.2.5
+image valid in 1.1 s, a flipped byte not valid, an M4 image refused.
+
+**`CONFIG_X8_BENCH_VERBS` now defaults to off.** Built from this tree:
+
+```
+m7        99256 bytes  a7b743d385ceb6cf  bench verb names: 0
+m7-bench 104360 bytes  b3fefa973178631c  bench verb names: 4
+```
+
+The bench form, built with `-DCONFIG_X8_BENCH_VERBS=y`, is byte-identical to
+the v0.2.5 release image. `tools/linkfill.py` now names a production image
+when `txfill` answers "no such verb", instead of reporting a capture with
+no fill totals.
+
+**Neither release image holds a path-like string**: 0 matches for
+`/home`, `/mnt`, `builder`, `zephyrproject`, `.c` or `.h` in either. So a
+build in another directory can match, and continuous integration now
+rebuilds the latest release at its tag and compares the images with the
+signed files in that release. The first run of that job is the first
+check of a build on a machine other than this one.

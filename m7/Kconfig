@@ -7,7 +7,7 @@ mainmenu "Portenta X8 Cortex-M7"
 
 config X8_BENCH_VERBS
 	bool "Verbs that make the link or the part misbehave on purpose"
-	default y
+	default n
 	help
 	  crcpol, flowhold, txfill and wdhang, and the setting half of clk.
 	  Each one exists so a mechanism can be seen to work: the check-field
@@ -16,8 +16,9 @@ config X8_BENCH_VERBS
 	  to a rung. tools/linklen.py and tools/linkfill.py need txfill, and
 	  the clock sweeps need clk.
 
-	  Say n for a tenant's production image. The four verbs then answer
-	  "no such verb", and clk still reports the rate the part is running
-	  at but refuses to change it.
+	  Off by default, so an image built from a fresh clone cannot be made
+	  to misbehave on command. Off, the four verbs answer "no such verb",
+	  and clk still reports the rate the part is running at but refuses to
+	  change it. Say y, with -DCONFIG_X8_BENCH_VERBS=y, for a bench image.
 
 source "Kconfig.zephyr"

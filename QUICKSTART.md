@@ -18,7 +18,7 @@ skips its signing checks and still prints a pass.
 
 ```sh
 pip install -r tools/requirements-ci.txt   # cryptography, at that version
-python tools/selftests.py                  # all of them: 32, one line each
+python tools/selftests.py                  # all of them, one line each
 ```
 
 `tools/selftests.py` is what continuous integration runs. It finds every tool

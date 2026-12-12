@@ -122,6 +122,10 @@ def der_to_rs(sig):
     out = []
     off = 2
     for which in ("r", "s"):
+        # Bounds first: an index past the end raises IndexError, which is
+        # not a SignatureError and escapes a caller's "no verdict" handling.
+        if off + 2 > len(sig):
+            raise SignatureError("%s's DER header is cut off" % which)
         if sig[off] != 0x02:
             raise SignatureError("expected a DER INTEGER tag for %s, found "
                                  "0x%02x" % (which, sig[off]))
@@ -139,6 +143,11 @@ def der_to_rs(sig):
                                  % which)
         out.append(int.from_bytes(raw, "big"))
         off += 2 + ilen
+    # Nothing may follow s inside the sequence: bytes there would make two
+    # different files carry the same signature.
+    if off != len(sig):
+        raise SignatureError("%d bytes follow s inside the DER sequence"
+                             % (len(sig) - off))
     return out[0], out[1]
 
 
@@ -151,11 +160,13 @@ def parse_point(blob):
         raise SignatureError("public key is not an uncompressed point "
                              "(leading byte 0x%02x, expected 0x04)" % blob[0])
     pt = (int.from_bytes(blob[1:33], "big"), int.from_bytes(blob[33:65], "big"))
+    # The on-curve check is the whole validation. P-256's cofactor is 1, so
+    # every curve point other than infinity has order N, and an uncompressed
+    # encoding cannot express infinity. There is no separate order check:
+    # `_mul` reduces its scalar modulo N, so N * Q would come out as infinity
+    # for any input at all and could never fail.
     if not _on_curve(pt):
         raise SignatureError("the public key point is not on curve P-256")
-    if _mul(N, pt) is not INF:
-        raise SignatureError("the public key point is not of the curve's "
-                             "order")
     return pt
 
 
@@ -272,16 +283,32 @@ def self_check():
         problems.append("r = 0 verified")
     if verify(q, VECTOR_MSG, der(r, N)):
         problems.append("s = n verified")
+    # Each must raise SignatureError specifically: any other exception
+    # escapes a caller's "no verdict" handling.
     for bad, why in ((b"", "empty"),
                      (b"\x31\x06\x02\x01\x01\x02\x01\x01", "wrong tag"),
                      (b"\x30\x06\x02\x01\x01\x02\x02\x01", "truncated"),
                      (b"\x30\x08\x02\x02\x00\x01\x02\x01\x01\x00",
-                      "non-minimal integer")):
+                      "non-minimal integer"),
+                     (b"\x30\x08\x02\x01\x01\x02\x01\x01\x00\x00",
+                      "bytes after s inside the sequence"),
+                     (b"\x30\x06\x02\x04\x01\x02\x03\x04",
+                      "s's header past the end")):
         try:
             der_to_rs(bad)
             problems.append("a malformed signature (%s) parsed" % why)
         except SignatureError:
             pass
+        except Exception as exc:                        # noqa: BLE001
+            problems.append("a malformed signature (%s) raised %s, not "
+                            "SignatureError" % (why, type(exc).__name__))
+    # (1, 2) is not on the curve. The on-curve check is the only thing that
+    # refuses it: N * (1, 2) computes as infinity, like N times anything.
+    try:
+        parse_point(b"\x04" + (1).to_bytes(32, "big") + (2).to_bytes(32, "big"))
+        problems.append("the off-curve point (1, 2) was accepted as a key")
+    except SignatureError:
+        pass
     return problems
 
 

@@ -78,6 +78,74 @@ jobs:
       - name: all nine modules, failing on any compiler warning
         run: bash kernel/x8h7_host/ci/build.sh "$RUNNER_TEMP/x8h7-ci"
 
+  reproduce:
+    name: the latest release rebuilds byte for byte from its tag
+    # QUICKSTART.md says a tag rebuilds its release exactly. This checks it:
+    # build at the tag with the epoch that tag's QUICKSTART.md records, and
+    # compare each image with the one inside the release's signed file,
+    # whose own hash is checked against the release's SHA256SUMS first.
+    # Every step uses the tag's own files, so a later change to the tools
+    # cannot make an old release pass.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: the latest release's tag
+        id: rel
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "latest release: $tag"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: portenta-x8-m7
+          ref: ${{ steps.rel.outputs.tag }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - uses: zephyrproject-rtos/action-zephyr-setup@cc223fe61661d8573c1cd3f95f72f90cce729ae9 # v1.0.16
+        with:
+          app-path: portenta-x8-m7
+          toolchains: arm-zephyr-eabi
+          sdk-version: 1.0.1
+
+      - name: the release's files, checked against its SHA256SUMS
+        run: |
+          mkdir rel
+          gh release download "${{ steps.rel.outputs.tag }}" --repo "$GITHUB_REPOSITORY" \
+            --dir rel --pattern 'SHA256SUMS' --pattern '*.signed.bin'
+          (cd rel && sha256sum -c SHA256SUMS --ignore-missing --strict)
+          test "$(ls rel/*.signed.bin | wc -l)" -eq 2
+
+      - name: build both images at the tag, compare with the release
+        run: |
+          epoch=$(grep -o 'SOURCE_DATE_EPOCH=[0-9]*' portenta-x8-m7/QUICKSTART.md | head -1 | cut -d= -f2)
+          test -n "$epoch"
+          echo "SOURCE_DATE_EPOCH=$epoch, from the tag's QUICKSTART.md"
+          export SOURCE_DATE_EPOCH=$epoch
+          bad=0
+          for core in m7 m4; do
+            west build -p always -b arduino_portenta_x8/stm32h747xx/$core \
+              -d build/$core portenta-x8-m7/$core \
+              -- -DBOARD_ROOT=$GITHUB_WORKSPACE/portenta-x8-m7 > build-$core.log 2>&1 \
+              || { tail -30 build-$core.log; exit 1; }
+            built=$(sha256sum build/$core/zephyr/zephyr.bin | cut -d' ' -f1)
+            out=$(python portenta-x8-m7/tools/imgsign.py checksig \
+                    --pub portenta-x8-m7/tools/update_pubkey.h --core $core \
+                    --in rel/$core-*.signed.bin)
+            echo "$out"
+            echo "$out" | grep -q 'VERDICT *valid' || { echo "$core: release signature not valid"; bad=1; }
+            released=$(echo "$out" | grep -o 'sha256 [0-9a-f]*' | head -1 | cut -d' ' -f2)
+            echo "$core built    $built"
+            echo "$core released $released"
+            [ "$built" = "$released" ] || { echo "$core: DIFFERS"; bad=1; }
+          done
+          exit $bad
+
   firmware:
     name: west build
     runs-on: ubuntu-24.04
@@ -109,14 +177,22 @@ jobs:
           -d build/m7 portenta-x8-m7/m7
           -- -DBOARD_ROOT=$GITHUB_WORKSPACE/portenta-x8-m7
 
-      # The production form, without the bench verbs. Built so the form a
-      # tenant ships cannot stop compiling while every bench build passes.
-      - name: build the Cortex-M7 image without the bench verbs
+      # The default build is the one a clone ships, so it must carry none
+      # of the verbs that make the part misbehave on purpose.
+      - name: the default Cortex-M7 image carries no bench verb
+        run: |
+          n=$(strings build/m7/zephyr/zephyr.elf | grep -cxE 'wdhang|txfill|flowhold|crcpol' || true)
+          echo "bench verb names in the default image: $n"
+          test "$n" -eq 0
+
+      # The bench form, with them. Built so it cannot stop compiling while
+      # the default build passes.
+      - name: build the Cortex-M7 bench image
         run: >
           west build -p always -b arduino_portenta_x8/stm32h747xx/m7
-          -d build/m7-prod portenta-x8-m7/m7
+          -d build/m7-bench portenta-x8-m7/m7
           -- -DBOARD_ROOT=$GITHUB_WORKSPACE/portenta-x8-m7
-          -DCONFIG_X8_BENCH_VERBS=n
+          -DCONFIG_X8_BENCH_VERBS=y
 
       - name: build the Cortex-M4 image
         run: >

@@ -488,9 +488,11 @@ them. With the default build the other end observes nothing new. The same
 verbs answer as in 0.2.4, and only the order of their rows in the table
 changed. What changed is how the image can be built:
 
-- **`CONFIG_X8_BENCH_VERBS`** (`m7/Kconfig`), on by default. Off, it leaves
-  `crcpol`, `flowhold`, `txfill` and `wdhang` out, and `clk` reports
-  without changing the rate. docs/PROTOCOL.md, "Who may send a verb".
+- **`CONFIG_X8_BENCH_VERBS`** (`m7/Kconfig`), on by default in 0.2.5. Off,
+  it leaves `crcpol`, `flowhold`, `txfill` and `wdhang` out, and `clk`
+  reports without changing the rate. docs/PROTOCOL.md, "Who may send a
+  verb". The default became off after the 0.2.5 release, so a fresh
+  clone builds the safe form and a bench image opts in.
 - **Verb numbers and stream kind bytes are checked at compile time**, so a
   duplicate stops the build.
 - **The slow-path source is registered in `m7/src/tenant.c`** as

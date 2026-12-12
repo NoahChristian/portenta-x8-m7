@@ -105,11 +105,11 @@ of four. That bound keeps every block inside one frame.
 ## Before it runs on the board
 
 - `python tools/selftests.py` and `python tools/linkcheck.py` pass.
-- For a production image, build with `-DCONFIG_X8_BENCH_VERBS=n`. That leaves
-  out the verbs that make the link or the part misbehave on purpose (`crcpol`,
-  `flowhold`, `txfill`, `wdhang`), and `clk` reports without changing the
-  rate. `tools/linklen.py` and the clock sweeps need them, so bench images
-  keep the default. `m7/Kconfig` has the list.
+- The default build is the production form. It leaves out the verbs that
+  make the link or the part misbehave on purpose (`crcpol`, `flowhold`,
+  `txfill`, `wdhang`), and `clk` reports without changing the rate.
+  `tools/linklen.py` and the clock sweeps need them, so a bench image is
+  built with `-DCONFIG_X8_BENCH_VERBS=y`. `m7/Kconfig` has the list.
 - Build, sign and load through path 2 of `QUICKSTART.md`: `stage`, `flash`,
   `gate`, `confirm`. The gate is what marks an image good.
 - What a tenant costs the bridged peripherals: a peripheral read waits for
