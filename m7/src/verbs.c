@@ -738,6 +738,14 @@ static uint8_t verb_exch(void *ctx, const uint8_t *args, uint16_t args_len,
 }
 
 /*
+ * BENCH VERBS: crcpol, flowhold and txfill below, and wdhang. Each makes the
+ * link or the part misbehave on purpose so a mechanism can be seen to work,
+ * and a tenant's production image has no use for any of them.
+ * CONFIG_X8_BENCH_VERBS=n leaves them out, so they answer "no such verb"; see
+ * m7/Kconfig.
+ */
+#ifdef CONFIG_X8_BENCH_VERBS
+/*
  * Choose what this end does about the application frame's check field.
  *
  * ARGUMENT IS 0, 1 OR 2 - mandatory, optional, ignored - as decimal text,
@@ -950,6 +958,7 @@ static uint8_t verb_crcpol(void *ctx, const uint8_t *args, uint16_t args_len,
 	*out_len = (size_t)n;
 	return LINKV_S_OK;
 }
+#endif /* CONFIG_X8_BENCH_VERBS */
 
 /*
  * A peer field as text, or the word for not having been told.
@@ -1237,6 +1246,21 @@ static uint8_t verb_clk(void *ctx, const uint8_t *args, uint16_t args_len,
 	int n;
 
 	(void)ctx;
+
+	/*
+	 * WITHOUT THE BENCH VERBS, `clk` STILL REPORTS: the rate is the
+	 * provenance of every figure. Only commanding a rate is refused.
+	 */
+	if (!IS_ENABLED(CONFIG_X8_BENCH_VERBS) && args_len > 0u) {
+		static const char why[] = "clock changes are a bench verb";
+
+		if (out_cap < sizeof(why) - 1u) {
+			return LINKV_S_TOO_BIG;
+		}
+		memcpy(out, why, sizeof(why) - 1u);
+		*out_len = sizeof(why) - 1u;
+		return LINKV_S_DENIED;
+	}
 
 	/*
 	 * `clk keep` HOLDS THE RATE A TRIAL REACHED, and is recognized before
@@ -1550,6 +1574,7 @@ static uint8_t verb_adcdual(void *ctx, const uint8_t *args,
 	return LINKV_S_OK;
 }
 
+#ifdef CONFIG_X8_BENCH_VERBS
 static uint8_t verb_wdhang(void *ctx, const uint8_t *args, uint16_t args_len,
                            uint8_t *out, size_t out_cap, size_t *out_len)
 {
@@ -1573,6 +1598,7 @@ static uint8_t verb_wdhang(void *ctx, const uint8_t *args, uint16_t args_len,
 	*out_len = (size_t)n;
 	return LINKV_S_OK;
 }
+#endif /* CONFIG_X8_BENCH_VERBS */
 
 static const struct linkv_row verb_rows[] = {
 	{ LINKV_V_WHOAMI, LINKV_OPEN, "whoami", whoami_app_verb },
@@ -1581,15 +1607,48 @@ static const struct linkv_row verb_rows[] = {
 	{ V_STATS,        LINKV_OPEN, "stats",  verb_stats },
 	{ V_WIRE,         LINKV_OPEN, "wire",   verb_wire },
 	{ V_EXCH,         LINKV_OPEN, "exch",   verb_exch },
-	{ V_CRCPOL,       LINKV_OPEN, "crcpol", verb_crcpol },
-	{ V_FLOWHOLD,     LINKV_OPEN, "flowhold", verb_flowhold },
-	{ V_TXFILL,       LINKV_OPEN, "txfill", verb_txfill },
 	{ V_PROTO,        LINKV_OPEN, "proto",  verb_proto },
 	{ V_DWT,          LINKV_OPEN, "dwt",    verb_dwt },
 	{ V_CLK,          LINKV_OPEN, "clk",    verb_clk },
 	{ V_ADCDUAL,      LINKV_OPEN, "adcdual", verb_adcdual },
+#ifdef CONFIG_X8_BENCH_VERBS
+	{ V_CRCPOL,       LINKV_OPEN, "crcpol", verb_crcpol },
+	{ V_FLOWHOLD,     LINKV_OPEN, "flowhold", verb_flowhold },
+	{ V_TXFILL,       LINKV_OPEN, "txfill", verb_txfill },
 	{ V_WDHANG,       LINKV_OPEN, "wdhang", verb_wdhang },
+#endif
 };
+
+/*
+ * EVERY VERB NUMBER ONCE, CHECKED BY THE COMPILER. linkv_find returns the
+ * first row that matches, so a second row on a taken number is never reached
+ * and nothing at run time says so. A duplicate case label is a compile error,
+ * so this switch refuses the build instead. It lists the bench verbs whether
+ * or not they are built, so a number stays taken when they are left out.
+ * Add a new verb's number here as well as to the table.
+ */
+static inline __unused void verb_numbers_are_unique(uint8_t v)
+{
+	switch (v) {
+	case LINKV_V_WHOAMI: case V_BLOCK: case V_STATS: case V_WIRE:
+	case V_EXCH: case V_CRCPOL: case V_FLOWHOLD: case V_PROTO:
+	case V_TXFILL: case V_DWT: case V_CLK: case V_PERIPH:
+	case V_ADCDUAL: case V_WDHANG:
+	/* The Cortex-M4's numbers ride the same byte. */
+	case M4_V_WHOAMI: case M4_V_BLOCK: case M4_V_STATS:
+		break;
+	default:
+		break;
+	}
+}
+
+/* A number in the M4's range is passed across before this table is read. */
+#define V_OWN(v) BUILD_ASSERT((v) < M4_VERB_FIRST, #v " is in the M4's range")
+V_OWN(V_BLOCK); V_OWN(V_STATS); V_OWN(V_WIRE); V_OWN(V_EXCH);
+V_OWN(V_CRCPOL); V_OWN(V_FLOWHOLD); V_OWN(V_PROTO); V_OWN(V_TXFILL);
+V_OWN(V_DWT); V_OWN(V_CLK); V_OWN(V_PERIPH); V_OWN(V_ADCDUAL);
+V_OWN(V_WDHANG);
+
 
 const struct linkv_table verb_table = {
 	.rows = verb_rows,

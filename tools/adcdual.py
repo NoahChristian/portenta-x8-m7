@@ -151,8 +151,13 @@ def continuity(chunks, first=0):
     return gaps, backwards, skipped
 
 
-def account(blob):
-    """Everything one run can say, from its captured bytes alone."""
+def account(blob, host_dropped):
+    """Everything one run can say, from its captured bytes and the bytes the
+    host's queue dropped during the capture.
+
+    `host_dropped` is required, not defaulted: None means the count could not
+    be read, and a verdict then fails, because a run whose host-side losses
+    are unknown cannot be called lossless."""
     res = parse(blob)
     reps = replies(res["frames"])
     # BY POSITION, NOT BY CONTENT. The capture writes exactly two requests,
@@ -162,7 +167,8 @@ def account(blob):
     # was there and named the reason.
     start = reps[0] if len(reps) >= 2 else None
     stop = reps[-1] if len(reps) >= 2 else None
-    a = {"parse": res, "start": start, "stop": stop, "why": None}
+    a = {"parse": res, "start": start, "stop": stop, "why": None,
+         "host_dropped": host_dropped}
     if start is None:
         a["why"] = ("the capture did not hold both a start and a stop reply "
                     "(%d adcdual replies found)" % len(reps))
@@ -229,19 +235,33 @@ def verdict(a):
     if a["outside"]:
         bad.append("%d chunks outside the start and stop replies"
                    % a["outside"])
+    bad.extend(host_queue_faults(a))
     return (not bad), bad
+
+
+def host_queue_faults(a):
+    """Why the host's own queue spoils the point, if it does. A subframe
+    the queue dropped was counted as delivered by the coprocessor and never
+    reached this reader."""
+    if a["host_dropped"] is None:
+        return ["the host queue's drop count was not read"]
+    if a["host_dropped"]:
+        return ["%d bytes dropped whole by the host queue"
+                % a["host_dropped"]]
+    return []
 
 
 def stream_consistent(a):
     """The link-side half of the verdict only: every pair the coprocessor
-    sent arrived, in order, with nothing unclassified. Drops at the source
-    do not make a transfer-rate point untrustworthy; a short delivery
-    does."""
+    sent arrived, in order, with nothing unclassified, and the host queue
+    dropped nothing. Drops at the source do not make a transfer-rate point
+    untrustworthy; a short delivery does."""
     if a.get("why"):
         return False
     return (a["received"] == a["delivered"] and not a["backwards"]
             and a["skipped"] == (a["dropped"] or 0)
-            and not a["parse"]["junk"] and not a["outside"])
+            and not a["parse"]["junk"] and not a["outside"]
+            and not host_queue_faults(a))
 
 
 # ---------------------------------------------------------------- board
@@ -263,7 +283,8 @@ def capture(board, code, seconds, hz):
             hexparts.append(line[4:])
             continue
         bits = line.split()
-        if len(bits) == 3 and bits[0] in ("drv_before", "drv_after"):
+        if len(bits) == 3 and bits[0] in ("drv_before", "drv_after",
+                                          "ui_before", "ui_after"):
             try:
                 meta.setdefault(bits[0], {})[bits[1]] = int(bits[2])
             except ValueError:
@@ -272,6 +293,17 @@ def capture(board, code, seconds, hz):
         return None, meta, ("the capture produced no bytes: %s"
                             % " / ".join(out.strip().splitlines()[-4:]))
     return bytes.fromhex("".join(hexparts)), meta, None
+
+
+def host_drops(meta):
+    """Bytes the host's byte-pipe queue dropped across the whole capture, or
+    None when either reading is missing. linkfill_board.py takes them after
+    the drain and after the tail."""
+    b = meta.get("ui_before", {})
+    e = meta.get("ui_after", {})
+    if "ui_rx_dropped" not in b or "ui_rx_dropped" not in e:
+        return None
+    return e["ui_rx_dropped"] - b["ui_rx_dropped"]
 
 
 def drv_errors(meta):
@@ -370,7 +402,7 @@ def main():
                     if cwhy:
                         print("  %6d  %8.2f  %s" % (size, hz / 1e6, cwhy))
                         continue
-                    a = account(blob)
+                    a = account(blob, host_drops(meta))
                     bad_chk, _checked = drv_errors(meta)
                     ok, why_not = verdict(a)
                     print(row_text(size, hz, a, bad_chk, ok, why_not))
@@ -451,12 +483,25 @@ def selftest():
     start = _reply([("cmd_rc", "0"), ("active", "1")])
     clean = (start + _chunk(0, 253) + _chunk(253, 253) + _chunk(506, 94)
              + _reply(_stop_fields(), 0x22))
-    a = account(clean)
+    a = account(clean, 0)
     ok, why = verdict(a)
     check(ok, "a whole run with three contiguous chunks is lossless: %s"
           % why)
     check(a["received"] == 600 and a["chunks"] == 3, "and counts 600 pairs")
     check(abs(a["window_s"] - 1.0) < 1e-9, "the window is cycles over rate")
+
+    # The host queue's drops. The same clean stream, with the count read as
+    # an increase or not read at all, must fail both halves of the verdict.
+    a = account(clean, 1020)
+    check(not verdict(a)[0] and not stream_consistent(a),
+          "bytes dropped by the host queue fail the point")
+    a = account(clean, None)
+    check(not verdict(a)[0] and not stream_consistent(a),
+          "an unread host drop count fails the point")
+    check(host_drops({"ui_before": {"ui_rx_dropped": 5},
+                      "ui_after": {"ui_rx_dropped": 9}}) == 4
+          and host_drops({"ui_before": {"ui_rx_dropped": 5}}) is None,
+          "the drop count is after less before, or None when one is missing")
 
     # A chunk whose first byte sits on a frame preamble value is still a
     # chunk: 0xAD is not 0xA5.
@@ -465,7 +510,7 @@ def selftest():
     dropped = (start + _chunk(0, 100) + _chunk(400, 200)
                + _reply(_stop_fields(produced=600, delivered=300,
                                      dropped=300), 0x22))
-    a = account(dropped)
+    a = account(dropped, 0)
     ok, why = verdict(a)
     check(not ok, "a run that dropped at the source is not lossless")
     check(a["skipped"] == 300 and stream_consistent(a),
@@ -473,30 +518,30 @@ def selftest():
 
     lost = (start + _chunk(0, 100) + _chunk(200, 100)
             + _reply(_stop_fields(produced=300, delivered=300), 0x22))
-    a = account(lost)
+    a = account(lost, 0)
     check(not stream_consistent(a),
           "a chunk lost on the link is inconsistent: delivered 300, got 200")
 
     torn = (start + _chunk(0, 10, torn=True)
             + _reply(_stop_fields(produced=10, delivered=10, torn=1), 0x22))
-    check(not verdict(account(torn))[0], "a torn chunk is not lossless")
+    check(not verdict(account(torn, 0))[0], "a torn chunk is not lossless")
 
     junk = (start + b"\x00\x01" + _chunk(0, 10)
             + _reply(_stop_fields(produced=10, delivered=10), 0x22))
-    a = account(junk)
+    a = account(junk, 0)
     check(a["parse"]["junk"] == 2 and not verdict(a)[0],
           "unclassified bytes are counted and fail the point")
 
     back = (start + _chunk(0, 10) + _chunk(5, 10)
             + _reply(_stop_fields(produced=20, delivered=20), 0x22))
-    check(continuity(account(back)["parse"]["chunks"])[1] == 1,
+    check(continuity(account(back, 0)["parse"]["chunks"])[1] == 1,
           "a backward jump is counted as one")
 
     refused = _reply([("cmd_rc", "-16"), ("active", "1"),
                       ("state", "busy")]) + _reply(_stop_fields(), 0x22)
-    check(account(refused)["why"], "a refused start names its reason")
+    check(account(refused, 0)["why"], "a refused start names its reason")
 
-    check(account(_chunk(0, 5))["why"], "no replies at all is not a result")
+    check(account(_chunk(0, 5), 0)["why"], "no replies at all is not a result")
 
     cut = start + _chunk(0, 10)[:20]
     check(parse(cut)["tail"] == 20, "a chunk cut by the window is the tail")

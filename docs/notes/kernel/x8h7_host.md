@@ -159,6 +159,31 @@ cannot wait for a reader.
 New here: `poll()` and `O_NONBLOCK`, and a lock that keeps two writers'
 chunks from interleaving.
 
+**A subframe that does not fit is dropped whole**, since 2026-12-11. Until
+then `kfifo_in` kept whatever part of it fit. A reader splits the pipe at
+the far end's subframe boundaries and takes a stream chunk's length from its
+header, so a chunk missing its tail sent `tools/adcdual.py` past the cut and
+into the next chunk's header and samples. It read the result as a chunk with
+a plausible index. Dropped whole, the loss is an index gap the reader's
+continuity check counts. `ui_rx_dropped` still counts bytes, and
+`ui_rx_dropped_subframes` counts the subframes. `tools/linkfill_board.py`
+reads both after the drain and after the tail, and `tools/adcdual.py` fails
+a point on any increase, or when it cannot read them. At the default depth
+the queue holds 262144 bytes, about 0.1 s of the dual-converter stream at
+2.46 MB/s.
+
+**A write returns the bytes that went out**, since the same date. A write
+longer than one exchange is sent in several. If a later one failed, the
+write returned the error, and a caller that retried sent the earlier
+exchanges again. It now returns the count from the exchanges that completed
+whenever there is one, and the error only when none did. What is still
+queued after a refused chunk is flushed before the write returns, so none of
+it goes out in an exchange that a later caller starts. The count is exact
+only for this module's own flushes. Another module can send between this
+module's queue and flush calls and take the queued chunks out in its own
+exchange. A failure of that exchange discards them while this write still
+counts them as sent.
+
 ## The identity module
 
 `/sys/kernel/x8h7_firmware/version` and `chip_uid`, and `/dev/x8h7_h7` with

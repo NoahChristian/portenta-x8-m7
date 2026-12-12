@@ -28,10 +28,11 @@ no exchange of its own to fill.
    happen is pushed as `ACQ_F_FILLED`, never skipped. `m7/src/p_adc.c`
    (`p_adc_acq_source`) is the working example; `shared/acq_synth.c` is the
    one with a known answer.
-2. **Point the acquisition thread at it.** In `acq_loop` in `m7/src/main.c`,
-   replace `p_adc_acq_source()` with yours, and set `acq_bounds` to about half
-   and four times your nominal block span. A block outside the bounds is
-   refused and its time is counted as a gap.
+2. **Register it.** In `tenant_acq` in `m7/src/tenant.c`, replace
+   `p_adc_acq_source` with yours, and set `bounds` to about half and four
+   times your nominal block span. A block outside the bounds is refused and
+   its time is counted as a gap. There is one source, not a table, because
+   the slot holds one block.
 3. **Compute anything with memory before `acq_slot_put`.** The slot is depth
    one and overwrites, so a filter run downstream of it changes its own time
    constant whenever a block is dropped.
@@ -61,14 +62,16 @@ of four. That bound keeps every block inside one frame.
      forward and count every skipped word as dropped;
    - when the producer passed the chunk's first word during the copy, send
      the torn kind instead of the clean one, and count it.
-3. **Register it.** Add a row to `tenant_streams[]` in `m7/src/tenant.c` and
-   claim the next free kind pair in `m7/src/tenant.h` (`0xC4`/`0xC5`). Streams
-   drain after verb replies, peripheral answers and the return-path
-   generator, so they take only the room nobody with a waiting reader wanted.
+3. **Register it.** Add a row to `tenant_streams[]` in `m7/src/tenant.c`, and
+   add your two kind bytes to the switch below it, which fails the build if
+   another stream already has either. Streams drain after verb replies,
+   peripheral answers and the return-path generator, so they take only the
+   room nobody with a waiting reader wanted.
 4. **Give it a verb**, for start, stop and the counters: a `V_` number below
-   `0x80` (the next free is `0x1C`), a handler, and a row in `verb_rows` in
-   `m7/src/verbs.c`. `verb_adcdual` is the model: every reply carries the
-   counters, so the start and stop replies hold the whole run's accounting.
+   `0x80`, a handler, a row in `verb_rows` in `m7/src/verbs.c`, and the
+   number in the switch below it, which fails the build on a number already
+   taken. `verb_adcdual` is the model: every reply carries the counters, so
+   the start and stop replies hold the whole run's accounting.
 5. **Read it on the host.** On the board, read `/dev/x8h7_ui` raw and split it
    at each boundary: `A5 5A` begins a frame, `AD` plus your kind begins a
    chunk. Check index continuity, and check that produced equals delivered
@@ -78,6 +81,11 @@ of four. That bound keeps every block inside one frame.
 ## Before it runs on the board
 
 - `python tools/selftests.py` and `python tools/linkcheck.py` pass.
+- For a production image, build with `-DCONFIG_X8_BENCH_VERBS=n`. That leaves
+  out the verbs that make the link or the part misbehave on purpose (`crcpol`,
+  `flowhold`, `txfill`, `wdhang`), and `clk` reports without changing the
+  rate. `tools/linklen.py` and the clock sweeps need them, so bench images
+  keep the default. `m7/Kconfig` has the list.
 - Build, sign and load through path 2 of `QUICKSTART.md`: `stage`, `flash`,
   `gate`, `confirm`. The gate is what marks an image good.
 - What a tenant costs the bridged peripherals: a peripheral read waits for

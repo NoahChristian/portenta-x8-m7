@@ -4,8 +4,10 @@
  *
  * Writes are cut into subframes of peripheral 0x0A, opcode 0x01, packed as
  * many to an exchange as fit. Received data lands in a queue sized for
- * several of the largest exchanges; what does not fit is counted, never
- * blocked on, because the receiver runs inside the exchange.
+ * several of the largest exchanges; a subframe that does not fit is dropped
+ * whole and counted, never blocked on, because the receiver runs inside the
+ * exchange. A write returns the bytes that went out, so a retry resends only
+ * the rest.
  * See docs/notes/kernel/x8h7_host.md, "The byte pipe".
  */
 #include <linux/module.h>
@@ -44,6 +46,11 @@ module_param(ui_rx_dropped, ulong, 0444);
 MODULE_PARM_DESC(ui_rx_dropped,
 	"received bytes discarded because the queue was full");
 
+static unsigned long ui_rx_dropped_subframes;
+module_param(ui_rx_dropped_subframes, ulong, 0444);
+MODULE_PARM_DESC(ui_rx_dropped_subframes,
+	"received subframes discarded whole because the queue was full");
+
 struct x8h7_ui {
 	dev_t             devt;
 	struct cdev       cdev;
@@ -58,18 +65,29 @@ struct x8h7_ui {
 
 static struct x8h7_ui *x8h7_ui;
 
-/* One producer (this, under the link lock) and one consumer (read, under
- * read_lock), which is what kfifo needs without a lock of its own. */
+/*
+ * One producer (this, under the link lock) and one consumer (read, under
+ * read_lock), which is what kfifo needs without a lock of its own.
+ *
+ * A SUBFRAME IS QUEUED WHOLE OR NOT AT ALL. A reader splits the pipe at
+ * boundaries the far end wrote, a frame or a stream chunk per subframe, and
+ * reads a chunk's length from its own header. Keeping the head of a subframe
+ * and losing its tail would send that reader past the cut into the next
+ * subframe's bytes. Dropped whole, the loss is a gap the reader's index check
+ * sees.
+ */
 static void x8h7_ui_rx(void *ctx, const struct x8h7_subframe *sf)
 {
 	struct x8h7_ui *ui = ctx;
-	unsigned int took;
 
 	if (sf->opcode != X8H7_UI_OP_DATA)
 		return;
-	took = kfifo_in(&ui->rx, sf->data, sf->size);
-	if (took < sf->size)
-		ui_rx_dropped += sf->size - took;
+	if (kfifo_avail(&ui->rx) < sf->size) {
+		ui_rx_dropped += sf->size;
+		ui_rx_dropped_subframes++;
+		return;
+	}
+	kfifo_in(&ui->rx, sf->data, sf->size);
 	wake_up_interruptible(&ui->rx_wait);
 }
 
@@ -102,6 +120,7 @@ static ssize_t x8h7_ui_write(struct file *file, const char __user *buf,
 {
 	size_t len = min_t(size_t, count, X8H7_UI_WRITE_MAX);
 	size_t off = 0;
+	size_t sent = 0;   /* bytes in exchanges that completed */
 	bool queued = false;
 	u8 *data;
 	int ret = 0;
@@ -124,11 +143,14 @@ static ssize_t x8h7_ui_write(struct file *file, const char __user *buf,
 		ret = x8h7_queue(X8H7_PERIPH_UI, X8H7_UI_OP_DATA, chunk,
 				 data + off);
 		if (ret == -ENOMEM && queued) {
-			/* The exchange is full: send it and start the next. */
+			/* The exchange is full: send it and start the next. A
+			 * failed exchange discards what was queued, so either
+			 * way nothing of this write is left waiting. */
+			queued = false;
 			ret = x8h7_flush();
 			if (ret)
 				break;
-			queued = false;
+			sent = off;
 			continue;
 		}
 		if (ret == -ENOMEM)
@@ -138,11 +160,23 @@ static ssize_t x8h7_ui_write(struct file *file, const char __user *buf,
 		off += chunk;
 		queued = true;
 	}
-	if (!ret && queued)
-		ret = x8h7_flush();
+	/*
+	 * SENT EVEN AFTER A REFUSED CHUNK, so no part of this write rides an
+	 * exchange started by some later caller, after this one has returned.
+	 */
+	if (queued) {
+		int fret = x8h7_flush();
+
+		if (!fret)
+			sent = off;
+		else if (!ret)
+			ret = fret;
+	}
 	mutex_unlock(&x8h7_ui->write_lock);
 	kvfree(data);
-	return ret ? ret : len;
+	/* What went out, when anything did: an error here would make a caller
+	 * that retries send those bytes twice. */
+	return sent ? (ssize_t)sent : ret;
 }
 
 static __poll_t x8h7_ui_poll(struct file *file, poll_table *wait)

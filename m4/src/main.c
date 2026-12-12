@@ -75,6 +75,11 @@ BUILD_ASSERT((M4_STACK_REGION_BASE & 0xFF000000UL) == 0x10000000UL,
 #define V_BLOCK  M4_V_BLOCK   /* the most recent acquisition block */
 #define V_STATS  M4_V_STATS   /* counters: what we are not being told */
 
+/* A number outside the range never reaches this core. The numbers' uniqueness
+ * is checked in m7/src/verbs.c, which lists both cores'. */
+#define V_ROUTED(v) BUILD_ASSERT(M4_VERB_IS_ROUTED(v), #v " is outside the M4's range")
+V_ROUTED(V_WHOAMI); V_ROUTED(V_BLOCK); V_ROUTED(V_STATS);
+
 /* The channel's counters, kept in transport_ipc.c. */
 extern uint32_t x8_ipc_sent;
 extern uint32_t x8_ipc_send_errors;

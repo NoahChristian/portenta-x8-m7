@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+#
+# Options of this application. Zephyr reads this file in place of its own
+# top-level one, so the last line hands the rest to Zephyr.
+
+mainmenu "Portenta X8 Cortex-M7"
+
+config X8_BENCH_VERBS
+	bool "Verbs that make the link or the part misbehave on purpose"
+	default y
+	help
+	  crcpol, flowhold, txfill and wdhang, and the setting half of clk.
+	  Each one exists so a mechanism can be seen to work: the check-field
+	  policy, back pressure held for a commanded time, the counting return
+	  path, a hung thread for the watchdog, and the core clock commanded
+	  to a rung. tools/linklen.py and tools/linkfill.py need txfill, and
+	  the clock sweeps need clk.
+
+	  Say n for a tenant's production image. The four verbs then answer
+	  "no such verb", and clk still reports the rate the part is running
+	  at but refuses to change it.
+
+source "Kconfig.zephyr"

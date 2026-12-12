@@ -102,6 +102,38 @@ def drv_snapshot():
             fh.close()
     return got
 
+
+# ======================================================================
+# THE HOST QUEUE'S DROPS, BRACKETING THE WHOLE CAPTURE.
+# ======================================================================
+#
+# A subframe that arrives while the byte pipe's queue is full is dropped
+# whole by the driver and counted there, never on the wire. The far end
+# counted it as delivered, so a capture that ignored this count would match
+# produced against delivered plus dropped plus left only by luck. Read after
+# the drain and after the tail, so every byte this capture keeps falls
+# between the two readings. Printed only when read; a reader treats a
+# missing count as a failure, not as zero.
+UI = "/sys/module/x8h7_ui/parameters/"
+UI_WANT = ("ui_rx_dropped", "ui_rx_dropped_subframes")
+
+
+def ui_snapshot():
+    """The byte pipe's drop counters now, as far as they can be read."""
+    got = {}
+    for name in UI_WANT:
+        try:
+            fh = open(UI + name, "r")
+        except OSError:
+            continue
+        try:
+            got[name] = int(fh.read().strip())
+        except ValueError:
+            pass
+        finally:
+            fh.close()
+    return got
+
 # Hexadecimal characters per printed line. A single line of several megabytes
 # is awkward to move and awkward to read in a transcript; the host joins these
 # back together in order, so the split carries no meaning.
@@ -244,6 +276,7 @@ def main():
     # byte look like a discontinuity. Reported so a large number is visible
     # rather than silently absorbed.
     drained = len(reader.until_quiet(settle, 0.2))
+    ui_before = ui_snapshot()
 
     try:
         os.write(fd, arm)
@@ -259,6 +292,7 @@ def main():
     # Now a quiet period is the right end: the generator has been told to
     # stop, so silence means the reply has arrived and nothing follows.
     tail_bytes = reader.until_quiet(5.0, 0.3)
+    ui_after = ui_snapshot()
 
     if reader.error is not None:
         sys.stderr.write("linkfill_board: read failed: %s\n" % reader.error)
@@ -274,6 +308,11 @@ def main():
             print("drv_before %s %d" % (name, drv_before[name]))
         if name in drv_after:
             print("drv_after %s %d" % (name, drv_after[name]))
+    for name in UI_WANT:
+        if name in ui_before:
+            print("ui_before %s %d" % (name, ui_before[name]))
+        if name in ui_after:
+            print("ui_after %s %d" % (name, ui_after[name]))
     text = blob.hex()
     for i in range(0, len(text), LINE_HEX):
         print("hex %s" % text[i:i + LINE_HEX])

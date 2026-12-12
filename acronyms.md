@@ -272,3 +272,5 @@ Terms that appear in the bootloader and image work.
 | `SATA` | serial advanced technology attachment — the disk interface |
 | `SD` | secure digital — the removable card this board can also boot from |
 | `SPL` | secondary program loader — u-boot's first stage, which loads the rest |
+| `CI` | continuous integration — the GitHub Actions workflow in `.github/workflows/ci.yml` |
+| `GCC` | GNU Compiler Collection — the host's own compiler, for `tests/native/run.sh` |

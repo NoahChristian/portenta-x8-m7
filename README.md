@@ -3,8 +3,9 @@
 - **You need:** an Arduino Portenta X8 and Python on your computer. The
   firmware answers the vendor's stock Linux image through the vendor's own
   driver (proved on stock version 1007). This project's Linux image, with its
-  MIT driver and faster link, needs Ubuntu 22.04 to build, natively or under
-  the Windows Subsystem for Linux (WSL2). The host tests need only Python.
+  own dual-licensed driver and faster link, needs Ubuntu 22.04 to build,
+  natively or under the Windows Subsystem for Linux (WSL2). The host tests
+  need only Python.
 - **You get:** MIT-licensed firmware for both STM32 cores that still gives
   Linux its analog inputs, pulse-width modulation outputs, controller area
   network ports, serial port, clock and general-purpose pins, plus signed
@@ -151,4 +152,6 @@ the designs and the reasoning. None of it is required reading.
 
 MIT, except `kernel/spi-imx/` (GPL-2.0-or-later), patches to the Linux
 kernel's serial peripheral controller driver. The host's bridge modules in
-`kernel/x8h7_host/` are this project's own and MIT. See `docs/LICENSING.md`.
+`kernel/x8h7_host/` are this project's own, MIT in source, and declare
+themselves dual MIT/GPL to the kernel so they may use its GPL-only
+functions. See `docs/LICENSING.md`.

@@ -22969,3 +22969,80 @@ not at the coarser ticks. Earlier the same day the 480 MHz width read
 exact, so that offset sat just under the rounding point then and sits just
 over it now. What moved it, warmth after the cold start or how the leads
 lie, was not measured.
+
+## 2026-12-11 - a review's seven findings, built and checked off the board
+
+An outside review of the tree found seven things. All seven are changed in
+source. Nothing below has run on the board yet: the host modules are built
+and not installed, and neither firmware image is flashed.
+
+**The byte pipe kept part of a subframe when its queue was full**, and a
+write that failed partway returned an error for bytes that had gone out.
+Both fixed in `kernel/x8h7_host/x8h7_ui.c`, and
+`docs/notes/kernel/x8h7_host.md`, "The byte pipe", says how. The nine
+modules build against the board's kernel with 0 warnings, and `modinfo`
+lists the new `ui_rx_dropped_subframes` beside `ui_rx_dropped`. Neither path
+has been made to happen on the board yet. A queue overflow needs a reader
+that stops reading while the dual-converter stream runs.
+
+**The capture now reads the host queue's drops.**
+`tools/linkfill_board.py` reads both counters after the drain and after the
+tail. `tools/adcdual.py` fails a point on any increase, and also when either
+reading is missing. Its selftest is 18 of 18; the three new checks fail a
+clean stream given 1020 dropped bytes, and given no count at all.
+
+**The slow-path source is registered in `m7/src/tenant.c`**, beside the
+stream table, as `tenant_acq`. `acq_loop` in `m7/src/main.c` reads it there.
+A tenant no longer edits `main.c`.
+
+**Verb numbers and stream kind bytes are checked by the compiler.** Each set
+is listed in a `switch`, and two equal case labels are a compile error.
+`docs/TENANT.md` no longer names a "next free" number. Planted both at once,
+`V_WDHANG` set to `0x1B` and the torn kind set to `0xC2`, the build stopped:
+
+```
+tenant.c:45:34: error: duplicate case value
+verbs.c:1636:25: error: duplicate case value
+```
+
+With the plants removed it built to the same image hash as before them. The
+M4's three numbers are also asserted to lie inside its routed range.
+
+**The bench verbs are a build option**, `CONFIG_X8_BENCH_VERBS` in
+`m7/Kconfig`, on by default. Off, `crcpol`, `flowhold`, `txfill` and
+`wdhang` are left out, and `clk` reports but refuses a new rate. From this
+tree with `SOURCE_DATE_EPOCH=1797030165`:
+
+| Image | Bytes | sha256, first 16 | Bench verb names in the ELF |
+|---|---|---|---|
+| M7, bench verbs on | 104360 | 39bc2a2223fafd03 | 4 |
+| M7, bench verbs off | 99256 | e7f3e2312e7b7715 | 0 |
+| M4 | 26940 | 6985ef613f6de9d8 | 0 |
+
+The M4 image is byte for byte the 0.2.4 release. The M7 with the verbs on is
+4 bytes longer than 0.2.4. Its verb table has the same rows in a new order,
+and the source is reached through `tenant_acq`. Which change accounts for
+the 4 bytes was not traced.
+Continuous integration (CI) now builds the M7 a second time with the option
+off.
+
+**The C selftests run on the host, under the sanitizers.**
+`tests/native/run.sh` builds the same sources and `main.c` as the emulated
+Cortex-M3 run with the host's own compiler. It builds with
+`-fsanitize=undefined,address` and `-Werror`, and only `printk` comes from
+a shim. All ten suites report 0 failures with GCC 11.4.0. A
+signed overflow planted through `-include` stopped the run with exit 1 and
+the sanitizer's own line:
+
+```
+runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'
+```
+
+CI runs it as its own job.
+
+**The README said the host modules were MIT.** Their source is, and each one
+declares `MODULE_LICENSE("Dual MIT/GPL")` to the kernel. The README now says
+so, as `docs/LICENSING.md` already did.
+
+`tools/linkcheck.py`: 87 checks passed. `tools/selftests.py`: 32 run, 0
+failed.

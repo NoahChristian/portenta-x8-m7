@@ -1005,22 +1005,7 @@ __weak int x8h7_bus_start(void)
 static K_THREAD_STACK_DEFINE(acq_stack, ACQ_STACK);
 static struct k_thread acq_thread;
 
-/*
- * THE EIGHT ANALOG INPUTS, since 0.2.0. The synthetic source this replaces
- * is still in shared/ and still exercised by the selftests, where a signal
- * with a known answer is what a test needs.
- *
- * The source paces itself from a periodic timer (m7/src/p_adc.c): 24 sets of
- * eight inputs at 1 ms a set, so a block spans 24 ms nominal. The bounds are
- * half and four times that, wide on purpose for the same reason the
- * synthetic source's were: they exist to catch a clock step or a stalled
- * thread, not to police scheduling jitter.
- */
-static const struct acq_limits acq_bounds = {
-	.min_interval_us = 12000u,
-	.max_interval_us = 96000u,
-};
-
+/* The source and its bounds are the tenant's, registered in tenant.c. */
 static void acq_loop(void *a, void *b, void *c)
 {
 	static struct acq_block blk;
@@ -1038,7 +1023,7 @@ static void acq_loop(void *a, void *b, void *c)
 	 * giving up on the first refusal would leave `block` empty for the
 	 * whole run over an ordering accident at boot.
 	 */
-	src = p_adc_acq_source();
+	src = tenant_acq.source();
 	while (src.start(src.ctx) != ACQ_OK) {
 		k_msleep(100);
 	}
@@ -1051,7 +1036,8 @@ static void acq_loop(void *a, void *b, void *c)
 			continue;
 		}
 
-		if (acq_close(&blk, now_us(), &acq_bounds, &g_acq_stats) != ACQ_OK) {
+		if (acq_close(&blk, now_us(), &tenant_acq.bounds, &g_acq_stats)
+		    != ACQ_OK) {
 			continue;
 		}
 		/* Anything stateful is computed HERE, before the slot. */

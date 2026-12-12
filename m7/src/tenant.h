@@ -16,7 +16,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "acq.h"
 #include "x8h7.h"
+
+/*
+ * The slow path's source: what the acquisition thread fills blocks from, and
+ * the block spans it accepts. ONE source, not a table, because the slot it
+ * fills is one block deep and the newest block replaces the last.
+ */
+struct tenant_acq {
+	struct acq_source (*source)(void);
+	struct acq_limits bounds;
+};
+
+extern const struct tenant_acq tenant_acq;
 
 /* Every chunk on the fast path opens with this byte and a kind byte. A link
  * frame opens with 0xA5, so a reader tells the two apart at a boundary. */
@@ -25,11 +38,8 @@
 
 /*
  * Kind bytes, two per tenant: one for a clean chunk, one for a chunk the
- * producer may have overwritten while it was copied. Take the next free pair
- * and add it here, so no two tenants share one.
- *
- *   0xC2 0xC3   adcdual
- *   0xC4 0xC5   free
+ * producer may have overwritten while it was copied. A new tenant adds both
+ * to the switch in tenant.c, which refuses the build if either is taken.
  */
 
 struct tenant_stream {

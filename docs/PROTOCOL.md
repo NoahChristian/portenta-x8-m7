@@ -200,6 +200,13 @@ So the access control is the device's permission: `crw-------`, root. **Do
 not loosen it**, by a udev rule, a group or a `chmod`. Any user who can write
 to the device can stop the coprocessor.
 
+A production image can leave the verbs that exist only to make something
+misbehave out of the build: `CONFIG_X8_BENCH_VERBS=n` (`m7/Kconfig`) drops
+`crcpol`, `flowhold`, `txfill` and `wdhang`, which then answer "no such
+verb". `clk` stays and reports, and refuses to change the rate with
+`LINKV_S_DENIED`. The bench images keep them, because the length gate and
+the clock sweeps drive them. Their numbers stay taken either way.
+
 `LINKV_AUTH` stays in `shared/linkverb.h` for a transport whose callers can be
 told apart. A verb marked with it runs only when the table's `authorized()`
 hook says yes, and with no hook it is refused. `shared/linkverb_selftest.c`
