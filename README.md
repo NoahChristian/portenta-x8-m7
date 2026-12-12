@@ -9,7 +9,10 @@
 - **You get:** MIT-licensed firmware for both STM32 cores that still gives
   Linux its analog inputs, pulse-width modulation outputs, controller area
   network ports, serial port, clock and general-purpose pins, plus signed
-  flashing that reverts by itself if the new image fails.
+  flashing that reverts by itself if the new image fails. The board checks
+  each image against a key pinned on it before writing. That binds every
+  flash made through the loader to that key; root on the board can still
+  write the coprocessor directly.
 - **Start at:** `QUICKSTART.md`. Its first path needs no board.
 
 ## The problem this exists to solve

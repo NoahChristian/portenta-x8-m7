@@ -15,8 +15,8 @@ it missed. Here the byte pipe stays open and a request leaves every
 `period_s`, a fraction of a block, so every block is asked for at least
 once and each block's own timestamps show whether any went missing.
 
-DELIBERATELY DUMB, like tools/x8relay_board.py: it writes the same request
-frame over and over and prints every byte that comes back as hex. The
+DELIBERATELY DUMB, like tools/board/x8relay_board.py: it writes the same
+request frame over and over and prints every byte that comes back as hex. The
 sequence byte never changes, so the host matches replies by verb and tells
 blocks apart by their start time - which is what proves continuity anyway.
 
@@ -45,7 +45,7 @@ DEVICE = "/dev/x8h7_ui"
 # second at the default period. If the signal lands after `read` has
 # returned bytes but before Python has stored them, the exception unwinds
 # past the result, and those bytes have already left the driver's queue.
-# The same race in tools/linkfill_board.py lost exactly one exchange of
+# The same race in tools/board/linkfill_board.py lost exactly one exchange of
 # payload in about a fifth of its captures, recorded in docs/MEASURED.md on
 # 2026-12-08, with no check error anywhere to show it.
 #

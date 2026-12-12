@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT
 
 WHAT IT MEASURES. The Cortex-M7 converts all eight analog inputs once a
 millisecond and closes a block of 24 sets every 24 ms; the `block` verb
-(0x10) hands out the latest. tools/adcstream_board.py asks for it every
+(0x10) hands out the latest. tools/board/adcstream_board.py asks for it every
 8 ms for the whole window, on the board, and this decodes every reply.
 
 WHAT "WHOLE" MEANS, AND WHY IT IS DECIDED FROM THE DATA. A block carries its
@@ -184,7 +184,8 @@ def capture(host, seconds, period):
     try:
         req = lf.encode(T_REQUEST, bytes([V_BLOCK, SEQ]))
         remote = "/tmp/x8h7-adcstream.py"
-        board.put((HERE / "adcstream_board.py").read_bytes(), remote, 0o755)
+        board.put((HERE / "board" / "adcstream_board.py").read_bytes(),
+                  remote, 0o755)
         out, rc = board.sudo("python3 %s %s %.2f %.4f"
                              % (remote, req.hex(), seconds, period),
                              timeout=int(seconds) + 60)

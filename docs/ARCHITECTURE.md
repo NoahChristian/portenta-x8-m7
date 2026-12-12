@@ -10,7 +10,7 @@ firmware's comments.
 ```
  i.MX 8M Mini, Linux (4 x Cortex-A53)          STM32H747
  +---------------------------------+          +----------------------------+
- | vendor x8h7 drivers + 30 patches|  serial  | Cortex-M7, Zephyr, MIT     |
+ | x8h7_host modules, this project |  serial  | Cortex-M7, Zephyr, MIT     |
  |   /dev/ttyX0, iio, can, gpio,   | <======> |   link transport           |
  |   rtc, pwm      <- bridged      |  link    |   peripheral handlers      |
  |   /dev/x8h7_ui  <- byte pipe    |  i.MX is |   frames, verbs, whoami    |

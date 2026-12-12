@@ -293,9 +293,9 @@ class RelayOverSsh:
 
     WHY A RELAY RATHER THAN A DIRECT READ. `/dev/x8h7_ui` is root-owned and a
     read blocks until a frame arrives, so a host would have to hold the node
-    open across a write and a read. tools/x8relay_board.py exists for exactly
-    that - it writes one frame, waits, and prints what came back - and the
-    refusal in the bridge transport above names a board-side relay as the
+    open across a write and a read. tools/board/x8relay_board.py exists for
+    exactly that - it writes one frame, waits, and prints what came back - and
+    the refusal in the bridge transport above names a board-side relay as the
     right shape. This drives that relay.
 
     THE RELAY IS PUSHED EVERY TIME. It is about three kilobytes, and a stale
@@ -340,7 +340,7 @@ class RelayOverSsh:
         if self._pushed:
             return
         local = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                             "x8relay_board.py")
+                             "board", "x8relay_board.py")
         sftp = self.ssh.open_sftp()
         sftp.put(local, self.RELAY_REMOTE)
         sftp.close()

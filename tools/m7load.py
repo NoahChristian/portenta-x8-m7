@@ -5,7 +5,8 @@ SPDX-License-Identifier: MIT
 
     python tools/m7load.py status    --host H
     python tools/m7load.py preflight --host H      what a flash needs, read-only
-    python tools/m7load.py prepare   --host H      once per board: hold, revert
+    python tools/m7load.py prepare   --host H      once per board: hold,
+                                                   revert, key
     python tools/m7load.py stage   --host H --image signed.bin --pub P
     python tools/m7load.py flash   --host H --yes-flash
     python tools/m7load.py gate    --host H
@@ -33,10 +34,13 @@ refusal there costs nothing, `flash` writes and therefore asks for a flag,
 that marks an image good.
 
 WHAT THE SIGNATURE IS FOR, AND WHAT THE OTHER CHECKS ARE FOR. The signature
-decides whether an image may run. The length and read-back checks are
-TRANSFER-INTEGRITY guards: they catch a copy that stopped early or a write
-that did not take, and they are not security. They are named that way here so
-that nobody later reads a passing read-back as an authenticity result.
+decides whether an image may run. It is checked twice: by `stage` on the
+host, and by `flash` on the board, against the key `prepare` pinned there,
+before anything is written. See `pinned_point`. The length and read-back
+checks are TRANSFER-INTEGRITY guards: they catch a copy that stopped early
+or a write that did not take, and they are not security. They are named that
+way here so that nobody later reads a passing read-back as an authenticity
+result.
 
 THE REVERT NEEDS LINUX TO BOOT, AND THAT IS THE REMAINING GAP. There is no
 bootloader on the Cortex-M7 to choose between two images, so an unconfirmed
@@ -107,6 +111,7 @@ class Layout(object):
     def __init__(self, state_dir):
         self.dir = state_dir
         self.staged = posixpath.join(state_dir, "staged.bin")
+        self.staged_signed = posixpath.join(state_dir, "staged.signed.bin")
         self.staged_meta = posixpath.join(state_dir, "staged.json")
         self.pending = posixpath.join(state_dir, "pending.json")
         self.current = posixpath.join(state_dir, "current.json")
@@ -135,6 +140,14 @@ ExecStart=
 ExecStart=/bin/echo stm32h7: automatic reflash held by local policy
 """
 
+# THE KEY THE BOARD ITSELF CHECKS AGAINST, pinned by `prepare` and read by
+# `flash` before anything is written. With the checker beside it, standard
+# library only, because the board has no `cryptography`.
+PIN_DIR = "/etc/x8m7"
+PIN_KEY = PIN_DIR + "/update_pubkey.h"
+PIN_TOOLS = ("imgsign.py", "ecdsa_p256.py")
+DEFAULT_PUB = os.path.join(REPO, "tools", "update_pubkey.h")
+
 REVERT_UNIT_PATH = "/etc/systemd/system/x8m7confirm.service"
 # Where the revert script goes: /usr/local/sbin where it can be written,
 # /etc/x8m7 on an image whose /usr is read-only.
@@ -155,8 +168,10 @@ if [ -f @CFG@ ]; then p openocd_cfg 1; else p openocd_cfg 0; fi
 if [ -f @VENDOR@ ]; then p vendor_image 1; else p vendor_image 0; fi
 if [ -c /dev/x8h7_ui ]; then p byte_pipe 1; else p byte_pipe 0; fi
 if [ -f @SHIPPED@ ]; then p hold_shipped 1; else p hold_shipped 0; fi
+if [ -f @PIN@/update_pubkey.h ] && [ -f @PIN@/imgsign.py ] && \
+   [ -f @PIN@/ecdsa_p256.py ]; then p key_pinned 1; else p key_pinned 0; fi
 """.replace("@CFG@", OPENOCD_CFG).replace("@VENDOR@", VENDOR_IMAGE) \
-   .replace("@SHIPPED@", HOLD_SHIPPED)
+   .replace("@SHIPPED@", HOLD_SHIPPED).replace("@PIN@", PIN_DIR)
 
 
 def parse_probe(text):
@@ -229,6 +244,10 @@ def preflight_rows(probe):
                  "present" if probe.get("byte_pipe") == "1" else
                  "absent: the bridge modules are not loaded, and `gate` "
                  "asks over this pipe"))
+    rows.append((probe.get("key_pinned") == "1", "signing key pinned",
+                 PIN_KEY if probe.get("key_pinned") == "1" else
+                 "absent: the board has no key of its own to check an image "
+                 "against before writing it. Run `prepare`."))
     return rows
 
 # ======================================================================
@@ -430,6 +449,62 @@ def local_verify(image_path, pub_path, core="m7"):
     return image, hashlib.sha256(image).hexdigest()
 
 
+# ======================================================================
+# THE BOARD CHECKS THE SIGNATURE TOO, AGAINST A KEY IT HOLDS ITSELF
+# ======================================================================
+#
+# `stage` checks on the host, against whatever `--pub` names. That check can
+# be skipped by a host that never runs it, or pointed at any key. So `prepare`
+# pins one public key on the board, root-owned, beside a copy of the
+# standard-library checker, and `flash` runs that checker ON THE BOARD over
+# the signed file before OpenOCD writes a byte. An image this board's own key
+# does not verify is not written, whichever host or tool asked.
+#
+# WHAT IT DOES NOT STOP: root on the board. Root can replace the pinned key
+# or run OpenOCD directly, and nothing on the Linux side can prevent that.
+# The board's own check binds every flash made through this tool to the key
+# pinned at `prepare`; access to the board is still the outer control.
+
+
+def pinned_point(board):
+    """The public point pinned on the board, or None when nothing is."""
+    import tempfile
+    out, rc = board.sudo("cat %s 2>/dev/null" % PIN_KEY)
+    if rc != 0 or not out.strip():
+        return None
+    fd, path = tempfile.mkstemp(suffix=".h")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(out)
+        return ecdsa_p256.point_from_header(path)
+    except ecdsa_p256.SignatureError:
+        return None
+    finally:
+        os.remove(path)
+
+
+def parse_board_check(out, rc):
+    """(valid, image sha256 or None) from the board's `checksig` output."""
+    sha = None
+    valid = False
+    for line in out.splitlines():
+        bits = line.split()
+        if bits[:1] == ["image"] and "sha256" in bits:
+            sha = bits[bits.index("sha256") + 1]
+        if bits[:1] == ["VERDICT"]:
+            valid = bits[1:] == ["valid"]
+    return (rc == 0 and valid), sha
+
+
+def board_check(board, lay):
+    """Run the pinned checker on the board over the staged signed file."""
+    out, rc = board.sudo("python3 %s/imgsign.py checksig --pub %s --core m7 "
+                         "--in %s" % (PIN_DIR, PIN_KEY, lay.staged_signed),
+                         timeout=300)
+    valid, sha = parse_board_check(out, rc)
+    return valid, sha, out
+
+
 # ------------------------------------------------------------------ verbs
 def print_preflight(probe):
     """Print the preflight rows; return True when every one is ok."""
@@ -513,6 +588,20 @@ def cmd_stage(args):
     board = Board(args.host, need_password())
     try:
         lay = board.layout()
+        # The key named here has to be the one the board will check against
+        # at `flash`; finding out there would be after the copy.
+        pinned = pinned_point(board)
+        if pinned is None:
+            print("REFUSED: no signing key is pinned on this board, so it "
+                  "cannot check the image itself before writing it. Run "
+                  "`prepare`.", file=sys.stderr)
+            return 1
+        if pinned != imgsign.load_public(args.pub):
+            print("REFUSED: %s is not the key pinned on this board at %s. "
+                  "The board would refuse this image at `flash`. To change "
+                  "the board's key, run `prepare --pub <key> --repin`."
+                  % (args.pub, PIN_KEY), file=sys.stderr)
+            return 1
         failed = board.read_json(lay.failed) or {"digests": []}
         if digest in failed.get("digests", []):
             print("REFUSED: this exact image has already been flashed and "
@@ -528,6 +617,13 @@ def cmd_stage(args):
         out, rc = board.put(image, lay.staged, 0o644)
         if rc != 0:
             print("FAILED to copy: %s" % out.strip()[:200], file=sys.stderr)
+            return 1
+        # The signed file too, which is what the board checks at `flash`.
+        with open(args.image, "rb") as fh:
+            out, rc = board.put(fh.read(), lay.staged_signed, 0o644)
+        if rc != 0:
+            print("FAILED to copy the signed file: %s" % out.strip()[:200],
+                  file=sys.stderr)
             return 1
         # TRANSFER INTEGRITY, not authenticity: this catches a copy that
         # stopped early. The signature above is what decided the image may
@@ -675,6 +771,24 @@ def cmd_flash(args):
         if board.sha256(lay.staged) != meta.get("sha256"):
             print("REFUSED: the staged file no longer matches what `stage` "
                   "recorded. Re-stage it.", file=sys.stderr)
+            return 1
+        # THE BOARD'S OWN CHECK, against the key pinned at `prepare`. The
+        # image it verifies has to be the image OpenOCD is about to write.
+        print("=== the board checks the signature against its pinned key")
+        sys.stdout.flush()
+        valid, board_sha, out = board_check(board, lay)
+        for line in out.strip().splitlines()[-4:]:
+            print("  %s" % line)
+        if not valid:
+            journal(board, "flash-refused-signature", meta["sha256"][:16])
+            print("REFUSED: the board's own check did not verify the staged "
+                  "image against %s. Nothing was written." % PIN_KEY,
+                  file=sys.stderr)
+            return 1
+        if board_sha != meta["sha256"]:
+            print("REFUSED: the board verified an image hashing to %s, and "
+                  "the image staged to be written hashes to %s. Nothing was "
+                  "written." % (board_sha, meta["sha256"]), file=sys.stderr)
             return 1
         pending = board.read_json(lay.pending)
         if pending:
@@ -977,13 +1091,63 @@ echo "x8m7revert: reverted, and the image was recorded as failed"
 """
 
 
+def pin_key(board, pub_path, repin):
+    """Pin `pub_path` on the board with the checker beside it. 0 on success.
+
+    A different key already pinned is refused without `--repin`: replacing
+    it changes which images this board will accept, and that is a decision,
+    not a side effect of re-running `prepare`. The checker itself is
+    refreshed every time, so the board runs the same code as this host.
+    """
+    import io
+    try:
+        want = imgsign.load_public(pub_path)
+    except (ecdsa_p256.SignatureError, OSError) as exc:
+        print("FAILED: could not read the public key %s: %s"
+              % (pub_path, exc), file=sys.stderr)
+        return 1
+    have = pinned_point(board)
+    if have is not None and have != want and not repin:
+        print("REFUSED: a different signing key is already pinned at %s. "
+              "Pass --repin to replace it; the board will then refuse images "
+              "signed with the old one." % PIN_KEY, file=sys.stderr)
+        return 1
+    sftp = board.client.open_sftp()
+    with open(pub_path, "rb") as fh:
+        sftp.putfo(io.BytesIO(fh.read()), "/tmp/x8m7-pub.h")
+    for name in PIN_TOOLS:
+        with open(os.path.join(HERE, name), "rb") as fh:
+            sftp.putfo(io.BytesIO(fh.read()), "/tmp/x8m7-%s" % name)
+    sftp.close()
+    steps = ["install -d -m 755 %s" % PIN_DIR,
+             "install -m 644 /tmp/x8m7-pub.h %s" % PIN_KEY]
+    steps += ["install -m 644 /tmp/x8m7-%s %s/%s" % (n, PIN_DIR, n)
+              for n in PIN_TOOLS]
+    steps.append("rm -f /tmp/x8m7-pub.h %s"
+                 % " ".join("/tmp/x8m7-%s" % n for n in PIN_TOOLS))
+    out, rc = board.sudo(" && ".join(steps))
+    if rc != 0:
+        print("FAILED to pin the key: %s" % out.strip()[:300],
+              file=sys.stderr)
+        return 1
+    if pinned_point(board) != want:
+        print("FAILED: the key read back from %s is not the one written."
+              % PIN_KEY, file=sys.stderr)
+        return 1
+    note = "unchanged" if have == want else ("replaced" if have else "pinned")
+    print("signing key: %s at %s, with the checker beside it"
+          % (note, PIN_KEY))
+    journal(board, "key-" + note, PIN_KEY)
+    return 0
+
+
 def cmd_prepare(args):
     """Make a board ready for the trial-and-revert cycle. Idempotent.
 
-    Two things, each only where it is missing: the hold on the vendor's
-    boot-time reflash, and the boot-time revert. On this project's image the
-    hold ships inside the image, so nothing is written for it; a stock image
-    gets it as an administrator drop-in in /etc.
+    Three things: the hold on the vendor's boot-time reflash, the boot-time
+    revert, and the signing key the board checks images against. On this
+    project's image the hold ships inside the image, so nothing is written
+    for it; a stock image gets it as an administrator drop-in in /etc.
     """
     import io
     board = Board(args.host, need_password())
@@ -1044,6 +1208,9 @@ def cmd_prepare(args):
         print("revert at boot: %s, enabled; it runs only when %s exists"
               % (script, lay.pending))
         journal(board, "revert-installed", script)
+
+        if pin_key(board, args.pub, args.repin) != 0:
+            return 1
 
         print("")
         print("what a flash needs from this board, read again")
@@ -1182,7 +1349,7 @@ def cmd_selftest(args):
     ready = {"data_mounted": "1", "data_in_fstab": "1", "reflash_unit": "1",
              "reflash_held": "1", "revert_unit": "enabled",
              "python3": "/usr/bin/python3", "openocd": "/usr/bin/openocd",
-             "openocd_cfg": "1", "byte_pipe": "1"}
+             "openocd_cfg": "1", "byte_pipe": "1", "key_pinned": "1"}
     stock = dict(ready, data_mounted="0", data_in_fstab="0")
     cases = [
         ("this project's image, ready", ready, DATA_STATE_DIR, []),
@@ -1203,6 +1370,8 @@ def cmd_selftest(args):
          STOCK_STATE_DIR, ["openocd", "openocd config"]),
         ("revert unit absent", dict(ready, revert_unit=""), DATA_STATE_DIR,
          ["revert at boot"]),
+        ("no signing key pinned", dict(ready, key_pinned="0"),
+         DATA_STATE_DIR, ["signing key pinned"]),
     ]
     for name, probe, want_dir, want_bad in cases:
         try:
@@ -1217,9 +1386,26 @@ def cmd_selftest(args):
     sample = parse_probe("data_mounted=1\npython3=/usr/bin/python3\nnoise\n")
     if sample != {"data_mounted": "1", "python3": "/usr/bin/python3"}:
         fails.append("parse_probe read %r" % sample)
-    for marker in ("@CFG@", "@VENDOR@", "@SHIPPED@"):
+    for marker in ("@CFG@", "@VENDOR@", "@SHIPPED@", "@PIN@"):
         if marker in PROBE:
             fails.append("the probe still holds %s" % marker)
+
+    # The board's verdict, read from the checker's own output. Three of
+    # these exist to show a refusal.
+    good = ("file x\n  core         m7\n  image        4 bytes, sha256 ab12\n"
+            "  signature    71 bytes\n  VERDICT      valid\n")
+    for name, out, rc, want in (
+            ("a valid check", good, 0, (True, "ab12")),
+            ("a signature that does not verify",
+             good.replace("VERDICT      valid", "VERDICT      NOT VALID"), 1,
+             (False, "ab12")),
+            ("valid text with a failing exit", good, 1, (False, "ab12")),
+            ("a refusal with no verdict", "REFUSED: no magic\n", 2,
+             (False, None))):
+        got = parse_board_check(out, rc)
+        if got != want:
+            fails.append("board check, %s: read %r, wanted %r"
+                         % (name, got, want))
     print("")
     print("# %d failure(s)" % len(fails))
     for f in fails:
@@ -1240,6 +1426,12 @@ def main():
         if name in ("gate", "confirm"):
             s.add_argument("--expect-appid", default="portenta-x8-m7")
             s.add_argument("--expect-version", default="")
+        if name in ("prepare", "install-revert"):
+            s.add_argument("--pub", default=DEFAULT_PUB,
+                           help="the public key the board will check every "
+                                "image against (default: %(default)s)")
+            s.add_argument("--repin", action="store_true",
+                           help="replace a different key already pinned")
     st = sub.add_parser("stage")
     st.add_argument("--host", required=True)
     st.add_argument("--image", required=True)

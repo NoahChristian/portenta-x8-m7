@@ -70,6 +70,11 @@ instead. `prepare` adds what a stock image lacks, once per board:
   loads the bridge modules. Without it the next boot writes the vendor's
   image over this one. Path 3's image ships the hold, and nothing is written.
 - **the boot-time revert**, `x8m7confirm.service`.
+- **the signing key the board checks against**, `tools/update_pubkey.h` by
+  default, pinned at `/etc/x8m7` with the checker beside it. `flash`
+  verifies the image on the board against it before writing, and refuses a
+  board with no key pinned. A board prepared before 2026-12-11 needs
+  `prepare` again. A different key replaces it only with `--repin`.
 
 The loader keeps its record in `/data/x8m7` where `/data` is mounted (path
 3's image), and in `/var/lib/x8m7` otherwise. `preflight` reads the board and

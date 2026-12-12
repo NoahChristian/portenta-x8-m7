@@ -187,7 +187,9 @@ version.
 
 ### Who may send a verb
 
-**Anyone who can open `/dev/x8h7_ui`, and that is root only.** Every verb on
+**Anyone who can open `/dev/x8h7_ui`, and that is root only**, with one
+reader at a time: a second open for reading fails with `-EBUSY`, because two
+readers of the one receive queue take each other's replies. Every verb on
 both cores is `LINKV_OPEN`, including those that change state: `clk` sets the
 core clock, `flowhold` holds the flow line, `wdhang` stops a thread so the
 watchdog restarts the coprocessor. The coprocessor cannot tell one caller

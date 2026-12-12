@@ -23,7 +23,7 @@ what makes reimplementing it reasonable.
 THE TWO IMPLEMENTATIONS ARE CHECKED AGAINST EACH OTHER. `imgsign.py
 selftest` signs with the library and verifies with this file, and also
 verifies a published test vector, so a mistake here has to agree with an
-independent implementation to go unnoticen.
+independent implementation to go unnoticed.
 """
 
 import hashlib

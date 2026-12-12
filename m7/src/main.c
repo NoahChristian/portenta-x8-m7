@@ -40,15 +40,7 @@
 #include "x8h7.h"
 #include "verbs.h"
 
-/*
- * The firmware version. It moves when what the other end can observe
- * changes, or when two images cannot be paired; images that share a number
- * are told apart by digest. The length gate is keyed on this version, so a
- * code change left at an old number is swept on that number's attestation.
- *
- * See docs/notes/m7/main.md, "Version history".
- */
-#define FW_VERSION "0.2.5"
+#include "fw_version.h"   /* FW_VERSION, shared with the M4 */
 
 /*
  * The string the vendor's flashing script compares against what is in the

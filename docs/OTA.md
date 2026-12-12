@@ -11,7 +11,11 @@ update design on this bench transfer, one place where our own plan is stronger
 than the design it cites, and the decision the Linux half needs before
 anything is written.
 
-Nothing here is implemented yet. It is the basis for deciding.
+It began as the basis for deciding, before anything was built. Both halves
+are built now: the coprocessor loader, `tools/m7load.py` ("The coprocessor
+loader, as built"), and the two-bank Linux update, `tools/x8bank.py` ("The
+i.MX side, as a two-bank update"). The sections before those are kept as the
+record of the decision.
 
 ---
 
@@ -964,6 +968,18 @@ leaks the key, so signing stays with a reviewed library on a host that has
 one. Every positive case in the selftest is therefore also a
 cross-implementation agreement test between OpenSSL and this file.
 
+**And until 2026-12-11 it ran on the host only**, which is the case the
+paragraph above warns about. `stage` verified against whatever `--pub` it
+was given, and `flash` trusted a hash in a record on the board. Now
+`prepare` pins one public key on the board, at `/etc/x8m7/update_pubkey.h`,
+with this checker beside it. `stage` refuses a key that is not the pinned
+one, and `flash` runs the checker on the board over the signed file and
+refuses unless it verifies and its image hash equals the image about to be
+written. A different key is pinned only with `prepare --repin`. What this
+does not stop is root on the board, which can replace the key or run OpenOCD
+itself; nothing on the Linux side can. A board prepared before that date
+has no pinned key, and `flash` refuses it until `prepare` is run again.
+
 **Which checks decide what.** The signature decides whether an image may run.
 The length and read-back checks are transfer-integrity guards — they catch a
 copy that stopped early or a write that did not take — and they are named
@@ -1026,7 +1042,7 @@ will not find, and the health gate needs that transport: a gate that can
 never open the link refuses every image regardless of the image, which reads
 as a careful loader and is a broken one.
 
-It now drives `tools/x8relay_board.py`, which already existed for exactly
+It now drives `tools/board/x8relay_board.py`, which already existed for exactly
 this reason — the byte pipe is root-owned and blocks on read, so the host
 cannot hold it open across a write and a read. The pre-refusal is gone,
 because a tool that refuses by hard-coded verdict can never report that the

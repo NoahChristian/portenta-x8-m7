@@ -33,7 +33,8 @@ pipe between the two readings that this capture did not see.
 THE FRAMES ARE BUILT BY THE HOST AND PASSED AS HEX.
 ==========================================================================
 
-The same contract tools/x8relay_board.py and tools/linktable_board.py have:
+The same contract tools/board/x8relay_board.py and
+tools/board/linktable_board.py have:
 there is no second implementation of the frame format down here to drift from
 the tested one in tools/linkframe.py. This script does not know what a frame
 is - it writes the bytes it was handed and prints the bytes it read.
@@ -45,7 +46,7 @@ THE READ NEEDS A DEADLINE, AND IT IS NEVER PUT ON THE READ ITSELF.
 The byte pipe ignores O_NONBLOCK and has no poll handler, so select returns at
 once and the read then blocks forever. An earlier relay hung on exactly this,
 producing no output and no error until it was killed by hand - recorded in
-tools/linktable_board.py. A thread does the blocking reads here, and the
+tools/board/linktable_board.py. A thread does the blocking reads here, and the
 deadlines are on waiting for it; see the note above `Reader`.
 
 THE STANDARD LIBRARY HERE IS TRIMMED. The board's Python does not ship

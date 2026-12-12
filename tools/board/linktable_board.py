@@ -264,8 +264,8 @@ def write_param(name, value):
 # by a timer signal whose handler raised. If the signal landed after `read`
 # had returned bytes but before Python had stored them, the exception unwound
 # past the result, and those bytes had already left the driver's queue. The
-# same race in tools/linkfill_board.py lost exactly one exchange of payload
-# in about a fifth of its captures, recorded in docs/MEASURED.md on
+# same race in tools/board/linkfill_board.py lost exactly one exchange of
+# payload in about a fifth of its captures, recorded in docs/MEASURED.md on
 # 2026-12-08. Here it would have cut the end off a reply, and the cell would
 # have printed n/a.
 #

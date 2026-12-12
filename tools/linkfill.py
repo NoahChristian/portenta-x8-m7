@@ -521,7 +521,7 @@ def capture(board, fill, seconds, cap, settle):
     arm = lf.encode(T_REQUEST, bytes([V_TXFILL, 0x11])
                     + str(fill).encode("ascii"))
     disarm = lf.encode(T_REQUEST, bytes([V_TXFILL, 0x12]) + b"0")
-    local = HERE / "linkfill_board.py"
+    local = HERE / "board" / "linkfill_board.py"
     remote = "/tmp/x8h7-linkfill.py"
     board.put(local.read_bytes(), remote, 0o755)
     out, _rc = board.sudo(

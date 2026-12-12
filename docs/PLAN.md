@@ -138,7 +138,7 @@ one cost and taught is in `docs/MEASURED.md`.
 
    | | |
    |---|---|
-   | exchanges complete | **100%**, measured against the controller's own byte counter by `tools/x8m7rate_board.sh` |
+   | exchanges complete | **100%**, measured against the controller's own byte counter by `tools/board/x8m7rate_board.sh` |
    | short exchanges | 0 |
    | arming failures | 0 |
    | frames received | valid headers in both buffer sets |

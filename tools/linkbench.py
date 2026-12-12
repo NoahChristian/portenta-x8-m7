@@ -5,9 +5,9 @@
     python tools/linkbench.py --host <address>    over secure shell
     python tools/linkbench.py --selftest          no board needed
 
-The measuring is done by tools/linkbench_board.py, which runs ON the board
-because the numbers are microseconds and a host-side round trip would swamp
-them. This script only pushes it, runs it, and keeps the output.
+The measuring is done by tools/board/linkbench_board.py, which runs ON the
+board because the numbers are microseconds and a host-side round trip would
+swamp them. This script only pushes it, runs it, and keeps the output.
 
 TRANSPORT CODE IS NOT DUPLICATED. Locating the debug bridge, choosing between
 several attached boards, and the secure shell path all live in tools/probe.py
@@ -25,7 +25,7 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent
-BOARD_SCRIPT = HERE / "linkbench_board.py"
+BOARD_SCRIPT = HERE / "board" / "linkbench_board.py"
 CAPTURE_DIR = REPO / "captures"
 REMOTE = "/tmp/linkbench_board.py"
 
@@ -174,7 +174,7 @@ def write_capture(lines, where):
 def selftest():
     failures = []
     if not BOARD_SCRIPT.is_file():
-        failures.append("tools/linkbench_board.py is missing")
+        failures.append("tools/board/linkbench_board.py is missing")
     else:
         text = BOARD_SCRIPT.read_text(encoding="utf-8")
         # The whole point of the tool is that temperature is part of the
@@ -210,8 +210,9 @@ def main(argv=None):
         return selftest()
     try:
         if not BOARD_SCRIPT.is_file():
-            raise probe.ProbeError("tools/linkbench_board.py is missing. Nothing "
-                                   "was measured; a missing script is a failure.")
+            raise probe.ProbeError("tools/board/linkbench_board.py is "
+                                   "missing. Nothing was measured; a missing "
+                                   "script is a failure.")
         if args.host:
             password = (args.password or os.environ.get("X8_PASSWORD")
                         or getpass.getpass("password for %s@%s: " % (args.user, args.host)))

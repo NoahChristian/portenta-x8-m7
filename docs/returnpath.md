@@ -60,7 +60,7 @@ Both are read inside one capture on one descriptor - the arming frame, the
 stream and the disarming frame all cross the same open file - because three
 separate round trips would leave two intervals in which the generator runs
 with nothing reading, and the loss measured would be dominated by the tool.
-`tools/linkfill_board.py` carries that reasoning at length.
+`tools/board/linkfill_board.py` carries that reasoning at length.
 
 **Verb-layer proof before any ladder was walked:** 1,519,846 bytes captured
 at 256 bytes and 480 MHz, zero loss, pattern unbroken, the two independent
@@ -774,7 +774,7 @@ reports 29119 driver exchanges, which the link cannot carry at any length in
 half a second, because nearly all of them happened in the five-second tail
 after the collapse, flat out at 256.
 
-`tools/linkfill_board.py` now reads the driver's `crc_errors` and
+`tools/board/linkfill_board.py` now reads the driver's `crc_errors` and
 `crc_checked` out of sysfs either side of the body read alone. Those two
 bracket the window exactly, cost no link traffic, and are reported in their
 own table. **The coprocessor's exchange count cannot join them** - it is

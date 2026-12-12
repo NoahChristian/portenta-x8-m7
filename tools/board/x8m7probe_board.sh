@@ -196,5 +196,5 @@ echo
 echo "  nss_edges_n IS NOT A TRANSFER COUNT. Its interrupt line is shared"
 echo "  across six pins, so it over-counts; dividing by it once produced a 4%"
 echo "  completion rate where the real rate was 100%. For a rate, use"
-echo "  tools/x8m7rate_board.sh, which takes its denominator from the"
+echo "  tools/board/x8m7rate_board.sh, which takes its denominator from the"
 echo "  application processor's own byte counter."

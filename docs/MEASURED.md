@@ -23096,3 +23096,76 @@ pairs the coprocessor delivered. `tools/adcdual.py` names the loss
 The same test was not run on the modules before this change. What they
 would have done is read from the old code, not measured: keep the head of
 the chunk that overflowed the queue and drop its tail.
+
+## 2026-12-11 - the board checks signatures itself, and the byte pipe takes one reader
+
+A second review's fixes, checked on the board. The coprocessor still runs
+`39bc2a22` (firmware 0.2.4, bench verbs on). Nothing was flashed for any of
+this.
+
+**Both cores build byte-identical to the v0.2.5 release** with `FW_VERSION`
+moved into `shared/fw_version.h`, at the release's `SOURCE_DATE_EPOCH`:
+the M7 is 104360 bytes, `b3fefa97...`, and the M4 is 26940 bytes,
+`effdbc60...`, with `cmp` finding no differing byte in either. So the move
+changes no image.
+
+**The board checks the signature against its own pinned key.** `prepare`
+pinned `tools/update_pubkey.h` at `/etc/x8m7/update_pubkey.h`, beside copies
+of `imgsign.py` and `ecdsa_p256.py`, and the preflight row "signing key
+pinned" reads `ok`. The v0.2.5 M7 image was staged, then the board's check
+was run over three files put in place of the staged signed file:
+
+```
+ok    the staged v0.2.5 image      valid=True  1.1 s  VERDICT      valid
+ok    one image byte flipped       valid=False  1.1 s  VERDICT      NOT VALID
+ok    an image signed for the M4   valid=False  0.3 s  REFUSED: this image is signed for the m4 core and was offered for m7.
+```
+
+The check takes 1.1 s on the board, in pure Python. Then the host side:
+
+- an image correctly signed by a throwaway key, staged with that key's
+  header as `--pub`, was refused by `stage` before anything was copied,
+  because that key is not the pinned one;
+- `prepare` with a different `--pub` was refused, naming `--repin`;
+- the staged image afterward was still the v0.2.5 one.
+
+**One reader on `/dev/x8h7_ui`.** The host modules were rebuilt from this
+tree and installed, with no restart. `x8h7_ui.ko` is `a9d37a8f`. A board
+script checked the open rule and an unbind under a blocked reader. All 16
+checks passed:
+
+```
+ok    second open refused with EBUSY
+ok    ui_open_refused rose by one
+ok    read-only open beside a reader refused with EBUSY
+ok    two write-only opens beside the reader accepted
+ok    a new reader accepted while writers are open
+ok    reader is blocked in read before the unbind
+ok    reader woke after the unbind: ENODEV
+ok    write after unbind refused with ENODEV
+ok    bind while the old file is open refused with EBUSY
+ok    bind while a writer is still open refused with EBUSY
+ok    node back after bind
+ok    kernel log clean: nothing
+```
+
+The list above is abridged: four routine opens and the device lookup are
+left out.
+
+**The first version refused every second open, and linklen failed with
+it.** All nine lengths aborted on the forward leg with
+`[Errno 16] Device or resource busy`. `drive` in
+`tools/board/linktable_board.py` writes from a write-only descriptor while
+the same process's reader holds the pipe. A writer takes nothing off the
+queue, so the rule became one reader at a time. That failed run's row was
+removed from `length_gate.csv` before anything was recorded, because it
+was a diagnostic of the driver under change.
+
+On the reader-only rule:
+
+- `tools/linklen.py` passed, 9 of 9 lengths, both directions;
+- `tools/adcdual.py --smp 7` at 65536 bytes and 12.5 MHz was lossless:
+
+```
+   65536     12.50    810.5      19.5     39.1      60383      59446          0        0.077      0.078        0  lossless
+```

@@ -38,10 +38,10 @@ window). The highest LOSSLESS pair rate is reported beside it, because the
 two answer different questions: how fast the link moves samples, and how
 fast a converter can run without losing any.
 
-THE CAPTURE reuses tools/linkfill_board.py unchanged: it opens the byte pipe
-once, writes the start frame, reads for the window, writes the stop frame and
-reads the tail, so both verb replies are inside the captured stream. The
-replies carry the coprocessor's counters at each end.
+THE CAPTURE reuses tools/board/linkfill_board.py unchanged: it opens the
+byte pipe once, writes the start frame, reads for the window, writes the stop
+frame and reads the tail, so both verb replies are inside the captured stream.
+The replies carry the coprocessor's counters at each end.
 """
 import argparse
 import os
@@ -372,7 +372,8 @@ def main():
     best = None
     best_lossless = None
     try:
-        board.put((HERE / "linkfill_board.py").read_bytes(), REMOTE, 0o755)
+        board.put((HERE / "board" / "linkfill_board.py").read_bytes(),
+                  REMOTE, 0o755)
         with open(linktable.BOARD_SCRIPT, "rb") as fh:
             board.put(fh.read(), linktable.REMOTE, 0o755)
         out, _ = board.sudo("cat %s/link_hz" % PARAM, timeout=30)

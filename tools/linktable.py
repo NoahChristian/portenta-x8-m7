@@ -47,7 +47,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-BOARD_SCRIPT = HERE / "linktable_board.py"
+BOARD_SCRIPT = HERE / "board" / "linktable_board.py"
 # Where the per-rung tables and the appended log live. Anchored on the repo,
 # not the working directory, so a run started from anywhere adds to the same
 # record instead of starting a second one wherever the shell happened to be.
@@ -1127,7 +1127,7 @@ def establish(board, client, x8link, size, park_hz=SAFE_HZ, verbose=True):
 
     So the pair of writes is pushed down to the board as `--establish`, where
     they are consecutive statements. See `establish_locally` in
-    tools/linktable_board.py.
+    tools/board/linktable_board.py.
 
     THE READ-BACK IS STILL DONE FROM HERE, through the real frame decoder,
     and that is deliberate: the board scans the reply as text, so a
@@ -1698,8 +1698,8 @@ def core_mhz(rows, fallback=None):
     -1 IS THE ABSENCE OF A READING, NOT A SECOND CLOCK, and this filtered on
     truthiness until 2026-12-04. The board writes `co_cpu_hz=-1` when the
     coprocessor did not answer within the window - `read_int_opt` in
-    tools/linktable_board.py - and -1 is truthy, so a rung where some points
-    answered and some did not produced a set of two and was refused. The
+    tools/board/linktable_board.py - and -1 is truthy, so a rung where some
+    points answered and some did not produced a set of two and was refused. The
     24 MHz and 16 MHz rungs both resolved to measured_unknown-clock.md that
     way and the second overwrote the first, while their 12 rows went into
     sweep_log.csv with an empty core clock and no way to attribute them. The

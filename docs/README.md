@@ -120,7 +120,7 @@ python tools/x8link.py <host> wire        # exchange_bytes, size_reverts, stalls
 | `docs/PROTOCOL.md` | frame format, verb table, acquisition seam |
 | `docs/returnpath.md` | the coprocessor-to-host direction, which the whole recorded envelope was swept without driving: the counting pattern and its reader, the measured per-exchange build cost, and the traced sequence by which no length above the fallback survives traffic on it |
 | `docs/OTA.md` | updating both halves of the board, what the image can and cannot do, and the decision the Linux side needs |
-| `docs/notes.md` | the running log — wrong turns, and the order facts arrived in |
+| `docs/JOURNAL.md` | the running log — wrong turns, and the order facts arrived in |
 | `acronyms.md` | the glossary, and the list `tools/acrocheck.py` reads |
 
 Moving a fact up that ladder means **deleting it from the page below**, not
@@ -148,11 +148,11 @@ about how much it has been trusted.
 | `tools/linktable.py` | the exchange length by link clock table, with a check-error count in every cell; drives `linktable_board.py` on the board and fits the clock-dependent and clock-free parts apart |
 | `tools/crctable.py` | generates the frame checksum's lookup table from the polynomial, and `--check` asserts the committed table against it from outside the build |
 | `tools/linkfill.py` | reads the coprocessor's counting pattern on the return path and reconciles it against the generator's own byte total, since the pattern is eight bits wide and sizes a loss only modulo 256; `--ladder` walks the lengths with it armed and `--idle` holds each length with nothing driving it, which is what tells a length that fails from traffic that fails on it |
-| `tools/linkfill_board.py` | runs on the board: arms, captures and disarms on one descriptor, so the generator is never running with nothing reading |
+| `tools/board/linkfill_board.py` | runs on the board: arms, captures and disarms on one descriptor, so the generator is never running with nothing reading |
 | `docs/measured/measured_<N>MHz.md` | **rewritten by `tools/linktable.py` on every run, one file per coprocessor core clock**: clock, processor idle on each core, packet size, drops, both die temperatures and the check errors for one sweep. A snapshot, not a history — the history is `docs/measured/sweep_log.csv`, which is always appended, and `docs/MEASURED.md`. `sweep_results.md` is the last run written under the single-file name, 2026-12-01, kept because `docs/timing.md` argues from it |
-| `tools/x8relay_board.py` | runs on the board: one request and response against the byte pipe, with a bounded read, because the driver's own read ignores a non-blocking open |
-| `tools/x8m7frame_board.sh` | runs on the board: reads the bus, frame, verb and output counters either side of one write, so a request that goes unanswered says which handoff lost it |
-| `tools/x8m7rate_board.sh` | runs on the board: provokes a known number of transfers and reads the completion counter either side, so the completion rate is a measurement |
+| `tools/board/x8relay_board.py` | runs on the board: one request and response against the byte pipe, with a bounded read, because the driver's own read ignores a non-blocking open |
+| `tools/board/x8m7frame_board.sh` | runs on the board: reads the bus, frame, verb and output counters either side of one write, so a request that goes unanswered says which handoff lost it |
+| `tools/board/x8m7rate_board.sh` | runs on the board: provokes a known number of transfers and reads the completion counter either side, so the completion rate is a measurement |
 | `tools/acrocheck.py` | the abbreviations gate |
 | `tools/x8image.py` | the local image store: fetch, keep, verify and apply as separate verbs, so a specific image can be pinned |
 | `tools/x8state.py` | captures the board's configuration and restores it onto a fresh image; never captures a key, and `verify` re-reads a stored bundle against its own manifest |

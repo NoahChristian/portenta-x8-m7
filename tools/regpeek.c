@@ -8,7 +8,7 @@
  *
  * A mapping, because on arm64 a read() of /dev/mem reaches only RAM and
  * fails on a device register with "Bad address". docs/MEASURED.md, "the
- * stock bus clock, measured". tools/ecspi_divider_board.py reads the
+ * stock bus clock, measured". tools/board/ecspi_divider_board.py reads the
  * link controller's registers through it.
  */
 #include <fcntl.h>

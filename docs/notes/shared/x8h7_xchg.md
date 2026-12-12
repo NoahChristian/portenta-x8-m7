@@ -232,11 +232,11 @@ property the detector exists for.
 
 **Counted in exchanges, not time**, because this layer is platform-free standard C
 with a host selftest and has no clock. The quantity being waited for is the
-controller's own switch, which `tools/linktable_board.py` makes microseconds
-by issuing both writes from one process on the board - so anything above a
-handful is margin. 256 is about thirteen milliseconds of mismatched exchanges
-at the fallback, which is room for the whole procedure and still a twentieth
-of a second before a hopeless length gives up.
+controller's own switch, which `tools/board/linktable_board.py` makes
+microseconds by issuing both writes from one process on the board - so anything
+above a handful is margin. 256 is about thirteen milliseconds of mismatched
+exchanges at the fallback, which is room for the whole procedure and still a
+twentieth of a second before a hopeless length gives up.
 
 **Nothing invalid is delivered during the window.** A failed check already
 discards its superframe before this is reached; forgiving it changes only

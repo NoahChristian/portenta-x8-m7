@@ -166,7 +166,7 @@ header, so a chunk missing its tail sent `tools/adcdual.py` past the cut and
 into the next chunk's header and samples. It read the result as a chunk with
 a plausible index. Dropped whole, the loss is an index gap the reader's
 continuity check counts. `ui_rx_dropped` still counts bytes, and
-`ui_rx_dropped_subframes` counts the subframes. `tools/linkfill_board.py`
+`ui_rx_dropped_subframes` counts the subframes. `tools/board/linkfill_board.py`
 reads both after the drain and after the tail, and `tools/adcdual.py` fails
 a point on any increase, or when it cannot read them. At the default depth
 the queue holds 262144 bytes, about 0.1 s of the dual-converter stream at
@@ -183,6 +183,33 @@ only for this module's own flushes. Another module can send between this
 module's queue and flush calls and take the queued chunks out in its own
 exchange. A failure of that exchange discards them while this write still
 counts them as sent.
+
+**One reader at a time**, since 2026-12-11. The pipe has one receive queue
+and a read takes bytes off it, so with two processes holding it open each
+read whatever reply arrived next, its own or the other's. The relay opens
+the pipe for one request at a time while a capture holds it for minutes,
+and the relay could take stream chunks the capture then counted as lost. A
+second open for reading (`O_RDONLY` or `O_RDWR`) now fails with `-EBUSY` and
+is counted in `ui_open_refused`. The verb frames carry a sequence byte the
+host matches replies on, but matching rejects a stolen reply after the bytes
+are already gone, so it cannot stand in for this.
+
+Opens for writing only are not limited. A write takes nothing off the queue,
+and the write lock keeps each write's chunks together. The first version
+refused every second open, and `tools/linklen.py` failed at every length:
+`drive` in `tools/board/linktable_board.py` writes from its own write-only
+descriptor while the same process's reader holds the pipe.
+
+**The queue outlives an unbind**, since the same date. Unbinding the driver
+through sysfs runs remove while a file can still be open, and an open file
+holds the module but not the platform device. Remove freed the queue and
+cleared the pointer to it while a reader could be waiting on that queue or
+copying out of it, which is a use after free. The device's state is now
+static, the life of the module, and remove frees the queue only when no file
+is open; otherwise the last release frees it. A reader waiting on an empty
+queue is woken and gets `-ENODEV`, `poll` reports `EPOLLHUP`, and a write
+gets `-ENODEV`. Binding again while any old file is still open is refused
+with `-EBUSY`, so no such file ever sees a second device's queue.
 
 ## The identity module
 

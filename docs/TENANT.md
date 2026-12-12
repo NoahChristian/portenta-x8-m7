@@ -6,6 +6,30 @@ verb dispatch and coordinated reflash already work and do not need to know
 what a sample is. A tenant runs on the Cortex-M7 and reaches the host by one
 of two paths. `docs/ARCHITECTURE.md` shows where they sit.
 
+## Make it yours, before the first flash
+
+A fork that keeps this repository's key and names will flash, and the board
+will accept anything this repository signs. Three things change that.
+
+1. **Your own signing key.** Run
+   `python tools/imgsign.py keygen --out <a directory outside the repository>`.
+   It writes `x8update_private_key.pem`, which is never committed, and
+   `update_pubkey.h`. Copy `update_pubkey.h` over `tools/update_pubkey.h` and
+   commit it; the loader and `checksig` read that file. On a board that
+   already pinned this repository's key, run
+   `python tools/m7load.py prepare --host <host> --repin`, which pins yours
+   in its place. From then on the board refuses images signed with any other
+   key, this repository's included.
+2. **Your own identity tokens.** `WHOAMI_APP_TOKEN` defaults to
+   `portenta-x8-m7` and `portenta-x8-m4` in `shared/whoami_app.h`, and the
+   M7's version string in `m7/src/main.c` begins with the same name. A host
+   matching on a token takes whichever firmware answered, so two projects on
+   one token read as one. Define your own, for each core, and pass it to
+   `m7load.py gate` and `confirm` as `--expect-appid`, whose default is this
+   repository's.
+3. **Your own version line.** `FW_VERSION` is in `shared/fw_version.h`,
+   one definition for both cores. Start it where your releases start.
+
 ## Pick the path
 
 | | Slow path: the acquisition seam | Fast path: a stream |

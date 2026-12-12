@@ -1,4 +1,4 @@
-# Notes
+# Journal
 
 A running log. Newest first. What belongs here is reasoning that is too
 specific to one working session to earn a place in `docs/`, but too expensive

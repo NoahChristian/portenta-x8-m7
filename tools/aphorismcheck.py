@@ -12,21 +12,19 @@ day it was introduced, by reading the warning a commit printed.
     python tools/aphorismcheck.py --paths a b c
     python tools/aphorismcheck.py --selftest       both directions
 
-WHY THIS EXISTS, AND WHY IT IS A SCRIPT RATHER THAN A PARAGRAPH. The rule was
-written into the global instructions on 2026-11-24 after an agent filled this
-repository with sentences that sound like hard-won lessons and carry nothing to
-act on. The canonical one:
+WHY THIS EXISTS, AND WHY IT IS A SCRIPT RATHER THAN A PARAGRAPH. Comments
+in this repository kept taking a shape that sounds like a hard-won lesson and
+carries nothing to act on. The canonical one:
 
     a gap nobody can see is indistinguishable from data nobody collected
 
-Within the same session, with that rule in place and the offending comments
-already fixed once, the same agent wrote:
+A written rule against the shape did not stop it; the next one arrived after
+the first was fixed:
 
     an image blocking on a port nobody reads is indistinguishable from one
     that crashed
 
-So the rule was read and not followed, which is this bench's most-documented
-failure: a rule with no gate is a paragraph. This is the gate.
+So the rule needs a check that runs on every commit. This is the check.
 
 WHAT IT CHECKS. Two tiers, because the phrases differ in how salvageable they
 are.
@@ -150,7 +148,7 @@ This gate's own message asks for the wrong conclusion a reader would draw,
 and naming one generally requires saying that two things look alike - so the
 construction the rule demands and the construction these patterns match are
 the same construction. What separates them is whether either side is
-OBSERVABLE, which is the test `docs/notes.md` already records: two unobservables
+OBSERVABLE, which is the test `docs/JOURNAL.md` already records: two
 being indistinguishable is true by definition. No pattern can see
 observability. Fourteen false positives to reach one mild finding is how a
 gate stops being run.

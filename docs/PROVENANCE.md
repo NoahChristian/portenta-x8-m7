@@ -115,7 +115,7 @@ expression:
 | the peripheral identifier values, `0x01` through `0x0A` | `shared/x8h7.h`, which already attributes them to the vendor's driver family |
 | the opcode values on the identity and byte-pipe peripherals | `shared/x8h7.h` |
 | `X8H7_BUF_SIZE` and `X8H7_PKT_SIZE`, and the 248-byte subframe cap they imply | the length arithmetic, and the correction that the cap was 248 rather than 1024 |
-| the strict bound the enqueue path applies to a declared payload | `tools/linktable_board.py`, so the harness asks for what the far end will accept - the host side, not the firmware |
+| the strict bound the enqueue path applies to a declared payload | `tools/board/linktable_board.py`, so the harness asks for what the far end will accept - the host side, not the firmware |
 | that subframes are demultiplexed by one hook table on a single link, with no per-peripheral signaling | `docs/PROTOCOL.md` |
 | that the request interrupt is edge-triggered in the running system whatever the device tree declares | the request line's handling, confirmed against `/proc/interrupts` |
 | that the identity peripheral's receive hook keeps one packet slot and filters no opcode | the reasoning for putting the transport's own channel on `0x0B` |
