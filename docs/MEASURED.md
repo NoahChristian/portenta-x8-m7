@@ -23169,3 +23169,26 @@ On the reader-only rule:
 ```
    65536     12.50    810.5      19.5     39.1      60383      59446          0        0.077      0.078        0  lossless
 ```
+
+## 2026-12-11 - the v0.2.5 M7 release image flashed through the board's own check
+
+`tools/linkcheck.py` passed, 87 checks, before the flash. The image was
+staged earlier against the key pinned on the board. `flash` ran the
+board's own signature check, then wrote the image:
+
+```
+** Verified OK **
+written, and the flash reads back equal to the image
+gate: PASS
+  whoami answered: appid 'portenta-x8-m7 fw 0.2.5'
+confirmed. whoami answered: appid 'portenta-x8-m7 fw 0.2.5'
+```
+
+The journal on the board records one `flash-begin` and one
+`flash-written` for `b3fefa973178631c`. A second `flash` was started by
+mistake while that one was pending. It exited 1 and wrote nothing: the
+journal holds no second entry for it.
+
+`tools/linklen.py` on the new image passed, 9 of 9 lengths, both
+directions. The M4 still runs the v0.2.4 release image, and the host
+modules are `a9d37a8f`, from `a9cb2df`.
