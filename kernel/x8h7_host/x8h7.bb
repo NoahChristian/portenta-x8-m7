@@ -16,7 +16,7 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=f483d24586c86f58951d93f544acf1cd"
 
 inherit module
 
-PV = "0.2.4"
+PV = "0.2.5"
 PR = "r0"
 
 SRC_URI = " \

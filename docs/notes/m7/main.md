@@ -481,6 +481,24 @@ same day, having been missed at 0.2.2 and 0.2.3, and since then its only
 change is a build-time check that its inter-core buffer holds the largest
 frame.
 
+### 0.2.5: bench verbs as a build option
+
+2026-12-11. A release for the host modules' 0.2.5; both cores move with
+them. With the default build the other end observes nothing new. The same
+verbs answer as in 0.2.4, and only the order of their rows in the table
+changed. What changed is how the image can be built:
+
+- **`CONFIG_X8_BENCH_VERBS`** (`m7/Kconfig`), on by default. Off, it leaves
+  `crcpol`, `flowhold`, `txfill` and `wdhang` out, and `clk` reports
+  without changing the rate. docs/PROTOCOL.md, "Who may send a verb".
+- **Verb numbers and stream kind bytes are checked at compile time**, so a
+  duplicate stops the build.
+- **The slow-path source is registered in `m7/src/tenant.c`** as
+  `tenant_acq`, not named in `acq_loop`.
+
+The M4's only change is a build-time check that its verb numbers fall in
+its routed range.
+
 ## The sized return path
 
 **The sized return path** (`V_TXFILL`), which is a measuring instrument and

@@ -456,3 +456,12 @@ a received subframe longer than a receiver takes is dropped whole and
 counted in `rx_sub_dropped`, where it was cut short and delivered as if
 complete. docs/PROTOCOL.md,
 "The reply tag" and "Clock status".
+
+### 0.2.5: whole-subframe drops on the byte pipe
+
+2026-12-11, released with coprocessor firmware 0.2.5. When the byte pipe's
+receive queue is full, the whole subframe is dropped and counted in the new
+`ui_rx_dropped_subframes`, beside `ui_rx_dropped`, where 0.2.4 kept the
+part that fit. A write that sent some exchanges before one failed returns
+the bytes sent rather than the error, and anything still queued is flushed
+before it returns. "The byte pipe", above, has both.
