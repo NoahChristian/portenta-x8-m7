@@ -23046,3 +23046,53 @@ so, as `docs/LICENSING.md` already did.
 
 `tools/linkcheck.py`: 87 checks passed. `tools/selftests.py`: 32 run, 0
 failed.
+
+## 2026-12-11 - the review's changes on the board, and a forced queue overflow
+
+Follow-up to "a review's seven findings, built and checked off the board".
+The nine host modules from that tree were installed: 9 of 9 loaded, 256
+bytes per transfer, and the board did not restart. The M7 image `39bc2a22`
+(bench verbs on) went through path 2: staged, `Verified OK`, gate `PASS` as
+`fw 0.2.4`, confirmed. The M4 was left as it was, since its image is the
+0.2.4 release byte for byte.
+
+- The installed `x8h7_ui.ko` hashes to `b1598185`, the build.
+  `ui_rx_dropped_subframes` reads 0 beside `ui_rx_dropped`.
+- `tools/linklen.py`: `PASS`, 9 of 9 lengths, both directions.
+- `tools/adcdual.py --smp 7,0` at 65536 bytes and 12.5 MHz:
+
+```
+   65536     12.50    810.5      19.5     39.1      60656      59708          0        0.077      0.078        0  lossless
+   65536     12.50      1.5    1600.0   3200.0    5016739    1036087    3896262        1.322      1.332        0  3896262 pairs dropped
+```
+
+The second point dropped at the source, as a 12.5 MHz link must at that
+rate. It still counts toward the top transfer rate, and that requires both
+host-queue readings to have been taken and to show no increase.
+
+**The overflow, forced.** A board script started the stream at sampling
+code 0 and read nothing for 2.0 s, then read for 2.0 s and stopped it. The
+queue holds 262144 bytes, so it overflowed. The script read the drop
+counters before the start and after the tail:
+
+```
+captured bytes      1724836
+host dropped        1221300 bytes in 5175 subframes
+chunks received     7306, 416412 pairs
+unclassified bytes  0
+index gaps          7243, backward 0, skipped 5977312 pairs
+source: produced 6418894 delivered 711387 dropped 5682337
+8 x subframes + 4 x host-lost pairs = 1221300, driver counted 1221300 -> MATCH
+received + host-lost pairs = 711387, delivered 711387
+```
+
+Every dropped byte is a whole chunk: an 8-byte header for each of the 5175
+subframes, plus 4 bytes for each of the 294975 pairs the index gaps skip
+beyond the coprocessor's own drops (41400 + 1179900). Not one byte in the capture was
+unclassified. The pairs received plus the pairs the host lost equal the
+pairs the coprocessor delivered. `tools/adcdual.py` names the loss
+"1221300 bytes dropped whole by the host queue".
+
+The same test was not run on the modules before this change. What they
+would have done is read from the old code, not measured: keep the head of
+the chunk that overflowed the queue and drop its tail.
