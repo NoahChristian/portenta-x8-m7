@@ -42,18 +42,18 @@ Each prints `RESULT pass` or its own pass line and exits 0.
 
 ## 2. Flash a prebuilt signed Cortex-M7 image, and revert it
 
-The prebuilt image is `m7-0.2.4.signed.bin`, firmware **0.2.4**, attached to
-the [v0.2.4 release](https://github.com/NoahChristian/portenta-x8-m7/releases/tag/v0.2.4)
+The prebuilt image is `m7-0.2.5.signed.bin`, firmware **0.2.5**, attached to
+the [v0.2.5 release](https://github.com/NoahChristian/portenta-x8-m7/releases/tag/v0.2.5)
 with its `SHA256SUMS`. Use 0.2.3 or later: earlier releases fail the gate on
 the vendor's stock image (end of this section). It must verify against the
 committed public key `tools/update_pubkey.h`, and the `checksig` line below
 is that check. The bare image inside it has SHA-256
-`0b0da73f87a242ce799afc302ddec0c2462f8065b571a2080ae2448ade9eccea`, and
+`b3fefa973178631c3b27bd4ba0f9e8bca2eda84a1532385e9be2b6d4b19aec71`, and
 path 3 rebuilds it byte for byte from the tag. An image you built and signed
 yourself goes through the same commands.
 
 ```sh
-gh release download v0.2.4 -R NoahChristian/portenta-x8-m7 -p 'm7-0.2.4.signed.bin' -p SHA256SUMS
+gh release download v0.2.5 -R NoahChristian/portenta-x8-m7 -p 'm7-0.2.5.signed.bin' -p SHA256SUMS
 ```
 
 Host: path 1's Python, plus the **paramiko** package (tested with 5.1.0).
@@ -92,9 +92,9 @@ Then:
 
 ```sh
 python tools/linkcheck.py                      # mandatory before any flash
-python tools/imgsign.py checksig --pub tools/update_pubkey.h --core m7 --in m7-0.2.4.signed.bin
+python tools/imgsign.py checksig --pub tools/update_pubkey.h --core m7 --in m7-0.2.5.signed.bin
 python tools/m7load.py prepare   --host <host> # once per board; read-only check: preflight
-python tools/m7load.py stage   --host <host> --image m7-0.2.4.signed.bin --pub tools/update_pubkey.h
+python tools/m7load.py stage   --host <host> --image m7-0.2.5.signed.bin --pub tools/update_pubkey.h
 python tools/m7load.py flash   --host <host> --yes-flash
 python tools/m7load.py gate    --host <host>   # the firmware must answer for itself
 python tools/m7load.py confirm --host <host>   # only this marks the image good
@@ -130,6 +130,9 @@ This project's image runs it at 12.5 MHz. Pulse-width modulation (PWM) and
 controller area network (CAN) traffic were not exercised on the stock
 image. The measurements are in `docs/MEASURED.md`, "path 2 on a stock image
 passes with the stock-format startup" and "the stock bus clock, measured".
+Release 0.2.5 has not been run on the stock image. Its firmware changes are
+listed in `docs/notes/m7/main.md`, "0.2.5", and with the default build none
+of them changes what the stock driver sees.
 
 ## 3. Full build: the Cortex-M7 image and the Linux image
 
@@ -165,18 +168,18 @@ cmake -GNinja -S m7 -B build/m7 -DBOARD=arduino_portenta_x8/stm32h747xx/m7 \
       -DBOARD_ROOT=$PWD -DPython3_EXECUTABLE=<venv>/bin/python
 ninja -C build/m7                              # -> build/m7/zephyr/zephyr.bin
 python tools/imgsign.py sign --key <private key> --core m7 \
-      --in build/m7/zephyr/zephyr.bin --out m7-0.2.4.signed.bin
+      --in build/m7/zephyr/zephyr.bin --out m7-0.2.5.signed.bin
 ```
 
 The Cortex-M4 image builds the same way, with `m4` in place of `m7` in the
 source directory, the board name and `--core`.
 
 **Reproducing the released images.** The only build-dependent bytes are the
-`__DATE__ __TIME__` stamp `whoami` reports. Pin it and the tag `v0.2.4`
-builds the released images exactly: with `export SOURCE_DATE_EPOCH=1797030165`
+`__DATE__ __TIME__` stamp `whoami` reports. Pin it and the tag `v0.2.5`
+builds the released images exactly: with `export SOURCE_DATE_EPOCH=1797038538`
 before `cmake`, `sha256sum build/m7/zephyr/zephyr.bin` gives
-`0b0da73f87a242ce799afc302ddec0c2462f8065b571a2080ae2448ade9eccea`, and the
-M4's gives `6985ef613f6de9d862c26350bfb5f190dfca9a6649ee6edecf983e0f80147c5f`.
+`b3fefa973178631c3b27bd4ba0f9e8bca2eda84a1532385e9be2b6d4b19aec71`, and the
+M4's gives `effdbc603f666474dd74e087430b26723b76e4db7bb090855f1a2ae760e2c4e2`.
 Checked on 2026-12-11 from a fresh clone, with the pins in the table above.
 Your own key gives a different signature over the same image.
 
