@@ -9,7 +9,9 @@
   Linux its analog inputs, pulse-width modulation outputs, controller area
   network ports, serial port, clock and general-purpose pins, plus signed
   flashing that reverts by itself if the new image fails. The board checks
-  each image against a key pinned on it before writing.
+  each image against a key pinned on it before writing. And a link between
+  the two processors that streams at high bandwidth in both directions at
+  once, which the stock Arduino code does not offer.
 - **Start at:** `QUICKSTART.md`. Its first path needs no board.
 
 ## What this is
@@ -33,6 +35,19 @@ This repository builds the inverse split:
 | STM32 Cortex-M7 | peripheral bridge | acquisition and signal processing, and the bridge |
 | STM32 Cortex-M4 | user sketch | hard real time |
 | i.MX Cortex-M4 | unused | available: `tools/imxm4/` starts it from Linux; no role yet |
+
+**The link between the processors streams.** The serial peripheral
+interface (SPI) between the i.MX and the STM32 moves each exchange by direct
+memory access (DMA) at both ends, and every exchange carries data in both
+directions at once. Its length is set at run time, anywhere from 256 to
+65536 bytes, and a check field covers the whole exchange. So one exchange
+can carry a large block of samples to Linux while a request travels the
+other way, and a stream, once started, runs continuously with no request
+from Linux for each block. The stock Arduino code offers none of this: its
+driver sends fixed 256-byte exchanges of 8-bit words, with no check field,
+and carries no stream. The two converters streamed together reach more than
+2 megabytes a second of samples to Linux; `STATUS.md` has the measured
+rates.
 
 **It is a template.** The transport, identity, dispatch and
 coordinated-reflash layers are the product. A later project clones this and
