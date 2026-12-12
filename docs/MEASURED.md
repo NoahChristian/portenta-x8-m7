@@ -22937,3 +22937,35 @@ SERIAL CLOCK    12.500 MHz
 does not exist, it refuses with exit 2 and says how to build one. It has
 not been run on the stock image; the reading there was taken by hand with
 the same reader.
+
+## 2026-12-11 - the long PWM capture appears at 480 MHz only
+
+Follow-up to "release 0.2.4 at both ends", where every pulse width read 4 ns
+long. The project's owner checked the leads from output 3 to input 5 first;
+the capture then read the same, 4 ns long at all four widths. Then the same
+four widths, three reads each, at each core clock, commanded at run time with
+`clk N --hold 120`, 0.2.4 at both ends:
+
+| Core clock (MHz) | Capture timer tick (ns) | 100000 | 250000 | 500000 | 750000 |
+|---|---|---|---|---|---|
+| 480, before | 4.17 | 100004 | 250004 | 500004 | 750004 |
+| 240 | 8.33 | 100000 | 250000 | 500000 | 750000 |
+| 120 | 16.7 | 100000 | 250000 | 500000 | 750000 |
+| 32 | 62.5 | 100000 | 250000 | 500000 | 750000 |
+| 480, after | 4.17 | 100004 | 250004 | 500004 | 750004 |
+
+Widths in nanoseconds; the period read 1000000 in every cell. The tick
+column assumes the capture timer runs at half the core clock; the 4 ns step
+at 480 MHz is one tick of 240 MHz, which fits, and the timer's clock
+register was not read.
+
+So the extra count is one tick at the finest tick and nothing at any coarser
+one, the same at every width, and it comes back when the clock returns to
+480 MHz. The code is the same at every rung, and the period is exact, so the
+output does not run slow. **What fits, and is inferred rather than
+measured:** the input sees its two edges a little apart in time, by less
+than one 4.17 ns tick, and the width rounds up by one tick at 480 MHz and
+not at the coarser ticks. Earlier the same day the 480 MHz width read
+exact, so that offset sat just under the rounding point then and sits just
+over it now. What moved it, warmth after the cold start or how the leads
+lie, was not measured.
