@@ -22784,3 +22784,131 @@ As with the write status, the new answers (not ready, calendar would not
 synchronize) were not produced: the crystal is running, and neither state can
 be reached from Linux without a fault planted in the firmware. What this run
 shows is that reads and writes still work with both ends changed.
+
+## 2026-12-11 - the stock bus clock, measured
+
+The last open item from "path 2 on a stock image passes with the
+stock-format startup": which serial clock the link runs at on the vendor's
+image. Taken on stock 1007, with path 2 run again first, then the board put
+back. The order was the one `docs/RECOVERY.md` gives.
+
+**The backup.** A whole new copy of the embedded MultiMediaCard (eMMC) to the
+SD card, from the running system. The boot partition with the inactive bank,
+boot0 and boot1 hashed equal to the 2026-12-09 record. The whole-region check
+of root and `/data` failed, as it did on 2026-12-09, and the per-chunk pass
+rewrote 5 of 256 root chunks and 9 of 416 `/data` chunks inside a freeze,
+the first chunk of each unchanged across it. The copy came off the card to
+the computer at 41.0 MB/s, every region and every chunk matching the record.
+
+**Stock written** with the vendor's script: every step Okay, the image in
+199 s. It booted under a different host name, the chip's serial number
+after `portenta-x8-`, and with a new secure shell (SSH) host key, which the
+loader refused until the old entry for that name was removed from
+`tools/known_hosts`.
+
+**Path 2, image `8d21e8d8`** (the clock read status build, which differs from
+the 0.2.4 release image in 8 bytes, the version digit and the build stamp):
+linkcheck 87 passed, signature valid, `prepare` every row ok, `stage`,
+`flash` written and read back equal, `gate: PASS` answering
+`portenta-x8-m7 fw 0.2.3`, `confirm`. The stock image's OpenOCD printed
+three errors during the write that this project's image does not:
+`Translation from khz to adapter speed not implemented`, and
+`Execution of event reset-init failed` with an empty `startup.tcl` error
+after it. The write and its read-back passed regardless.
+
+**The clock, read three ways on each image.** The stock kernel (6.6.52) is
+built with `CONFIG_STRICT_DEVMEM` but not `CONFIG_IO_STRICT_DEVMEM`, so a
+`/dev/mem` mapping of the controller's registers is allowed, and with
+`CONFIG_DYNAMIC_DEBUG`, so the driver's own divider computation can be
+printed. Both were read from the configuration the stock kernel carries in
+its image. The stock image has no `devmem2`, so the register was read with
+`tools/regpeek.c`, a static reader that maps the page and reads one word,
+checked first against `devmem2` on this project's image. The driver's print
+was switched on with `echo 'file spi-imx.c +p' >
+/sys/kernel/debug/dynamic_debug/control` for a few reads of the link, and
+off again after.
+
+| Reading | Stock 1007 | This project's image |
+|---|---|---|
+| clock tree, `ecspi3_root_clk` | 50 MHz | 50 MHz |
+| `CONREG`, five reads each | `0x007020F1`: pre-divider 2 (divide by 3), post-divider 0, 8-bit bursts | `0x3FF030F1`: pre-divider 3 (divide by 4), post-divider 0, 1024-bit bursts |
+| serial clock from the register | **16.667 MHz** | **12.5 MHz** |
+| driver's `mx51_ecspi_clkdiv` print, 21 each | `fin: 50000000, fspi: 20000000, post: 0, pre: 2` | `fin: 50000000, fspi: 12500000, post: 0, pre: 3` |
+| `spi-max-frequency` in the device tree | 20 MHz | 20 MHz, which this project's driver overrides |
+
+So the stock link runs at 50/3 MHz, the largest rate the controller can make
+at or below the 20 MHz the device tree asks for. That was the figure in
+`docs/PLAN.md`, worked out from the clock tree; it is now read.
+
+**A correction to "the payload cap" entry of 2026-11-29.**
+`tools/ecspi_divider_board.py` fails with `[Errno 14] Bad address`, and that
+entry blamed `CONFIG_STRICT_DEVMEM`. It also fails on this project's image,
+where `devmem2` and the static reader both read the same register. The tool
+reads `/dev/mem` with `pread`, and on arm64 a read through the file reaches
+only RAM; a device register needs a mapping. The tool cannot work as
+written, whatever the kernel's settings.
+
+**The restore**, from the computer through the vendor's downloader: the user
+area in 1349 s, then each boot area checked at 12 words in the loader's
+buffer, written, read back and compared, every step Okay. The restored
+system hashed equal to the record in boot0, boot1 and the boot partition
+with the inactive bank, before anything wrote to them.
+
+## 2026-12-11 - release 0.2.4 at both ends
+
+The version moved for the reply tag, the clock status and the watchdog,
+each of which the other end can observe (`docs/notes/m7/main.md`, "0.2.4").
+The images were built from a fresh clone of the repository at `1a1a6e1`,
+the version commit, with `SOURCE_DATE_EPOCH=1797030165` (that commit's time)
+and the pins in QUICKSTART path 3:
+
+| Core | Image bytes | SHA-256 of `zephyr.bin` | Build warnings |
+|---|---|---|---|
+| M7 | 104356 | `0b0da73f87a242ce799afc302ddec0c2462f8065b571a2080ae2448ade9eccea` | 0 |
+| M4 | 26940 | `6985ef613f6de9d862c26350bfb5f190dfca9a6649ee6edecf983e0f80147c5f` | 4, the linker orphan-section notes for `.itcm` and `.dtcm_data` every M4 build has |
+
+The M7 image differs from `8d21e8d8`, flashed and checked earlier today, in
+8 bytes (`cmp -l`): the version digit in its two copies and six bytes of the
+build stamp. Both signed and checked `VERDICT valid` against
+`tools/update_pubkey.h`. Host modules built from the same tree: 9 of 9
+report 0.2.4, 0 warnings.
+
+These exact images were flashed, on the board just restored from the entry
+above:
+
+- **M7:** linkcheck 87 passed, staged with a valid signature, written and
+  read back equal, `gate: PASS` answering `portenta-x8-m7 fw 0.2.4`,
+  confirmed.
+- **M4:** the ELF (`b2f0bc92...`, the build's) programmed through the
+  vendor's upload unit, `Verified OK`.
+- **Host modules:** deployed, 9 of 9 loaded, 256 bytes per transfer.
+
+| Check | Result |
+|---|---|
+| `whoami` | `portenta-x8-m7 fw 0.2.4`, built `Dec 11 2026 23:02:45`, an ordinary start |
+| `m4whoami` | `portenta-x8-m4 fw 0.2.4`, the same build stamp, channel bound, 240 MHz |
+| `m4stats` | 0 frame check errors, 0 resyncs, 0 denied |
+| announcement | `reply_tag 1`, `rtc_ack 1` |
+| clock | it read 2000-01-01, the board having been unpowered; `hwclock -w` rc 0 twice, then equal to the system time |
+| alarm | set, read back, fired with event `0x1a0`, interrupt off |
+| tags | 160 sent, 160 received, 0 stale, `crc_errors` 0 |
+| `tools/linklen.py` | `PASS. 9 of 9`, both directions |
+| epoch, 70 s watched | held; no restart but those caused by the flashes and one deliberate reset |
+
+**PWM capture reads one timer tick long.** Output 3 into input 5, period
+1 ms, at four pulse widths, three reads each:
+
+| Width set (ns) | 100000 | 250000 | 500000 | 750000 |
+|---|---|---|---|---|
+| Width captured (ns) | 100004 | 250004 | 500004 | 750004 |
+
+The period read 1000000 every time. Every capture before this one read the
+width exactly: three after this morning's flash, and 36 of 36 across four
+core clocks. 4 ns is one tick of a 240 MHz timer. It survived a coprocessor
+reset. The cause is not the firmware's code: the M7's is the code that read
+exactly this morning, and the M4's one runtime change, its send limit on the
+inter-core channel, does not touch the M7's timers. What changed between the
+two is that the board was handled and left unpowered for the stock run.
+A width read long by a constant, with the period exact, is what a shifted
+edge at the input produces; whether that is the jumper, or a capture sitting
+on a tick boundary since the cold start, was not settled.
